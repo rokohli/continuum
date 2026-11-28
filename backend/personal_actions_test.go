@@ -1,0 +1,675 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/mail"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fixtureWorkflow struct {
+	ID, Hash, State string
+	Version         int
+	Planning        int  `json:"planning_ms"`
+	Calls           int  `json:"model_calls"`
+	Tokens          *int `json:"model_tokens"`
+	Evidence        map[string]string
+	Steps           []struct {
+		ID, State, Tool string
+		Payload         action
+		Outcome         map[string]any
+		Started         time.Time `json:"started_at"`
+		Finished        time.Time `json:"finished_at"`
+	}
+}
+
+type personalFixture struct {
+	calendarReceipt                           map[string]any
+	t                                         *testing.T
+	a                                         *app
+	user                                      *testClient
+	root, files, event, calendarTitle         string
+	writes, reads, drafts                     int
+	failWrite, dropWrite, hideEvent, conflict bool
+}
+
+func newPersonalFixture(t *testing.T) *personalFixture {
+	t.Helper()
+	a := fixtureApp(t)
+	user := register(t, a)
+	f := &personalFixture{t: t, a: a, user: user, root: t.TempDir()}
+	t.Setenv("CONTINUUM_FILES_OWNER", user.owner)
+	t.Setenv("CONTINUUM_FILES_PATH", f.root)
+	t.Setenv("CONTINUUM_FILES_ENABLE_WRITES", "1")
+	for _, dir := range []string{"work", "archive", "private"} {
+		f.check(os.Mkdir(filepath.Join(f.root, dir), 0700))
+	}
+	f.files = f.connection("files", "", []string{"work", "archive", "private"})
+	f.grant(map[string]bool{"work": true, "archive": false})
+	f.connection("calendar", calendarWrite, []string{"primary"})
+	f.connection("gmail", gmailCompose, nil)
+	a.client.Transport = transport(f.provider)
+	return f
+}
+
+func (f *personalFixture) check(err error) {
+	f.t.Helper()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+func (f *personalFixture) connection(provider, scopes string, selected []string) string {
+	f.t.Helper()
+	credential, _ := json.Marshal(token{Access: "fixture"})
+	cfg, _ := json.Marshal(connectionConfig{Selected: selected})
+	var id string
+	f.check(f.a.db.QueryRow(f.t.Context(), `INSERT INTO connections(owner,provider,credential,scopes,account,config)
+ VALUES($1,$2,$3,$4,'owner@example.test',$5) RETURNING id`, f.user.owner, provider,
+		f.a.seal(credential, f.user.owner+":"+provider), scopes, cfg).Scan(&id))
+	return id
+}
+func (f *personalFixture) grant(folders map[string]bool) {
+	f.t.Helper()
+	f.user.call("PUT", "connections/files/permissions", map[string]any{"folders": folders}, 200, nil)
+}
+func (f *personalFixture) plan(steps ...workflowStepInput) fixtureWorkflow {
+	f.t.Helper()
+	return f.request(workflowInput{Goal: "Prepare the Atlas project review", Steps: steps})
+}
+func (f *personalFixture) request(input workflowInput) fixtureWorkflow {
+	f.t.Helper()
+	var p fixtureWorkflow
+	f.user.call("POST", "workflows", input, 201, &p)
+	return p
+}
+func (f *personalFixture) load(p fixtureWorkflow, want string, states ...string) fixtureWorkflow {
+	f.t.Helper()
+	var out fixtureWorkflow
+	f.user.call("GET", "workflows/"+p.ID, nil, 200, &out)
+	if out.State != want {
+		f.t.Fatalf("workflow state %q, want %q. Steps: %+v", out.State, want, out.Steps)
+	}
+	var got []string
+	for _, step := range out.Steps {
+		got = append(got, step.State)
+	}
+	if !slices.Equal(got, states) {
+		f.t.Fatalf("workflow steps %v, want %v. Steps: %+v", got, states, out.Steps)
+	}
+	return out
+}
+func (f *personalFixture) decide(p fixtureWorkflow, decision string, status int) {
+	f.user.call("POST", "workflows/"+p.ID+"/"+decision, map[string]any{"hash": p.Hash, "version": p.Version}, status, nil)
+}
+func (f *personalFixture) work() {
+	f.t.Helper()
+	f.check(f.a.workOne(f.t.Context()))
+}
+func (f *personalFixture) provider(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/freeBusy") {
+		busy := "[]"
+		if f.conflict {
+			busy = `[{"start":"2030-04-01T15:00:00Z","end":"2030-04-01T15:30:00Z"}]`
+		}
+		return respond(200, `{"calendars":{"owner@example.test":{"busy":`+busy+`}}}`), nil
+	}
+	if r.URL.Host == "gmail.googleapis.com" {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/drafts"):
+			f.drafts++
+			var raw struct {
+				Message struct{ Raw, ThreadID string }
+			}
+			f.check(json.NewDecoder(r.Body).Decode(&raw))
+			wire, err := base64.RawURLEncoding.DecodeString(raw.Message.Raw)
+			f.check(err)
+			if !strings.Contains(string(wire), "To: recipient@example.test") {
+				f.t.Fatal("wrong Gmail recipient")
+			}
+			f.event = string(wire)
+			return respond(200, `{"id":"draft-1"}`), nil
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/drafts/draft-1"):
+			message, err := readFixtureMail(f.event)
+			f.check(err)
+			headers := []gmailHeader{{"Message-ID", message["Message-Id"]}, {"Subject", message["Subject"]}, {"To", message["To"]}, {"In-Reply-To", message["In-Reply-To"]}}
+			data, _ := json.Marshal(map[string]any{"id": "draft-1", "message": map[string]any{"threadId": "mail-thread", "labelIds": []string{"DRAFT"}, "payload": map[string]any{
+				"mimeType": "text/plain", "headers": headers, "body": map[string]string{"data": base64.RawURLEncoding.EncodeToString([]byte(message["Body"]))},
+			}}})
+			return respond(200, string(data)), nil
+		}
+	}
+	if r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com" {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+			var payload map[string]any
+			f.check(json.NewDecoder(r.Body).Decode(&payload))
+			title := f.calendarTitle
+			if title == "" {
+				title = "Review Atlas"
+			}
+			if payload["summary"] != title {
+				f.t.Fatalf("calendar details changed: %+v", payload)
+			}
+			if f.failWrite {
+				return respond(400, `{"error":{"message":"fixture rejected"}}`), nil
+			}
+			f.writes++
+			f.event = payload["extendedProperties"].(map[string]any)["private"].(map[string]any)["continuum"].(string)
+			f.calendarReceipt = payload
+			f.calendarReceipt["status"] = "confirmed"
+			if calendarID(f.event) != payload["id"] {
+				f.t.Fatal("calendar idempotency key changed")
+			}
+			if f.dropWrite {
+				return nil, errors.New("fixture dropped response after event creation")
+			}
+			return respond(200, fmt.Sprintf(`{"id":%q}`, payload["id"])), nil
+		}
+		if r.Method == http.MethodGet && f.event != "" && strings.HasSuffix(r.URL.Path, "/events/"+calendarID(f.event)) {
+			f.reads++
+			if f.hideEvent {
+				return respond(404, `{"error":{"message":"fixture read-back unavailable"}}`), nil
+			}
+			raw, _ := json.Marshal(f.calendarReceipt)
+			return respond(200, string(raw)), nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected fixture provider call %s %s", r.Method, r.URL.Path)
+}
+
+func documentStep(tool, name, body string) workflowStepInput {
+	return workflowStepInput{Tool: tool, Payload: action{File: &fileAction{Path: name}, Body: body}}
+}
+func eventStep() workflowStepInput {
+	start := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	return workflowStepInput{Tool: "calendar.create", Payload: action{Title: "Review Atlas", Calendar: "primary", Timezone: "UTC",
+		Start: start.Format(time.RFC3339), End: start.Add(30 * time.Minute).Format(time.RFC3339)}}
+}
+
+func TestPersonalActionsDocumentAndCalendar(t *testing.T) {
+	f := newPersonalFixture(t)
+	const doc = "work/atlas.md"
+	p := f.plan(documentStep("file.create", doc, "# Atlas\n\nReview frosted quartz deployment.\n"), eventStep())
+	view := f.load(p, "awaiting_approval", "approval", "approval")
+	f.user.call("POST", "runs/"+view.Steps[0].ID+"/approve", map[string]string{"hash": "incorrect"}, 404, nil)
+	f.user.call("POST", "workflows/"+p.ID+"/approve", map[string]any{"hash": "incorrect", "version": 1}, 409, nil)
+	if _, err := os.Stat(filepath.Join(f.root, doc)); !errors.Is(err, os.ErrNotExist) || f.writes != 0 {
+		t.Fatal("effect before approval")
+	}
+	f.decide(p, "approve", 200)
+	f.work()
+	f.load(p, "running", "verified", "queued")
+	f.work()
+	view = f.load(p, "completed", "verified", "verified")
+	if f.writes != 1 || f.reads != 1 {
+		t.Fatalf("Calendar writes=%d read-backs=%d", f.writes, f.reads)
+	}
+	if view.Steps[0].Outcome["contentHash"] != digest([]byte("# Atlas\n\nReview frosted quartz deployment.\n")) {
+		t.Fatal("invalid file read-back digest")
+	}
+	f.work()
+	view = f.load(p, "completed", "verified", "verified")
+	if view.Steps[0].Outcome["synchronized"] != true {
+		t.Fatalf("file was verified but indexing was not confirmed: %+v", view.Steps[0].Outcome)
+	}
+	var search struct{ Results []struct{ Title string } }
+	f.user.call("POST", "memory/search", map[string]any{"question": "frosted quartz deployment", "provider": "files", "cloudConsent": false}, 200, &search)
+	if !slices.ContainsFunc(search.Results, func(s struct{ Title string }) bool { return s.Title == doc }) {
+		t.Fatalf("file missing in search: %+v", search)
+	}
+	f.user.call("GET", "workflows/focus", nil, 200, nil)
+	t.Logf("planning_ms=%d file_execution_ms=%d calendar_execution_ms=%d model_calls=%d model_tokens=%d calendar_writes=%d", view.Planning,
+		view.Steps[0].Finished.Sub(view.Steps[0].Started).Milliseconds(), view.Steps[1].Finished.Sub(view.Steps[1].Started).Milliseconds(), view.Calls, *view.Tokens, f.writes)
+}
+
+func TestPersonalActionsFileVersionsAndPermissions(t *testing.T) {
+	t.Run("edit restore and reject stale rollback", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		name := "work/current.md"
+		file := filepath.Join(f.root, name)
+		f.check(os.WriteFile(file, []byte("original"), 0600))
+		p := f.plan(documentStep("file.edit", name, "edited"))
+		f.decide(p, "approve", 200)
+		f.work()
+		view := f.load(p, "completed", "verified")
+		r := f.request(workflowInput{Restore: view.Steps[0].ID})
+		f.decide(r, "approve", 200)
+		f.work()
+		f.load(r, "completed", "verified")
+		data, err := os.ReadFile(file)
+		f.check(err)
+		if string(data) != "original" {
+			t.Fatalf("restore wrote %q", data)
+		}
+		f.check(os.WriteFile(file, []byte("unrelated user edit"), 0600))
+		f.user.call("POST", "workflows", workflowInput{Restore: view.Steps[0].ID}, 409, nil)
+	})
+	t.Run("stale approval and revocation", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		name := "work/stale.txt"
+		file := filepath.Join(f.root, name)
+		f.check(os.WriteFile(file, []byte("base"), 0600))
+		p := f.plan(documentStep("file.replace", name, "approved"))
+		f.check(os.WriteFile(file, []byte("external version"), 0600))
+		f.decide(p, "approve", 409)
+		p = f.plan(documentStep("file.replace", name, "approved"))
+		f.decide(p, "approve", 200)
+		f.check(os.WriteFile(file, []byte("external version after approval"), 0600))
+		f.work()
+		f.load(p, "failed", "failed")
+		data, err := os.ReadFile(file)
+		f.check(err)
+		if string(data) != "external version after approval" {
+			t.Fatal("stale approval overwrote user data")
+		}
+		p = f.plan(documentStep("file.create", "work/revoked.txt", "no effect"))
+		f.decide(p, "approve", 200)
+		f.grant(nil)
+		f.work()
+		f.load(p, "failed", "failed")
+		if _, err := os.Stat(filepath.Join(f.root, "work/revoked.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("revoked write ran")
+		}
+	})
+	t.Run("outside root symlinks and collisions", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		outside := t.TempDir()
+		f.check(os.Symlink(outside, filepath.Join(f.root, "work/shortcut")))
+		for _, name := range []string{"../outside.txt", "/tmp/outside.txt", "private/denied.txt", "work/shortcut/denied.txt"} {
+			f.user.call("POST", "workflows", workflowInput{Goal: "Reject unsafe write", Steps: []workflowStepInput{documentStep("file.create", name, "no effect")}}, 409, nil)
+		}
+		p := f.plan(documentStep("file.create", "work/occupied.txt", "planned"))
+		occupied := filepath.Join(f.root, "work/occupied.txt")
+		f.decide(p, "approve", 200)
+		f.check(os.WriteFile(occupied, []byte("existing"), 0600))
+		f.work()
+		f.load(p, "failed", "failed")
+		data, err := os.ReadFile(occupied)
+		f.check(err)
+		if string(data) != "existing" {
+			t.Fatal("new file overwrote an existing file")
+		}
+		entries, err := os.ReadDir(outside)
+		f.check(err)
+		if len(entries) != 0 {
+			t.Fatalf("wrote outside approved root: %v", entries)
+		}
+		f.user.call("GET", "connections/files/document?path=work/shortcut/denied.txt", nil, 409, nil)
+	})
+	t.Run("mkdir rename and move", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		create := f.plan(documentStep("file.mkdir", "work/notes", ""))
+		f.decide(create, "approve", 200)
+		f.work()
+		f.load(create, "completed", "verified")
+		f.check(os.WriteFile(filepath.Join(f.root, "work/notes/old.json"), []byte(`{"item":42}`), 0600))
+		rename := documentStep("file.rename", "work/notes/old.json", "")
+		rename.Payload.File.Destination = "work/notes/current.json"
+		p := f.plan(rename)
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "completed", "verified")
+		move := documentStep("file.move", "work/notes/current.json", "")
+		move.Payload.File.Destination = "archive/current.json"
+		p = f.plan(move)
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "completed", "verified")
+		var read struct{ Body string }
+		f.user.call("GET", "connections/files/document?path=archive/current.json", nil, 200, &read)
+		if read.Body != `{"item":42}` {
+			t.Fatalf("wrong moved document: %q", read.Body)
+		}
+		f.user.call("GET", "connections/files/document?path=work/notes/current.json", nil, 409, nil)
+	})
+}
+
+func readFixtureMail(wire string) (map[string]string, error) {
+	msg, err := mail.ReadMessage(strings.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(msg.Body)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := base64.StdEncoding.DecodeString(string(body))
+	return map[string]string{"Message-Id": msg.Header.Get("Message-ID"), "In-Reply-To": msg.Header.Get("In-Reply-To"), "To": msg.Header.Get("To"), "Subject": msg.Header.Get("Subject"), "Body": string(decoded)}, err
+}
+
+func TestPersonalActionsRecovery(t *testing.T) {
+	t.Run("restart and read back uncertain response", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		f.dropWrite, f.hideEvent = true, true
+		p := f.plan(documentStep("file.create", "work/restart.md", "Completed first"), eventStep())
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "running", "verified", "queued")
+		f.work()
+		persisted := f.load(p, "running", "verified", "executing")
+		ref := persisted.Steps[1].ID
+		if f.writes != 1 {
+			t.Fatalf("provider writes at interruption: %d", f.writes)
+		}
+
+		f.a = fixtureApp(t)
+		f.a.client.Transport = transport(f.provider)
+		for i := 0; i < 3; i++ {
+			_, err := f.a.db.Exec(t.Context(), `UPDATE jobs SET available_at=now(),lease_until=now()-interval '1 second' WHERE target=$1 AND active`, ref)
+			f.check(err)
+			f.work()
+		}
+		f.load(p, "waiting", "verified", "uncertain")
+		f.decide(p, "retry", 409)
+		f.hideEvent = false
+		f.decide(p, "reconcile", 200)
+		f.work()
+		f.load(p, "completed", "verified", "verified")
+		if f.writes != 1 || f.reads != 5 {
+			t.Fatalf("expected one create and five read-backs, got %d and %d", f.writes, f.reads)
+		}
+	})
+	t.Run("retry failed calendar without duplicating the document", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		f.failWrite = true
+		name := filepath.Join(f.root, "work/retry.md")
+		p := f.plan(documentStep("file.create", "work/retry.md", "Keep this document"), eventStep())
+		f.decide(p, "approve", 200)
+		f.work()
+		prior, err := os.Stat(name)
+		f.check(err)
+		f.work()
+		f.load(p, "partially_completed", "verified", "failed")
+		f.failWrite = false
+		f.decide(p, "retry", 200)
+		f.work()
+		f.load(p, "completed", "verified", "verified")
+		after, err := os.Stat(name)
+		f.check(err)
+		if !os.SameFile(prior, after) || f.writes != 1 {
+			t.Fatal("confirmed side effect was repeated")
+		}
+	})
+	t.Run("cancel after the first step", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		p := f.plan(documentStep("file.create", "work/cancel.md", "Keep this document"), eventStep(), documentStep("file.create", "work/skipped.md", "Do not write"))
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "running", "verified", "queued", "approval")
+		f.decide(p, "cancel", 200)
+		f.work()
+		f.load(p, "cancelled", "verified", "cancelled", "cancelled")
+		if f.writes != 0 {
+			t.Fatal("cancelled calendar write was dispatched")
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "work/skipped.md")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("cancelled file step ran")
+		}
+	})
+	t.Run("approved payload tampering", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		p := f.plan(documentStep("file.create", "work/tamper.md", "Approved original"))
+		view := f.load(p, "awaiting_approval", "approval")
+		f.decide(p, "approve", 200)
+		_, err := f.a.db.Exec(t.Context(), `UPDATE runs SET payload=jsonb_set(payload,'{body}','"Changed by fixture"') WHERE id=$1`, view.Steps[0].ID)
+		f.check(err)
+		f.work()
+		f.load(p, "failed", "failed")
+		if _, err := os.Stat(filepath.Join(f.root, "work/tamper.md")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("mutated approved payload ran")
+		}
+	})
+}
+
+func TestPersonalActionsEvidenceAndOpenLoops(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Run("draft using GitHub context", func(t *testing.T) {
+		conn := f.connection("github", "", []string{"org/repo"})
+		var src string
+		err := f.a.db.QueryRow(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'org/repo#42','issue','Atlas rollout','Frosted quartz deployment is ready.','https://github.com/org/repo/issues/42',now(),'{"Repository":"org/repo","Number":"42"}','fixture-hash') RETURNING id`, f.user.owner, conn).Scan(&src)
+		f.check(err)
+		p := f.request(workflowInput{Goal: "Draft a status follow-up", Source: src, Steps: []workflowStepInput{{Tool: "email.draft", Payload: action{To: "recipient@example.test"}}}})
+		view := f.load(p, "awaiting_approval", "approval")
+		if view.Evidence["project"] != "org/repo" || !strings.Contains(view.Steps[0].Payload.Body, "https://github.com/org/repo/issues/42") {
+			t.Fatal("approved Gmail draft lacks GitHub context")
+		}
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "completed", "verified")
+		if f.drafts != 1 {
+			t.Fatalf("Gmail writes=%d", f.drafts)
+		}
+	})
+	t.Run("confirmed open loop and review status", func(t *testing.T) {
+		var task, connection, sourceID string
+		f.check(f.a.db.QueryRow(t.Context(), `SELECT id FROM connections WHERE owner=$1 AND provider='gmail'`, f.user.owner).Scan(&connection))
+		f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'mail-1','mail','Atlas handoff','Could you share the proposal?','https://mail.google.com/',now(),
+ '{"From":"recipient@example.test","Thread":"mail-thread","MessageID":"<fixture@example.test>"}','mail-hash') RETURNING id`, f.user.owner, connection).Scan(&sourceID))
+		f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO tasks(owner,title,status,origin,kind,project,priority)
+ VALUES($1,'Share the Atlas proposal','suggested','gmail','communication','Atlas',1) RETURNING id`, f.user.owner).Scan(&task))
+		_, err := f.a.db.Exec(t.Context(), `INSERT INTO task_evidence(owner,task,source) VALUES($1,$2,$3)`, f.user.owner, task, sourceID)
+		f.check(err)
+		f.user.call("POST", "workflows", workflowInput{Task: task}, 409, nil)
+		f.user.call("PATCH", "tasks/"+task, map[string]string{"status": "open"}, 200, nil)
+		p := f.request(workflowInput{Task: task})
+		view := f.load(p, "awaiting_approval", "approval")
+		if view.Evidence["taskTitle"] != "Share the Atlas proposal" || view.Steps[0].Payload.Thread != "mail-thread" {
+			t.Fatal("workflow did not bind task evidence")
+		}
+		f.decide(p, "approve", 200)
+		f.work()
+		f.load(p, "completed", "verified")
+		var out struct {
+			Status    string
+			Workflows []struct{ ID string }
+		}
+		f.user.call("GET", "tasks/"+task, nil, 200, &out)
+		if out.Status != "awaiting_review" || len(out.Workflows) != 1 || out.Workflows[0].ID != p.ID || f.drafts != 2 {
+			t.Fatalf("a draft requires human review and a linked receipt: %+v drafts=%d", out, f.drafts)
+		}
+	})
+}
+
+func TestPersonalActionsRevisionRequiresNewApproval(t *testing.T) {
+	f := newPersonalFixture(t)
+	p := f.plan(documentStep("file.create", "work/revision.md", "Old contents"))
+	q := f.request(workflowInput{Goal: "Write revised contents", Replaces: p.ID, Steps: []workflowStepInput{
+		documentStep("file.create", "work/revision.md", "Revised contents"),
+	}})
+	if p.Version != 1 || q.Version != 2 || p.Hash == q.Hash {
+		t.Fatal("Revision did not seal a new version")
+	}
+	f.load(p, "cancelled", "cancelled")
+	f.decide(p, "approve", 409)
+	f.user.call("POST", "workflows/"+q.ID+"/approve", map[string]any{"hash": p.Hash, "version": p.Version}, 409, nil)
+	f.decide(q, "approve", 200)
+	f.work()
+	f.load(q, "completed", "verified")
+	data, err := os.ReadFile(filepath.Join(f.root, "work/revision.md"))
+	f.check(err)
+	if string(data) != "Revised contents" {
+		t.Fatalf("revised proposal produced %q", data)
+	}
+}
+
+func TestPersonalActionsRecoveryAfterFileMutation(t *testing.T) {
+	f := newPersonalFixture(t)
+	p := f.plan(documentStep("file.create", "work/restarted.md", "Durable file effect"))
+	view := f.load(p, "awaiting_approval", "approval")
+	step := view.Steps[0]
+	f.decide(p, "approve", 200)
+	r := runRecord{ID: step.ID, Tool: step.Tool, Payload: step.Payload, Workflow: p.ID}
+	ex, err := openFileExecution(r)
+	f.check(err)
+	defer ex.close()
+	r.Ref, err = ex.stageFile(r)
+	f.check(err)
+	_, err = f.a.db.Exec(t.Context(), `UPDATE runs SET state='executing',provider_ref=$2,started_at=now() WHERE id=$1`, r.ID, r.Ref)
+	f.check(err)
+	if _, state := ex.apply(r, true); state != "verified" {
+		t.Fatalf("expected file OS mutation before simulated crash, got %s", state)
+	}
+	prior, err := os.Stat(filepath.Join(f.root, "work/restarted.md"))
+	f.check(err)
+	f.a = fixtureApp(t)
+	f.a.client.Transport = transport(f.provider)
+	f.work()
+	f.load(p, "completed", "verified")
+	after, err := os.Stat(filepath.Join(f.root, "work/restarted.md"))
+	f.check(err)
+	if !os.SameFile(prior, after) {
+		t.Fatal("recovery recreated the document")
+	}
+}
+
+func TestPersonalActionsLocalPlannerContract(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	settings := map[string]string{"inference": "ollama", "model": "synth-fixture"}
+	raw, _ := json.Marshal(settings)
+	_, err := f.a.db.Exec(ctx, "UPDATE users SET settings=$2 WHERE id=$1", f.user.owner, raw)
+	f.check(err)
+	reject := false
+	var inference int
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "localhost:11434" {
+			t.Fatal("planning attempted a nonlocal request")
+		}
+		switch req.URL.Path {
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			inference++
+			tool := "file.create"
+			if reject {
+				tool = "email.send"
+			}
+			response, _ := json.Marshal(map[string]any{"message": map[string]string{"content": fmt.Sprintf(`{"steps":[{"action":%q,"payload":{"file":{"path":"work/planned.md"},"body":"Local planner fixture"}}]}`, tool)}, "prompt_eval_count": 84, "eval_count": 32})
+			return respond(200, string(response)), nil
+		default:
+			t.Fatal("unexpected local model request")
+			return nil, nil
+		}
+	})
+	p := f.request(workflowInput{Goal: "Create a Markdown note with my review summary"})
+	view := f.load(p, "awaiting_approval", "approval")
+	if view.Calls != 1 || view.Tokens == nil || *view.Tokens != 116 || inference != 1 {
+		t.Fatalf("missing model measurement: %+v", view)
+	}
+	if _, err = os.Stat(filepath.Join(f.root, "work/planned.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("model proposal wrote a file")
+	}
+	f.decide(p, "approve", 200)
+	f.work()
+	f.load(p, "completed", "verified")
+	reject = true
+	f.user.call("POST", "workflows", workflowInput{Goal: "Try an unsupported model action"}, 400, nil)
+	t.Logf("fake-model plan planning_ms=%d inference_calls=%d inference_tokens=%d rejected_model_proposals=%d", view.Planning, view.Calls, *view.Tokens, inference-view.Calls)
+}
+
+func TestPersonalActionsVerifiedSchedulingCompletesOpenLoop(t *testing.T) {
+	f := newPersonalFixture(t)
+	var task string
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO tasks(owner,title,status,kind) VALUES($1,'Review Atlas','open','scheduling') RETURNING id`, f.user.owner).Scan(&task))
+	p := f.request(workflowInput{Task: task})
+	f.decide(p, "approve", 200)
+	f.work()
+	f.load(p, "completed", "verified")
+	var out struct{ Status string }
+	f.user.call("GET", "tasks/"+task, nil, 200, &out)
+	if out.Status != "completed" || f.writes != 1 {
+		t.Fatalf("verified scheduling did not complete the task: %+v writes=%d", out, f.writes)
+	}
+}
+
+func TestPersonalActionsGitHubIssueVerification(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.connection("github", "", []string{"org/repo"})
+	var title, body string
+	writes, readbacks := 0, 0
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "api.github.com" {
+			return nil, errors.New("unexpected fixture provider")
+		}
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == "/repos/org/repo/issues":
+			writes++
+			var p struct{ Title, Body string }
+			f.check(json.NewDecoder(req.Body).Decode(&p))
+			title, body = p.Title, p.Body
+			return respond(201, `{"id":128,"number":73}`), nil
+		case req.Method == http.MethodGet && req.URL.Path == "/repos/org/repo/issues/73":
+			readbacks++
+			raw, _ := json.Marshal(map[string]any{"id": 128, "number": 73, "title": title, "body": body, "html_url": "https://github.com/org/repo/issues/73"})
+			return respond(200, string(raw)), nil
+		}
+		return nil, errors.New("unexpected fixture GitHub request")
+	})
+	p := f.plan(documentStep("file.create", "work/issue-review.md", "Review notes"),
+		workflowStepInput{Tool: "github.issue", Payload: action{Repository: "org/repo", Title: "Review Atlas deployment", Body: "Confirm the change window"}})
+	f.decide(p, "approve", 200)
+	f.work()
+	if writes != 0 {
+		t.Fatal("GitHub step executed before file verification")
+	}
+	f.work()
+	view := f.load(p, "completed", "verified", "verified")
+	if writes != 1 || readbacks != 1 || view.Steps[1].Outcome["url"] != "https://github.com/org/repo/issues/73" {
+		t.Fatalf("wrong GitHub receipt: %+v, writes=%d reads=%d", view.Steps[1].Outcome, writes, readbacks)
+	}
+}
+
+func TestPersonalActionsWithLocalOllama(t *testing.T) {
+	model := os.Getenv("EVAL_OLLAMA_CHAT_MODEL")
+	if model == "" {
+		t.Skip("EVAL_OLLAMA_CHAT_MODEL is unset")
+	}
+	f := newPersonalFixture(t)
+	var response string
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("Synthetic planner response: %s", response)
+		}
+	})
+	f.a.client = &http.Client{Timeout: 20 * time.Second, Transport: transport(func(req *http.Request) (*http.Response, error) {
+		res, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil || req.URL.Path != "/api/chat" {
+			return res, err
+		}
+		defer res.Body.Close()
+		raw, err := readBounded(res.Body, 1<<16)
+		if err != nil {
+			return nil, err
+		}
+		response = string(raw)
+		res.Body = io.NopCloser(bytes.NewReader(raw))
+		return res, nil
+	})}
+	cfg, _ := json.Marshal(settings{Inference: "ollama", Model: model, Timezone: "UTC"})
+	_, err := f.a.db.Exec(t.Context(), "UPDATE users SET settings=$2 WHERE id=$1", f.user.owner, cfg)
+	f.check(err)
+	p := f.request(workflowInput{Goal: "Create the Markdown document work/synthetic-planner.md with this exact text: Phase four synthetic planning check."})
+	view := f.load(p, "awaiting_approval", "approval")
+	if view.Steps[0].Tool != "file.create" || view.Steps[0].Payload.File == nil || view.Steps[0].Payload.File.Path != "work/synthetic-planner.md" ||
+		view.Steps[0].Payload.Body != "Phase four synthetic planning check." || view.Calls != 1 || view.Tokens == nil {
+		t.Fatalf("unexpected local model plan: %+v", view)
+	}
+	f.decide(p, "approve", 200)
+	f.work()
+	f.load(p, "completed", "verified")
+	t.Logf("local_model=%s planning_ms=%d inference_calls=%d inference_tokens=%d", model, view.Planning, view.Calls, *view.Tokens)
+}

@@ -1,0 +1,371 @@
+openapi: 3.1.0
+info:
+  title: Continuum local API
+  version: "1.0"
+servers:
+  - url: http://localhost:3000/api
+security:
+  - localSession: []
+paths:
+  /auth/register:
+    post:
+      security: []
+      summary: Create a local account and session
+      requestBody:
+        $ref: "#/components/requestBodies/Credentials"
+      responses:
+        "200": {description: Account created; session cookie set}
+        "409": {description: Account already exists}
+  /auth/login:
+    post:
+      security: []
+      summary: Start a local session
+      requestBody:
+        $ref: "#/components/requestBodies/Credentials"
+      responses:
+        "200": {description: Session cookie set}
+        "401": {description: Invalid credentials}
+  /me:
+    get:
+      summary: Read current account
+      responses:
+        "200": {description: Account id and email}
+        "401": {description: Session required}
+    delete:
+      summary: Delete local account and records
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation]
+              properties:
+                confirmation: {const: DELETE}
+      responses:
+        "200": {description: Account removed}
+        "409": {description: Execution in progress}
+  /tasks:
+    get:
+      summary: Read a filtered page of owned tasks
+      parameters:
+        - {name: status, in: query, schema: {$ref: "#/components/schemas/TaskStatus"}}
+        - {name: priority, in: query, schema: {type: integer, minimum: 1, maximum: 3}}
+        - {name: project, in: query, schema: {type: string}}
+        - {name: origin, in: query, schema: {type: string}}
+        - {name: kind, in: query, schema: {type: string}}
+        - {name: soon, in: query, schema: {type: boolean}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200":
+          description: Up to fifty tasks
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/Task"}
+    post:
+      summary: Create one task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TaskInput"}
+      responses:
+        "200": {description: Task created}
+        "400": {description: Invalid input}
+  /tasks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read a task with evidence, prerequisites and history
+      responses:
+        "200": {description: Task detail}
+        "404": {description: Task unavailable}
+    patch:
+      summary: Update task fields or change status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: "#/components/schemas/TaskInput"
+                - type: object
+                  required: [status]
+                  properties:
+                    status: {$ref: "#/components/schemas/TaskStatus"}
+      responses:
+        "200": {description: Task updated}
+        "400": {description: Invalid input}
+  /memory/search:
+    post:
+      summary: Retrieve sources and assess support for a cited answer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: {type: string, maxLength: 1000}
+                kind: {type: string}
+                provider: {type: string}
+                entity: {type: string, format: uuid}
+                recentEntity: {type: string, format: uuid, description: Prior search context for an explicit follow-up reference}
+                from: {type: string, format: date-time}
+                to: {type: string, format: date-time}
+                cloudConsent: {type: boolean, default: false}
+                assistant: {type: boolean, default: false, description: Enable read-only calendar and project work answers for supported prompts without search filters.}
+                conversations:
+                  description: Limit retrieval to selected imported conversations owned by the caller.
+                  type: array
+                  maxItems: 20
+                  items: {type: string, format: uuid}
+                diagnostics: {type: boolean, default: false}
+      responses:
+        "200":
+          description: Cited memory answer or structured assistant answer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [answer]
+                properties:
+                  answer: {type: string}
+                  items:
+                    type: array
+                    description: Calendar events or project tasks for a structured assistant answer.
+                    items:
+                      type: object
+                      required: [title]
+                      properties:
+                        title: {type: string}
+                        detail: {type: string}
+                        task: {type: string, format: uuid}
+                        url: {type: string}
+                  connectCalendar: {type: boolean, description: Calendar setup or reconnection is needed.}
+                  fallback_reason: {type: string, description: Machine-readable cause when model generation falls back to assessed excerpts.}
+                  diagnostics:
+                    type: object
+                    description: Stage timings in microseconds, returned when requested.
+                    properties:
+                      context_us: {type: integer}
+                      embedding_us: {type: integer}
+                      retrieval_us: {type: integer}
+                      assessment_us: {type: integer}
+                      total_us: {type: integer}
+                      model:
+                        type: object
+                        properties:
+                          inference_us: {type: integer}
+                          verification_us: {type: integer}
+                          input_tokens: {type: integer}
+                          output_tokens: {type: integer}
+                          schema_valid: {type: boolean}
+                          failure: {type: string}
+                  status: {enum: [supported, partial, conflicting, unsupported, no_sources, ambiguous, sources]}
+                  citations:
+                    type: array
+                    maxItems: 8
+                    items:
+                      type: object
+                      properties:
+                        evidence:
+                          type: array
+                          items:
+                            type: object
+                            required: [text, category]
+                            properties:
+                              text: {type: string}
+                              category: {enum: [direct, proposal, rejected, historical, conflicting, open_question, open_issue, quoted, hypothetical]}
+                  results:
+                    description: Ranked source matches for inspection
+                    type: array
+                    maxItems: 8
+                    items: {type: object}
+                  context:
+                    type: object
+                    required: [method]
+                    properties:
+                      method: {type: string}
+                      ambiguous: {type: boolean}
+                      projects:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: {type: string, format: uuid}
+                            name: {type: string}
+                            match: {type: string}
+                            source: {type: string, format: uuid}
+                  warning: {type: string}
+  /imports:
+    get:
+      summary: List import batches
+      responses:
+        "200": {description: Import statistics and states}
+    post:
+      summary: Validate an upload and stage its preview
+      parameters:
+        - {name: provider, in: query, required: true, schema: {enum: [chatgpt, claude]}}
+        - {name: filename, in: query, required: true, schema: {type: string}}
+        - {name: summary, in: query, schema: {type: boolean, default: false}}
+        - {name: retain, in: query, schema: {type: integer, minimum: 0, maximum: 30}}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        "201": {description: Staged batch ID}
+        "400": {description: Unsupported or malformed file}
+        "413": {description: Upload exceeds size limit}
+  /imports/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read import progress and preview items
+      responses:
+        "200": {description: Batch statistics and paged items}
+        "404": {description: Import unavailable}
+  /imports/{id}/{action}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+      - name: action
+        in: path
+        required: true
+        schema: {enum: [start, retry, reprocess, cancel, delete]}
+    post:
+      summary: Control an import
+      description: Start, retry, and reprocess require processing options. Cancel and delete require no body.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                all: {type: boolean}
+                category: {enum: [conversation, summary]}
+                exclude:
+                  description: Excluded IDs when all is true and explicitly selected IDs when all is false.
+                  type: array
+                  items: {type: string, format: uuid}
+                extract: {type: boolean}
+                inference: {enum: ["off", ollama, cloud]}
+                model: {type: string}
+                cloudConsent: {type: boolean, default: false}
+                tokenBudget: {type: integer, minimum: 0}
+                costBudget: {type: integer, minimum: 0}
+      responses:
+        "200": {description: Action accepted}
+        "400": {description: Invalid selection, model settings, budget, or consent}
+        "404": {description: Import unavailable}
+        "409": {description: Action unavailable in the current state}
+  /connections/files/connect:
+    post:
+      summary: Enable indexing for the preconfigured read-only folder
+      responses:
+        "200": {description: Local folder connection enabled}
+        "403": {description: Folder access is not configured for this account}
+  /runs:
+    get:
+      summary: List recent proposals and outcomes
+      responses:
+        "200": {description: Recent runs}
+    post:
+      summary: Preview or create a typed action proposal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payload]
+              properties:
+                tool: {enum: [email.draft, email.send, calendar.create, github.issue, github.comment, coding.run, task.update]}
+                task: {type: string, format: uuid}
+                connection: {type: string, format: uuid}
+                preview: {type: boolean}
+                sourceHash:
+                  type: string
+                  description: Evidence hash from preview. Supply it when saving a previewed proposal.
+                payload:
+                  type: object
+                  description: Tool-specific fields. Preview can fill suggested values from task evidence.
+      responses:
+        "200": {description: Draft preview}
+        "201": {description: Stored proposal ID, hash and approval state}
+        "409": {description: Connection, scope, availability or evidence prerequisite unresolved}
+  /runs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read run state, events, and outcome
+      responses:
+        "200": {description: Run details}
+        "404": {description: Run unavailable}
+  /runs/{id}/approve:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Approve the exact stored payload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hash]
+              properties:
+                hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+      responses:
+        "200": {description: Queued}
+        "409": {description: Hash mismatch, expiry or state change}
+components:
+  parameters:
+    RecordId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+  securitySchemes:
+    localSession: {type: apiKey, in: cookie, name: continuum_session}
+  requestBodies:
+    Credentials:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [email, password]
+            properties:
+              email: {type: string, format: email}
+              password: {type: string, minLength: 12, maxLength: 256}
+  schemas:
+    TaskStatus:
+      enum: [historical_candidate, suggested, open, in_progress, waiting, blocked, completed, dismissed]
+    TaskInput:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string, maxLength: 240}
+        description: {type: string, maxLength: 12000}
+        project: {type: string, maxLength: 160}
+        kind: {enum: [general, communication, scheduling, coding, review, triage]}
+        dueAt: {type: [string, "null"], format: date-time}
+        priority: {type: integer, minimum: 1, maximum: 3}
+    Task:
+      type: object
+      required: [id, title, kind, origin, status]
+      properties:
+        id: {type: string, format: uuid}
+        title: {type: string}
+        description: {type: string}
+        project: {type: string}
+        kind: {type: string}
+        origin: {type: string}
+        status: {$ref: "#/components/schemas/TaskStatus"}
+        priority: {type: integer}
+        confidence: {type: number}
+        due_at: {type: [string, "null"], format: date-time}

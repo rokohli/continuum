@@ -1,0 +1,791 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"hash/fnv"
+	"math"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type source struct {
+	ID, Kind, Title, Body, URL string
+	At                         time.Time
+	Meta                       metadata
+	Deleted                    bool
+}
+type metadata struct {
+	Thread, From, To, MessageID, Repository, Calendar, Number, State, End, Start string
+	FileProject                                                                  string `json:",omitempty"`
+	FilePath                                                                     string `json:",omitempty"`
+	FileHash, FileType                                                           string `json:",omitempty"`
+	FileSection                                                                  int    `json:",omitempty"`
+	FilePage, FileStart, FileEnd                                                 int    `json:",omitempty"`
+	People, Attachments, Recurrence                                              []string
+	Outbound, Assigned, Review, Answered                                         bool
+	SkipMailSuggestions                                                          bool `json:",omitempty"`
+	CalendarFree                                                                 bool `json:",omitempty"`
+}
+type candidate struct {
+	key, title, kind, project, status string
+	due                               *time.Time
+	confidence                        float32
+}
+
+func sourceExcluded(title, body string, terms []string) bool {
+	if len(terms) == 0 {
+		return false
+	}
+	text := strings.ToLower(title + " " + body)
+	return slices.ContainsFunc(terms, func(term string) bool {
+		return term != "" && strings.Contains(text, strings.ToLower(term))
+	})
+}
+
+var words = regexp.MustCompile(`[\pL\pN]+`)
+var issueReference = regexp.MustCompile(`(?i)(?:https://github\.com/)?([a-z0-9_.-]+/[a-z0-9_.-]+)(?:/(issues|pull)/|#)([0-9]+)`)
+var decision = regexp.MustCompile(`(?i)\b(?:we decided to|decision:|we agreed to|architecture decision)\b`)
+var promise = regexp.MustCompile(`(?i)\b(?:i['’]ll|i will|i can commit to)\s+([^.!?\n]+)`)
+var deadline = regexp.MustCompile(`(?i)\bby\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|[0-9]{4}-[0-9]{2}-[0-9]{2})\b`)
+
+const mailAction = `(?:accept|approve|book|check|choose|complete|confirm|decide|fill out|finish|follow up|give|let (?:me|us) know|pay|provide|reply|respond|return|review|rsvp|schedule|select|send|set up|share|sign|submit|update|upload|verify)\b[^.!?\n]*`
+
+// shortcut: recognize explicit action phrases, expand against reviewed false negatives.
+var mailRequest = regexp.MustCompile(`(?im)(?:^|[.!?]\s+|[:,]\s+)[ \t]*(?:(?:could|can|would|will) you (?:please )?(?:help )?|please )(` + mailAction + `)`)
+var mailPromise = regexp.MustCompile(`(?im)(?:^|[.!?]\s+|[:,]\s+)[ \t]*i(?:['’]ll| will| can commit to) (` + mailAction + `)`)
+var optionalMailAction = regexp.MustCompile(`(?i)\b(?:no (?:reply|response|action) (?:is )?(?:needed|required|necessary)|no need to (?:reply|respond|take action)|(?:reply|response|attendance|participation) (?:is )?optional|if (?:you(?:['’]re| are) interested|you (?:want|feel like it)|(?:it['’]s|it is) (?:helpful|useful)))\b`)
+var quotedMail = regexp.MustCompile(`(?mi)^(?:\s*>|On [^\n]+ wrote:\s*$|-{2,}\s*(?:forwarded|original) message\s*-{2,}\s*$)`)
+var meeting = regexp.MustCompile(`(?i)\b(?:schedule|set up|find time for|meet to|meet on|book)\b.{0,60}\b(?:meeting|call|discussion|chat|sync|monday|tuesday|wednesday|thursday|friday)\b`)
+
+var workTypeRules = []struct {
+	kind    string
+	pattern *regexp.Regexp
+}{
+	{"review", regexp.MustCompile(`(?i)\b(?:review (?:the |this )?(?:code|pr|pull request)|code review)\b`)},
+	{"triage", regexp.MustCompile(`(?i)\b(?:triage|debug|investigate)\b.{0,45}\b(?:failure|bug|repo|crash|test|issue)\b`)},
+	{"coding", regexp.MustCompile(`(?i)\b(?:fix (?:the |a )?(?:bug|regression|failing test)|refactor|implement (?:a |the )?(?:feature|endpoint|migration))\b`)},
+	{"scheduling", meeting},
+	{"communication", regexp.MustCompile(`(?i)\b(?:send an email|reply to|follow up with)\b`)},
+}
+
+func classifyTask(text string) string {
+	for _, rule := range workTypeRules {
+		if rule.pattern.MatchString(text) {
+			return rule.kind
+		}
+	}
+	return "general"
+}
+
+func dueDate(body string, at time.Time, zone string) *time.Time {
+	match := deadline.FindStringSubmatch(body)
+	if match == nil {
+		return nil
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		loc = time.UTC
+	}
+	local := at.In(loc)
+	date := time.Date(local.Year(), local.Month(), local.Day(), 23, 59, 59, 0, loc)
+	if d, err := time.ParseInLocation("2006-01-02", match[1], loc); err == nil {
+		d = d.AddDate(0, 0, 1).Add(-time.Second)
+		return &d
+	}
+	days := 1
+	if !strings.EqualFold(match[1], "tomorrow") {
+		for weekday := time.Sunday; weekday <= time.Saturday; weekday++ {
+			if strings.EqualFold(match[1], weekday.String()) {
+				days = (int(weekday) - int(local.Weekday()) + 7) % 7
+				break
+			}
+		}
+	}
+	d := date.AddDate(0, 0, days)
+	return &d
+}
+
+func discover(s source, zone string) *candidate {
+	m := s.Meta
+	c := &candidate{key: s.ID, title: s.Title, kind: "general", status: "suggested", confidence: .72}
+	switch s.Kind {
+	case "issue", "pull":
+		if !m.Assigned && !m.Review && m.State != "closed" {
+			return nil
+		}
+		c.key = "github:" + strings.ToLower(m.Repository) + "#" + m.Number
+		c.project = m.Repository
+		c.kind = "coding"
+		c.confidence = .99
+		if s.Kind == "pull" {
+			c.kind = "review"
+		}
+		if m.State == "closed" {
+			c.status = "completed"
+		}
+	case "mail":
+		if m.SkipMailSuggestions || m.Answered && !m.Outbound {
+			return nil
+		}
+		if m.Thread != "" {
+			c.key = "mail:" + m.Thread
+		}
+		body := s.Body
+		if quote := quotedMail.FindStringIndex(body); quote != nil {
+			body = body[:quote[0]]
+		}
+		if optionalMailAction.MatchString(body) {
+			return nil
+		}
+		commitment := mailPromise.FindStringSubmatch(body)
+		ask := mailRequest.FindStringSubmatch(body)
+		switch {
+		case m.Outbound && commitment != nil:
+			c.title = commitment[1]
+			c.kind = "communication"
+			c.confidence = .85
+		case !m.Outbound && ask != nil:
+			c.title = ask[1]
+			c.kind = "communication"
+			if meeting.MatchString(c.title) {
+				c.title = "Schedule: " + s.Title
+				c.kind = "scheduling"
+				c.confidence = .84
+			}
+		case m.Outbound && ask != nil && !m.Answered:
+			c.title = "Await reply: " + s.Title
+			c.kind = "communication"
+			c.status = "waiting"
+		default:
+			return nil
+		}
+		if ref := issueReference.FindStringSubmatch(body); ref != nil {
+			c.key = "github:" + strings.ToLower(ref[1]) + "#" + ref[3]
+			c.project = ref[1]
+		}
+		c.due = dueDate(body, s.At, zone)
+	default:
+		return nil
+	}
+	c.title = truncate(c.title, 220)
+	return c
+}
+
+func truncate(s string, n int) string {
+	clean := strings.ReplaceAll(strings.ToValidUTF8(s, "�"), "\x00", "")
+	r := []rune(clean)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return clean
+}
+
+func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone string, s source) error {
+	if s.ID == "" {
+		return errors.New("source without identity")
+	}
+	if s.Deleted {
+		return removeSources(ctx, tx, owner, connection, s.ID)
+	}
+	if s.At.IsZero() {
+		s.At = time.Now()
+	}
+	var reopened bool
+	if (s.Kind == "issue" || s.Kind == "pull") && s.Meta.State == "open" {
+		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3 AND metadata->>'State'='closed')`, owner, connection, s.ID).Scan(&reopened)
+		if err != nil {
+			return err
+		}
+	}
+	if s.Kind == "mail" && s.Meta.Thread != "" {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND kind='mail' AND NOT suppressed
+   AND metadata->>'Thread'=$3 AND (metadata->>'Outbound')::boolean<>$4 AND occurred_at>$5
+   AND (NOT $4 OR NOT coalesce((metadata->>'SkipMailSuggestions')::boolean,false)))`, owner, connection, s.Meta.Thread, s.Meta.Outbound, s.At).Scan(&s.Meta.Answered); err != nil {
+			return err
+		}
+	}
+	s.Title = truncate(s.Title, 500)
+	s.Body = truncate(s.Body, 24000)
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	meta, err := json.Marshal(s.Meta)
+	if err != nil {
+		return err
+	}
+	h := digest(raw)
+	if provider == "files" && s.Meta.FileHash != "" {
+		tag, err := tx.Exec(ctx, `UPDATE sources SET occurred_at=$4,metadata=$7::jsonb||CASE WHEN metadata->>'ProjectReviewed'='true'
+ THEN '{"ProjectReviewed":true}'::jsonb ELSE '{}'::jsonb END WHERE owner=$1 AND connection=$2 AND remote_id=$3
+ AND NOT suppressed AND title=$5 AND body=$6
+ AND metadata-ARRAY['ProjectReviewed','FileHash','FileStart','FileEnd']=$7::jsonb-ARRAY['FileHash','FileStart','FileEnd']`, owner, connection, s.ID, s.At, s.Title, s.Body, meta)
+		if err != nil || tag.RowsAffected() > 0 {
+			return err
+		}
+	}
+	var id string
+	err = tx.QueryRow(ctx, `INSERT INTO sources(id,owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT id,$1,$2,$3,$4,$5,$6,CASE WHEN $4='local_file' THEN '/?view=memory&source='||id ELSE $7 END,$8,$9,$10
+ FROM (SELECT gen_random_uuid() id) fresh
+ ON CONFLICT(owner,connection,remote_id) DO UPDATE SET title=excluded.title,body=excluded.body,url=CASE WHEN excluded.kind='local_file' THEN sources.url ELSE excluded.url END,
+ occurred_at=excluded.occurred_at,metadata=excluded.metadata||CASE WHEN excluded.kind='local_file' AND coalesce((sources.metadata->>'ProjectReviewed')::boolean,false)
+ THEN '{"ProjectReviewed":true}'::jsonb ELSE '{}'::jsonb END,content_hash=excluded.content_hash
+ WHERE NOT sources.suppressed AND sources.content_hash<>excluded.content_hash RETURNING id`,
+		owner, connection, s.ID, s.Kind, s.Title, s.Body, s.URL, s.At, meta, h).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO source_events(owner,source,content_hash) VALUES($1,$2,$3)`, owner, id, h); err != nil {
+		return err
+	}
+	if provider == "files" {
+		return ingestFileFacts(ctx, tx, owner, id, s)
+	}
+	category, statement, provenance, confidence := "episodic", s.Title, "provider", float32(1)
+	if s.Kind == "decision" || decision.MatchString(s.Body) {
+		category, statement, provenance, confidence = "semantic", truncate(s.Body, 1200), "observed_statement", .85
+	}
+	c := discover(s, zone)
+	if c != nil {
+		category, statement, provenance, confidence = "operational", c.title, "inference", c.confidence
+	}
+	oldMemories, err := tx.Query(ctx, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND source=$2 AND invalidated_at IS NULL AND provenance<>'user' RETURNING id),
+ inserted AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash)
+ SELECT $1,$2,$3,$4,$5,$6,'rules/1',$7 FROM (SELECT count(*) FROM old) invalidated WHERE NOT EXISTS(SELECT 1 FROM memory_suppressions WHERE owner=$1 AND source=$2) AND NOT EXISTS(SELECT 1 FROM memories WHERE owner=$1 AND source=$2 AND invalidated_at IS NULL AND provenance='user') RETURNING id)
+ SELECT old.id::text,inserted.id::text FROM old CROSS JOIN inserted`, owner, id, category, statement, provenance, confidence, h)
+	if err != nil {
+		return err
+	}
+	type link struct{ prior, next string }
+	links, err := pgx.CollectRows(oldMemories, func(row pgx.CollectableRow) (link, error) {
+		var l link
+		err := row.Scan(&l.prior, &l.next)
+		return l, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		if _, err = tx.Exec(ctx, `UPDATE memories SET superseded_by=$3 WHERE owner=$1 AND id=$2`, owner, l.prior, l.next); err != nil {
+			return err
+		}
+	}
+	// Stable provider IDs and normalized email addresses are used for entity identity.
+	if _, err = tx.Exec(ctx, `DELETE FROM source_entities WHERE owner=$1 AND source=$2`, owner, id); err != nil {
+		return err
+	}
+	for _, p := range append(append([]string{}, s.Meta.People...), s.Meta.Repository, s.Meta.Calendar) {
+		p = strings.TrimSpace(p)
+		if p == "" || len(p) > 320 {
+			continue
+		}
+		kind := "person"
+		if p == s.Meta.Repository {
+			kind = "repository"
+		} else if p == s.Meta.Calendar {
+			kind = "calendar"
+		}
+		if _, err = tx.Exec(ctx, `WITH e AS(INSERT INTO entities(owner,kind,identifier,name) VALUES($1,$3,$4,$5)
+  ON CONFLICT(owner,kind,identifier) DO UPDATE SET name=excluded.name RETURNING id)
+  INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,$2,id,'references' FROM e ON CONFLICT DO NOTHING`, owner, id, kind, strings.ToLower(p), p); err != nil {
+			return err
+		}
+	}
+	if s.Kind == "mail" || s.Kind == "event" {
+		if project := explicitImportProject(s.Body); project != "" {
+			if err = linkImportProject(ctx, tx, owner, id, project, "import"); err != nil {
+				return err
+			}
+		}
+	}
+	if c != nil {
+		if _, err = tx.Exec(ctx, `WITH t AS(INSERT INTO tasks(owner,dedup_key,title,description,kind,origin,project,status,due_at,confidence,mail_actionable)
+  SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$7='gmail' WHERE $9<>'completed' OR EXISTS(SELECT 1 FROM tasks WHERE owner=$1 AND dedup_key=$3)
+  ON CONFLICT(owner,dedup_key) DO UPDATE SET
+  status=CASE WHEN tasks.status='dismissed' THEN tasks.status WHEN excluded.status='completed' THEN 'completed'
+ WHEN $12::boolean AND tasks.status='completed' THEN 'suggested' ELSE tasks.status END,
+  updated_at=now() RETURNING id,status),
+  event AS(INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,'Provider evidence' FROM t
+  WHERE status<>'dismissed' AND status IS DISTINCT FROM (SELECT status FROM tasks WHERE owner=$1 AND dedup_key=$3))
+  INSERT INTO task_evidence(owner,task,source) SELECT $1,id,$2 FROM t ON CONFLICT DO NOTHING`,
+			owner, id, c.key, c.title, s.Title, c.kind, provider, c.project, c.status, c.due, c.confidence, reopened); err != nil {
+			return err
+		}
+	}
+	if provider == "gmail" && c != nil && c.status == "suggested" {
+		if _, err = tx.Exec(ctx, `UPDATE tasks SET title=$3,description=$4,kind=$5,project=$6,due_at=$7,confidence=$8,mail_actionable=true
+ WHERE owner=$1 AND dedup_key=$2 AND `+unqualifiedMailSuggestion, owner, c.key, c.title, s.Title, c.kind, c.project, c.due, c.confidence); err != nil {
+			return err
+		}
+	}
+	if s.Kind == "mail" && s.Meta.Thread != "" && !s.Meta.Answered && !s.Meta.SkipMailSuggestions &&
+		(s.Meta.Outbound || c != nil && c.status == "suggested") {
+		if _, err = tx.Exec(ctx, `WITH matches AS(SELECT t.id,t.status FROM tasks t WHERE t.owner=$1 AND t.dedup_key='mail:'||$3 AND t.kind='communication'
+    AND CASE WHEN $4::boolean THEN t.status IN('open','suggested','in_progress') AND NOT `+unqualifiedMailSuggestion+`
+     ELSE t.status='waiting' END
+    AND EXISTS(SELECT 1 FROM task_evidence e JOIN sources prior ON (prior.owner,prior.id)=(e.owner,e.source)
+    WHERE e.owner=$1 AND e.task=t.id AND prior.connection=$5 AND (prior.metadata->>'Outbound')::boolean<>$4 AND prior.occurred_at<$6)),
+   changed AS(UPDATE tasks SET status=CASE WHEN $4 THEN 'waiting' ELSE 'open' END,updated_at=now()
+      FROM matches WHERE tasks.owner=$1 AND tasks.id=matches.id RETURNING tasks.id,tasks.status),
+   recorded AS(INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,CASE WHEN $4 THEN 'Reply observed in Sent' ELSE 'Reply received in the source thread' END FROM changed)
+   INSERT INTO task_evidence(owner,task,source) SELECT $1,id,$2 FROM changed ON CONFLICT DO NOTHING`, owner, id, s.Meta.Thread, s.Meta.Outbound, connection, s.At); err != nil {
+			return err
+		}
+	}
+	if provider == "demo" {
+		return storeVector(ctx, tx, owner, id, h, "demo-hash-v1", demoVector(s.Title+" "+s.Body))
+	}
+	return nil
+}
+
+func removeSources(ctx context.Context, tx pgx.Tx, owner, conn, remote string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND NOT suppressed AND ($3='' OR remote_id=$3)`, owner, conn, remote); err != nil {
+		return err
+	}
+	return prune(ctx, tx, owner)
+}
+
+func prune(ctx context.Context, tx pgx.Tx, owner string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM entities e WHERE owner=$1 AND NOT EXISTS(SELECT 1 FROM source_entities s WHERE (s.owner,s.entity)=(e.owner,e.id))`, owner); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM tasks t WHERE owner=$1 AND origin<>'manual' AND NOT EXISTS(SELECT 1 FROM task_evidence x WHERE (x.owner,x.task)=(t.owner,t.id))`, owner)
+	return err
+}
+
+func demoVector(text string) []float32 {
+	v := make([]float32, 128)
+	for _, w := range words.FindAllString(strings.ToLower(text), -1) {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(w))
+		v[h.Sum32()%128]++
+	}
+	return v
+}
+func vectorString(v []float32) string {
+	b := make([]string, len(v))
+	for i, n := range v {
+		b[i] = strconv.FormatFloat(float64(n), 'g', -1, 32)
+	}
+	return "[" + strings.Join(b, ",") + "]"
+}
+func storeVector(ctx context.Context, tx pgx.Tx, owner, id, hash, model string, v []float32) error {
+	if len(v) == 0 || len(v) > 4096 {
+		return errors.New("invalid embedding dimensions")
+	}
+	norm := float64(0)
+	for _, n := range v {
+		norm += float64(n) * float64(n)
+	}
+	if norm == 0 {
+		return nil
+	}
+	if math.IsNaN(norm) || math.IsInf(norm, 0) {
+		return errors.New("invalid embedding values")
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO embeddings(owner,source,content_hash,model,dimensions,value)
+ SELECT $1,id,$3,$4,$5,$6::vector FROM sources s WHERE owner=$1 AND id=$2 AND content_hash=$3 AND NOT suppressed
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.fact_key='')
+ ON CONFLICT(owner,source,model) DO UPDATE SET value=excluded.value, dimensions=excluded.dimensions,content_hash=excluded.content_hash, created_at=now()`,
+		owner, id, hash, model, len(v), vectorString(v))
+	return err
+}
+
+type searchResult struct {
+	ID          string         `json:"id"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	URL         string         `json:"url"`
+	Kind        string         `json:"kind"`
+	Provider    string         `json:"provider"`
+	At          *time.Time     `json:"occurred_at"`
+	Evidence    []evidenceSpan `json:"evidence,omitempty"`
+	role, state string
+	projects    []string
+	rawBody     string
+	correction  string
+	decisions   map[string]string
+}
+
+var sourceComparison = regexp.MustCompile(`\b(?:across|both|disagree\w*|contradict\w*|conflict\w*|compare|versus)\b`)
+var sixMonthPeriod = regexp.MustCompile(`\b(?:last|past) (?:six|6) months\b`)
+
+type retrievalMode struct {
+	noVector, noLexical, noResolution bool
+}
+
+func (a *app) search(w http.ResponseWriter, r *http.Request) {
+	a.searchMemory(w, r, retrievalMode{})
+}
+
+type searchMetrics struct {
+	ContextUS    int64               `json:"context_us"`
+	EmbeddingUS  int64               `json:"embedding_us"`
+	RetrievalUS  int64               `json:"retrieval_us"`
+	AssessmentUS int64               `json:"assessment_us"`
+	TotalUS      int64               `json:"total_us"`
+	Model        *modelAnswerMetrics `json:"model,omitempty"`
+}
+
+func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
+	start := time.Now()
+	metrics := searchMetrics{}
+	var p struct {
+		Question, Kind, Provider, Entity, RecentEntity string
+		From, To                                       *time.Time
+		CloudConsent, Diagnostics, Assistant           bool
+		Conversations                                  []string
+	}
+	if !decode(w, r, &p) {
+		return
+	}
+	p.Question = strings.TrimSpace(p.Question)
+	if p.Question == "" || len(p.Question) > 1000 {
+		fail(w, 400, "Enter a question of up to 1,000 bytes")
+		return
+	}
+	ctx := r.Context()
+	owner := uid(r)
+	if p.Entity != "" && !uuidRE.MatchString(p.Entity) || p.RecentEntity != "" && !uuidRE.MatchString(p.RecentEntity) || p.From != nil && p.To != nil && !p.From.Before(*p.To) {
+		fail(w, 400, "Invalid search filters")
+		return
+	}
+	if len(p.Conversations) > 20 || slices.ContainsFunc(p.Conversations, func(id string) bool { return !uuidRE.MatchString(id) }) {
+		fail(w, 400, "Select up to 20 valid conversation IDs")
+		return
+	}
+	if p.Conversations == nil {
+		p.Conversations = []string{}
+	}
+	cfg, err := a.loadSettings(ctx, owner)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	p.Entity, p.RecentEntity = strings.ToLower(p.Entity), strings.ToLower(p.RecentEntity)
+	if p.Assistant && p.Kind == "" && p.Provider == "" && p.Entity == "" && p.From == nil && p.To == nil && len(p.Conversations) == 0 {
+		reply, handled, err := a.assistantContext(ctx, owner, p.Question, cfg.Timezone, start)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if handled {
+			encode(w, 200, reply)
+			return
+		}
+	}
+	stage := time.Now()
+	scope := searchContext{Method: "unresolved"}
+	if !mode.noResolution || p.Entity != "" {
+		scope, err = a.resolveSearchContext(ctx, owner, p.Question, p.Entity, p.RecentEntity)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	metrics.ContextUS = time.Since(stage).Microseconds()
+	question := strings.ToLower(p.Question)
+	sixMonths := p.From == nil && p.To == nil && sixMonthPeriod.MatchString(question)
+	terms := words.FindAllString(sixMonthPeriod.ReplaceAllString(question, ""), -1)
+	stop := " what did i about the a an my was were happened who when where is how of do you know tell me last week month yesterday today chatgpt claude discuss discussed recommend recommended find conversation architectural decide decision decisions made search show whose have had has we with from to for and can which over worked on "
+	useful := []string{}
+	for _, term := range terms {
+		if !strings.Contains(stop, " "+term+" ") {
+			useful = append(useful, term)
+		}
+	}
+	model := "demo-hash-v1"
+	vector := demoVector(strings.Join(useful, " "))
+	warning := ""
+	if mode.noVector {
+		model = ""
+	} else if cfg.EmbeddingModel != "" {
+		stage = time.Now()
+		model, err = a.localModelIdentity(ctx, cfg.EmbeddingModel)
+		if err == nil {
+			vector, err = a.embedding(ctx, cfg.EmbeddingModel, p.Question)
+		}
+		metrics.EmbeddingUS = time.Since(stage).Microseconds()
+		if err != nil {
+			model = ""
+			warning = "Local embeddings unavailable. Keyword retrieval continued."
+		}
+	}
+	if len(useful) == 0 && model == "demo-hash-v1" {
+		model = ""
+	}
+	from, to := p.From, p.To
+	if from == nil && to == nil && (sixMonths || strings.Contains(question, "yesterday") || strings.Contains(question, "last week") || strings.Contains(question, "last month") || strings.Contains(question, "today")) {
+		zone, _ := time.LoadLocation(cfg.Timezone)
+		if zone == nil {
+			zone = time.UTC
+		}
+		now := time.Now().In(zone)
+		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, zone)
+		end := start.AddDate(0, 0, 1)
+		if sixMonths {
+			start = start.AddDate(0, -6, 0)
+		}
+		if strings.Contains(question, "yesterday") {
+			end = start
+			start = start.AddDate(0, 0, -1)
+		}
+		if strings.Contains(question, "last week") {
+			end = start.AddDate(0, 0, -(int(start.Weekday())+6)%7)
+			start = end.AddDate(0, 0, -7)
+		}
+		if strings.Contains(question, "last month") {
+			end = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, zone)
+			start = end.AddDate(0, -1, 0)
+		}
+		from, to = &start, &end
+	}
+	if p.Provider == "" && !sourceComparison.MatchString(question) && strings.Contains(question, "chatgpt") != strings.Contains(question, "claude") {
+		if strings.Contains(question, "chatgpt") {
+			p.Provider = "chatgpt"
+		} else {
+			p.Provider = "claude"
+		}
+	}
+	decisionQuery := strings.Contains(question, "decision") || strings.Contains(question, "decide") ||
+		strings.Contains(question, "contradict") || strings.Contains(question, "disagree") ||
+		strings.Contains(question, "abandon") || strings.Contains(question, "unfinished") || strings.Contains(question, "projects")
+	stage = time.Now()
+	rows, err := a.db.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
+ ranked AS(SELECT s.id,s.title,
+ CASE WHEN correction.statement IS NULL THEN '' ELSE 'User correction: '||correction.statement||E'\n\n' END ||
+ CASE WHEN imported.statement IS NULL THEN '' ELSE 'Structured evidence: '||imported.statement||E'\n\n' END || s.body body,
+ s.url,s.kind,c.provider,CASE WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL THEN imported.fact_at ELSE s.occurred_at END AS occurred_at,
+ (CASE WHEN $14 THEN 0 ELSE ts_rank_cd(s.search,q.terms)*2+CASE WHEN s.search@@q.terms THEN .12 ELSE 0 END+
+ CASE WHEN $11::boolean AND imported.statement IS NOT NULL AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>'') THEN .18 ELSE 0 END+
+ coalesce(ts_rank_cd(to_tsvector('english',correction.statement),q.terms)*3,0) END)+
+ CASE WHEN $16 AND s.kind='issue' AND c.provider='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
+ CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END score,
+ CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END time_match,
+ coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) role,
+ coalesce(s.metadata->>'State','') state, linked.ids projects, s.body raw_body,
+ coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id
+ FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
+ LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT se.entity::text ORDER BY se.entity::text),'{}') ids
+ FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id) AND se.relationship<>'excluded') linked ON true
+ LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user' ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
+ LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,max(m.fact_at) fact_at,
+ jsonb_object_agg(m.statement,d.resolution ORDER BY m.fact_at NULLS FIRST,m.id)
+ FILTER(WHERE d.resolution IS NOT NULL) decisions
+ FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
+ AND m.invalidated_at IS NULL AND (m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+ AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
+ WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
+ AND ($10='' OR $10=ANY(linked.ids))
+ AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
+ WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
+ AND (s.kind NOT IN ('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN ('structure','system','tool','developer'))
+ AND (imported.fact_at IS NOT NULL OR (
+ ($7::timestamptz IS NULL AND $8::timestamptz IS NULL OR s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
+ AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
+ UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
+ CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text FROM memories m CROSS JOIN q
+ WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0),
+ ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 ELSE 0 END relevance
+ FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
+ spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
+ SELECT id,title,left(body,12000),url,kind,provider,occurred_at,role,state,projects,raw_body,correction,decisions FROM spread
+ ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 24`,
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	results, err := pgx.CollectRows(rows, scanSearchResult)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	metrics.RetrievalUS = time.Since(stage).Microseconds()
+	stage = time.Now()
+	if scope.Method == "recent_context" {
+		unscoped := searchContext{Method: "unresolved", catalog: scope.catalog}
+		candidate := assessSearchEvidence(p.Question, unscoped, results)
+		unscoped.inferFromEvidence(p.Question, candidate.Citations)
+		if unscoped.Method == "evidence_association" && unscoped.Projects[0].ID == scope.Projects[0].ID {
+			scope.Ambiguous = false
+		}
+	}
+	assessment := assessSearchEvidence(p.Question, scope, results)
+	scope.inferFromEvidence(p.Question, assessment.Citations)
+	if scope.Ambiguous && assessment.Status != "ambiguous" {
+		assessment = assessSearchEvidence(p.Question, scope, results)
+	}
+	metrics.AssessmentUS = time.Since(stage).Microseconds()
+	results = results[:min(8, len(results))]
+	if results == nil {
+		results = []searchResult{}
+	}
+	for i := range results {
+		results[i].Body = truncate(results[i].Body, 2200)
+	}
+	for i := range assessment.Citations {
+		assessment.Citations[i].Body = truncate(assessment.Citations[i].Body, 2200)
+	}
+	var fallbackReason string
+	if cfg.Inference != "off" && (assessment.Status == "supported" || assessment.Status == "partial") && len(scope.Projects) <= 1 {
+		registry := answerRegistry(p.Question, assessment.Citations)
+		if len(registry) > 0 {
+			if slices.ContainsFunc(registry[1:], func(e answerEvidence) bool {
+				return !sameClaim(registry[0], e)
+			}) {
+				if cfg.Inference == "cloud" && !p.CloudConsent {
+					warning = "Showing local excerpts. Cloud synthesis requires consent for this search."
+				} else {
+					metrics.Model = &modelAnswerMetrics{}
+					claims, err := a.answer(ctx, owner, cfg, p.Question, assessment.Status, registry, metrics.Model)
+					if err == nil {
+						assessment = renderAnswer(p.Question, assessment, claims)
+					} else {
+						fallbackReason = "model_setup_failed"
+						var reason answerFailure
+						if errors.As(err, &reason) {
+							fallbackReason = string(reason)
+						}
+						metrics.Model.Failure = fallbackReason
+						warning = "Showing assessed excerpts. The model did not return a grounded answer."
+					}
+				}
+			} else if len(registry) <= 8 {
+				assessment = renderAnswer(p.Question, assessment, [][]answerEvidence{registry})
+			}
+		}
+	}
+	metrics.TotalUS = time.Since(start).Microseconds()
+	var diagnostics *searchMetrics
+	if p.Diagnostics {
+		diagnostics = &metrics
+	}
+	encode(w, 200, struct {
+		searchEvidence
+		Results        []searchResult `json:"results"`
+		Context        searchContext  `json:"context"`
+		Warning        string         `json:"warning"`
+		FallbackReason string         `json:"fallback_reason,omitempty"`
+		Diagnostics    *searchMetrics `json:"diagnostics,omitempty"`
+	}{assessment, results, scope, warning, fallbackReason, diagnostics})
+}
+
+func requestedFactTypes(question string) []string {
+	switch {
+	case strings.Contains(question, "unfinished"):
+		return []string{"commitment"}
+	case strings.Contains(question, "abandon"):
+		return []string{"event"}
+	case strings.Contains(question, "projects"):
+		return []string{"project"}
+	default:
+		return []string{"decision"}
+	}
+}
+
+func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,d.resolution,coalesce(d.replacement,m.superseded_by) AS replacement
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE m.owner=$1 AND (m.invalidated_at IS NULL OR $3::boolean)
+ AND ($2='' OR category=$2) ORDER BY occurred_at DESC,m.created_at DESC LIMIT 100)x`, uid(r), r.URL.Query().Get("category"), r.URL.Query().Get("history") == "true")
+}
+func (a *app) entities(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (SELECT e.*, count(s.source) evidence_count FROM entities e JOIN source_entities s ON (s.owner,s.entity)=(e.owner,e.id) WHERE e.owner=$1 AND s.relationship<>'excluded' GROUP BY e.id ORDER BY e.kind,e.name LIMIT 100)x`, uid(r))
+}
+func (a *app) createPreference(w http.ResponseWriter, r *http.Request) {
+	var p struct{ Statement string }
+	if !decode(w, r, &p) {
+		return
+	}
+	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > 3000 {
+		fail(w, 400, "Enter a preference")
+		return
+	}
+	a.query(w, r, `WITH m AS(INSERT INTO memories(owner,category,statement,provenance,confidence,extractor) VALUES($1,'preference',$2,'user',1,'manual') RETURNING *) SELECT to_jsonb(m)-'owner' FROM m`, uid(r), p.Statement)
+}
+func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
+	var p struct{ Statement string }
+	if !decode(w, r, &p) {
+		return
+	}
+	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > 3000 {
+		fail(w, 400, "Enter a corrected statement")
+		return
+	}
+	a.query(w, r, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
+ new AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
+ SELECT owner,source,category,$3,'user',1,'manual',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at FROM old RETURNING *)
+ SELECT to_jsonb(new)-'owner' FROM new`, uid(r), sqlID(r), p.Statement)
+}
+func (a *app) deleteMemory(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),
+ suppress AS(INSERT INTO memory_suppressions(owner,source,fact_key) SELECT $1,source,fact_key FROM m WHERE source IS NOT NULL ON CONFLICT DO NOTHING),
+ removed AS(DELETE FROM memories WHERE owner=$1 AND (id=$2 OR (source,category,fact_key) IN (SELECT source,category,fact_key FROM m)) RETURNING source),
+ vectors AS(DELETE FROM embeddings WHERE owner=$1 AND source IN(SELECT source FROM m WHERE fact_key='') AND EXISTS(SELECT 1 FROM removed))
+ SELECT to_jsonb(count(*)) FROM removed`, uid(r), sqlID(r))
+}
+func (a *app) deleteSource(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	owner, id := uid(r), sqlID(r)
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND source=$2 AND state='executing')`, owner, id).Scan(&active); err != nil {
+		internal(w, err)
+		return
+	}
+	if active {
+		fail(w, 409, "An action using this source is executing")
+		return
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM workflows WHERE owner=$1 AND source=$2`, owner, id); err != nil {
+		internal(w, err)
+		return
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM runs WHERE owner=$1 AND source=$2`, owner, id); err != nil {
+		internal(w, err)
+		return
+	}
+	tag, err := tx.Exec(ctx, `UPDATE sources SET suppressed=true,title='',body='',url='',metadata='{}',content_hash='' WHERE owner=$1 AND id=$2`, owner, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		fail(w, 404, "Source not found")
+		return
+	}
+	for _, table := range []string{"task_evidence", "source_entities", "embeddings", "memories", "source_events"} {
+		if err != nil {
+			break
+		}
+		_, err = tx.Exec(ctx, "DELETE FROM "+table+" WHERE owner=$1 AND source=$2", owner, id)
+	}
+	if err == nil {
+		err = prune(ctx, tx, owner)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, true)
+}

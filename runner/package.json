@@ -1,0 +1,1 @@
+{"name":"continuum-runner","private":true,"type":"module","scripts":{"check":"tsc --noEmit --module nodenext --target es2023 --skipLibCheck agent.ts"},"dependencies":{"@openai/codex-sdk":"latest","@anthropic-ai/claude-agent-sdk":"latest"},"devDependencies":{"@types/node":"^22.0.0","typescript":"^5.9.0"}}

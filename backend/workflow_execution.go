@@ -1,0 +1,416 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const workflowReviewUnavailable = `(s.state='awaiting_approval' AND EXISTS(SELECT 1 FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))
+ AND NOT EXISTS(SELECT 1 FROM proactive_current cur WHERE (cur.owner,cur.workflow)=(w.owner,w.id)
+ AND (cur.source IS NULL OR w.source_hash=cur.source_hash)
+ AND (w.task IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE (t.owner,t.id)=(w.owner,w.task)
+   AND t.updated_at=w.task_version AND t.status IN('open','in_progress','waiting','awaiting_review')))
+ AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE (prior.owner,prior.task)=(cur.owner,cur.task)
+ AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))))`
+
+func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(p)-'owner' ORDER BY p.created_at DESC),'[]') FROM (
+ SELECT w.id,w.goal,w.version,w.created_at,s.state,coalesce(w.task,(SELECT task FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))) AS task,w.automatic,
+ CASE WHEN s.state='completed' THEN (SELECT max(e.created_at) FROM runs r JOIN run_events e ON (e.owner,e.run)=(r.owner,r.id)
+ WHERE (r.owner,r.workflow)=(w.owner,w.id) AND e.stage='verified') END AS completed_at,
+ `+workflowReviewUnavailable+` AS unavailable
+ FROM workflows w JOIN workflow_status s USING(owner,id)
+ WHERE w.owner=$1 ORDER BY (s.state IN('awaiting_approval','running','waiting','failed','partially_completed')) DESC,w.created_at DESC LIMIT 50)p`, uid(r))
+}
+
+func (a *app) workflowDetail(w http.ResponseWriter, r *http.Request) {
+	if !uuidRE.MatchString(sqlID(r)) {
+		fail(w, 404, "Workflow not found")
+		return
+	}
+	a.query(w, r, `SELECT to_jsonb(w)-'owner'-'approved_hash'-'source_hash'||jsonb_build_object('state',s.state,'unavailable',`+workflowReviewUnavailable+`,'steps',(
+ SELECT coalesce(jsonb_agg((to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,'account',coalesce(nullif(r.reviewed_account,''),c.account),'finished_at',(
+ SELECT max(e.created_at) FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state),'events',(
+ SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id),'[]') FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id)
+ )) ORDER BY r.workflow_step),'[]')
+ FROM runs r LEFT JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id) WHERE (r.owner,r.workflow)=(w.owner,w.id)))
+ FROM workflows w JOIN workflow_status s USING(owner,id) WHERE w.owner=$1 AND w.id=$2`, uid(r), sqlID(r))
+}
+
+func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Hash    string
+		Version int
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	ctx, owner, id := r.Context(), uid(r), sqlID(r)
+	if !uuidRE.MatchString(id) {
+		fail(w, 404, "Workflow not found")
+		return
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var planHash, approvedHash string
+	var cancelled, expired bool
+	var version int
+	err = tx.QueryRow(ctx, `SELECT plan_hash,approved_hash,cancelled_at IS NOT NULL,expires_at<=now(),version
+ FROM workflows WHERE owner=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&planHash, &approvedHash, &cancelled, &expired, &version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 404, "Workflow not found")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if cancelled || input.Version != version || input.Hash != planHash {
+		fail(w, 409, "Workflow changed or was cancelled")
+		return
+	}
+	decision := r.PathValue("decision")
+	if decision == "cancel" || decision == "reject" {
+		if decision == "reject" && approvedHash != "" {
+			fail(w, 409, "This workflow already has approval")
+			return
+		}
+		var pending bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND workflow=$2 AND state<>'verified')`, owner, id).Scan(&pending)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !pending {
+			fail(w, 409, "This workflow is complete")
+			return
+		}
+		if _, err = tx.Exec(ctx, `UPDATE workflows SET cancelled_at=now() WHERE owner=$1 AND id=$2`, owner, id); err == nil {
+			_, err = tx.Exec(ctx, `WITH skipped AS(UPDATE runs SET state='cancelled' WHERE owner=$1 AND workflow=$2 AND state IN('approval','queued') RETURNING id),
+ stopped AS(UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND kind='run' AND target IN(SELECT id FROM skipped))
+ INSERT INTO run_events(owner,run,stage,data) SELECT $1,id,'cancelled','{}' FROM skipped`, owner, id)
+		}
+	} else {
+		if decision != "approve" && decision != "retry" && decision != "reconcile" {
+			fail(w, 404, "Unknown workflow action")
+			return
+		}
+		if decision == "approve" && (approvedHash != "" || expired) ||
+			decision == "retry" && expired || decision != "approve" && approvedHash != planHash {
+			fail(w, 409, "Approval is unavailable or already recorded")
+			return
+		}
+		plan, err := loadWorkflowPlan(ctx, tx, owner, id)
+		if err != nil || len(plan.Steps) == 0 || workflowHash(plan) != planHash {
+			fail(w, 409, "Workflow steps changed. Prepare a new plan.")
+			return
+		}
+		current, err := workflowEvidenceCurrent(ctx, tx, owner, plan)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !current && decision != "reconcile" {
+			fail(w, 409, "Source evidence or task state changed. Prepare a new plan.")
+			return
+		}
+		if decision == "approve" {
+			var destinationsCurrent bool
+			err = tx.QueryRow(ctx, `SELECT NOT EXISTS(
+ SELECT 1 FROM runs r JOIN workflows w ON (w.owner,w.id)=(r.owner,r.workflow)
+ LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
+ WHERE w.owner=$1 AND w.id=$2 AND (
+ (r.reviewed_account<>'' AND c.account IS DISTINCT FROM r.reviewed_account)
+ OR w.automatic AND r.tool IN('email.draft','calendar.create')
+ AND (c.status IS DISTINCT FROM 'connected' OR CASE r.tool
+ WHEN 'email.draft' THEN NOT ($3=ANY(regexp_split_to_array(c.scopes,'[ ,]+')))
+ WHEN 'calendar.create' THEN NOT ($4=ANY(regexp_split_to_array(c.scopes,'[ ,]+')))
+ OR NOT (coalesce(c.config->'selected','[]') ? (r.payload->>'calendar')
+ OR r.payload->>'calendar'='primary' AND coalesce(c.config->'selected','[]') IN ('[]','null')) END)))`,
+				owner, id, gmailCompose, calendarWrite).Scan(&destinationsCurrent)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if !destinationsCurrent {
+				fail(w, 409, "A connected account or destination changed. Prepare a new plan.")
+				return
+			}
+			if err = validateApprovedFiles(ctx, tx, owner, id); err != nil {
+				fail(w, 409, "A file or its permissions changed. Prepare a new plan.")
+				return
+			}
+			if _, err = tx.Exec(ctx, `UPDATE workflows SET approved_hash=plan_hash,approved_at=now(),expires_at=least(expires_at,now()+interval '30 minutes') WHERE owner=$1 AND id=$2`, owner, id); err == nil {
+				err = queueWorkflowStep(ctx, tx, owner, id, plan.Steps[0].ID, "queued")
+			}
+			if err != nil {
+				internal(w, err)
+				return
+			}
+		} else {
+			var target, stage string
+			err = tx.QueryRow(ctx, `SELECT id,state FROM runs WHERE owner=$1 AND workflow=$2 AND state<>'verified' ORDER BY workflow_step LIMIT 1`, owner, id).Scan(&target, &stage)
+			if err != nil || decision == "retry" && (stage != "failed" || !workflowRetryable(ctx, tx, owner, target)) || decision == "reconcile" && stage != "uncertain" {
+				fail(w, 409, "This step has no safe retry for that operation")
+				return
+			}
+			next := "queued"
+			if decision == "reconcile" {
+				next = "executing"
+			}
+			tag, err := tx.Exec(ctx, `UPDATE runs SET workflow_retries=workflow_retries+1 WHERE owner=$1 AND id=$2 AND workflow_retries<2
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE owner=$1 AND kind='run' AND target=$2 AND active)`, owner, target)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				fail(w, 409, "This step reached its retry limit or is still running")
+				return
+			}
+			if err = queueWorkflowStep(ctx, tx, owner, id, target, next); err != nil {
+				internal(w, err)
+				return
+			}
+		}
+	}
+	if err == nil && (decision == "approve" || decision == "reject") {
+		_, err = tx.Exec(ctx, `UPDATE proactive_suggestions SET
+ accepted_at=CASE WHEN $3='approve' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
+ dismissed_at=CASE WHEN $3='reject' THEN coalesce(dismissed_at,now()) ELSE dismissed_at END
+ WHERE owner=$1 AND workflow=$2`, owner, id, decision)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, true)
+}
+
+func workflowRetryable(ctx context.Context, tx pgx.Tx, owner, id string) bool {
+	var retryable bool
+	err := tx.QueryRow(ctx, `SELECT tool NOT LIKE 'file.%' AND coalesce(outcome->>'retryable','true')='true' FROM runs WHERE owner=$1 AND id=$2`, owner, id).Scan(&retryable)
+	return err == nil && retryable
+}
+
+func queueWorkflowStep(ctx context.Context, tx pgx.Tx, owner, workflow, id, stage string) error {
+	_, err := tx.Exec(ctx, `UPDATE runs SET state=$3,approved_at=coalesce(approved_at,now()),
+ execute_until=(SELECT expires_at FROM workflows WHERE owner=$1 AND id=$4)
+ WHERE owner=$1 AND id=$2`, owner, id, stage, workflow)
+	if err == nil {
+		_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, id)
+	}
+	if err != nil {
+		return err
+	}
+	return event(ctx, tx, owner, id, stage, map[string]string{"workflow": workflow})
+}
+
+func workflowRunPermission(ctx context.Context, tx pgx.Tx, r runRecord, recovering bool) (bool, error) {
+	plan, err := loadWorkflowPlan(ctx, tx, r.Owner, r.Workflow)
+	if err != nil {
+		return false, err
+	}
+	var approved string
+	var cancelled bool
+	err = tx.QueryRow(ctx, `SELECT approved_hash,cancelled_at IS NOT NULL FROM workflows WHERE owner=$1 AND id=$2`, r.Owner, r.Workflow).Scan(&approved, &cancelled)
+	if err != nil || approved == "" || workflowHash(plan) != approved || cancelled && !recovering {
+		return false, err
+	}
+	var ready bool
+	err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM runs p JOIN runs cur ON (p.owner,p.workflow)=(cur.owner,cur.workflow)
+ WHERE cur.owner=$1 AND cur.id=$2 AND p.workflow_step<cur.workflow_step AND p.state<>'verified')`, r.Owner, r.ID).Scan(&ready)
+	if err != nil || !ready || recovering {
+		return ready, err
+	}
+	return workflowEvidenceCurrent(ctx, tx, r.Owner, plan)
+}
+
+func (a *app) advanceWorkflow(ctx context.Context, tx pgx.Tx, r runRecord) error {
+	var next string
+	var cancelled bool
+	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,coalesce((SELECT id::text FROM runs
+ WHERE owner=$1 AND workflow=w.id AND state='approval' ORDER BY workflow_step LIMIT 1),'')
+ FROM workflows w WHERE owner=$1 AND id=$2`, r.Owner, r.Workflow).Scan(&cancelled, &next)
+	if err != nil || cancelled {
+		return err
+	}
+	if next != "" {
+		return queueWorkflowStep(ctx, tx, r.Owner, r.Workflow, next, "queued")
+	}
+	_, err = tx.Exec(ctx, `WITH t AS(UPDATE tasks t SET
+ status=CASE WHEN w.completion='scheduled' THEN 'completed' ELSE 'awaiting_review' END,updated_at=now()
+ FROM workflows w WHERE (t.owner,t.id)=(w.owner,w.task) AND w.owner=$1 AND w.id=$2
+ AND t.status IN('open','in_progress','waiting','awaiting_review') AND NOT EXISTS(
+ SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state<>'verified')
+ RETURNING t.id,t.status)
+ INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,'Verified workflow '||$2::text FROM t`, r.Owner, r.Workflow)
+	return err
+}
+
+func fileError(state, message string) (effect, string) {
+	return effect{result: map[string]any{"error": message, "retryable": false}}, state
+}
+
+func (a *app) executeFileRun(ctx context.Context, j job, r runRecord) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if r.Payload.File == nil || !workflowAllowed(r.Tool) {
+		result, state := fileError("failed", "Invalid approved file action")
+		return a.finishRun(ctx, j, r, state, result)
+	}
+	for {
+		tx, err := a.db.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		done, err := a.fileRunTransaction(ctx, tx, j, &r)
+		_ = tx.Rollback(ctx)
+		if done || err != nil {
+			return err
+		}
+	}
+}
+
+func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRecord) (bool, error) {
+	if err := lockOwner(ctx, tx, r.Owner); err != nil {
+		return true, err
+	}
+	var live, cancelled, connected bool
+	var cfg connectionConfig
+	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,
+ EXISTS(SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()),
+ c.status='connected',c.config
+ FROM runs r JOIN workflows w ON (r.owner,r.workflow)=(w.owner,w.id)
+ JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id) AND c.provider='files'
+ WHERE r.owner=$1 AND r.id=$2 AND r.state='executing'`, r.Owner, r.ID, j.id, j.lease).Scan(&cancelled, &live, &connected, &cfg)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !live {
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	finish := func(ex *fileExecution, result effect, state string) (bool, error) {
+		if err := a.finalizeRun(ctx, tx, j, *r, state, result); err != nil {
+			return true, err
+		}
+		if state == "verified" {
+			if _, err := tx.Exec(ctx, `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL
+ WHERE owner=$1 AND target=$2 AND kind='sync' AND active`, r.Owner, r.Connection); err != nil {
+				return true, err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'sync',$2) ON CONFLICT DO NOTHING`, r.Owner, r.Connection); err != nil {
+				return true, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return true, err
+		}
+		if ex != nil {
+			ex.cleanup(*r, state)
+		}
+		return true, nil
+	}
+	p := r.Payload.File
+	c := connection{Owner: r.Owner, Config: cfg}
+	if connected {
+		c.Status = "connected"
+	}
+	if !fileWritable(c, p.Path, fileDestructive(r.Tool)) || p.Grant != cfg.WriteGrant ||
+		p.Destination != "" && !fileWritable(c, p.Destination, false) {
+		result, state := fileError(stageFor(r.Ref != ""), "File permissions changed. Review the actual path before preparing another action.")
+		return finish(nil, result, state)
+	}
+	allowed, err := workflowRunPermission(ctx, tx, *r, r.Ref != "")
+	if err != nil || !allowed {
+		result, state := fileError(stageFor(r.Ref != ""), "Workflow approval or evidence changed")
+		return finish(nil, result, state)
+	}
+	ex, err := openFileExecution(*r)
+	if err != nil {
+		result, state := fileError(stageFor(r.Ref != ""), "The approved directory changed or is unavailable")
+		return finish(nil, result, state)
+	}
+	defer ex.close()
+	if r.Ref == "" && !cancelled {
+		ref, err := ex.stageFile(*r)
+		if err != nil {
+			result, state := fileError("failed", "Could not stage the file. Verify the reviewed version and directory permissions.")
+			return finish(ex, result, state)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE runs SET provider_ref=$3 WHERE owner=$1 AND id=$2`, r.Owner, r.ID, ref); err != nil {
+			return true, err
+		}
+		r.Ref = ref
+		return false, tx.Commit(ctx)
+	}
+	result, state := ex.apply(*r, !cancelled)
+	return finish(ex, result, state)
+}
+
+func (a *app) workflowSubmitted(ctx context.Context, j job, r runRecord, ref string, accepted bool) error {
+	stage := "submission_attempted"
+	if accepted {
+		stage = "provider_confirmed"
+	}
+	_, err := a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data)
+ SELECT $1,$2,$3,jsonb_build_object('receipt',$4::text)
+ WHERE EXISTS(SELECT 1 FROM jobs WHERE id=$5 AND lease_token=$6 AND active)`, r.Owner, r.ID, stage, ref, j.id, j.lease)
+	return err
+}
+
+func updateWorkflowSyncReceipts(ctx context.Context, tx pgx.Tx, c connection, cursor []byte) error {
+	switch c.Provider {
+	case "files":
+		_, err := tx.Exec(ctx, `UPDATE runs r SET outcome=outcome||jsonb_build_object('synchronized',true,'synchronizedAt',now())
+ WHERE r.owner=$1 AND r.connection=$2 AND r.workflow IS NOT NULL AND r.state='verified' AND r.tool LIKE 'file.%'
+ AND coalesce(r.outcome->>'synchronized','false')='false' AND (
+ (r.tool='file.mkdir' AND r.outcome->>'indexState'='no searchable content')
+ OR ($3::jsonb->>coalesce(r.payload#>>'{file,destination}',r.payload#>>'{file,path}')) LIKE ('v2-'||(r.outcome->>'contentHash')||':%')
+ AND (r.tool NOT IN('file.move','file.rename') OR NOT ($3::jsonb ? (r.payload#>>'{file,path}'))))`, c.Owner, c.ID, cursor)
+		return err
+	case "calendar", "github":
+		_, err := tx.Exec(ctx, `UPDATE runs r SET outcome=outcome||jsonb_build_object('synchronized',true,'synchronizedAt',now())
+ WHERE r.owner=$1 AND r.connection=$2 AND r.workflow IS NOT NULL AND r.state='verified'
+ AND coalesce(r.outcome->>'synchronized','false')='false'
+ AND EXISTS(SELECT 1 FROM sources s WHERE (s.owner,s.connection)=(r.owner,r.connection) AND NOT s.suppressed AND
+ s.remote_id=CASE r.tool WHEN 'calendar.create' THEN (r.payload->>'calendar')||':'||r.provider_ref
+ WHEN 'github.issue' THEN (r.payload->>'repository')||'#'||r.provider_ref END)`, c.Owner, c.ID)
+		return err
+	}
+	return nil
+}
+
+func (a *app) workflowFocus(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `WITH active AS (
+ SELECT t.id,t.title,t.project,t.status,t.priority,t.due_at,t.updated_at,
+ EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks p ON (p.owner,p.id)=(d.owner,d.dependency)
+ WHERE (d.owner,d.task)=(t.owner,t.id) AND p.status<>'completed') AS has_dependencies,
+ EXISTS(SELECT 1 FROM tasks activity WHERE activity.owner=t.owner AND t.project<>'' AND activity.project=t.project
+ AND activity.status IN('open','in_progress','waiting','awaiting_review') AND activity.updated_at>now()-interval '14 days') AS active_project
+ FROM tasks t WHERE t.owner=$1 AND t.origin<>'demo' AND t.status IN('open','in_progress','waiting','awaiting_review','blocked')
+ ), scored AS (
+ SELECT *, (4-priority)*10 AS priority_points,
+ CASE WHEN due_at<=now() THEN 25 WHEN due_at<=now()+interval '7 days' THEN 15 ELSE 0 END AS due_points,
+ CASE WHEN active_project THEN 5 ELSE 0 END AS project_points,
+ CASE WHEN updated_at>now()-interval '7 days' THEN 5 ELSE 0 END AS recency_points,
+ CASE WHEN has_dependencies OR status='blocked' THEN -100 WHEN status IN('waiting','awaiting_review') THEN -10 ELSE 0 END AS blocker_points FROM active
+ ) SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.score DESC,q.due_at NULLS LAST,q.updated_at DESC,q.id),'[]') FROM (
+ SELECT *,priority_points+due_points+project_points+recency_points+blocker_points AS score FROM scored
+ ORDER BY score DESC,due_at NULLS LAST,updated_at DESC,id LIMIT 8)q`, uid(r))
+}

@@ -1,0 +1,170 @@
+import { spawn, spawnSync } from "node:child_process";
+import { access, appendFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { createInterface } from "node:readline";
+
+const spool = resolve(process.env.CODING_SPOOL || ".continuum/coding");
+const allowlist = JSON.parse(process.env.CODING_LOCAL_REPOS || "{}");
+const image = process.env.CODING_IMAGE || "continuum-coding:local";
+const uid = process.getuid?.() || 1000;
+const gid = process.getgid?.() || 1000;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+let stopping = false;
+process.on("SIGINT", () => { stopping = true; });
+process.on("SIGTERM", () => { stopping = true; });
+
+const gitEnv = { PATH: process.env.PATH, HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/dev/null",
+  GIT_CONFIG_KEY_1: "core.fsmonitor", GIT_CONFIG_VALUE_1: "false" };
+const sandbox = [
+  "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+  "--memory", "1g", "--cpus", "2", "--pids-limit", "128",
+  "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=384m,mode=1777",
+  "--user", uid + ":" + gid, "--env", "HOME=/tmp", "--init",
+];
+function command(executable, args, options = {}) {
+  const result = spawnSync(executable, args, {encoding: "utf8", timeout: 25000, maxBuffer: 650000, ...options});
+  if (result.error || (result.status !== 0 && !options.allow?.includes(result.status))) {
+    throw new Error(executable + " operation failed (" + (result.status ?? "unavailable") + ")");
+  }
+  return result.stdout;
+}
+const docker = (args, options) => command("docker", args, options);
+const git = (args, options) => command("git", args, {env: gitEnv, ...options});
+const exists = p => access(p).then(() => true, () => false);
+function cleanup(names) {
+  for (const args of [["rm","-f",names.agent,names.gateway,names.verify],["network","rm",names.network]]) {
+    spawnSync("docker",args,{stdio:"ignore",timeout:15000});
+  }
+}
+async function publish(dir, result) {
+  const tmp = join(dir, ".result-pending");
+  await writeFile(tmp, JSON.stringify(result), {mode: 0o600});
+  await rename(tmp, join(dir, "result.json"));
+}
+
+async function run(dir, id) {
+  const names = Object.fromEntries(["agent","gateway","network","verify"].map(kind => [kind,"continuum-"+kind+"-"+id]));
+  if (await exists(join(dir, "started"))) {
+    cleanup(names);
+    await publish(dir,{status:"uncertain",result:{error:"Runner restarted during execution. The previous sandbox was stopped."}});
+    return;
+  }
+  await writeFile(join(dir,"started"),"",{flag:"wx",mode:0o600});
+  let root, repository, branch, checkout;
+  let output = {status:"failed",result:{error:"Coding setup failed"}};
+  let logBytes = 0;
+  const log = async (stage, data) => {
+    const line = JSON.stringify({stage,data,at:new Date().toISOString()})+"\n";
+    logBytes += Buffer.byteLength(line);
+    if (logBytes < 800000) await appendFile(join(dir,"events.ndjson"),line,{mode:0o600});
+  };
+  try {
+    const request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
+    const p = request.action;
+    const deadline = Date.parse(request.deadline);
+    if (request.id !== id || !Number.isFinite(deadline) || !repoName.test(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
+        !["codex","claude"].includes(p.agent) || !["coding","review","triage"].includes(p.intent) ||
+        typeof p.prompt !== "string" || p.prompt.length > 12000 || (p.base && !/^[0-9a-f]{40}$/.test(p.base))) throw new Error("Invalid or unauthorized request");
+    if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
+      output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
+      return;
+    }
+    const key = p.agent === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+    const model = p.agent === "codex" ? "CONTINUUM_CODEX_MODEL" : "CONTINUUM_CLAUDE_MODEL";
+    if (!process.env[key] || !process.env[model]) throw new Error("Provider requires a dedicated API key and configured model");
+    if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
+    repository = await realpath(allowlist[p.repository]);
+    const top = git(["-C",repository,"rev-parse","--show-toplevel"]).trim();
+    if (top !== repository) throw new Error("Allowlist must point to the repository root");
+    const base = git(["-C",repository,"rev-parse","--verify",(p.base || "HEAD")+"^{commit}"]).trim();
+    root = await mkdtemp(join(tmpdir(),"continuum-coding-"));
+    checkout = join(root,"base");
+    const workspace = join(root,"workspace");
+    const baseline = join(root,"baseline");
+    branch = "continuum/"+id;
+    git(["-C",repository,"worktree","add","--no-checkout","-b",branch,checkout,base]);
+    const archive = join(root,"snapshot.tar");
+    git(["-C",repository,"archive","--format=tar","-o",archive,base]);
+    await mkdir(workspace);
+    command("tar",["-xf",archive,"-C",workspace]);
+    await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
+    await log("sandbox",{base,repo:p.repository,provider:p.agent,intent:p.intent});
+    docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
+    docker(["run","-d","--name",names.gateway,...sandbox,"--network","bridge","--env",key,"--env",model,
+      "--env","CONTINUUM_CALL_LIMIT=20",image,"node","/opt/continuum/gateway.mjs"]);
+    docker(["network","connect","--alias","gateway",names.network,names.gateway]);
+    const mount = p.intent === "coding" ? workspace+":/work:rw" : workspace+":/work:ro";
+    const child = spawn("docker",["run","--rm","-i","--name",names.agent,...sandbox,"--network",names.network,
+      "--env",model,"--env","CONTINUUM_CLAUDE_BUDGET","--volume",mount,image],{stdio:["pipe","pipe","pipe"]});
+    child.stdin.on("error",()=>{});
+    child.stdin.end(JSON.stringify(request));
+    child.stderr.resume();
+    const exited = new Promise(resolve => { child.on("close",resolve); child.on("error",()=>resolve(-1)); });
+    let cancelled = false;
+    const check = setInterval(async () => {
+      if (!cancelled && (stopping || Date.now()>=deadline || await exists(join(dir,"cancel")))) {
+        cancelled = true;
+        spawnSync("docker",["rm","-f",names.agent],{stdio:"ignore",timeout:15000});
+        child.kill();
+      }
+    },500);
+    let result;
+    try {
+      const lines = createInterface({input:child.stdout});
+      for await (const line of lines) {
+        if (line.length > 100000) continue;
+        try {
+          const e = JSON.parse(line);
+          if (e.stage === "result") result=e.data;
+          else await log(e.stage,e.data);
+        } catch {
+          // SDK stderr and non-JSON diagnostic output are excluded from the event stream.
+        }
+      }
+      const code = await exited;
+      if (cancelled) { output = {status:"cancelled",result:{summary:"Sandbox stopped"}}; return; }
+      if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
+    } finally { clearInterval(check); }
+    // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
+    const diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
+      "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
+      "git","-c","core.quotePath=true","diff","--no-index","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1]});
+    const files = diff.split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
+      const path=line.slice(4).replace(/^([ab]\/(work|base)\/)/,"");
+      return path==="/dev/null"?[]:[path];
+    }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
+    if (p.intent !== "coding" && files.length) throw new Error("A read-only run produced unexpected changes");
+    output = {status:"observed",result:{...result,base,files,diff:diff.slice(0,500000),
+      verification:p.intent === "coding" ? "Diff independently collected. Issue resolution and test results require review." : "Read-only report produced."}};
+  } catch (error) {
+    output = {status:"failed",result:{error:(error instanceof Error?error.message:"Runner failed").slice(0,400)}};
+  } finally {
+    cleanup(names);
+    if (repository && checkout && checkout.startsWith(root ?? "-")) {
+      try { git(["-C",repository,"worktree","remove","--force",checkout]); } catch {
+        console.error("Unable to unregister scratch Git worktree", checkout);
+      }
+      try { git(["-C",repository,"branch","-D",branch]); } catch {}
+    }
+    if (root) await rm(root,{recursive:true,force:true});
+    await publish(dir,output);
+  }
+}
+
+await mkdir(spool,{recursive:true,mode:0o700});
+const lock = join(spool,".runner-lock");
+try { await mkdir(lock); } catch { throw new Error("Another runner is active, or .runner-lock remains from a crash. Confirm it stopped before removing the lock."); }
+try {
+  while (!stopping) {
+    for (const id of await readdir(spool)) {
+      if (stopping) break;
+      const dir = join(spool,id);
+      if (uuid.test(id) && await exists(join(dir,"request.json")) && !await exists(join(dir,"result.json"))) await run(dir,id);
+    }
+    if (!stopping) await pause(900);
+  }
+} finally { await rm(lock,{recursive:true}); }

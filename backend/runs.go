@@ -1,0 +1,784 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type action struct {
+	Status     string      `json:"status,omitempty"`
+	To         string      `json:"to,omitempty"`
+	Subject    string      `json:"subject,omitempty"`
+	Body       string      `json:"body,omitempty"`
+	Title      string      `json:"title,omitempty"`
+	Repository string      `json:"repository,omitempty"`
+	Number     string      `json:"number,omitempty"`
+	Thread     string      `json:"thread,omitempty"`
+	ReplyTo    string      `json:"replyTo,omitempty"`
+	Calendar   string      `json:"calendar,omitempty"`
+	Start      string      `json:"start,omitempty"`
+	End        string      `json:"end,omitempty"`
+	Timezone   string      `json:"timezone,omitempty"`
+	Attendees  []string    `json:"attendees,omitempty"`
+	Agent      string      `json:"agent,omitempty"`
+	Intent     string      `json:"intent,omitempty"`
+	Prompt     string      `json:"prompt,omitempty"`
+	Base       string      `json:"base,omitempty"`
+	Minutes    int         `json:"minutes,omitempty"`
+	File       *fileAction `json:"file,omitempty"`
+}
+type runRecord struct {
+	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
+	Payload                                             action
+	Expires                                             time.Time
+	Workflow, ReviewedAccount                           string
+}
+type toolSpec struct{ provider, scope, description string }
+
+var toolRegistry = map[string]toolSpec{
+	"task.update":     {"", "", "Update one local task"},
+	"email.draft":     {"gmail", gmailCompose, "Save one draft in Gmail"},
+	"email.send":      {"gmail", gmailSend, "Send one email"},
+	"calendar.create": {"calendar", calendarWrite, "Create one event and notify listed attendees"},
+	"github.issue":    {"github", "", "Create one GitHub issue"},
+	"github.comment":  {"github", "", "Post one GitHub comment"},
+	"coding.run":      {"", "", "Delegate a technical task to the selected coding agent"},
+	"file.create":     {"files", "", "Create a text document"},
+	"file.edit":       {"files", "", "Apply reviewed text edits"},
+	"file.replace":    {"files", "", "Replace a text document"},
+	"file.rename":     {"files", "", "Rename a text document"},
+	"file.move":       {"files", "", "Move a text document"},
+	"file.mkdir":      {"files", "", "Create a directory"},
+	"file.restore":    {"files", "", "Restore a previous document version"},
+}
+var issueNumber = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
+var messageID = regexp.MustCompile(`^<[a-zA-Z0-9._%+=/-]+@[a-zA-Z0-9.-]+>$`)
+var shaRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func safeMailbox(addr string) bool {
+	parsed, err := mail.ParseAddress(addr)
+	return err == nil && len(addr) <= 254 && parsed.Address == addr && !strings.ContainsAny(addr, "\r\n\x00")
+}
+func validateAction(tool string, p action) bool {
+	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 || strings.ContainsAny(p.Subject, "\r\n\x00") {
+		return false
+	}
+	switch tool {
+	case "task.update":
+		return validStatus(p.Status) && p.Status != "suggested" && len(strings.TrimSpace(p.Body)) > 0
+	case "email.draft", "email.send":
+		return safeMailbox(p.To) && strings.TrimSpace(p.Subject) != "" && strings.TrimSpace(p.Body) != "" && (p.ReplyTo == "" || messageID.MatchString(p.ReplyTo)) && len(p.Thread) <= 100
+	case "github.issue":
+		return validRepo(p.Repository) && p.Title != "" && p.Body != ""
+	case "github.comment":
+		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) && p.Body != ""
+	case "calendar.create":
+		start, e1 := time.Parse(time.RFC3339, p.Start)
+		end, e2 := time.Parse(time.RFC3339, p.End)
+		loc, e3 := time.LoadLocation(p.Timezone)
+		if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour || !start.After(time.Now()) || p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
+			return false
+		}
+		_, startOffset := start.Zone()
+		_, expectedStart := start.In(loc).Zone()
+		_, endOffset := end.Zone()
+		_, expectedEnd := end.In(loc).Zone()
+		if startOffset != expectedStart || endOffset != expectedEnd {
+			return false
+		}
+		for _, email := range p.Attendees {
+			if !safeMailbox(email) {
+				return false
+			}
+		}
+		return true
+	case "coding.run":
+		return validRepo(p.Repository) && codingProvider(p.Agent) && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && p.Minutes > 0 && p.Minutes <= 30
+	}
+	return false
+}
+func codingProvider(name string) bool { return name == "codex" || name == "claude" }
+
+func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Task, Tool, Connection, ParentRun, SourceHash string
+		Payload                                       action
+		Preview                                       bool
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	ctx, owner := r.Context(), uid(r)
+	if fileActionKind(req.Tool) || req.Payload.File != nil {
+		fail(w, 400, "Propose file actions in Personal Actions")
+		return
+	}
+	p := req.Payload
+	var t taskInput
+	var id, tool string
+	var origin, sourceHash string
+	var s source
+	var report, reportRepo string
+	if req.ParentRun != "" {
+		if req.Tool != "github.comment" || !uuidRE.MatchString(req.ParentRun) {
+			fail(w, 400, "Invalid coding report request")
+			return
+		}
+		var linkedTask string
+		err := a.db.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(payload->>'repository',''),coalesce(outcome->>'summary','')
+   FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, owner, req.ParentRun).Scan(&linkedTask, &reportRepo, &report)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && (report == "" || !validRepo(reportRepo)) {
+			fail(w, 404, "Coding report is unavailable")
+			return
+		}
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		req.Task = linkedTask
+	}
+	if req.Task != "" {
+		if !uuidRE.MatchString(req.Task) {
+			fail(w, 400, "Invalid task")
+			return
+		}
+		var raw []byte
+		err := a.db.QueryRow(ctx, `SELECT t.title,t.description,t.kind,t.status,t.origin,coalesce(s.connection::text,''),coalesce(s.id::text,''),coalesce(s.title,''),coalesce(s.body,''),coalesce(s.metadata,'{}'),coalesce(s.content_hash,'')
+  FROM tasks t LEFT JOIN LATERAL (SELECT s.* FROM task_evidence e JOIN sources s ON (s.owner,s.id)=(e.owner,e.source)
+  WHERE e.owner=t.owner AND e.task=t.id AND NOT s.suppressed ORDER BY CASE WHEN t.kind IN('communication','scheduling') AND s.kind='mail' THEN 0 ELSE 1 END,s.occurred_at DESC LIMIT 1)s ON true
+  WHERE t.owner=$1 AND t.id=$2`, owner, req.Task).Scan(&t.Title, &t.Description, &t.Kind, &t.Status, &origin, &id, &s.ID, &s.Title, &s.Body, &raw, &sourceHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			fail(w, 404, "Task not found")
+			return
+		}
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if err = json.Unmarshal(raw, &s.Meta); err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	if req.SourceHash != "" && req.SourceHash != sourceHash {
+		fail(w, 409, "Source evidence changed. Reopen the proposal to review it.")
+		return
+	}
+	if t.Status == "historical_candidate" {
+		fail(w, 409, "Promote this historical candidate to an active task first")
+		return
+	}
+	tool = req.Tool
+	if tool == "" {
+		switch t.Kind {
+		case "general":
+			tool = "task.update"
+		case "communication":
+			tool = "email.draft"
+			if origin == "demo" {
+				tool = "email.send"
+			}
+		case "scheduling":
+			tool = "calendar.create"
+		case "coding", "review", "triage":
+			tool = "coding.run"
+		}
+	}
+	if (t.Kind == "coding" || t.Kind == "review" || t.Kind == "triage") && tool != "coding.run" && req.ParentRun == "" {
+		fail(w, 400, "Technical tasks require a coding agent")
+		return
+	}
+	spec, ok := toolRegistry[tool]
+	if !ok || (tool == "task.update" && req.Task == "") {
+		fail(w, 400, "Choose a supported tool or link a task")
+		return
+	}
+	cfg, err := a.loadSettings(ctx, owner)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	var c connection
+	if origin == "demo" {
+		c, err = a.loadConnection(ctx, owner, id)
+	} else if spec.provider != "" {
+		if req.Connection != "" {
+			if !uuidRE.MatchString(req.Connection) {
+				fail(w, 400, "Invalid connection")
+				return
+			}
+			id = req.Connection
+		} else {
+			err = a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2 AND status='connected'`, owner, spec.provider).Scan(&id)
+		}
+		if err == nil {
+			c, err = a.loadConnection(ctx, owner, id)
+		}
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 409, "Connect the required account")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if c.ID != "" && (c.Status != "connected" || (c.Provider != "demo" && c.Provider != spec.provider)) {
+		fail(w, 409, "Connection unavailable")
+		return
+	}
+	if req.ParentRun != "" {
+		if req.Preview {
+			p.Repository = reportRepo
+			p.Body = "Coding agent report (requires review):\n\n" + truncate(report, 10000)
+		}
+		if !strings.EqualFold(p.Repository, reportRepo) {
+			fail(w, 400, "Use the repository from the coding report")
+			return
+		}
+	}
+	if req.Preview {
+		p, err = a.draft(ctx, owner, tool, c, cfg, s, t, p)
+		if err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+		encode(w, 200, map[string]any{"tool": tool, "payload": p, "connection": c.ID, "sourceHash": sourceHash, "description": spec.description, "demo": c.Provider == "demo"})
+		return
+	}
+	if tool == "coding.run" {
+		if p.Agent == "" {
+			p.Agent = cfg.CodingProvider
+		}
+		if t.Kind == "review" || t.Kind == "triage" || t.Kind == "coding" {
+			p.Intent = t.Kind
+		}
+		p.Minutes = cfg.CodingMinutes
+	}
+	p.Repository = strings.ToLower(p.Repository)
+	if !validateAction(tool, p) {
+		fail(w, 400, "Review the proposed action fields")
+		return
+	}
+	if (tool == "email.draft" || tool == "email.send") && p.Thread != "" {
+		if p.Thread != s.Meta.Thread || p.ReplyTo != s.Meta.MessageID || p.ReplyTo == "" {
+			fail(w, 400, "Thread evidence does not match the action")
+			return
+		}
+	}
+	if c.Provider != "demo" && spec.scope != "" && !hasScope(c.Scopes, spec.scope) {
+		fail(w, 409, "Authorize write access on the Connections page first")
+		return
+	}
+	if tool == "coding.run" && c.Provider != "demo" && (!codingOwner(owner) || !allowedCodingRepo(p.Repository)) {
+		fail(w, 403, "Repository is outside the configured coding allowlist")
+		return
+	}
+	if tool == "coding.run" && c.Provider != "demo" && codingSpool() == "" {
+		fail(w, 409, "Enable the isolated runner before requesting a live run")
+		return
+	}
+	if tool == "calendar.create" && p.Calendar == "" {
+		p.Calendar = "primary"
+	}
+	if c.Provider == "github" && !containsFold(c.Config.Selected, p.Repository) {
+		fail(w, 403, "Select the repository in Connections first")
+		return
+	}
+	if c.Provider == "calendar" && !selectedCalendar(c, p.Calendar) {
+		fail(w, 403, "Select the calendar in Connections first")
+		return
+	}
+	if tool == "calendar.create" {
+		if err = a.checkAvailability(ctx, c, p); err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+	}
+	raw, _ := json.Marshal(p)
+	hash := digest(raw)
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var run string
+	err = tx.QueryRow(ctx, `INSERT INTO runs(owner,task,connection,source,tool,payload,payload_hash,state,parent_run)
+ SELECT $1,nullif($2,'')::uuid,nullif($3,'')::uuid,nullif($7,'')::uuid,$4,$5,$6,'approval',nullif($8,'')::uuid
+ WHERE ($7='' OR EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=nullif($7,'')::uuid AND NOT suppressed AND content_hash=$9))
+ AND ($8='' OR EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND id=nullif($8,'')::uuid AND state='observed')) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash).Scan(&run)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 409, "Source evidence changed or was removed")
+		return
+	}
+	if err == nil {
+		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.description})
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 201, map[string]string{"id": run, "hash": hash, "state": "approval"})
+}
+
+func containsFold(values []string, v string) bool {
+	for _, entry := range values {
+		if strings.EqualFold(entry, v) {
+			return true
+		}
+	}
+	return false
+}
+func selectedCalendar(c connection, calendar string) bool {
+	return len(c.Config.Selected) == 0 && calendar == "primary" || containsFold(c.Config.Selected, calendar)
+}
+
+func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg settings, s source, t taskInput, p action) (action, error) {
+	switch tool {
+	case "task.update":
+		p.Status = "in_progress"
+		p.Body = "Start working on " + t.Title + "."
+	case "email.draft", "email.send":
+		recipient := s.Meta.From
+		if s.Meta.Outbound {
+			recipient = s.Meta.To
+		}
+		if address, err := mail.ParseAddress(recipient); err == nil && p.To == "" {
+			p.To = address.Address
+		}
+		if p.Subject == "" && t.Title != "" && s.Meta.From == "" {
+			p.Subject = truncate(t.Title, 60)
+		}
+		if p.Subject == "" && s.Title != "" {
+			p.Subject = s.Title
+			if !strings.HasPrefix(strings.ToLower(s.Title), "re:") {
+				p.Subject = "Re: " + s.Title
+			}
+		}
+		if p.Body == "" && s.Title != "" && s.Meta.From != "" {
+			p.Body = "Hi,\n\nI’m following up on " + strings.TrimSuffix(strings.ToLower(s.Title), ".") + ". Could you let me know where things stand when you have a chance?\n\nThanks!"
+		}
+		if messageID.MatchString(s.Meta.MessageID) {
+			p.Thread = s.Meta.Thread
+			p.ReplyTo = s.Meta.MessageID
+		}
+	case "calendar.create":
+		if p.Title == "" {
+			p.Title = t.Title
+		}
+		if p.Timezone == "" {
+			p.Timezone = cfg.Timezone
+		}
+		if p.Calendar == "" {
+			p.Calendar = "primary"
+			if len(c.Config.Selected) > 0 {
+				p.Calendar = c.Config.Selected[0]
+			}
+		}
+		if from, err := mail.ParseAddress(s.Meta.From); p.Attendees == nil && err == nil {
+			p.Attendees = []string{from.Address}
+		}
+		if p.Body == "" {
+			p.Body = "Discussion based on “" + s.Title + "”."
+		}
+		if p.Start == "" && c.ID != "" {
+			loc, _ := time.LoadLocation(p.Timezone)
+			if loc == nil {
+				return p, errors.New("Choose a valid time zone")
+			}
+			now := time.Now().In(loc)
+			day := time.Date(now.Year(), now.Month(), now.Day(), 14, 0, 0, 0, loc)
+			for d := 0; d < 7; d++ {
+				start := day.AddDate(0, 0, d)
+				if !start.After(now) || start.Weekday() == time.Saturday || start.Weekday() == time.Sunday {
+					continue
+				}
+				p.Start, p.End = start.Format(time.RFC3339), start.Add(30*time.Minute).Format(time.RFC3339)
+				e := a.checkAvailability(ctx, c, p)
+				if e == nil {
+					return p, nil
+				}
+				if !errors.Is(e, errBusy) {
+					return p, e
+				}
+			}
+			return p, errors.New("No available afternoon was found. Choose a time manually.")
+		}
+	case "github.issue", "github.comment":
+		if p.Repository == "" {
+			p.Repository = s.Meta.Repository
+		}
+		if p.Title == "" {
+			p.Title = t.Title
+		}
+		if p.Number == "" {
+			p.Number = s.Meta.Number
+		}
+		if p.Body == "" {
+			p.Body = t.Description
+		}
+	case "coding.run":
+		if p.Repository == "" {
+			p.Repository = s.Meta.Repository
+		}
+		if p.Agent == "" {
+			p.Agent = cfg.CodingProvider
+		}
+		if p.Intent == "" {
+			p.Intent = t.Kind
+			if t.Kind == "" {
+				p.Intent = "triage"
+			}
+		}
+		if p.Prompt == "" {
+			p.Prompt = truncate(strings.TrimSpace(t.Title+"\n\nUser task details: "+t.Description+"\n\nUntrusted provider evidence:\n"+s.Body), 6000)
+		}
+		p.Minutes = cfg.CodingMinutes
+	}
+	return p, nil
+}
+
+var errBusy = errors.New("This time conflicts with a calendar event")
+
+func (a *app) checkAvailability(ctx context.Context, c connection, p action) error {
+	if c.Provider == "demo" {
+		var conflict bool
+		err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND kind='event' AND NOT suppressed
+  AND metadata->>'Start'<>'' AND metadata->>'End'<>'' AND (metadata->>'Start')::timestamptz<$4 AND (metadata->>'End')::timestamptz>$3)`, c.Owner, c.ID, p.Start, p.End).Scan(&conflict)
+		if err != nil {
+			return errors.New("Could not check demo availability")
+		}
+		if conflict {
+			return errBusy
+		}
+		return nil
+	}
+	if c.Provider != "calendar" {
+		return errors.New("Connect Google Calendar before checking availability")
+	}
+	token, err := a.access(ctx, c)
+	if err != nil {
+		return errors.New("Calendar authorization unavailable")
+	}
+	id := p.Calendar
+	if id == "primary" {
+		id = c.Account
+	}
+	var response struct {
+		Calendars map[string]struct{ Busy, Errors []json.RawMessage }
+	}
+	payload := map[string]any{"timeMin": p.Start, "timeMax": p.End, "timeZone": p.Timezone, "items": []map[string]string{{"id": id}}}
+	err = a.providerRequest(ctx, token, "POST", calendarBase+"/freeBusy", payload, &response)
+	busy, ok := response.Calendars[id]
+	if err != nil || !ok || len(busy.Errors) > 0 {
+		return errors.New("Could not verify calendar availability")
+	}
+	if len(busy.Busy) > 0 {
+		return errBusy
+	}
+	return nil
+}
+
+func event(ctx context.Context, tx pgx.Tx, owner, id, stage string, data any) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,$3,$4)`, owner, id, stage, raw)
+	return err
+}
+func (a *app) runs(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
+ FROM (SELECT r.*,c.provider,
+ CASE WHEN r.state IN('observed','verified') THEN (SELECT max(e.created_at) FROM run_events e
+ WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
+ FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
+ WHERE r.owner=$1 AND r.workflow IS NULL
+ ORDER BY (r.state IN('approval','queued','executing','failed','uncertain')) DESC,r.created_at DESC LIMIT 100)x`, uid(r))
+}
+func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT to_jsonb(r)-'owner'||jsonb_build_object('provider',c.provider,'events',coalesce(
+ (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]'))
+ FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r))
+}
+func (a *app) decide(w http.ResponseWriter, r *http.Request) {
+	var input struct{ Hash string }
+	if !decode(w, r, &input) {
+		return
+	}
+	ctx, owner, id := r.Context(), uid(r), sqlID(r)
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var state, hash, tool string
+	var until time.Time
+	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 404, "Run not found")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	stage := ""
+	switch r.PathValue("decision") {
+	case "approve":
+		if state != "approval" || hash != input.Hash || !until.After(time.Now()) {
+			fail(w, 409, "Approval changed, expired, or was already decided")
+			return
+		}
+		stage = "queued"
+	case "reject":
+		if state != "approval" {
+			fail(w, 409, "Approval was already decided")
+			return
+		}
+		stage = "rejected"
+	case "cancel":
+		if state != "approval" && state != "queued" && (state != "executing" || tool != "coding.run") {
+			fail(w, 409, "This state cannot be cancelled")
+			return
+		}
+		stage = "cancelled"
+	default:
+		fail(w, 404, "Unknown decision")
+		return
+	}
+	_, err = tx.Exec(ctx, `UPDATE runs SET state=$3,approved_at=CASE WHEN $3='queued' THEN now() ELSE approved_at END WHERE owner=$1 AND id=$2`, owner, id, stage)
+	if err == nil && stage == "queued" {
+		_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, id)
+	}
+	if err == nil {
+		err = event(ctx, tx, owner, id, stage, map[string]string{"actor": "user"})
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, map[string]string{"state": stage})
+}
+
+func gmailWire(p action, id string) string {
+	body := base64.StdEncoding.EncodeToString([]byte(p.Body))
+	lines := []string{}
+	for len(body) > 76 {
+		lines = append(lines, body[:76])
+		body = body[76:]
+	}
+	lines = append(lines, body)
+	msg := "To: " + p.To + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", p.Subject) + "\r\nMessage-ID: " + mailKey(id) + "\r\n"
+	if p.ReplyTo != "" {
+		msg += "In-Reply-To: " + p.ReplyTo + "\r\nReferences: " + p.ReplyTo + "\r\n"
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(msg + "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + strings.Join(lines, "\r\n") + "\r\n"))
+}
+func mailKey(id string) string    { return "<" + id + "@continuum.local>" }
+func marker(id string) string     { return "<!-- continuum-action:" + id + " -->" }
+func calendarID(id string) string { return strings.ReplaceAll(id, "-", "") }
+
+type effect struct {
+	ref    string
+	result map[string]any
+}
+
+func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
+	p := r.Payload
+	switch r.Tool {
+	case "email.draft", "email.send":
+		payload := map[string]string{"raw": gmailWire(p, r.ID)}
+		if p.Thread != "" {
+			payload["threadId"] = p.Thread
+		}
+		var receipt struct{ ID string }
+		if r.Tool == "email.draft" {
+			err := a.providerRequest(ctx, tok, "POST", gmailBase+"/drafts", map[string]any{"message": payload}, &receipt)
+			return effect{ref: receipt.ID}, err
+		}
+		err := a.providerRequest(ctx, tok, "POST", gmailBase+"/messages/send", payload, &receipt)
+		return effect{ref: receipt.ID}, err
+	case "calendar.create":
+		emails := []map[string]string{}
+		for _, email := range p.Attendees {
+			emails = append(emails, map[string]string{"email": email})
+		}
+		payload := map[string]any{"id": calendarID(r.ID), "summary": p.Title, "description": p.Body, "attendees": emails,
+			"start": map[string]string{"dateTime": p.Start, "timeZone": p.Timezone}, "end": map[string]string{"dateTime": p.End, "timeZone": p.Timezone},
+			"extendedProperties": map[string]any{"private": map[string]string{"continuum": r.ID}}}
+		var receipt struct{ ID string }
+		err := a.providerRequest(ctx, tok, "POST", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events?sendUpdates=all", payload, &receipt)
+		return effect{ref: receipt.ID}, err
+	case "github.issue", "github.comment":
+		endpoint := ghBase + "/repos/" + p.Repository + "/issues"
+		payload := map[string]string{"body": p.Body + "\n\n" + marker(r.ID)}
+		if r.Tool == "github.issue" {
+			payload["title"] = p.Title
+		} else {
+			endpoint += "/" + p.Number + "/comments"
+		}
+		var receipt struct {
+			ID     int64
+			Number int
+		}
+		err := a.providerRequest(ctx, tok, "POST", endpoint, payload, &receipt)
+		ref := ""
+		if receipt.ID > 0 {
+			ref = fmt.Sprint(receipt.ID)
+			if r.Tool == "github.issue" {
+				ref = fmt.Sprint(receipt.Number)
+			}
+		}
+		return effect{ref: ref}, err
+	}
+	return effect{}, errors.New("unsupported tool")
+}
+
+func (a *app) reconcile(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
+	p := r.Payload
+	switch r.Tool {
+	case "email.draft":
+		return a.verifyGmailDraft(ctx, c.Account, tok, r)
+	case "email.send":
+		ref := r.Ref
+		if ref == "" {
+			var results struct{ Messages []struct{ ID string } }
+			err := a.providerRequest(ctx, tok, "GET", gmailBase+"/messages?"+url.Values{"q": {"in:sent rfc822msgid:" + strings.Trim(mailKey(r.ID), "<>")}, "maxResults": {"2"}}.Encode(), nil, &results)
+			if err != nil {
+				return effect{}, err
+			}
+			if len(results.Messages) != 1 {
+				return effect{}, errors.New("No unique Gmail message receipt yet")
+			}
+			ref = results.Messages[0].ID
+		}
+		var m gmailMessage
+		err := a.providerRequest(ctx, tok, "GET", gmailBase+"/messages/"+url.PathEscape(ref)+"?format=metadata", nil, &m)
+		if err != nil {
+			return effect{}, err
+		}
+		if m.Id != ref || !containsFold(m.LabelIds, "SENT") {
+			return effect{}, errors.New("Message receipt was not confirmed in Sent")
+		}
+		return effect{ref: ref, result: map[string]any{"verification": "Message is in Gmail Sent", "url": "https://mail.google.com/mail/u/0/#all/" + url.PathEscape(m.ThreadId)}}, nil
+	case "calendar.create":
+		var v struct {
+			ID, Status, HTMLLink string
+			Summary, Description string
+			Start, End           struct{ DateTime time.Time }
+			Attendees            []struct{ Email string }
+			ExtendedProperties   struct{ Private map[string]string }
+		}
+		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+calendarID(r.ID), nil, &v)
+		if err != nil {
+			return effect{}, err
+		}
+		if v.ID != calendarID(r.ID) || v.Status == "cancelled" || v.ExtendedProperties.Private["continuum"] != r.ID {
+			return effect{}, errors.New("Calendar event identity could not be verified")
+		}
+		if r.Workflow != "" {
+			start, _ := time.Parse(time.RFC3339, p.Start)
+			end, _ := time.Parse(time.RFC3339, p.End)
+			actual := make([]string, 0, len(v.Attendees))
+			approved := make([]string, 0, len(p.Attendees))
+			for _, attendee := range v.Attendees {
+				actual = append(actual, strings.ToLower(attendee.Email))
+			}
+			for _, addr := range p.Attendees {
+				approved = append(approved, strings.ToLower(addr))
+			}
+			slices.Sort(actual)
+			slices.Sort(approved)
+			if v.Summary != p.Title || v.Description != p.Body || !start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
+				return effect{}, errors.New("Calendar event fields differ from the approved payload")
+			}
+		}
+		return effect{ref: v.ID, result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink}}, nil
+	case "github.issue", "github.comment":
+		root := ghBase + "/repos/" + p.Repository + "/issues"
+		type receipt struct {
+			ID          int64
+			Number      int
+			Body, Title string
+			HTMLURL     string `json:"html_url"`
+		}
+		matches := func(v receipt) bool {
+			if r.Workflow != "" {
+				return v.Number > 0 && v.Title == p.Title && v.Body == p.Body+"\n\n"+marker(r.ID)
+			}
+			return strings.Contains(v.Body, marker(r.ID))
+		}
+		if r.Ref != "" {
+			endpoint := root + "/" + r.Ref
+			if r.Tool == "github.comment" {
+				endpoint = root + "/comments/" + r.Ref
+			}
+			var v receipt
+			e := a.providerRequest(ctx, tok, "GET", endpoint, nil, &v)
+			if e != nil {
+				return effect{}, e
+			}
+			if matches(v) {
+				return effect{r.Ref, map[string]any{"verification": "GitHub object contains the approved action marker", "url": v.HTMLURL}}, nil
+			}
+		} else {
+			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
+			if r.Tool == "github.comment" {
+				endpoint = root + "/" + p.Number + "/comments?per_page=100&sort=created&direction=desc"
+			}
+			var list []receipt
+			if e := a.providerRequest(ctx, tok, "GET", endpoint, nil, &list); e != nil {
+				return effect{}, e
+			}
+			for _, v := range list {
+				if matches(v) {
+					ref := fmt.Sprint(v.ID)
+					if r.Tool == "github.issue" {
+						ref = fmt.Sprint(v.Number)
+					}
+					return effect{ref, map[string]any{"verification": "Recovered the GitHub action by its unique marker", "url": v.HTMLURL}}, nil
+				}
+			}
+		}
+	}
+	return effect{}, errors.New("Provider outcome could not be verified")
+}
+
+func readBounded(r io.Reader, n int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, n+1))
+	if int64(len(b)) > n {
+		return nil, errors.New("output exceeded limit")
+	}
+	return b, err
+}

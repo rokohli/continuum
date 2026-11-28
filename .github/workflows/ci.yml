@@ -1,0 +1,41 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: continuum
+          POSTGRES_PASSWORD: temporary-ci-only
+          POSTGRES_DB: continuum_test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U continuum -d continuum_test" --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://continuum:temporary-ci-only@127.0.0.1:5432/continuum_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - run: go test -race ./...
+        working-directory: backend
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: frontend
+      - run: npm ci && npm run check
+        working-directory: runner
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: make dev
+      - run: curl --fail --retry 20 --retry-delay 2 --retry-connrefused http://localhost:3000
+      - run: npm run e2e
+        working-directory: frontend

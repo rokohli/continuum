@@ -1,0 +1,14 @@
+services:
+  api:
+    environment:
+      CONTINUUM_FILES_ENABLE_WRITES: "1"
+  worker:
+    environment:
+      CONTINUUM_FILES_ENABLE_WRITES: "1"
+    volumes:
+      - type: bind
+        source: ${CONTINUUM_FILES_ROOT:?Choose a host folder to index}
+        target: /local-files
+        read_only: false
+        bind:
+          create_host_path: false

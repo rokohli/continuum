@@ -1,0 +1,19 @@
+[
+  {
+    "conversation_id": "gpt-atlas",
+    "title": "Atlas GPU optimization",
+    "current_node": "reply",
+    "create_time": 1546300800.75,
+    "mapping": {
+      "root": {"parent": null, "message": null},
+      "plan": {"parent": "root", "message": {"id": "plan", "author":{"role":"user"}, "create_time":1546300801.25, "content":{"content_type":"text","parts":["Project: org/atlas\nWe decided to use MySQL for the database.\nI prefer Go for backend tools.\nI will write the GPU profiling notes."]}}},
+      "reply": {"parent": "plan", "message":{"id":"reply","author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":["Kernel occupancy discussion.",{"content_type":"image_asset_pointer","asset_pointer":"file-service://fixture-image"}]}}},
+      "alternate": {"parent":"root","message":{"id":"edit","author":{"role":"user"},"content":{"content_type":"text","parts":["Project: uncertain\nI will deploy the alternate draft."]}}}
+    }
+  },
+  {
+    "id": "gpt-ignored",
+    "title": "Excluded fixture",
+    "mapping": {"secret": {"message": {"id":"secret","author":{"role":"user"},"content":{"content_type":"text","parts":["Private exclusion canary."]}}}}
+  }
+]

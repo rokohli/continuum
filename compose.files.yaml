@@ -1,0 +1,25 @@
+services:
+  api:
+    environment:
+      CONTINUUM_FILES_OWNER: ${CONTINUUM_FILES_OWNER:?Set the local account UUID from Settings}
+      CONTINUUM_FILES_PATH: /local-files
+      CONTINUUM_FILES_DISPLAY_ROOT: ${CONTINUUM_FILES_ROOT:?Choose a host folder to index}
+    volumes:
+      - type: bind
+        source: ${CONTINUUM_FILES_ROOT:?Choose a host folder to index}
+        target: /local-files
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    environment:
+      CONTINUUM_FILES_OWNER: ${CONTINUUM_FILES_OWNER:?Set the local account UUID from Settings}
+      CONTINUUM_FILES_PATH: /local-files
+      CONTINUUM_FILES_DISPLAY_ROOT: ${CONTINUUM_FILES_ROOT:?Choose a host folder to index}
+    volumes:
+      - type: bind
+        source: ${CONTINUUM_FILES_ROOT:?Choose a host folder to index}
+        target: /local-files
+        read_only: true
+        bind:
+          create_host_path: false

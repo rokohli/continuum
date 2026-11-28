@@ -1,0 +1,43 @@
+export class ApiError extends Error {
+  constructor(public status:number,message:string){super(message);}
+}
+export async function api<T>(path:string, method="GET", value?:unknown):Promise<T>{
+  const response = await fetch("/api/"+path,{
+    method,
+    headers:value === undefined || value instanceof Blob ? undefined : {"Content-Type":"application/json"},
+    body:value === undefined || value instanceof Blob ? value as Blob | undefined : JSON.stringify(value),
+  });
+  const data = await response.json().catch(()=>null);
+  if(!response.ok)throw new ApiError(response.status,data?.error ?? "Continuum is unavailable");
+  return data as T;
+}
+
+export const statuses = ["suggested","open","in_progress","waiting","awaiting_review","blocked","completed","dismissed"];
+export const kinds=["general","communication","scheduling","coding","review","triage"];
+export const tools: Record<string,string> = {"task.update":"Update local task","email.draft":"Create Gmail draft","email.send":"Send email","calendar.create":"Create calendar event","github.issue":"Create GitHub issue","github.comment":"Post GitHub comment","coding.run":"Delegate coding task"};
+export type View = "home" | "loops" | "memory" | "agent" | "coding" | "connections" | "settings";
+export type Task = {id:string;title:string;description:string;origin:string;kind:string;project:string;status:string;priority:number;confidence:number;due_at?:string;updated_at:string};
+export type Source = {id:string;title:string;body:string;url:string;kind:string;provider?:string;occurred_at:string;evidence?:{text:string;category:string}[]};
+export type TaskDetail = Task & {evidence:Source[];workflows:{id:string;goal:string;state:string}[];dependencies:Pick<Task,"id"|"title"|"status">[];review_evidence:Source[];related:Pick<Task,"id"|"title"|"status"|"origin">[];history:{id:number;status:string;reason:string;created_at:string}[]};
+export type Summary = {open:number;waiting:number;approval:number;done:number;demo:boolean};
+export type FileAction = {path:string;destination?:string;displayPath?:string;displayDestination?:string;diff?:string;consequence?:string};
+export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;intent?:string;base?:string;minutes?:number};
+export type Run = {id:string;account?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
+export type Memory = {id:string;source?:string;source_title?:string;url?:string;statement:string;provenance:string;confidence:number;category:string;created_at:string;occurred_at?:string;invalidated_at?:string;resolution?:string};
+export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>}};
+export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number};
+export const date = (v?:string, withTime=false) => v ? new Intl.DateTimeFormat(undefined, withTime ? {dateStyle:"medium",timeStyle:"short"} : {month:"short",day:"numeric"}).format(new Date(v)) : "—";
+export const pretty = (v:string) => v.replaceAll("_"," ").replace(/^./,x=>x.toUpperCase());
+export function safeLink(value?:string) {
+  if (!value) return;
+  if (/^\/\?view=memory&(?:source|conversation)=[a-f0-9-]{36}$/.test(value)) return value;
+  try {const u = new URL(value); if(u.protocol==="https:" && ["github.com","mail.google.com","www.google.com","calendar.google.com"].includes(u.hostname)) return u.toString();} catch {}
+}
+
+export function actionStatus(state:string) {
+  if (["approval","awaiting_approval"].includes(state)) return "Ready for review";
+  if (["failed","partially_completed","waiting","uncertain"].includes(state)) return "Needs attention";
+  if (["queued","executing","running"].includes(state)) return "Running";
+  if (["verified","observed","completed"].includes(state)) return "Completed";
+  return pretty(state);
+}

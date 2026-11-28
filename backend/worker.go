@@ -1,0 +1,504 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type job struct {
+	id, owner, kind, target, lease string
+	attempt                        int
+}
+
+func (a *app) worker(ctx context.Context) {
+	var group sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		group.Go(func() {
+			timer := time.NewTicker(time.Second)
+			defer timer.Stop()
+			for ctx.Err() == nil {
+				if err := a.workOne(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					slog.Error("worker iteration failed", "error", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
+			}
+		})
+	}
+	timer := time.NewTicker(10 * time.Second)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		if err := a.schedule(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("worker schedule failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+	}
+	group.Wait()
+}
+
+func (a *app) schedule(ctx context.Context) error {
+	_, err := a.db.Exec(ctx, `INSERT INTO jobs(owner,kind,target) SELECT owner,'sync',id FROM connections
+ WHERE provider<>'demo' AND status='connected' AND next_sync<=now() LIMIT 100 ON CONFLICT DO NOTHING;
+ INSERT INTO jobs(owner,kind,target) SELECT id,'retention',id FROM users WHERE retention_check_at<=now()
+ ORDER BY retention_check_at LIMIT 50 ON CONFLICT DO NOTHING;
+ INSERT INTO jobs(owner,kind,target) SELECT owner,'proactive',owner FROM proactive_monitor
+ WHERE config->>'enabled'='true' AND next_scan<=now() ORDER BY next_scan LIMIT 50 ON CONFLICT DO NOTHING;
+ UPDATE runs SET state='expired' WHERE state='approval' AND execute_until<=now() AND workflow IS NULL;
+ UPDATE imports SET raw=NULL,raw_expires=NULL WHERE raw_expires<=now();
+ DELETE FROM imports WHERE status='preview' AND created_at<now()-interval '24 hours';
+ DELETE FROM oauth_states WHERE expires_at<now();
+ DELETE FROM sessions WHERE expires_at<now();`)
+	if err != nil {
+		return err
+	}
+	return a.removeConsumedCodingFiles(ctx)
+}
+
+func (a *app) workOne(ctx context.Context) error {
+	var j job
+	err := a.db.QueryRow(ctx, `WITH ready AS(SELECT id FROM jobs WHERE active AND available_at<=now() AND (lease_until IS NULL OR lease_until<=now())
+ ORDER BY CASE WHEN kind='run' THEN 0 ELSE 1 END,available_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE jobs SET lease_until=now()+interval '30 seconds',lease_token=gen_random_uuid(),attempts=attempts+1 FROM ready WHERE jobs.id=ready.id
+ RETURNING jobs.id,jobs.owner,jobs.kind,jobs.target,jobs.lease_token,jobs.attempts`).Scan(&j.id, &j.owner, &j.kind, &j.target, &j.lease, &j.attempt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, 32*time.Minute)
+	defer cancel()
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		t := time.NewTicker(8 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ended:
+				return
+			case <-jobCtx.Done():
+				return
+			case <-t.C:
+				tag, err := a.db.Exec(jobCtx, `UPDATE jobs SET lease_until=now()+interval '30 seconds' WHERE id=$1 AND lease_token=$2 AND active AND lease_until>now()`, j.id, j.lease)
+				if err != nil || tag.RowsAffected() != 1 {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	switch j.kind {
+	case "sync":
+		limit, stop := context.WithTimeout(jobCtx, 4*time.Minute)
+		err = a.syncConnection(limit, j)
+		stop()
+	case "embed":
+		err = a.embedConnection(jobCtx, j)
+	case "run":
+		err = a.execute(jobCtx, j)
+	case "retention":
+		err = a.enforceRetention(jobCtx, j)
+	case "import":
+		err = a.workImport(jobCtx, j)
+	case "proactive":
+		err = a.scanProactive(jobCtx, j)
+	default:
+		err = errors.New("unknown job kind")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return a.finishJob(ctx, j, err)
+}
+func (a *app) finishJob(ctx context.Context, j job, cause error) error {
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if j.kind == "import" {
+		if err = lockOwner(ctx, tx, j.owner); err != nil {
+			return err
+		}
+	}
+
+	delay := time.Duration(1<<min(8, j.attempt))*time.Second + time.Duration(rand.IntN(800))*time.Millisecond
+	var upstream upstreamError
+	if errors.As(cause, &upstream) && time.Until(upstream.retryAt) > delay {
+		delay = min(24*time.Hour, time.Until(upstream.retryAt))
+	}
+	message := ""
+	if cause != nil && j.kind == "import" {
+		message = "Import processing attempt failed"
+		var databaseError interface{ SQLState() string }
+		if errors.As(cause, &databaseError) {
+			message += " (database " + databaseError.SQLState() + ")"
+		}
+	} else if cause != nil {
+		message = truncate(cause.Error(), 300)
+	}
+	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
+	if continuing {
+		delay, message = 0, ""
+	}
+	retry := continuing || cause != nil && j.attempt < 5
+	var jobID string
+	err = tx.QueryRow(ctx, `UPDATE jobs SET active=$3,lease_token=NULL,lease_until=NULL,available_at=now()+$4*interval '1 millisecond',error=$5,attempts=CASE WHEN $6 THEN 0 ELSE attempts END
+ WHERE id=$1 AND lease_token=$2 RETURNING id`, j.id, j.lease, retry, delay.Milliseconds(), message, continuing).Scan(&jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if j.kind == "import" && !retry && cause != nil {
+		if _, err = tx.Exec(ctx, `WITH failed AS(UPDATE imports SET status='failed',error='Processing failed after retries. Previously indexed content was retained.',completed_at=now()
+ WHERE owner=$1 AND id=$2 AND status IN('queued','running') RETURNING id)
+ INSERT INTO audit(owner,event) SELECT $1,'Import failed • '||id FROM failed`, j.owner, j.target); err != nil {
+			return err
+		}
+	}
+	if j.kind == "sync" && cause != nil {
+		if _, err = tx.Exec(ctx, `UPDATE connections SET error=$3,next_sync=greatest(now()+interval '20 minutes',now()+$4*interval '1 millisecond')
+  WHERE owner=$1 AND id=$2 AND status='connected'`, j.owner, j.target, message, delay.Milliseconds()); err != nil {
+			return err
+		}
+	}
+	if j.kind == "retention" && !retry && cause != nil {
+		if _, err = tx.Exec(ctx, `UPDATE users SET retention_check_at=now()+interval '30 minutes' WHERE id=$1`, j.owner); err != nil {
+			return err
+		}
+	}
+	if j.kind == "proactive" && !retry && cause != nil {
+		if _, err = tx.Exec(ctx, `UPDATE proactive_monitor SET next_scan=now()+interval '30 minutes' WHERE owner=$1`, j.owner); err != nil {
+			return err
+		}
+	}
+	if j.kind == "run" && !retry && cause != nil {
+		var state string
+		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE state WHEN 'executing' THEN 'uncertain' ELSE 'failed' END,
+  outcome=jsonb_build_object('error','Worker could not finalize the execution') WHERE owner=$1 AND id=$2 AND state IN('executing','queued') RETURNING state`, j.owner, j.target).Scan(&state)
+		if err == nil {
+			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": "Worker could not finalize execution"})
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (a *app) syncConnection(ctx context.Context, j job) error {
+	c, err := a.loadConnection(ctx, j.owner, j.target)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && c.Status != "connected" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	connector := a.connector(c.Provider)
+	if connector == nil {
+		return errors.New("provider not configured")
+	}
+	p, err := a.loadSettings(ctx, j.owner)
+	if err != nil {
+		return err
+	}
+	var tok string
+	if c.Provider != "files" {
+		tok, err = a.access(ctx, c)
+		if err != nil {
+			return err
+		}
+	}
+	b, err := connector.sync(ctx, c, tok)
+	if err != nil {
+		return err
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, j.owner); err != nil {
+		return err
+	}
+	var allowed, busy bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1 AND lease_token=$2 AND active AND lease_until>now()) AND EXISTS
+ (SELECT 1 FROM connections WHERE owner=$3 AND id=$4 AND status='connected'),
+ EXISTS (SELECT 1 FROM runs r JOIN sources s ON (s.owner,s.id)=(r.owner,r.source)
+         WHERE r.owner=$3 AND s.connection=$4 AND r.state='executing')`, j.id, j.lease, j.owner, j.target).Scan(&allowed, &busy)
+	if err != nil || !allowed {
+		return err
+	}
+	if busy {
+		return errors.New("Sync is waiting for an action using its source evidence")
+	}
+	for _, item := range b.Reset {
+		if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND NOT suppressed AND (metadata->>'Repository'=$3 OR metadata->>'Calendar'=$3)`, j.owner, j.target, item); err != nil {
+			return err
+		}
+	}
+	cutoff := time.Now().AddDate(0, 0, -p.RetentionDays)
+	for _, s := range b.Sources {
+		if sourceExcluded(s.Title, s.Body, c.Config.Exclude) {
+			s.Deleted = true
+		}
+		if c.Provider != "files" && !s.At.IsZero() && s.At.Before(cutoff) {
+			s.Deleted = true
+		}
+		if err = ingest(ctx, tx, j.owner, j.target, c.Provider, p.Timezone, s); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND occurred_at<$3 AND NOT suppressed AND kind<>'local_file'`, j.owner, j.target, cutoff); err != nil {
+		return err
+	}
+	if err = prune(ctx, tx, j.owner); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(b.Cursor)
+	nextSync := p.SyncMinutes * 60
+	if b.More {
+		nextSync = 5
+		if c.Provider == "gmail" {
+			// A 60-message backfill page can consume 3,600 quota units.
+			nextSync = int(gmailQuotaWindow / time.Second)
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE connections SET cursor=$3,last_sync=now(),next_sync=now()+$4*interval '1 second',error=$5 WHERE owner=$1 AND id=$2`,
+		j.owner, j.target, raw, nextSync, b.Warning); err != nil {
+		return err
+	}
+	if err = updateWorkflowSyncReceipts(ctx, tx, c, raw); err != nil {
+		return err
+	}
+	if p.EmbeddingModel != "" {
+		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2) ON CONFLICT DO NOTHING`, j.owner, j.target); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (a *app) execute(ctx context.Context, j job) error {
+	r := runRecord{Owner: j.owner, ID: j.target}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, j.owner); err != nil {
+		return err
+	}
+	var raw []byte
+	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account
+ FROM runs WHERE owner=$1 AND id=$2 AND EXISTS (
+ SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()
+ ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && r.Tool == "coding.run") {
+		return nil
+	}
+	recovering := r.State == "executing" || r.State == "cancelled"
+	if r.Workflow != "" {
+		allowed, err := workflowRunPermission(ctx, tx, r, recovering)
+		if err != nil || !allowed {
+			state := stageFor(recovering)
+			if _, err = tx.Exec(ctx, `UPDATE runs SET state=$3, outcome='{"error":"Workflow approval or evidence changed","retryable":false}' WHERE owner=$1 AND id=$2`, r.Owner, r.ID, state); err != nil {
+				return err
+			}
+			if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"reason": "Workflow approval or evidence changed"}); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
+	}
+	if err = json.Unmarshal(raw, &r.Payload); err != nil {
+		return err
+	}
+	checked, err := actionHash(raw, r.Payload)
+	if err != nil || checked != r.Hash {
+		return errors.New("approved action checksum mismatch")
+	}
+	if !recovering {
+		if !r.Expires.After(time.Now()) {
+			if _, err = tx.Exec(ctx, `UPDATE runs SET state='expired' WHERE owner=$1 AND id=$2`, r.Owner, r.ID); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
+		if _, err = tx.Exec(ctx, `UPDATE runs SET state='executing',started_at=now() WHERE owner=$1 AND id=$2`, r.Owner, r.ID); err != nil {
+			return err
+		}
+		if err = event(ctx, tx, r.Owner, r.ID, "executing", map[string]string{"tool": r.Tool}); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if fileActionKind(r.Tool) {
+		return a.executeFileRun(ctx, j, r)
+	}
+	var c connection
+	if r.Connection != "" {
+		c, err = a.loadConnection(ctx, r.Owner, r.Connection)
+		if err != nil {
+			return err
+		}
+	}
+	if r.ReviewedAccount != "" && c.Account != r.ReviewedAccount {
+		return a.finishRun(ctx, j, r, stageFor(recovering), effect{result: map[string]any{"error": "The connected account changed"}})
+	}
+
+	if r.Tool == "coding.run" {
+		if c.Provider == "demo" {
+			result := effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Synthetic agent fixture ran locally", "files": []string{"retry.go"}, "tests": []string{"fixture unit suite: passed"}, "diff": "diff --git a/retry.go b/retry.go\n--- a/retry.go\n+++ b/retry.go\n@@ -1 +1 @@\n-const retrySeconds = 60\n+const retrySeconds = 5\n", "summary": "Synthetic retry-delay proposal. Review is required."}}
+			if r.Payload.Intent != "coding" {
+				delete(result.result, "diff")
+				delete(result.result, "files")
+				result.result["summary"] = "Synthetic review completed. Check timeout handling before merging."
+			}
+			return a.finishRun(ctx, j, r, "observed", result)
+		}
+		result, state, err := a.executeCoding(ctx, j, r)
+		if err != nil {
+			return err
+		}
+		return a.finishRun(ctx, j, r, state, result)
+	}
+	if r.Tool == "task.update" {
+		return a.finishRun(ctx, j, r, "verified", effect{result: map[string]any{"verification": "Local task status updated", "reason": r.Payload.Body}})
+	}
+	if c.Provider == "demo" {
+		return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Verified the synthetic receipt locally", "simulation": true}})
+	}
+	cfg, ok := toolRegistry[r.Tool]
+	if !ok || c.Provider != cfg.provider || c.Status != "connected" || cfg.scope != "" && !hasScope(c.Scopes, cfg.scope) ||
+		c.Provider == "calendar" && !selectedCalendar(c, r.Payload.Calendar) || c.Provider == "github" && !containsFold(c.Config.Selected, r.Payload.Repository) {
+		return a.finishRun(ctx, j, r, stageFor(recovering), effect{result: map[string]any{"error": "Provider permissions changed"}})
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 80*time.Second)
+	defer cancel()
+	tok, err := a.access(callCtx, c)
+	if err != nil {
+		return a.finishRun(ctx, j, r, stageFor(recovering), effect{result: map[string]any{"error": "Provider authorization failed"}})
+	}
+	if !recovering {
+		if !validateAction(r.Tool, r.Payload) {
+			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Approved action is no longer valid"}})
+		}
+		if r.Tool == "calendar.create" {
+			if err = a.checkAvailability(callCtx, c, r.Payload); err != nil {
+				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
+			}
+		}
+		receipt, writeErr := a.writeEffect(callCtx, c, tok, r)
+		if r.Workflow != "" {
+			if err = a.workflowSubmitted(ctx, j, r, receipt.ref, writeErr == nil && receipt.ref != ""); err != nil {
+				return err
+			}
+		}
+		if receipt.ref != "" {
+			r.Ref = receipt.ref
+			if _, err = a.db.Exec(ctx, `UPDATE runs SET provider_ref=$3 WHERE owner=$1 AND id=$2 AND state='executing'`, r.Owner, r.ID, r.Ref); err != nil {
+				return err
+			}
+		}
+		if isHTTP(writeErr, 400) || isHTTP(writeErr, 401) || isHTTP(writeErr, 403) && !rateLimited(writeErr) || isHTTP(writeErr, 404) || isHTTP(writeErr, 422) {
+			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": writeErr.Error()}})
+		}
+	}
+	verified, err := a.reconcile(callCtx, c, tok, r)
+	if err == nil {
+		return a.finishRun(ctx, j, r, "verified", verified)
+	}
+	if j.attempt < 4 {
+		return fmt.Errorf("provider verification pending: %w", err)
+	}
+	return a.finishRun(ctx, j, r, "uncertain", effect{ref: r.Ref, result: map[string]any{"error": "Provider outcome is uncertain. Check the original account before making another request."}})
+}
+
+func stageFor(recovering bool) string {
+	if recovering {
+		return "uncertain"
+	}
+	return "failed"
+}
+func (a *app) finishRun(ctx context.Context, j job, r runRecord, state string, result effect) error {
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, r.Owner); err != nil {
+		return err
+	}
+	if err = a.finalizeRun(ctx, tx, j, r, state, result); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, state string, result effect) error {
+	raw, _ := json.Marshal(result.result)
+	tag, err := tx.Exec(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' THEN state ELSE $3 END,
+ provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
+ WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool='coding.run')
+ AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)`, r.Owner, r.ID, state, result.ref, raw, j.id, j.lease)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
+		return err
+	}
+	if state == "verified" && r.Workflow != "" {
+		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	if state == "verified" && r.Task != "" {
+		next := "completed"
+		if r.Tool == "email.draft" {
+			next = "in_progress"
+		}
+		if r.Tool == "task.update" {
+			next = r.Payload.Status
+		}
+		if r.Tool == "email.send" || r.Tool == "calendar.create" && len(r.Payload.Attendees) > 0 || r.Tool == "github.comment" {
+			next = "waiting"
+		}
+		if _, err = tx.Exec(ctx, `WITH t AS(UPDATE tasks SET status=$3,updated_at=now() WHERE owner=$1 AND id=$2 AND (status NOT IN('dismissed','completed') OR $5::boolean) AND status<>$3 RETURNING id)
+  INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,$3,$4 FROM t`, r.Owner, r.Task, next, "Verified run "+r.ID, r.Tool == "task.update"); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, r.Owner, r.Tool+" • "+state); err != nil {
+		return err
+	}
+	return nil
+}
