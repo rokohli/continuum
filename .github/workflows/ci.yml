@@ -36,6 +36,9 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: frontend
       - run: make dev
-      - run: curl --fail --retry 20 --retry-delay 2 --retry-connrefused http://localhost:3000
+      - name: Wait for the web app and API
+        run: |
+          curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000
+          curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health/ready
       - run: npm run e2e
         working-directory: frontend
