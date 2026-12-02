@@ -1,0 +1,242 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAgentMemoryProjectHandoff(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	other := register(t, a)
+	createProject := func(owner, name string) string {
+		t.Helper()
+		var id string
+		if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project',lower($2),$2) RETURNING id`, owner, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	alpha, beta := createProject(user.owner, "Atlas"), createProject(user.owner, "Beta")
+	_, err := a.db.Exec(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider,status) VALUES($1,'gmail','paused') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'private-mail','mail','Quartz invoice','Private mail contents','',now(),'{}','fixture' FROM c RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,$2,'confirmed' FROM s`, user.owner, alpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(project, path string) string {
+		t.Helper()
+		var result struct{ Token string }
+		user.call("POST", "projects/"+project+"/"+path, nil, 201, &result)
+		return result.Token
+	}
+	keyA, keyB := grant(alpha, "codex-grant"), grant(beta, "agent-grants/codex")
+	claudeKey := grant(alpha, "agent-grants/claude-code")
+	type grantMetadata struct {
+		Agent     string
+		Project   string
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	var listed, otherGrants []grantMetadata
+	user.call("GET", "agent-grants", nil, 200, &listed)
+	other.call("GET", "agent-grants", nil, 200, &otherGrants)
+	if len(listed) != 3 || len(otherGrants) != 0 {
+		t.Fatal("grant list contains missing or foreign grants")
+	}
+	for _, grant := range listed {
+		if grant.Agent == "" || (grant.Project != alpha && grant.Project != beta) || time.Until(grant.ExpiresAt) < 29*24*time.Hour {
+			t.Fatalf("invalid grant metadata: %+v", grant)
+		}
+	}
+	user.call("POST", "projects/"+alpha+"/agent-grants/unregistered", nil, 404, nil)
+	other.call("POST", "projects/"+alpha+"/codex-grant", nil, 404, nil)
+	other.call("POST", "projects/"+alpha+"/agent-grants/claude-code", nil, 404, nil)
+	const draft = `{"session":"codex-session-a","title":"Quartz import","summary":"The importer now handles nested fields.","tests":["go test ./..."],"artifacts":["backend/import.go"],"remaining":"Review pagination."}`
+	call := func(method, suffix, key, raw string, status int) string {
+		t.Helper()
+		// A fresh handler and no browser session simulate a separate client session.
+		request := httptest.NewRequest(method, "/api/agent-memory"+suffix, strings.NewReader(raw))
+		request.Header.Set("Authorization", "Bearer "+key)
+		request.AddCookie(&http.Cookie{Name: "continuum_session", Value: other.cookie})
+		response := httptest.NewRecorder()
+		a.routes().ServeHTTP(response, request)
+		if response.Code != status {
+			t.Fatalf("unexpected status %d, wanted %d: %s", response.Code, status, response.Body.String())
+		}
+		return response.Body.String()
+	}
+	call("GET", "", "", "", 401)
+	call("POST", "", keyA, strings.TrimSuffix(draft, "}")+`,"state":"verified"}`, 400)
+	call("POST", "", claudeKey, strings.TrimSuffix(draft, "}")+`,"agent":"codex"}`, 400)
+	call("POST", "", keyA, draft, 201)
+	call("POST", "", keyA, strings.Replace(draft, "codex-session-a", "codex-session-b", 1), 200)
+	result := call("GET", "?q=quartz", claudeKey, "", 200)
+	if strings.Count(result, `"state": "agent_reported"`)+strings.Count(result, `"state":"agent_reported"`) != 1 || !strings.Contains(result, "codex-session-a") || !strings.Contains(result, "Review pagination.") {
+		t.Fatalf("expected one persistent, unverified handoff: %s", result)
+	}
+	if strings.Contains(result, "Private mail contents") || strings.Contains(result, "Quartz invoice") {
+		t.Fatal("project token exposed private mail linked to the same project")
+	}
+	var fileID string
+	if err = a.db.QueryRow(t.Context(), `WITH c AS (
+ SELECT id FROM connections WHERE owner=$1 AND provider='gmail'
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'status-doc','local_file','Atlas status','Pagination is still open.','',now(),'{}','status-doc' FROM c RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,$2,'confirmed' FROM s RETURNING source`, user.owner, alpha).Scan(&fileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,decision_state,fact_type)
+ VALUES($1,$2,'semantic','Keep checklist state in checklist.md','user',1,'manual','approved','decision')`, user.owner, fileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor)
+ SELECT $1,s.id,'semantic','The invoice PIN is 9999','extractor',1,'mail' FROM sources s WHERE s.owner=$1 AND s.remote_id='private-mail'`, user.owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec(t.Context(), `INSERT INTO tasks(owner,title,project,status) VALUES($1,'Finish pagination','atlas','open')`, user.owner); err != nil {
+		t.Fatal(err)
+	}
+	contextView := call("GET", "?view=context", keyA, "", 200)
+	for _, want := range []string{"Finish pagination", "Keep checklist state in checklist.md", "Quartz import", "agent_reported"} {
+		if !strings.Contains(contextView, want) {
+			t.Fatalf("project context missing %q: %s", want, contextView)
+		}
+	}
+	if strings.Contains(contextView, "Private mail") || strings.Contains(contextView, "9999") || strings.Contains(contextView, "Quartz invoice") {
+		t.Fatalf("project context exposed personal mail: %s", contextView)
+	}
+	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "9999") || strings.Contains(searched, "Private mail") {
+		t.Fatalf("project search leaked or missed evidence: %s", searched)
+	}
+	call("GET", "?view=search", keyA, "", 400)
+	call("GET", "?view=context", keyB, "", 200)
+	if beta := call("GET", "?view=tasks", keyB, "", 200); strings.Contains(beta, "Finish pagination") || strings.Contains(beta, "Quartz") {
+		t.Fatalf("project tasks leaked: %s", beta)
+	}
+	const decision = `{"kind":"decision","session":"codex-session-a","title":"Use pgvector","summary":"Keep embeddings in Postgres."}`
+	created := call("POST", "", keyA, decision, 201)
+	if !strings.Contains(created, "proposed") || strings.Contains(created, "agent_reported") {
+		t.Fatalf("decision contribution was not stored as proposed: %s", created)
+	}
+	repeat := call("POST", "", keyA, decision, 200)
+	if !strings.Contains(repeat, `"created":false`) && !strings.Contains(repeat, `"created": false`) {
+		t.Fatalf("repeated decision was duplicated: %s", repeat)
+	}
+	contextView = call("GET", "?view=context", claudeKey, "", 200)
+	if !strings.Contains(contextView, "Use pgvector") || !strings.Contains(contextView, "proposed") || strings.Contains(contextView, "9999") {
+		t.Fatalf("cross-session decision read failed: %s", contextView)
+	}
+	if handoffs := call("GET", "?q=pgvector", keyA, "", 200); strings.Contains(handoffs, "Use pgvector") {
+		t.Fatalf("proposed decision was promoted into handoffs: %s", handoffs)
+	}
+	call("POST", "", keyA, `{"kind":"decision","session":"codex-session-a","title":"Verified","summary":"Done.","state":"verified"}`, 400)
+	if !strings.Contains(result, `"agent":"codex"`) && !strings.Contains(result, `"agent": "codex"`) {
+		t.Fatalf("Codex attribution missing from Claude Code read: %s", result)
+	}
+	const claudeDraft = `{"session":"claude-session-a","title":"Pagination follow-up","summary":"Added a regression test for the next page."}`
+	call("HEAD", "", claudeKey, claudeDraft, 200)
+	call("POST", "", claudeKey, claudeDraft, 201)
+	result = call("GET", "?q=pagination", keyA, "", 200)
+	if !strings.Contains(result, "claude-code") || !strings.Contains(result, "claude-session-a") {
+		t.Fatalf("Claude Code attribution missing from Codex read: %s", result)
+	}
+	var timeline struct{ Events []struct{ Agent string } }
+	user.call("GET", "projects/"+alpha, nil, 200, &timeline)
+	agents := map[string]bool{}
+	for _, item := range timeline.Events {
+		agents[item.Agent] = true
+	}
+	if !agents["codex"] || !agents["claude-code"] {
+		t.Fatalf("missing timeline attribution: %+v", timeline.Events)
+	}
+	if result := call("GET", "", keyB, "", 200); strings.Contains(result, "Quartz") || strings.Contains(result, alpha) {
+		t.Fatalf("project scope leaked: %s", result)
+	}
+	if result := call("GET", "?q=unrelated", keyA, "", 200); strings.Contains(result, "Quartz") {
+		t.Fatalf("search returned unrelated context: %s", result)
+	}
+	keyA2 := grant(alpha, "agent-grants/codex")
+	call("GET", "", keyA, "", 401)
+	call("GET", "", keyA2, "", 200)
+	user.call("DELETE", "projects/"+alpha+"/codex-grant", nil, 200, nil)
+	call("GET", "", keyA2, "", 401)
+	call("POST", "", keyA2, draft, 401)
+	call("GET", "", claudeKey, "", 200)
+	user.call("DELETE", "projects/"+alpha+"/agent-grants/claude-code", nil, 200, nil)
+	call("GET", "", claudeKey, "", 401)
+
+	pairingPath := "projects/" + alpha + "/agent-grants/claude-code"
+	pairToken := randomToken()
+	pairRequest := map[string]string{"tokenHash": digest([]byte(pairToken))}
+	call("GET", "", pairToken, "", 401)
+	other.call("POST", pairingPath, pairRequest, 404, nil)
+	user.call("POST", pairingPath, map[string]string{"tokenHash": "invalid"}, 400, nil)
+	var paired bool
+	user.call("POST", pairingPath, pairRequest, 201, &paired)
+	if !paired || !strings.Contains(call("GET", "", pairToken, "", 200), "claude-code") {
+		t.Fatal("the client-generated token was not bound to the approved agent")
+	}
+	var universal struct{ Token string }
+	user.call("POST", "agent-grants/codex", nil, 201, &universal)
+	future := createProject(user.owner, "Future project")
+	foreign := createProject(other.owner, "Foreign project")
+	result = call("GET", "", universal.Token, "", 200)
+	if !strings.Contains(result, "all-projects") || !strings.Contains(result, future) || strings.Contains(result, foreign) {
+		t.Fatalf("incorrect workspace project directory: %s", result)
+	}
+	withProject := func(body, project string) string {
+		return strings.TrimSuffix(body, "}") + `,"project":"` + project + `"}`
+	}
+	call("POST", "", universal.Token, claudeDraft, 400)
+	call("POST", "", universal.Token, withProject(claudeDraft, foreign), 404)
+	call("POST", "", pairToken, withProject(claudeDraft, future), 403)
+	call("POST", "", universal.Token, withProject(claudeDraft, future), 201)
+	if result = call("GET", "?project="+future, universal.Token, "", 200); !strings.Contains(result, "Pagination follow-up") || !strings.Contains(result, future) {
+		t.Fatalf("workspace handoff was not filed under the new project: %s", result)
+	}
+	call("GET", "?project="+future, pairToken, "", 403)
+	call("GET", "?view=context", universal.Token, "", 400)
+	call("GET", "?view=context&project="+future, pairToken, "", 403)
+	scoped := call("GET", "?view=context&project="+future, universal.Token, "", 200)
+	if !strings.Contains(scoped, "Pagination follow-up") || strings.Contains(scoped, "Finish pagination") || strings.Contains(scoped, "9999") {
+		t.Fatalf("workspace context was not limited to the requested project: %s", scoped)
+	}
+	user.call("DELETE", "agent-grants/codex", nil, 200, nil)
+	call("GET", "", universal.Token, "", 401)
+	call("GET", "", pairToken, "", 200)
+}
+
+func TestPlanningEvidenceOmitsPersonalMail(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	var project string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id`, user.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider,status) VALUES($1,'gmail','paused') RETURNING id
+ ), note AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'status-doc','local_file','Atlas status','Pagination is still open.','',now(),'{}','status-doc' FROM c RETURNING id
+ ), mail AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'private-mail','mail','Quartz invoice','The invoice PIN is 9999','',now(),'{}','private-mail' FROM c RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,note.id,$2::uuid,'confirmed' FROM note UNION ALL SELECT $1,mail.id,$2::uuid,'confirmed' FROM mail`, user.owner, project); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.planningEvidence(t.Context(), user.owner, "Update the Atlas status document")
+	if err != nil || !strings.Contains(string(raw), "Pagination is still open.") || strings.Contains(string(raw), "9999") || strings.Contains(string(raw), "Quartz invoice") {
+		t.Fatalf("planner evidence leaked or missed project context: %s (%v)", raw, err)
+	}
+	if other, err := a.planningEvidence(t.Context(), user.owner, "Update the status document"); err != nil || other != nil {
+		t.Fatalf("unscoped goal should not attach a project: %s (%v)", other, err)
+	}
+}

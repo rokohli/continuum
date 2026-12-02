@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +29,24 @@ type assistantReply struct {
 	Context   *searchContext  `json:"context,omitempty"`
 	Warning   string          `json:"warning,omitempty"`
 	Connect   bool            `json:"connectCalendar,omitempty"`
+	GitHub    bool            `json:"connectGitHub,omitempty"`
+	Work      *assistantWork  `json:"work,omitempty"`
+	Workflow  string          `json:"workflow,omitempty"`
+}
+
+type assistantWork struct {
+	Title      string `json:"title"`
+	Task       string `json:"task,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	Intent     string `json:"intent,omitempty"`
+	URL        string `json:"url,omitempty"`
 }
 
 // shortcut: route explicit schedule and work-resumption phrases; expand with reviewed examples.
-var calendarQuestion = regexp.MustCompile(`(?i)^(?:do i have anything (?:on my calendar|scheduled)|(?:show me )?what(?:'s| is) (?:on my calendar|scheduled)|what do i have (?:on my calendar|scheduled)|(?:show me )?my (?:calendar|schedule)) (?:for )?(today|tomorrow|this week|this coming week|the coming week|next week|(?:the )?next (?:seven|7) days)$`)
-var projectWorkQuestion = regexp.MustCompile(`(?i)^(?:i (?:need|want) to work on|(?:help me )?(?:resume|pick up) work on|what should i work on (?:for|in)) (.{1,160})$`)
+var calendarQuestion = regexp.MustCompile(`(?i)^(?:(?:do i have|is there) anything (?:on my calendar|scheduled)|(?:show(?: me)? )?what(?:'s| is) (?:on my calendar|scheduled)|what do i have (?:on my calendar|scheduled)|(?:show(?: me)? )?my (?:calendar|schedule)) (?:for )?(today|tomorrow|this week|this coming week|the coming week|next week|(?:the )?next (?:seven|7) days)$`)
+var projectWorkQuestion = regexp.MustCompile(`(?i)^(?:i (?:need|want) to work on|(?:help me )?(?:resume|pick up) work on|what should i work on (?:for|in)|(?:can we |could you )?start(?: work on)?) (.{1,240})$`)
+var nextProjectItem = regexp.MustCompile(`(?i)^(?:the )?next (?:open )?(?:item|task|issue) (?:for|on|in) (.{1,220})$`)
+var projectRecapQuestion = regexp.MustCompile(`(?i)^(?:what (?:did you (?:do|finish|complete)|have you (?:done|finished|completed))|(?:show (?:me )?)?(?:the )?execution history) (?:for|on|in) (.{1,240})$`)
 
 func (a *app) assistantContext(ctx context.Context, owner, question, zone string, now time.Time) (assistantReply, bool, error) {
 	prompt := strings.Join(strings.Fields(strings.TrimRight(strings.ReplaceAll(question, "’", "'"), ".!?")), " ")
@@ -45,11 +59,77 @@ func (a *app) assistantContext(ctx context.Context, owner, question, zone string
 		reply, err := a.calendarAgenda(ctx, owner, from, to)
 		return reply, true, err
 	}
+	if match := projectRecapQuestion.FindStringSubmatch(prompt); match != nil {
+		reply, err := a.projectRecap(ctx, owner, match[1])
+		return reply, true, err
+	}
 	if match := projectWorkQuestion.FindStringSubmatch(prompt); match != nil {
-		reply, err := a.projectWork(ctx, owner, match[1])
+		name, next := match[1], false
+		if item := nextProjectItem.FindStringSubmatch(name); item != nil {
+			name, next = item[1], true
+		}
+		reply, err := a.projectWork(ctx, owner, name, next)
+		return reply, true, err
+	}
+	if repo := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(prompt), "https://github.com/"), ".git"); validRepo(repo) {
+		reply, err := a.projectWork(ctx, owner, repo, true)
 		return reply, true, err
 	}
 	return assistantReply{}, false, nil
+}
+
+func (a *app) projectRecap(ctx context.Context, owner, name string) (assistantReply, error) {
+	scope, err := a.resolveSearchContext(ctx, owner, name, "", "")
+	if err != nil {
+		return assistantReply{}, err
+	}
+	if scope.Ambiguous || len(scope.Projects) != 1 {
+		return assistantReply{Answer: "Which project should I recap? Use its project name or repository."}, nil
+	}
+	project := scope.Projects[0]
+	reply := assistantReply{Answer: "I didn’t find a verified workflow for " + project.Name + ".", Context: &scope}
+	rows, err := a.db.Query(ctx, `WITH latest AS (
+ SELECT w.id,w.owner,s.state FROM workflows w JOIN workflow_status s USING(owner,id)
+ JOIN entities e ON e.owner=w.owner AND e.id=$2
+ WHERE w.owner=$1 AND lower(w.evidence->>'project') IN (lower(e.name),lower(e.identifier))
+ AND EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state='verified')
+ ORDER BY w.approved_at DESC NULLS LAST,w.created_at DESC LIMIT 1)
+ SELECT w.id::text,w.state,r.tool,coalesce(r.payload->>'title',r.payload->>'subject',r.outcome->>'path',''),
+ coalesce(r.payload->>'start',''),coalesce(r.payload->>'end',''),coalesce(r.payload->>'timezone',''),
+ coalesce(r.outcome->>'verification',''),coalesce(r.outcome->>'url','')
+ FROM latest w JOIN runs r ON (r.owner,r.workflow)=(w.owner,w.id) AND r.state='verified' ORDER BY r.workflow_step`, owner, project.ID)
+	if err != nil {
+		return assistantReply{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item assistantItem
+		var state, tool, title, start, end, zone string
+		if err := rows.Scan(&reply.Workflow, &state, &tool, &title, &start, &end, &zone, &item.Detail, &item.URL); err != nil {
+			return assistantReply{}, err
+		}
+		reply.Answer = "Here’s what I verified in the latest workflow for " + project.Name + "."
+		if state != "completed" {
+			reply.Answer += " This workflow still has unverified steps."
+		}
+		item.Title = title
+		if title == "" {
+			item.Title = toolRegistry[tool].description
+		}
+		if tool == "file.edit" && title != "" {
+			item.Title = "Updated " + title
+		}
+		if tool == "calendar.create" {
+			from, startErr := time.Parse(time.RFC3339, start)
+			to, endErr := time.Parse(time.RFC3339, end)
+			loc, zoneErr := time.LoadLocation(zone)
+			if startErr == nil && endErr == nil && zoneErr == nil {
+				item.Detail = from.In(loc).Format("Mon, Jan 2, 3:04 PM MST") + " – " + to.In(loc).Format("Mon, Jan 2, 3:04 PM MST")
+			}
+		}
+		reply.Items = append(reply.Items, item)
+	}
+	return reply, rows.Err()
 }
 
 func agendaWindow(now time.Time, period string) (time.Time, time.Time) {
@@ -201,7 +281,7 @@ func (a *app) calendarAgenda(ctx context.Context, owner string, from, to time.Ti
 	return reply, nil
 }
 
-func (a *app) projectWork(ctx context.Context, owner, name string) (assistantReply, error) {
+func (a *app) projectWork(ctx context.Context, owner, name string, next bool) (assistantReply, error) {
 	scope, err := a.resolveSearchContext(ctx, owner, name, "", "")
 	if err != nil {
 		return assistantReply{}, err
@@ -250,7 +330,12 @@ func (a *app) projectWork(ctx context.Context, owner, name string) (assistantRep
 			labels = append(labels, strings.ToLower(name))
 		}
 	}
-	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,
+	type trackedWork struct {
+		item                 assistantItem
+		status, kind, origin string
+		blocked              bool
+	}
+	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,
  EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
  WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_blocker
  FROM tasks t WHERE t.owner=$1 AND t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested')
@@ -259,28 +344,59 @@ func (a *app) projectWork(ctx context.Context, owner, name string) (assistantRep
  SELECT 1 FROM task_evidence te JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
  JOIN source_entities se ON (se.owner,se.source)=(s.owner,s.id)
  WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND se.relationship<>'excluded' AND se.entity::text=ANY($3::text[])))
- ORDER BY has_blocker,
+ ORDER BY (t.origin IN ('github','demo') AND $4),has_blocker,
  CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 ELSE 4 END,
- t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids())
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), next)
 	if err != nil {
 		return reply, err
 	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (assistantItem, error) {
-		var item assistantItem
-		var status string
-		var blocked bool
-		err := row.Scan(&item.Task, &item.Title, &status, &blocked)
-		item.Detail = strings.ReplaceAll(status, "_", " ")
-		if blocked && status != "blocked" {
-			item.Detail += " · unresolved dependency"
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (trackedWork, error) {
+		var work trackedWork
+		err := row.Scan(&work.item.Task, &work.item.Title, &work.status, &work.kind, &work.origin, &work.blocked)
+		work.item.Detail = strings.ReplaceAll(work.status, "_", " ")
+		if work.blocked && work.status != "blocked" {
+			work.item.Detail += " · unresolved dependency"
 		}
-		return item, err
+		return work, err
 	})
 	if err != nil {
 		return reply, err
 	}
+	if !scope.Ambiguous {
+		for _, item := range items {
+			if item.blocked || (item.status != "open" && item.status != "in_progress") || item.origin == "demo" || next && item.origin == "github" {
+				continue
+			}
+			work := assistantWork{Title: item.item.Title, Task: item.item.Task}
+			switch item.kind {
+			case "coding", "triage", "review":
+				if !validRepo(name) {
+					continue
+				}
+				work.Repository, work.Intent = name, item.kind
+			case "general":
+				if item.status == "in_progress" {
+					continue
+				}
+			default:
+				continue
+			}
+			reply.Work = &work
+			if next {
+				reply.Answer, reply.Items = "Here’s the next tracked item for "+name+".", []assistantItem{item.item}
+				return reply, nil
+			}
+			break
+		}
+	}
+	if next && validRepo(name) {
+		return a.nextGitHubIssue(ctx, owner, strings.ToLower(name), guess, reply)
+	}
 	if len(items) > 0 {
-		reply.Answer, reply.Items = guess+"Here’s the work tracked for "+name+". Open an item to review what’s next.", items
+		reply.Answer = guess + "Here’s the work tracked for " + name + ". Open an item to review what’s next."
+		for _, item := range items {
+			reply.Items = append(reply.Items, item.item)
+		}
 		return reply, nil
 	}
 	if len(scope.Projects) == 1 {
@@ -306,6 +422,75 @@ func (a *app) projectWork(ctx context.Context, owner, name string) (assistantRep
 	if len(reply.Citations) > 0 {
 		reply.Answer = guess + "There are no active tasks tracked for " + name + ". Here are a few linked sources to pick up from. Which item should we start with?"
 		reply.Status = "sources"
+	}
+	return reply, nil
+}
+
+func (a *app) nextGitHubIssue(ctx context.Context, owner, repo, guess string, reply assistantReply) (assistantReply, error) {
+	c, err := a.workflowConnection(ctx, owner, "github")
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !containsFold(c.Config.Selected, repo) {
+		reply.Answer = guess + "Select " + repo + " under GitHub in Connections so I can check its open issues."
+		reply.GitHub = true
+		return reply, nil
+	}
+	if err != nil {
+		return reply, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	token, err := a.access(ctx, c)
+	if err != nil || token == "" {
+		reply.Answer = "I couldn’t access GitHub. Check the connection in Settings and try again."
+		reply.GitHub = true
+		return reply, nil
+	}
+	rows, err := a.db.Query(ctx, `SELECT remote_id FROM sources WHERE owner=$1 AND connection=$2
+ AND kind='issue' AND suppressed AND lower(metadata->>'Repository')=$3`, owner, c.ID, repo)
+	if err != nil {
+		return reply, err
+	}
+	hidden, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return reply, err
+	}
+	var candidate gitIssue
+	q := url.Values{"state": {"open"}, "per_page": {"50"}, "sort": {"updated"}, "direction": {"desc"}}
+	for page := 1; page <= 2; page++ {
+		q.Set("page", strconv.Itoa(page))
+		var issues []gitIssue
+		if err = a.providerRequest(ctx, token, "GET", ghBase+"/repos/"+repo+"/issues?"+q.Encode(), nil, &issues); err != nil {
+			reply.Answer = "I couldn’t verify the open issues for " + repo + ". Check GitHub access in Connections."
+			reply.GitHub = true
+			return reply, nil
+		}
+		assigned := false
+		for _, issue := range issues {
+			if issue.Number <= 0 || issue.State != "open" || issue.PullRequest != nil || strings.TrimSpace(issue.Title) == "" ||
+				containsFold(hidden, repo+"#"+strconv.Itoa(issue.Number)) || sourceExcluded(issue.Title, issue.Body, c.Config.Exclude) {
+				continue
+			}
+			if slices.ContainsFunc(issue.Assignees, func(user gitUser) bool { return strings.EqualFold(user.Login, c.Account) }) {
+				candidate, assigned = issue, true
+				break
+			}
+			if len(issue.Assignees) == 0 && candidate.Number == 0 {
+				candidate = issue
+			}
+		}
+		if assigned || len(issues) < 50 {
+			break
+		}
+	}
+	if candidate.Number == 0 {
+		reply.Answer = guess + "I didn’t find an open issue assigned to you or unassigned among the GitHub issues I checked for " + repo + "."
+		return reply, nil
+	}
+	link := "https://github.com/" + repo + "/issues/" + strconv.Itoa(candidate.Number)
+	title := "#" + strconv.Itoa(candidate.Number) + " " + truncate(candidate.Title, 240)
+	reply.Answer = guess + "Here’s an open issue from GitHub for " + repo + "."
+	reply.Items = []assistantItem{{Title: title, Detail: "Open issue", URL: link}}
+	if !reply.Context.Ambiguous {
+		reply.Work = &assistantWork{Title: title, Repository: repo, Intent: "coding", URL: link}
 	}
 	return reply, nil
 }

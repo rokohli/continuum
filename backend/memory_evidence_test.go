@@ -15,6 +15,35 @@ type evidenceFixture struct {
 	at                                   time.Time
 }
 
+func TestDatedDiscussionUsesLinkedAttributedEvidence(t *testing.T) {
+	at := time.Date(2026, 11, 28, 6, 0, 0, 0, time.UTC)
+	wrongDate := at.Add(-24 * time.Hour)
+	scope := searchContext{Projects: []searchEntity{{ID: "decisioncore"}}}
+	question := "What did the November 27 DecisionCore validation discussion say about the FPGA speed grade and the simulation results?"
+	content := "The experiment passed seven RTL simulation variants. The exact FPGA speed grade is unverified."
+	hits := []searchResult{
+		{ID: "wrong-project", Kind: "ai_conversation", At: &at, projects: []string{"other"}, rawBody: content},
+		{ID: "wrong-date", Kind: "ai_conversation", At: &wrongDate, projects: []string{"decisioncore"}, rawBody: content},
+		{ID: "right-discussion", Kind: "ai_conversation", At: &at, projects: []string{"decisioncore"}, rawBody: content, role: "assistant"},
+	}
+	query := parseDatedDiscussion(question, scope)
+	result := query.assess(scope, hits, "America/Los_Angeles")
+	if result.Status != "attributed" || len(result.Citations) != 1 || result.Citations[0].ID != "right-discussion" ||
+		!strings.Contains(result.Answer, "seven RTL simulation variants") || !strings.Contains(result.Answer, "speed grade is unverified") ||
+		len(result.Citations[0].Evidence) != 2 || result.Citations[0].Evidence[0].Category != "proposal" {
+		t.Fatalf("expected scoped discussion excerpts with assistant attribution: %+v", result)
+	}
+	result = query.assess(scope, hits[:2], "America/Los_Angeles")
+	if result.Status != "unsupported" || len(result.Citations) != 0 {
+		t.Fatalf("must abstain when the matching project and date have no evidence: %+v", result)
+	}
+	result = query.assess(scope, []searchResult{{ID: "excerpt", Kind: "ai_summary", projects: []string{"decisioncore"},
+		rawBody: "Project: rokohli/decisioncore\n\nHistorical DecisionCore chat transcript excerpt, November 27, 2026. Verbatim selected turns from the prior acceptance discussion.\n\nAssistant: The checklist cites the current experiment’s 60 passing Python tests and seven passing RTL simulation variants. It keeps the exact FPGA speed grade unverified, records that synthesis, routing, and board validation still lack evidence."}}, "America/Los_Angeles")
+	if result.Status != "attributed" || len(result.Citations) != 1 || len(result.Citations[0].Evidence) != 2 {
+		t.Fatalf("the exact dated summary must also surface its attributed excerpts: %+v", result)
+	}
+}
+
 func evidenceCorpus(t *testing.T, a *app, c *testClient, fixtures []evidenceFixture) {
 	t.Helper()
 	ctx := t.Context()

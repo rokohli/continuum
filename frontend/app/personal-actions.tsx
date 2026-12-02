@@ -2,66 +2,29 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ActionReview, actionLabel as label } from "./action-review";
 import type { BriefingPlan } from "./proactive";
 import { Button, Input, Textarea } from "../components/ui";
-import { actionStatus, api, date, pretty, safeLink, tools, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
+import { api, date, pretty, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
 
 const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "email.draft", "github.issue"];
-const fileLabels: Record<string,string> = {
-  "file.create":"Create document", "file.edit":"Edit document", "file.replace":"Replace document",
-  "file.rename":"Rename document", "file.move":"Move document", "file.mkdir":"Create directory",
-  "file.restore":"Restore document",
-};
-const label = (tool:string) => fileLabels[tool] ?? tools[tool] ?? tool;
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
 type Step = Run & {workflow_step:number; workflow_retries:number; started_at?:string; finished_at?:string};
 type Workflow = {
   id:string; goal:string; version:number; state:string; created_at:string; expires_at:string;
-  task?:string; source?:string; unavailable?:boolean; plan_hash:string; steps:Step[];
-  evidence:{taskTitle?:string;sourceTitle?:string;sourceURL?:string;project?:string;reason?:string;outcome?:string};
+  task?:string; source?:string; replaces?:string; unavailable?:boolean; plan_hash:string; steps:Step[];
+  evidence:{taskTitle?:string;sourceTitle?:string;sourceURL?:string;sourceID?:string;project?:string;reason?:string;outcome?:string;projectSources?:{id:string;title:string}[]};
 };
 type Focus = Pick<Task,"id"|"title"|"status"|"due_at"> & {
   score:number; priority_points:number; due_points:number; project_points:number; recency_points:number; blocker_points:number; has_dependencies:boolean;
 };
 type InputStep = {key:number; tool:string; initial?:Action};
 
-const payloadLabels:Record<string,string> = {to:"Recipient",start:"Starts",end:"Ends",timezone:"Time zone",repository:"Repository"};
-const technicalFields = ["thread","replyTo","number"];
 function Field({title,children}:{title:string;children:ReactNode}) {
   return <label className="field"><span>{title}</span>{children}</label>;
 }
 
-export function FileWritePermissions({current}:{current?:Record<string,boolean>}) {
-  const client=useQueryClient();
-  const [busy,setBusy]=useState(false), [notice,setNotice]=useState(""), [error,setError]=useState("");
-  async function save(e:FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const form=new FormData(e.currentTarget);
-    const lines=(name:string)=>String(form.get(name)??"").split("\n").map(value=>value.trim()).filter(Boolean);
-    const writable=lines("write");
-    const destructive=lines("destructive");
-    if(destructive.some(folder=>!writable.includes(folder))) {
-      setError("Add each destructive folder to the writable list too.");
-      return;
-    }
-    setBusy(true);setNotice("");setError("");
-    try {
-      await api("connections/files/permissions","PUT",{folders:Object.fromEntries(writable.map(folder=>[folder,destructive.includes(folder)]))});
-      await client.invalidateQueries({queryKey:["connections"]});
-      setNotice(writable.length?"Write permissions updated. Review a new proposal before making changes.":"Write permissions revoked.");
-    } catch(e) { setError(message(e)); } finally { setBusy(false); }
-  }
-  return <details><summary>File write permissions</summary><form className="stack" onSubmit={save}>
-    <p>Enable the optional write mount in Compose first. Enter one relative folder per line. Leave both lists empty to revoke all writes.</p>
-    <Field title="Writable folders"><Textarea name="write" rows={3} defaultValue={Object.keys(current??{}).join("\n")}/></Field>
-    <Field title="Folders allowing edit, replace, rename, and move"><Textarea name="destructive" rows={3} defaultValue={Object.keys(current??{}).filter(folder=>current?.[folder]).join("\n")}/></Field>
-    {error&&<p role="alert" className="form-error">{error}</p>}
-    {notice&&<p role="status">{notice}</p>}
-    <Button type="submit" disabled={busy} variant="outline">Save write permissions</Button>
-  </form></details>;
-}
-
-export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,openTask,openConnections}:{initialTask?:string;initialWorkflow?:string;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void}) {
+export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,openTask,openConnections,onPrepared}:{initialTask?:string;initialWorkflow?:string;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void}) {
   const client=useQueryClient();
   const [task,setTask]=useState(briefingPlan?.task??initialTask), [source,setSource]=useState(briefingPlan?.source??"");
   const [goal,setGoal]=useState(briefingPlan?.goal??""), [steps,setSteps]=useState<InputStep[]>(briefingPlan?.tool?[{key:1,tool:briefingPlan.tool,initial:briefingPlan.payload}]:[]), [nextKey,setNextKey]=useState(briefingPlan?.tool?2:1);
@@ -74,6 +37,19 @@ export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,
   const focus=useQuery({queryKey:["workflow-focus"],queryFn:()=>api<Focus[]>("workflows/focus"),enabled:!id});
   const taskDetail=useQuery({queryKey:["task",task],queryFn:()=>api<TaskDetail>("tasks/"+task),enabled:!!task});
   const review=details.data;
+  const previous=useQuery({queryKey:["workflow",review?.replaces],queryFn:()=>api<Workflow>("workflows/"+review?.replaces),enabled:!!review?.replaces});
+  const priorPlan=previous.data;
+  const changes=review&&priorPlan ? [
+    ...(priorPlan.goal!==review.goal?["Updated the goal"]:[]),
+    ...(priorPlan.steps.length!==review.steps.length?["Changed the number of steps"]:[]),
+    ...review.steps.flatMap((step,i)=>{
+      const prior=priorPlan.steps[i];
+      return !prior||prior.tool!==step.tool||JSON.stringify(prior.payload)!==JSON.stringify(step.payload)
+        ? ["Step "+(i+1)+" · "+label(step.tool)] : [];
+    }),
+  ] : [];
+  const uncertain=review?.steps.find(step=>step.state==="uncertain");
+  const verifiedCount=review?.steps.filter(step=>step.state==="verified").length??0;
   function selectTask(value:string) { setTask(value);setSource("");setMatches([]);setError(""); }
   function addStep() { setSteps([...steps,{key:nextKey,tool:"file.create"}]);setNextKey(nextKey+1); }
   async function request<T>(apiPath:string,method="GET",body?:unknown) {
@@ -102,8 +78,9 @@ export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,
       return {tool:step.tool,payload};
     });
     const created=await request<{id:string}>("workflows","POST",{goal,task,source,suggestion,replaces:replacing,steps:inputs});
-    if(created) { setReplacing("");setSuggestion("");setID(created.id);await client.invalidateQueries(); }
+    if(created) { setReplacing("");setSuggestion("");setID(created.id);onPrepared?.(created.id);await client.invalidateQueries(); }
   }
+  // TODO: Accept a conversational revision once the planner can revise a sealed version from a text instruction.
   function revise() {
     if(!review)return;
     selectTask(review.task??"");setSource(review.source??"");setGoal(review.goal);setReplacing(review.id);
@@ -117,73 +94,60 @@ export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,
   }
   async function restore(step:Step) {
     const created=await request<{id:string}>("workflows","POST",{restore:step.id});
-    if(created) { setID(created.id);await client.invalidateQueries(); }
+    if(created) { setID(created.id);onPrepared?.(created.id);await client.invalidateQueries(); }
   }
   return <section className="stack">
     {id&&details.isPending&&<p role="status">Loading workflow…</p>}
     {error&&<p role="alert" className="form-error">{error}</p>}
     {/^(?:Connect |Authorize |Select the (?:calendar|repository))/.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
-    {review&&<article className="stack workflow-review" aria-label="Workflow review">
-      <div className="inline"><h3>{review.goal}</h3><span className={"pill state-"+review.state}>{review.unavailable?"Unavailable":actionStatus(review.state)}</span></div>
-      {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
-      {review.state==="awaiting_approval"&&!review.unavailable&&<p>Review each step before approving the whole plan. Plan {review.version} · Approval expires {date(review.expires_at,true)}. Steps run in order as each prerequisite is verified.</p>}
-      {(review.evidence.taskTitle||review.evidence.sourceTitle||review.evidence.reason)&&<details><summary>Supporting evidence</summary><div className="stack">
-      {review.evidence.reason&&<p>{review.evidence.reason}</p>}
-      {review.evidence.taskTitle&&<p><Button variant="ghost" onClick={()=>openTask(review.task!)}>{review.evidence.taskTitle}</Button></p>}
-      {review.evidence.sourceTitle&&<p>Evidence · {safeLink(review.evidence.sourceURL)?
-        <a href={safeLink(review.evidence.sourceURL)}>{review.evidence.sourceTitle}</a>:review.evidence.sourceTitle}
-        {review.source&&<> · <a href={"/?view=memory&source="+review.source}>Inspect indexed source</a></>}</p>}
-      {review.evidence.project&&<p>Project · {review.evidence.project}</p>}
-      </div></details>}
-      <ol className="stack">{review.steps.map(step=><li key={step.id}>
-        <details open={review.state==="awaiting_approval" || ["failed","uncertain"].includes(step.state) || undefined}><summary>
-          {step.workflow_step}. {label(step.tool)} {review.state!=="awaiting_approval"&&" · "+pretty(step.state)}{step.workflow_step>1&&" · After step "+(step.workflow_step-1)}
-        </summary><div className="stack">
-          {step.account&&<p className="muted">Account · {step.account}</p>}
-          {step.payload.file&&<><p className="preline">{step.payload.file.displayPath}{step.payload.file.displayDestination&&" → "+step.payload.file.displayDestination}</p>
-            <p>{step.payload.file.consequence}</p>
-            <pre className="preline">{step.payload.file.diff}</pre>
-            <details><summary>Reviewed file contents and paths</summary>
-              <dl className="payload">{Object.entries(step.payload.file).filter(([key])=>!["grant","diff","consequence","parent","destinationParent"].includes(key)).map(([key,value])=>
-                <div key={key}><dt>{pretty(key)}</dt><dd className="preline">{String(value)}</dd></div>)}</dl></details>
-          </>}
-          {step.tool==="calendar.create"&&!!step.payload.attendees?.length&&<p>Google Calendar will notify the listed attendees.</p>}
-          {step.tool==="email.draft"&&<p>Gmail will save this message as a draft.</p>}
-          <dl className="payload">{Object.entries(step.payload).filter(([key])=>key!=="file"&&!technicalFields.includes(key)).map(([key,value])=><div key={key}>
-            <dt>{payloadLabels[key]??pretty(key)}</dt><dd className="preline">{Array.isArray(value)?value.join(", "):String(value)}</dd></div>)}
-            {step.tool==="calendar.create"&&!step.payload.attendees?.length&&<div><dt>Attendees</dt><dd>None</dd></div>}
-          </dl>
-          {Object.entries(step.payload).some(([key])=>technicalFields.includes(key))&&<details><summary>Provider references</summary>
-            <dl className="payload">{Object.entries(step.payload).filter(([key])=>technicalFields.includes(key)).map(([key,value])=><div key={key}><dt>{pretty(key)}</dt><dd>{String(value)}</dd></div>)}</dl>
-          </details>}
-          {step.started_at&&<p>Started {date(step.started_at,true)}{step.finished_at&&" · Updated "+date(step.finished_at,true)}</p>}
-          {!!step.outcome&&Object.keys(step.outcome).length>0&&<dl className="payload">{Object.entries(step.outcome).map(([key,value])=><div key={key}>
-            <dt>{pretty(key)}</dt><dd>{key==="url"&&safeLink(String(value))?<a href={safeLink(String(value))}>Open provider receipt</a>:String(value)}</dd></div>)}</dl>}
-          {(step.provider_ref||step.outcome)&&<details><summary>Receipt details</summary>
-            {step.provider_ref&&<p>Receipt ID · {step.provider_ref}</p>}
-            {step.outcome&&<pre className="preline">{JSON.stringify(step.outcome,null,2)}</pre>}
-          </details>}
-          {!!step.events?.length&&<details><summary>Step activity</summary><ul className="history">{step.events.map(event=><li key={event.id}><span>{pretty(event.stage)}</span><small>{date(event.created_at,true)}</small></li>)}</ul></details>}
-          {step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)&&<Button variant="outline" disabled={busy} onClick={()=>restore(step)}>Review restore</Button>}
-        </div></details>
-      </li>)}</ol>
-      <div className="inline workflow-decisions">
-        {review.state==="awaiting_approval"&&<>{!review.unavailable&&<Button disabled={busy} onClick={()=>decide("approve")}>Approve exact workflow</Button>}
-          <Button variant="outline" disabled={busy} onClick={()=>decide("reject")}>Reject workflow</Button>
-          {review.steps.every(step=>step.tool!=="file.restore")&&<Button variant="outline" disabled={busy} onClick={revise}>Revise plan</Button>}</>}
+    {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
+    {review&&<ActionReview title={review.goal} state={review.state} version={review.version} steps={review.steps}
+      expires={review.expires_at} unavailable={review.unavailable}
+      body={<>
+        {review.evidence?.project&&<p className="project-context">Project · <strong>{review.evidence.project}</strong></p>}
+        {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
+        {review.state==="expired"&&<p>Approval expired. Prepare a fresh proposal to review current details.</p>}
+        {review.state==="completed"&&<p>Every required change was verified.</p>}
+        {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
+          {label(uncertain.tool)} needs a provider check before Continuum can confirm the outcome.</p>}
+        {(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
+          <details open={!!review.evidence.project||undefined}><summary>Supporting evidence</summary><div className="stack">
+            {review.evidence.reason&&<p>{review.evidence.reason}</p>}
+            {review.evidence.taskTitle&&review.task&&<Button variant="ghost" onClick={()=>openTask(review.task!)}>{review.evidence.taskTitle}</Button>}
+            {review.evidence.sourceTitle&&<p>{(review.source||review.evidence.sourceID)?
+              <a href={"/?view=memory&source="+(review.source||review.evidence.sourceID)}>{review.evidence.sourceTitle}</a>:review.evidence.sourceTitle}
+              {safeLink(review.evidence.sourceURL)&&<> · <a href={safeLink(review.evidence.sourceURL)}>Original source</a></>}</p>}
+            {!!review.evidence.projectSources?.length&&<ul>{review.evidence.projectSources.map(source=><li key={source.id}>
+              <a href={"/?view=memory&source="+source.id}>{source.title||"Inspect indexed source"}</a>
+            </li>)}</ul>}
+          </div></details>}
+        {priorPlan&&<div className="stack"><strong>Changes since version {priorPlan.version}</strong>
+          {changes.length?<ul>{changes.map(change=><li key={change}>{change}</li>)}</ul>:<small>The action payloads match the previous version.</small>}
+        </div>}
+      </>}
+      controls={<>
+        {review.state==="awaiting_approval"&&<>
+          {!review.unavailable&&<Button disabled={busy} onClick={()=>void decide("approve")}>Approve version {review.version}</Button>}
+          {review.steps.every(step=>step.tool!=="file.restore")&&<Button variant="outline" disabled={busy} onClick={revise}>Revise</Button>}
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
+        </>}
         {["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
-          <Button variant="outline" disabled={busy} onClick={()=>decide("retry")}>Retry failed step</Button>}
-        {review.state==="waiting"&&review.steps.some(step=>step.state==="uncertain"&&step.workflow_retries<2)&&
-          <Button variant="outline" disabled={busy} onClick={()=>decide("reconcile")}>Check uncertain outcome</Button>}
-        {["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>decide("cancel")}>Cancel remaining steps</Button>}
-      </div>
-      {review.state==="running"&&<p className="muted">A step in progress may finish after cancellation. Its receipt will remain here.</p>}
-    </article>}
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
+        {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{uncertain.tool==="calendar.create"?"Check calendar outcome":"Check outcome"}</Button>}
+        {["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
+        {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
+          <Button key={step.id} variant="outline" disabled={busy} onClick={()=>void restore(step)}>Review restore{step.payload.file?.displayPath?" · "+step.payload.file.displayPath:""}</Button>)}
+        {review.state==="running"&&<small>A step in progress may finish after cancellation. Its receipt will remain here.</small>}
+      </>}
+      technical={<p className="preline">Plan ID {review.id}<br/>Plan hash {review.plan_hash}</p>}
+    />}
     {details.error&&<p role="alert" className="form-error">{message(details.error)}</p>}
-    {!id&&<form className="stack" onSubmit={plan}>
+    {!id&&<form className="panel stack workflow-editor" onSubmit={plan}>
+      <h3>{replacing?"Revise proposal":"Plan a workflow"}</h3>
       {suggestion&&source&&<p><a href={"/?view=memory&source="+source}>Inspect source attached from the daily briefing</a></p>}
-      {replacing&&<p role="status">Preparing a new version will supersede the unapproved plan.</p>}
-      {task&&<div className="inline"><span>Open Loop · {taskDetail.data?.title??"Loading task…"}</span><Button type="button" variant="ghost" onClick={()=>selectTask("")}>Clear task</Button></div>}
+      {replacing&&<p role="status">Preparing a new version will supersede the unapproved plan. The new version needs your approval.</p>}
+      {task&&<div className="inline"><span>Commitment · {taskDetail.data?.title??"Loading task…"}</span><Button type="button" variant="ghost" onClick={()=>selectTask("")}>Clear task</Button></div>}
       <Field title="Goal"><Textarea value={goal} onChange={e=>setGoal(e.target.value)} required={!task} maxLength={3000} placeholder="Create a project brief and schedule a review."/></Field>
       {taskDetail.data?.evidence.length? <Field title="Task evidence"><select value={source} onChange={e=>setSource(e.target.value)}>
         <option value="">Use most relevant evidence</option>{taskDetail.data.evidence.map(item=><option value={item.id} key={item.id}>{item.title}</option>)}
@@ -206,10 +170,11 @@ export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,
         <StepFields key={step.tool} id={step.key} tool={step.tool} initial={step.initial}/>
       </fieldset>)}
       <div className="inline"><Button type="button" variant="outline" disabled={steps.length>=6} onClick={addStep}>Add explicit step</Button>
-        <Button type="submit" disabled={busy}>{busy?"Working…":"Prepare workflow"}</Button></div>
+        <Button type="submit" disabled={busy}>{busy?"Working…":replacing?"Prepare new version":"Prepare workflow"}</Button>
+        {replacing&&<Button type="button" variant="ghost" onClick={()=>{setID(replacing);setReplacing("");}}>Cancel revision</Button>}</div>
       {!steps.length&&!task&&<p className="muted">Local Ollama can propose steps from a goal. Explicit steps also work with inference off.</p>}
     </form>}
-    <details><summary>Read a local document</summary><form className="stack" onSubmit={async e=>{
+    {!id&&!replacing&&<details><summary>Read a local document</summary><form className="stack" onSubmit={async e=>{
       e.preventDefault();setDocument(undefined);
       const result=await request<{path:string;body:string}>("connections/files/document?path="+encodeURIComponent(path));
       if(result)setDocument(result);
@@ -217,8 +182,8 @@ export function PersonalActions({initialTask="",initialWorkflow="",briefingPlan,
       <Field title="Document path"><Input value={path} onChange={e=>setPath(e.target.value)} required placeholder="project/brief.md"/></Field>
       <Button variant="outline" type="submit" disabled={busy}>Read document</Button>
       {document&&<div><h3>{document.path}</h3><pre className="preline">{document.body}</pre></div>}
-    </form></details>
-    {!id&&!!focus.data?.length&&<details><summary>Open Loops to focus on</summary><ul className="history">{focus.data.map(item=><li key={item.id}>
+    </form></details>}
+    {!id&&!replacing&&!!focus.data?.length&&<details><summary>Commitments to focus on</summary><ul className="history">{focus.data.map(item=><li key={item.id}>
       <span><button type="button" className="focus-task" onClick={()=>openTask(item.id)}>{item.title}</button>
         <small>{pretty(item.status)}{item.due_at&&" · Due "+date(item.due_at)}</small>
         <small>Score {item.score} · Priority {item.priority_points} · Due date {item.due_points} · Project {item.project_points} · Recency {item.recency_points} · Blockers or waiting {item.blocker_points}</small></span>

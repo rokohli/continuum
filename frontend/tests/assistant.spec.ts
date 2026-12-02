@@ -16,8 +16,12 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.getByText("Try sample data",{exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Dismiss notification"}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
   const input = conversation.getByLabel("Ask Continuum");
+  await conversation.getByRole("button",{name:"Find a project decision"}).click();
+  await expect(input).toHaveValue("What did I decide about my project?");
+  await expect(input).toBeFocused();
   await input.fill("What did I decide about my project architecture?");
   await input.press("Enter");
   await expect(conversation.getByText(/Go modular monolith/).first()).toBeVisible();
@@ -46,6 +50,8 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.press("Enter");
   await expect(conversation.getByRole("link",{name:"Weekly sync"})).toHaveAttribute("href","https://calendar.google.com/calendar/event?eid=fixture");
   await expect(conversation.getByText("Mon, Nov 30, 10:00 AM PST")).toBeVisible();
+  await expect(input).toBeInViewport();
+  if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"chat-mobile.png"),animations:"disabled"});
   await page.unroute("**/api/memory/search");
   await page.route("**/api/memory/search", route=>route.fulfill({json:{
     answer:"I couldn’t find enough evidence to answer that.",status:"unsupported",
@@ -61,28 +67,40 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await conversation.getByRole("button",{name:"Create task",exact:true}).click();
   await expect(page.getByRole("dialog",{name:"check the fixture launch notes"})).toBeVisible();
   await page.keyboard.press("Escape");
+  const workflow="11111111-2222-4444-8888-999999999999";
+  await page.route("**/api/workflows",route=>route.fulfill({json:[{id:workflow,goal:"Review mobile fixture",state:"awaiting_approval"}]}));
+  await page.route("**/api/workflows/"+workflow,route=>route.fulfill({json:{
+    id:workflow,goal:"Review mobile fixture",state:"awaiting_approval",version:1,expires_at:"2030-01-01T00:00:00Z",evidence:{},
+    steps:[{id:"step",tool:"file.create",payload:{file:{displayPath:"work/mobile.md",diff:"+Fixture"}}}],
+  }}));
+  await page.reload();
+  await expect(page.getByRole("button",{name:"Review Review mobile fixture"})).toBeVisible();
   await input.fill("What have you prepared for me?");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Go to review inbox"}).click();
-  const inbox = page.getByRole("region",{name:"Review inbox"});
+  const inbox = page.getByRole("region",{name:"Needs your approval"});
+  await expect(inbox).toBeFocused();
+  await conversation.getByRole("button",{name:/^Approvals/}).click();
   await expect(inbox).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(inbox.getByRole("button").first()).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("dialog")).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(inbox.getByRole("article",{name:"Action review"})).toBeVisible();
+  await inbox.getByRole("button",{name:/^Close /}).first().click();
+  await expect(inbox.getByRole("article",{name:"Action review"})).toHaveCount(0);
+  expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor)).toBe("rgb(21, 23, 27)");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
 });
 
 test("prepared workflow and recovery surfaces share one exact review", async ({page, context}) => {
-  if (process.env.CONTINUUM_SCREENSHOTS) await page.setViewportSize({width:1280,height:1100});
+  if (process.env.CONTINUUM_SCREENSHOTS) await page.setViewportSize({width:1280,height:900});
   await page.goto("/");
   await page.getByLabel("Email address").fill("review-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("A synthetic review passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  await expect(page.getByRole("heading",{name:"Your assistant"})).toBeVisible();
+  await expect(page.getByLabel("Ask Continuum")).toBeVisible();
   const id = "11111111-2222-4444-8888-999999999999";
   const hash = "fixture-plan-hash";
   let state = "awaiting_approval";
@@ -93,18 +111,18 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
     {id:"gmail-step",workflow_step:2,workflow_retries:0,tool:"email.draft",account:"workspace@example.test",state:"approval",
       payload:{to:"teammate@example.test",subject:"Re: Atlas review",body:"Hi,\n\nThanks for your message.\n"}},
   ];
-  await context.route("**/api/workflows", route=>route.fulfill({json:[{id,goal:"Reserve time and prepare a reply for Atlas",state,automatic:true,created_at:new Date().toISOString()}]}));
+  await context.route("**/api/workflows", route=>route.fulfill({json:[{id,goal:"Reserve time and prepare a reply for Atlas",state,task:"atlas-task",automatic:true,created_at:new Date().toISOString()}]}));
   await page.route("**/api/workflows/"+id, route=>route.fulfill({json:{
     id,state,plan_hash:hash,version:1,goal:"Reserve time and prepare a reply for Atlas",expires_at:new Date(Date.now()+86400000).toISOString(),
     evidence:{reason:"A confirmed review request is due soon.",sourceTitle:"Atlas review request"},steps,
   }}));
   await page.route("**/api/workflows/"+id+"/approve",async route=>{
     expect(route.request().postDataJSON()).toEqual({hash,version:1});
-    state = "failed";
-    steps[0].state="failed";
+    state = "waiting";
+    steps[0].state="uncertain";
     await route.fulfill({json:true});
   });
-  await page.route("**/api/workflows/"+id+"/retry",async route=>{
+  await page.route("**/api/workflows/"+id+"/reconcile",async route=>{
     expect(route.request().postDataJSON()).toEqual({hash,version:1});
     recoveries++;
     state="completed";
@@ -113,14 +131,16 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   });
   await context.route("**/api/proactive/briefing",route=>route.fulfill({json:{
     enabled:true,mode:"prepare",lastScan:new Date().toISOString(),suggestions:[
-      {id:"deadline",title:"Send the Atlas review by Monday",reason:"task_due",provider:"tasks",classification:"confirmed",confidence:100},
+      {id:"deadline",title:"Send the Atlas review by Monday",reason:"task_due",provider:"tasks",classification:"confirmed",confidence:100,task:"atlas-task",workflow:id},
       {id:"blocker",title:"Confirm launch dependencies",reason:"task_blocked",provider:"tasks",classification:"confirmed",confidence:100},
     ],
   }}));
 
   await page.reload();
-  const inbox = page.getByRole("region",{name:"Review inbox"});
+  const inbox = page.getByRole("region",{name:"Needs your approval"});
   const review = inbox.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"});
+  await expect(page.getByText("Also surfaced by monitoring")).toBeVisible();
+  await expect(page.getByText("Send the Atlas review by Monday")).toHaveCount(0);
   await expect(review).toHaveCount(1);
   if (process.env.CONTINUUM_SCREENSHOTS) {
     await expect(page.getByText("Monitoring active")).toBeVisible();
@@ -135,9 +155,9 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   }
   const reviewStart = performance.now();
   await review.click();
-  const dialog = page.getByRole("dialog",{name:"Workflow details"});
+  const dialog = page.getByRole("article",{name:"Action review"});
   await expect(dialog.getByText("teammate@example.test",{exact:true})).toBeVisible();
-  await expect(dialog.getByText("2026-11-27T10:00:00-08:00",{exact:true})).toBeVisible();
+  await expect(dialog.locator('time[datetime="2026-11-27T10:00:00-08:00"]')).toBeVisible();
   const reviewMs = Math.round(performance.now()-reviewStart);
   const evidenceStart=performance.now();
   await dialog.getByText("Supporting evidence",{exact:true}).click();
@@ -146,22 +166,21 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   if (process.env.CONTINUUM_SCREENSHOTS) {
     await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"workflow-review.png"),animations:"disabled"});
   }
-  await dialog.getByRole("button",{name:"Approve exact workflow"}).click();
-  await expect(dialog.getByRole("button",{name:"Retry failed step"})).toBeVisible();
-  await dialog.getByRole("button",{name:"Close",exact:true}).click();
+  await dialog.getByRole("button",{name:"Approve version 1"}).click();
+  await expect(dialog.getByRole("button",{name:"Check calendar outcome"})).toBeVisible();
+  await expect(dialog.getByRole("status")).toHaveText("Awaiting check");
   await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await expect(inbox.getByText("Needs attention",{exact:true})).toBeVisible();
-  await inbox.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"}).click();
-  await dialog.getByRole("button",{name:"Retry failed step"}).click();
-  await expect(dialog.getByText("Completed",{exact:true})).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("region",{name:"Work history"}).getByText("Reserve time and prepare a reply for Atlas")).toBeVisible();
+  const attention=page.getByRole("region",{name:"Needs your attention"});
+  await attention.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"}).click();
+  await dialog.getByRole("button",{name:"Check calendar outcome"}).click();
+  await expect(dialog.getByRole("status")).toHaveText("Complete");
+  await expect(page.getByRole("region",{name:"What happened"}).getByText("Reserve time and prepare a reply for Atlas").first()).toBeVisible();
   expect(recoveries).toBe(1);
   if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"activity.png"),fullPage:true,animations:"disabled"});
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByText("Models, privacy and advanced settings",{exact:true}).click();
+  await page.getByText("Diagnostics and audit log",{exact:true}).click();
   await expect(page.getByText("Diagnostics",{exact:true})).toBeVisible();
-  await page.getByText("Models, privacy and advanced settings",{exact:true}).click();
+  await page.getByText("Diagnostics and audit log",{exact:true}).click();
   if (process.env.CONTINUUM_SCREENSHOTS) {
     await page.evaluate(()=>window.scrollTo(0,0));
     await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"settings.png"),animations:"disabled"});
@@ -200,12 +219,9 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
     steps:[{id:"file-step",workflow_step:1,tool:"file.create",payload:{file:{path:"work/launch.md",displayPath:"work/launch.md",diff:"+# Launch notes"}}}],
   }}));
   await submit("Create file work/launch.md:\n# Launch notes");
-  await expect(page.getByRole("button",{name:"Prepare workflow",exact:true})).toBeVisible();
-  expect(writes).toEqual([]);
-  await submit("yes please");
-  const file=page.getByRole("dialog",{name:"Workflow details"});
+  const file=page.getByRole("article",{name:"Action review"}).filter({hasText:"Create file work/launch.md"});
   await expect(file.getByText("+# Launch notes",{exact:true})).toBeVisible();
-  await expect(file.getByRole("button",{name:"Approve exact workflow"})).toBeVisible();
+  await expect(file.getByRole("button",{name:"Approve version 1"})).toBeVisible();
   expect(writes).toEqual(["/api/workflows"]);
   await page.keyboard.press("Escape");
 
@@ -222,14 +238,13 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
     execute_until:"2030-01-01T00:00:00Z",created_at:"2026-11-27T00:00:00Z",
   }}));
   await submit(prompt);
-  await page.getByRole("button",{name:"Prepare coding run",exact:true}).click();
   await expect(page.getByText(/Which repository/)).toBeVisible();
   expect(writes).toEqual(["/api/workflows"]);
   await submit("https://github.com/example/atlas");
-  const coding=page.getByRole("dialog",{name:"Delegate coding task"});
+  const coding=page.getByRole("region",{name:"Conversation"}).getByRole("article",{name:"Action review"}).last();
   await expect(coding.getByText("example/atlas",{exact:true})).toBeVisible();
   await expect(coding.getByText("review",{exact:true})).toBeVisible();
-  await expect(coding.getByRole("button",{name:"Approve action"})).toBeVisible();
+  await expect(coding.getByRole("button",{name:"Approve version 1"})).toBeVisible();
   expect(writes).toEqual(["/api/workflows","/api/runs"]);
   await page.keyboard.press("Escape");
 
@@ -238,7 +253,6 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
   await expect(page.getByRole("heading",{name:"Coding sessions"})).toBeVisible();
   await page.getByRole("navigation").getByRole("button",{name:"Home"}).click();
   await submit("Send an email to launch@example.test");
-  await page.getByRole("button",{name:"Prepare email"}).click();
   await expect(page.getByText("What’s the subject?",{exact:false})).toBeVisible();
   await submit("Launch review");
   await expect(page.getByText(/What should the message say/)).toBeVisible();
@@ -246,4 +260,192 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
   await expect(page.getByText("Connect the required account",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Open Connections",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Connections",exact:true})).toBeVisible();
+});
+
+test("Home routes a project checklist and scheduling request directly to review",async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("project-review-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic project planning passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const prompt="Review unfinished work on Atlas, use previous conversations and local documents, update the checklist, and schedule time to finish it.";
+  const id="a1111111-2222-4444-8888-999999999999";
+  let approved=false;
+  await page.route("**/api/workflows",route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:approved?[{id,goal:prompt,state:"completed"}]:[]});
+    const request=route.request().postDataJSON();
+    if(!request.project){
+      expect(request).toEqual({goal:prompt,projectReview:true});
+      return route.fulfill({status:422,json:{error:"Which project should I review? Reply with its name."}});
+    }
+    expect(request).toEqual({goal:prompt,projectReview:true,project:"Atlas"});
+    return route.fulfill({json:{id}});
+  });
+  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
+    id,goal:prompt,state:approved?"completed":"awaiting_approval",plan_hash:"exact-plan",version:1,
+    expires_at:"2030-01-01T00:00:00Z",evidence:{project:"Atlas",projectSources:[{id:"fixture-source",title:"Atlas research notes"}]},
+    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:approved?"verified":"approval",payload:{file:{displayPath:"Atlas/checklist.md",diff:"+Review indexing"}}},
+      {id:"calendar",workflow_step:2,tool:"calendar.create",state:approved?"verified":"approval",payload:{title:"Finish Atlas",attendees:[]}}],
+  }}));
+  await page.route("**/api/workflows/"+id+"/approve",route=>{
+    expect(route.request().postDataJSON()).toEqual({hash:"exact-plan",version:1});
+    approved=true;
+    return route.fulfill({json:true});
+  });
+  const input=page.getByLabel("Ask Continuum");
+  await input.fill(prompt);
+  await input.press("Enter");
+  await expect(page.getByText("Which project should I review? Reply with its name.")).toBeVisible();
+  await input.fill("Atlas");
+  await input.press("Enter");
+  const dialog=page.getByRole("article",{name:"Action review"});
+  await expect(dialog.getByText("+Review indexing",{exact:true})).toBeVisible();
+  await expect(dialog.getByRole("link",{name:"Atlas research notes"})).toBeVisible();
+  await expect(dialog.getByText("Finish Atlas",{exact:true})).toBeVisible();
+  expect(approved).toBe(false);
+  await dialog.getByRole("button",{name:"Approve version 1"}).click();
+  await expect(dialog.getByRole("status")).toHaveText("Complete");
+  const conversation=page.getByRole("region",{name:"Conversation"});
+  await expect(conversation.getByText("Every required change was verified.")).toBeVisible();
+  await page.route("**/api/memory/search",route=>{
+    expect(route.request().postDataJSON()).toMatchObject({question:"What did you do for Atlas?",assistant:true});
+    return route.fulfill({json:{answer:"Here’s what I verified in the latest workflow for Atlas.",workflow:id,
+      items:[{title:"Updated Atlas/checklist.md"},{title:"Finish Atlas",detail:"Nov 30, 2:00–2:30 PM PST"}]}});
+  });
+  await page.reload();
+  await input.fill("What did you do for Atlas?");
+  await input.press("Enter");
+  await expect(conversation.getByText("Updated Atlas/checklist.md",{exact:true})).toBeVisible();
+  await expect(conversation.getByText("Finish Atlas",{exact:true}).first()).toBeVisible();
+  await expect(dialog.getByRole("status")).toHaveText("Complete");
+});
+
+test("Home asks which checklist to update and continues the same review",async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("checklist-choice-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic checklist choice passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const prompt="Review unfinished work on Atlas, update the checklist, and schedule time to finish it.";
+  const id="b1111111-2222-4444-8888-999999999999";
+  await page.route("**/api/workflows",route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:[]});
+    const request=route.request().postDataJSON();
+    if(!request.checklist){
+      expect(request).toEqual({goal:prompt,projectReview:true});
+      return route.fulfill({status:422,json:{error:"Which checklist should I update for Atlas? Reply with the number or path.\n1. docs/checklist.md\n2. work/checklist.txt"}});
+    }
+    expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt"});
+    return route.fulfill({json:{id}});
+  });
+  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
+    id,goal:prompt,state:"awaiting_approval",plan_hash:"checklist-plan",version:1,
+    expires_at:"2030-01-01T00:00:00Z",evidence:{project:"Atlas"},
+    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:"approval",payload:{file:{displayPath:"work/checklist.txt",diff:"+Selected checklist"}}}],
+  }}));
+  const input=page.getByLabel("Ask Continuum");
+  await input.fill(prompt);
+  await input.press("Enter");
+  await expect(page.getByText("Which checklist should I update for Atlas? Reply with the number or path.")).toBeVisible();
+  await input.fill("2");
+  await input.press("Enter");
+  await expect(page.getByRole("article",{name:"Action review"}).getByText("+Selected checklist",{exact:true})).toBeVisible();
+});
+
+test("Home keeps the exact Sift issue through a start follow-up and routes the Calendar question",async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("assistant-next-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic work resumption passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const repo="sift-jobs/job-application-agent", issue="https://github.com/"+repo+"/issues/42";
+  const title="#42 Fix project matching";
+  const run="d1111111-2222-4444-8888-999999999999";
+  const next="i want to work on the next open item for sift";
+  const calendar="is there anything on my calendar for this coming week";
+  const searched:string[]=[];
+  await page.route("**/api/memory/search",route=>{
+    const question=route.request().postDataJSON().question;
+    searched.push(question);
+    if(question===calendar)return route.fulfill({json:{answer:"Here’s what’s on your selected calendars for Nov 30–Dec 6, 2026.",
+      items:[{title:"Weekly sync",detail:"Mon, Nov 30, 10:00 AM PST"}]}});
+    expect([next,repo,"Start the next open item for Sift"]).toContain(question);
+    return route.fulfill({json:{answer:"Here’s an open issue from GitHub for "+repo+".",
+      items:[{title,url:issue,detail:"Open issue"}],work:{title,repository:repo,intent:"coding",url:issue}}});
+  });
+  let staged=0, approved=0;
+  const payload={repository:repo,intent:"coding",agent:"codex",minutes:10,
+    prompt:"Work on "+title+".\nGitHub issue: "+issue+"\nCheck the current state and scope before editing. Report what you changed and verified."};
+  await page.route("**/api/runs",route=>{
+    if(route.request().method()!=="POST")return route.fulfill({json:staged?[{id:run,state:approved?"observed":"approval",tool:"coding.run",payload}]:[]});
+    expect(route.request().postDataJSON()).toEqual({tool:"coding.run",startWork:true,
+      payload:{repository:repo,intent:"coding",prompt:payload.prompt}});
+    staged++;
+    return route.fulfill({json:{id:run}});
+  });
+  await page.route("**/api/runs/"+run,route=>route.fulfill({json:{
+    id:run,tool:"coding.run",state:approved?"observed":"approval",payload_hash:"exact-issue",payload,
+    execute_until:"2030-01-01T00:00:00Z",created_at:"2026-11-27T00:00:00Z",
+    outcome:approved?{summary:"Fixture coding report"}:undefined,
+  }}));
+  await page.route("**/api/runs/"+run+"/approve",route=>{
+    expect(route.request().postDataJSON()).toEqual({hash:"exact-issue"});
+    approved++;
+    return route.fulfill({json:true});
+  });
+  const input=page.getByLabel("Ask Continuum");
+  const submit=async(text:string)=>{await input.fill(text);await input.press("Enter");};
+  const conversation=page.getByRole("region",{name:"Conversation"});
+  await submit(next);
+  await expect(conversation.getByRole("link",{name:title,exact:true})).toHaveAttribute("href",issue);
+  await submit(repo);
+  await expect(conversation.getByRole("link",{name:title,exact:true})).toHaveCount(2);
+  await submit("can we start that work now");
+  const dialog=page.getByRole("region",{name:"Conversation"}).getByRole("article",{name:"Action review"}).last();
+  await expect(dialog.getByText(repo,{exact:true})).toBeVisible();
+  expect(staged).toBe(1);
+  expect(approved).toBe(0);
+  await dialog.getByRole("button",{name:"Approve version 1"}).click();
+  await expect(dialog.getByText("Fixture coding report")).toBeVisible();
+  await expect(dialog.getByRole("status")).toHaveText("Awaiting review");
+  await submit(calendar);
+  await expect(conversation.getByText("Weekly sync",{exact:true})).toBeVisible();
+  expect(searched).toEqual([next,repo,calendar]);
+  await submit("Start the next open item for Sift");
+  await expect.poll(()=>staged).toBe(2);
+  await expect(dialog).toBeVisible();
+  expect(approved).toBe(1);
+});
+
+test("Home prepares a mixed outcome and lets the user choose among tasks", async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("assistant-outcome-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic outcome planning passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const prompt="Review unfinished work on Atlas and update docs/status.md with what is still open.";
+  const id="b1111111-2222-4444-8888-999999999999";
+  const goal="Prepare follow-ups for everything unfinished";
+  let workflow:unknown;
+  await page.route("**/api/workflows",route=>{
+    const url=route.request().url();
+    if(url.endsWith("/focus"))return route.fallback();
+    if(route.request().method()==="GET")return route.fulfill({json:[]});
+    workflow=route.request().postDataJSON();
+    return route.fulfill({json:{id}});
+  });
+  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
+    id,goal:prompt,state:"awaiting_approval",version:1,expires_at:"2030-01-01T00:00:00Z",evidence:{},
+    steps:[{id:"step",tool:"file.edit",state:"approval",payload:{file:{displayPath:"docs/status.md",diff:"+open"}}}],
+  }}));
+  await page.route("**/api/workflows/focus",route=>route.fulfill({json:[
+    {id:"11111111-2222-4444-8888-aaaaaaaaaaaa",title:"Write the recap"},
+    {id:"11111111-2222-4444-8888-bbbbbbbbbbbb",title:"File the issue"},
+  ]}));
+  const input=page.getByLabel("Ask Continuum");
+  const submit=async(text:string)=>{await input.fill(text);await input.press("Enter");};
+  await submit(prompt);
+  await expect(page.getByRole("article",{name:"Action review"}).getByText("Edit document · docs/status.md")).toBeVisible();
+  expect(workflow).toEqual({goal:prompt});
+  await submit(goal);
+  await expect(page.getByText("1. Write the recap")).toBeVisible();
+  await expect(page.getByText("2. File the issue")).toBeVisible();
+  await submit("2");
+  await expect.poll(()=>workflow).toEqual({task:"11111111-2222-4444-8888-bbbbbbbbbbbb",goal});
 });

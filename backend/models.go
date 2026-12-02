@@ -96,6 +96,53 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	encode(w, 200, p)
 }
 
+func chooseLocalChatModel(names []string) string {
+	var plain, any []string
+	for _, name := range names {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower == "" || strings.Contains(lower, "embed") || strings.Contains(lower, "minilm") || strings.Contains(lower, "bge-") {
+			continue
+		}
+		any = append(any, name)
+		if !strings.Contains(lower, "vl") {
+			plain = append(plain, name)
+		}
+	}
+	for _, name := range plain {
+		if strings.EqualFold(name, "qwen2.5:3b") {
+			return name
+		}
+	}
+	if len(plain) > 0 {
+		return plain[0]
+	}
+	if len(any) > 0 {
+		return any[0]
+	}
+	return ""
+}
+
+func (a *app) localChatModel(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(env("OLLAMA_URL", "http://127.0.0.1:11434"), "/")+"/api/tags", nil)
+	if err != nil {
+		return "", err
+	}
+	var list struct {
+		Models []struct{ Name string }
+	}
+	if err = a.do(req, &list); err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(list.Models))
+	for _, item := range list.Models {
+		names = append(names, item.Name)
+	}
+	if model := chooseLocalChatModel(names); model != "" {
+		return model, nil
+	}
+	return "", errors.New("Local Ollama is not available to prepare this review")
+}
+
 func (a *app) localModel(ctx context.Context, model string) error {
 	// Ollama can proxy cloud-only model names through a local server.
 	name := strings.ToLower(model)

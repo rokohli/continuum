@@ -22,7 +22,7 @@ export type TaskDetail = Task & {evidence:Source[];workflows:{id:string;goal:str
 export type Summary = {open:number;waiting:number;approval:number;done:number;demo:boolean};
 export type FileAction = {path:string;destination?:string;displayPath?:string;displayDestination?:string;diff?:string;consequence?:string};
 export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;intent?:string;base?:string;minutes?:number};
-export type Run = {id:string;account?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
+export type Run = {id:string;task?:string;account?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
 export type Memory = {id:string;source?:string;source_title?:string;url?:string;statement:string;provenance:string;confidence:number;category:string;created_at:string;occurred_at?:string;invalidated_at?:string;resolution?:string};
 export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>}};
 export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number};
@@ -35,9 +35,12 @@ export function safeLink(value?:string) {
 }
 
 export function actionStatus(state:string) {
-  if (["approval","awaiting_approval"].includes(state)) return "Ready for review";
-  if (["failed","partially_completed","waiting","uncertain"].includes(state)) return "Needs attention";
-  if (["queued","executing","running"].includes(state)) return "Running";
-  if (["verified","observed","completed"].includes(state)) return "Completed";
-  return pretty(state);
+  return ({
+    planned:"Prepared", pending:"Prepared", approval:"Waiting for approval", awaiting_approval:"Waiting for approval",
+    queued:"Running", executing:"Running", running:"Running", verified:"Verified",
+    completed:"Complete", observed:"Awaiting review", partially_completed:"Partially complete",
+    waiting:"Awaiting check", uncertain:"Awaiting check", failed:"Needs attention",
+  } as Record<string,string>)[state] ?? pretty(state);
 }
+
+export const runState = (run:Run) => run.state==="approval"&&Date.parse(run.execute_until)<=Date.now()?"expired":run.state;

@@ -1,0 +1,174 @@
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestProjectReviewReplacesOnlyManagedSection(t *testing.T) {
+	doc := &reviewDocument{
+		Body:    "# My checklist\n\n" + reviewStart + "\nold review\n" + reviewEnd + "\n\nKeep my note.\n",
+		Entries: []reviewEntry{{ID: "E1", Title: "Confirm the target board", Kind: "Tracked task", State: "open"}},
+	}
+	body, err := renderProjectReview(doc, []string{"E1"})
+	if err != nil || !strings.HasPrefix(body, "# My checklist\n\n"+reviewStart) || !strings.HasSuffix(body, reviewEnd+"\n\nKeep my note.\n") ||
+		strings.Contains(body, "old review") || strings.Count(body, reviewStart) != 1 {
+		t.Fatalf("managed section replacement changed unrelated text: %q (%v)", body, err)
+	}
+}
+
+func TestProjectReviewEvidenceForNamedExperiment(t *testing.T) {
+	goal := "Review unfinished work on Atlas’s current price-collar feasibility experiment."
+	tasks := []reviewTask{{Title: "Verify price collar timing"}, {Title: "Implement the v0 prototype"}}
+	sources := []reviewRecord{
+		{reviewSource: reviewSource{Title: "Current results"}, Kind: "local_file", Body: "See experiments/price_collar/RESULTS.md."},
+		{reviewSource: reviewSource{Title: "Earlier v0 prototype"}, Body: "The old architecture used four routing stages."},
+		{reviewSource: reviewSource{Title: "Previous proposal"}, Kind: "pull", State: "closed", Body: "Proposed the price-collar feasibility experiment."},
+	}
+	tasks, sources = focusReviewEvidence(goal, tasks, sources)
+	if len(tasks) != 1 || tasks[0].Title != "Verify price collar timing" || len(sources) != 1 || sources[0].Title != "Current results" {
+		t.Fatalf("wrong experiment evidence: %+v %+v", tasks, sources)
+	}
+}
+
+func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	const file = "work/checklist.md"
+	const original = "# Atlas\n- [x] Token migration\n"
+	f.check(os.WriteFile(filepath.Join(f.root, file), []byte(original), 0600))
+	var sourceID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-checklist','local_file',$3,$4,'',now(),jsonb_build_object('FilePath',$3::text),'fixture-file') RETURNING id`,
+		f.user.owner, f.files, file, original).Scan(&sourceID))
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	f.check(linkImportProject(ctx, tx, f.user.owner, sourceID, "Atlas", "confirmed"))
+	for _, item := range []struct{ kind, title, body string }{
+		{"ai_conversation", "Atlas discussion", "Pagination remains a concern."},
+		{"local_file", "Atlas implementation notes", "The parser is ready for regression coverage.\n\n## Limitations\n\nThe target speed grade is unverified."},
+	} {
+		var id string
+		f.check(tx.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,$3,$4,$3,$5,'',now(),'{}','fixture-evidence') RETURNING id`, f.user.owner, f.files, item.title, item.kind, item.body).Scan(&id))
+		f.check(linkImportProject(ctx, tx, f.user.owner, id, "Atlas", "confirmed"))
+	}
+	f.check(tx.Commit(ctx))
+	_, err = f.a.db.Exec(ctx, `INSERT INTO tasks(owner,title,project,status) VALUES
+ ($1,'Test the quartz importer','Atlas','open'),($1,'Token migration','Atlas','completed'),($1,'Unrelated private task','Other','open')`, f.user.owner)
+	f.check(err)
+	_, err = f.a.db.Exec(ctx, `UPDATE users SET settings='{"inference":"ollama","model":"fixture"}' WHERE id=$1`, f.user.owner)
+	f.check(err)
+	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other"}, 422, nil)
+	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other", Steps: []workflowStepInput{eventStep()}}, 400, nil)
+	badSelection := true
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "localhost:11434" {
+			return f.provider(req)
+		}
+		if req.URL.Path == "/api/show" {
+			return respond(200, `{}`), nil
+		}
+		raw, err := io.ReadAll(req.Body)
+		f.check(err)
+		for _, text := range []string{"Test the quartz importer", "Token migration", "Pagination remains a concern", "The parser is ready for regression coverage"} {
+			if !strings.Contains(string(raw), text) {
+				t.Fatalf("project context did not contain %q", text)
+			}
+		}
+		if strings.Contains(string(raw), "Unrelated private task") {
+			t.Fatal("unrelated project reached the planner")
+		}
+		var request struct{ Messages []struct{ Content string } }
+		f.check(json.Unmarshal(raw, &request))
+		var data struct{ ProjectEvidence []reviewEntry }
+		f.check(json.Unmarshal([]byte(request.Messages[1].Content), &data))
+		var ids []string
+		for _, entry := range data.ProjectEvidence {
+			if entry.State == "open" || entry.Passage == "Pagination remains a concern." || entry.Passage == "The parser is ready for regression coverage." {
+				ids = append(ids, entry.ID)
+			}
+		}
+		if badSelection {
+			ids = append(ids, "The target speed grade is confirmed")
+		}
+		content, _ := json.Marshal(map[string]any{"evidence": ids, "calendar": map[string]string{
+			"title": "Review Atlas", "calendar": "wrong calendar", "start": "invalid", "end": "invalid", "timezone": "invalid",
+		}})
+		reply, _ := json.Marshal(map[string]any{"message": map[string]string{"content": string(content)}, "prompt_eval_count": 250, "eval_count": 80})
+		return respond(200, string(reply)), nil
+	})
+	input := workflowInput{Goal: "Review unfinished work on my project and update the checklist. Schedule a 30-minute session on the default selected calendar at the next available business-hour time.", ProjectReview: true}
+	f.user.call("POST", "workflows", input, 409, nil)
+	badSelection = false
+	plan := f.request(input)
+	recap := func(question string) assistantReply {
+		t.Helper()
+		var reply assistantReply
+		f.user.call("POST", "memory/search", map[string]any{"question": question, "assistant": true}, 200, &reply)
+		return reply
+	}
+	if reply := recap("What did you do for Atlas?"); reply.Workflow != "" || len(reply.Items) != 0 || !strings.Contains(reply.Answer, "didn’t find a verified workflow") {
+		t.Fatalf("an approval proposal is not a verified result: %+v", reply)
+	}
+	view := f.load(plan, "awaiting_approval", "approval", "approval")
+	sources, _ := view.Evidence["projectSources"].([]any)
+	if view.Evidence["project"] != "Atlas" || view.Evidence["sourceID"] != sourceID || len(sources) != 2 ||
+		view.Calls != 1 || view.Tokens == nil || *view.Tokens != 330 || f.writes != 0 {
+		t.Fatalf("unexpected proposal: %+v", view)
+	}
+	if p := view.Steps[1].Payload; p.Calendar != "primary" || p.Start == "invalid" || p.End == "invalid" || p.Timezone == "invalid" {
+		t.Fatalf("expected an available slot on the selected calendar: %+v", p)
+	}
+	revised := view.Steps[0].Payload.Body
+	if !strings.HasPrefix(revised, original) || !strings.Contains(revised, "- [ ] Test the quartz importer (Tracked task · open)") ||
+		!strings.Contains(revised, "Atlas discussion") || !strings.Contains(revised, "Pagination remains a concern.") ||
+		!strings.Contains(revised, "The target speed grade is unverified.") || strings.Contains(revised, "speed grade is confirmed") {
+		t.Fatalf("wrong evidence-bound checklist: %s", revised)
+	}
+	before, err := os.ReadFile(filepath.Join(f.root, file))
+	f.check(err)
+	if string(before) != original {
+		t.Fatal("checklist changed before approval")
+	}
+	f.user.call("POST", "workflows/"+plan.ID+"/approve", map[string]any{"hash": "stale", "version": plan.Version}, 409, nil)
+	f.decide(plan, "approve", 200)
+	f.work()
+	f.load(plan, "running", "verified", "queued")
+	if reply := recap("What did you do for Atlas?"); reply.Workflow != plan.ID || len(reply.Items) != 1 || !strings.Contains(reply.Answer, "unverified steps") {
+		t.Fatalf("expected only the verified file step while Calendar is queued: %+v", reply)
+	}
+	_, err = f.a.db.Exec(ctx, `UPDATE sources SET content_hash='updated-by-indexer' WHERE id=$1`, sourceID)
+	f.check(err)
+	f.work()
+	view = f.load(plan, "completed", "verified", "verified")
+	after, err := os.ReadFile(filepath.Join(f.root, file))
+	f.check(err)
+	if string(after) != revised || f.writes != 1 || f.reads != 1 || len(view.Steps[1].Payload.Attendees) != 0 {
+		t.Fatalf("unexpected verification outcomes, writes=%d reads=%d", f.writes, f.reads)
+	}
+	var taskStatus string
+	f.check(f.a.db.QueryRow(ctx, `SELECT status FROM tasks WHERE owner=$1 AND title='Test the quartz importer'`, f.user.owner).Scan(&taskStatus))
+	if taskStatus != "open" {
+		t.Fatalf("reviewing and scheduling an unfinished task must leave it open, got %q", taskStatus)
+	}
+	_, err = f.a.db.Exec(ctx, `WITH other AS (
+ INSERT INTO workflows(owner,goal,evidence,step_count,approved_at) VALUES($1,'Unrelated goal','{"project":"Other"}',1,now()+interval '1 second') RETURNING owner,id
+ ) INSERT INTO runs(owner,tool,payload,payload_hash,state,workflow,workflow_step)
+ SELECT owner,'calendar.create','{"title":"Unrelated event"}','','verified',id,1 FROM other`, f.user.owner)
+	f.check(err)
+	reply := recap("What did you do for Atlas?")
+	if reply.Workflow != plan.ID || len(reply.Items) != 2 || !strings.Contains(reply.Items[0].Title, "checklist.md") || reply.Items[1].Title != "Review Atlas" ||
+		!strings.Contains(reply.Items[1].Detail, " – ") || strings.Contains(reply.Answer, "unverified steps") {
+		t.Fatalf("expected project-only, verified outcomes with the event time: %+v", reply)
+	}
+	t.Logf("planning_ms=%d model_calls=%d fixture_model_tokens=%d verified_file_edits=1 calendar_writes=%d calendar_readbacks=%d", view.Planning, view.Calls, *view.Tokens, f.writes, f.reads)
+}

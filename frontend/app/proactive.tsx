@@ -6,10 +6,10 @@ import { Button, Input } from "../components/ui";
 import { api, date, type Action } from "./api";
 
 const providers = {
-  gmail: "Gmail", github: "GitHub", calendar: "Google Calendar", files: "Local files", tasks: "Confirmed Open Loops",
+  gmail: "Gmail", github: "GitHub", calendar: "Google Calendar", files: "Local files", tasks: "Confirmed commitments",
 };
 type Provider = keyof typeof providers;
-type Config = {
+export type MonitoringConfig = {
   enabled: boolean; sources: Provider[]; minutes: number; quietStart: string; quietEnd: string;
   dailyLimit: number; confidence: number; mode: "observe" | "prepare"; proposalLimit: number; perScanLimit:number; attemptLimit:number; prepare: boolean; notifications: boolean;
 };
@@ -33,10 +33,10 @@ const reasons = {
   calendar_conflict: "Two upcoming events overlap.",
   calendar_deadline: "An upcoming event is explicitly labeled as a deadline.",
   file_note: "A project document includes a TODO or blocker.",
-  task_blocked: "This confirmed Open Loop is blocked or has an unfinished dependency.",
-  task_due: "This confirmed Open Loop has an upcoming or overdue deadline.",
-  task_stalled: "This confirmed Open Loop has had no status or task update for a week.",
-  task_priority: "This confirmed Open Loop is marked high priority.",
+  task_blocked: "This confirmed commitment is blocked or has an unfinished dependency.",
+  task_due: "This confirmed commitment has an upcoming or overdue deadline.",
+  task_stalled: "This confirmed commitment has had no status or task update for a week.",
+  task_priority: "This confirmed commitment is marked high priority.",
 };
 const errorMessage = (e: unknown) => e instanceof Error ? e.message : "Could not complete the request.";
 
@@ -72,9 +72,9 @@ function prepareFrom(item: Suggestion): BriefingPlan | undefined {
   return { ...plan, goal: "Follow up on " + item.title, tool: "", payload: {} };
 }
 
-export function DailyBriefing({ data, error, openTask, prepare, icon }: {
-  data?: Briefing; error: unknown; openTask: (id: string) => void;
-  prepare: (plan: BriefingPlan) => void; icon: ReactNode;
+export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
+  data?:Briefing; error:unknown; openTask:(id:string)=>void; prepare:(plan:BriefingPlan)=>void;
+  covered:{id:string;task?:string}[]; extra?:ReactNode;
 }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState("");
@@ -92,14 +92,15 @@ export function DailyBriefing({ data, error, openTask, prepare, icon }: {
     }
   }
 
-  const items = (data?.suggestions ?? []).filter(item => !item.workflow && !(item.classification==="likely" && item.task && item.task_status==="suggested"));
-  return <section className="panel assistant-card" id="daily-briefing" tabIndex={-1} aria-label="Daily briefing">
-    <h2>{icon}Daily briefing</h2>
-    {(error || feedbackError) && <p className="form-error" role="alert">{feedbackError || errorMessage(error)}</p>}
-    {data && !data.enabled && <p className="muted">Proactive monitoring is off.</p>}
-    {data?.enabled && !data.lastScan && <p className="muted">Waiting for the first monitor scan.</p>}
-    {data?.enabled && data.lastScan && !items.length && <p>No new work needs your attention.</p>}
-    {!!items.length && <ul className="briefing-list stack">{items.map(item => {
+  const seen = new Set<string>();
+  const items = (data?.suggestions ?? []).filter(item=>{
+    if(covered.some(row=>row.id===item.workflow||!!item.task&&row.task===item.task))return false;
+    const key=item.task??item.id;
+    if(seen.has(key))return false;
+    seen.add(key);
+    return true;
+  });
+  const list = (informational:boolean) => <ul className="briefing-list stack">{items.filter(item=>(item.classification==="informational")===informational).map(item => {
       const plan = prepareFrom(item);
       return <li key={item.id} className="stack">
         <details>
@@ -109,12 +110,12 @@ export function DailyBriefing({ data, error, openTask, prepare, icon }: {
             <div className="inline">
               {item.source && <a href={"/?view=memory&source=" + item.source}>Inspect source</a>}
               {item.related && <a href={"/?view=memory&source=" + item.related}>Inspect overlapping event</a>}
-              {item.task && <Button variant="ghost" onClick={() => openTask(item.task!)}>Inspect Open Loop</Button>}
+              {item.task && <Button variant="ghost" onClick={() => openTask(item.task!)}>View commitment</Button>}
             </div>
-            {plan && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
+            {plan && !informational && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
             <div className="inline">
               {item.accepted_at ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "accept")}>
-                {item.classification === "likely" && item.task ? "Confirm Open Loop" : "Mark useful"}</Button>}
+                {item.classification === "likely" && item.task ? "Confirm commitment" : "Mark useful"}</Button>}
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "snooze")}>Snooze 24 hours</Button>
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "irrelevant")}>Not relevant</Button>
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "dismiss")}>Don’t suggest again</Button>
@@ -124,8 +125,20 @@ export function DailyBriefing({ data, error, openTask, prepare, icon }: {
           </div>
         </details>
       </li>;
-    })}</ul>}
-  </section>;
+    })}</ul>;
+  return <>
+    <section className="stack home-group" id="daily-briefing" tabIndex={-1} aria-label="You might want to act">
+      <h2>You might want to act</h2>
+      {(error||feedbackError)&&<p className="form-error" role="alert">{feedbackError||errorMessage(error)}</p>}
+      {extra}{list(false)}
+      {!extra&&!items.some(item=>item.classification!=="informational")&&<p className="muted">No suggested actions right now.</p>}
+    </section>
+    <section className="stack home-group" aria-label="Worth knowing">
+      <h2>Worth knowing</h2>
+      {list(true)}
+      {!items.some(item=>item.classification==="informational")&&<p className="muted">No updates right now.</p>}
+    </section>
+  </>;
 }
 
 const metricLabels: Record<string, string> = {
@@ -140,14 +153,15 @@ const metricLabels: Record<string, string> = {
 
 export function ProactiveSettings() {
   const client = useQueryClient();
-  const config = useQuery({ queryKey: ["proactive-settings"], queryFn: () => api<Config>("proactive/settings") });
+  const config = useQuery({ queryKey: ["proactive-settings"], queryFn: () => api<MonitoringConfig>("proactive/settings") });
   const metrics = useQuery({ queryKey: ["proactive-metrics"], queryFn: () => api<Record<string, number>>("proactive/metrics") });
-  const [busy, setBusy] = useState(false);
+  const [updating,setUpdating] = useState<MonitoringConfig>();
+  const busy=!!updating;
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [formVersion,setFormVersion] = useState(0);
-  async function update(next: Config) {
-    setBusy(true);
+  async function update(next: MonitoringConfig) {
+    setUpdating(next);
     setSaved(false);
     setError("");
     try {
@@ -157,41 +171,47 @@ export function ProactiveSettings() {
     } catch (e) {
       setError(errorMessage(e));
     } finally {
-      setBusy(false);
+      setUpdating(undefined);
     }
   }
-  function save(e: FormEvent<HTMLFormElement>) {
+  function saveSchedule(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if(!p)return;
     const form = new FormData(e.currentTarget);
     void update({
-      enabled: form.has("enabled"), sources: form.getAll("sources") as Provider[], minutes: Number(form.get("minutes")),
+      ...p, minutes: Number(form.get("minutes")),
       quietStart: String(form.get("quietStart")), quietEnd: String(form.get("quietEnd")), dailyLimit: Number(form.get("dailyLimit")),
-      confidence: Number(form.get("confidence")), mode: form.get("mode") as Config["mode"], proposalLimit:Number(form.get("proposalLimit")),
+      confidence: Number(form.get("confidence")), proposalLimit:Number(form.get("proposalLimit")),
       perScanLimit:Number(form.get("perScanLimit")), attemptLimit:Number(form.get("attemptLimit")),
-      prepare:false, notifications: form.has("notifications"),
+      notifications: form.has("notifications"),
     });
   }
-  const p = config.data;
-  return <section className="panel stack personal-actions" aria-label="Proactive monitoring">
-    <div className="panel-head"><div><h2>Proactive monitoring</h2><p>Monitoring runs with the backend, even with this tab closed. It pauses when the backend stops.</p></div></div>
+  const p = updating??config.data;
+  return <section className="panel stack personal-actions" id="monitoring" aria-label="Proactive monitoring">
+    <div className="panel-head"><div><h2>Monitoring</h2><p>Monitoring runs with the backend, even with this tab closed. It pauses when the backend stops.</p></div></div>
     {(error || config.error || metrics.error) && <p role="alert" className="form-error">{error || errorMessage(config.error || metrics.error)}</p>}
     {p?.enabled && <div className="inline">
       <Button variant="outline" disabled={busy} onClick={async()=>{await update({...p,enabled:false});setFormVersion(v=>v+1);}}>Pause monitoring</Button>
       {(p.mode==="prepare"||p.prepare)&&<Button variant="outline" disabled={busy} onClick={async()=>{await update({...p,mode:"observe",prepare:false});setFormVersion(v=>v+1);}}>Pause preparation</Button>}
     </div>}
-    {p && <form key={formVersion} className="stack" onSubmit={save}>
-      <label className="check"><input type="checkbox" name="enabled" defaultChecked={p.enabled}/> Enable proactive monitoring</label>
-      <label className="field"><span>Autonomy level</span><select name="mode" defaultValue={p.mode}>
+    {p && <>
+      <label className="check"><input type="checkbox" checked={p.enabled} disabled={busy||!p.sources.length}
+        onChange={event=>void update({...p,enabled:event.target.checked})}/> Enable proactive monitoring</label>
+      {!p.sources.length&&<p className="muted">Choose a source to enable monitoring.</p>}
+      <label className="field"><span>Mode</span><select value={p.mode} disabled={busy} onChange={event=>void update({...p,mode:event.target.value as MonitoringConfig["mode"],prepare:false})}>
         <option value="observe">Observe</option><option value="prepare">Prepare</option>
       </select></label>
-      <p className="muted">Observe builds your briefing. Prepare adds private proposals for review. Changes to files or accounts require your approval.</p>
-      {p.prepare&&<p className="muted">Your earlier Gmail acknowledgment setting is active until you save a mode or pause preparation.</p>}
+      <p className="muted">Observe surfaces noteworthy updates. Prepare also drafts proposals for you to review.</p>
+      {p.prepare&&<p className="muted">Your earlier Gmail acknowledgment setting stays active until you change mode or pause preparation.</p>}
       <fieldset className="stack"><legend>Sources to monitor</legend>
-        {Object.entries(providers).map(([id, label]) => <label className="check" key={id}>
-          <input type="checkbox" name="sources" value={id} defaultChecked={p.sources.includes(id as Provider)}/>{label}
+        {Object.entries(providers).map(([id,label])=><label className="check" key={id}>
+          <input type="checkbox" checked={p.sources.includes(id as Provider)} disabled={busy} onChange={event=>{
+            const sources=event.target.checked?[...p.sources,id as Provider]:p.sources.filter(source=>source!==id);
+            void update({...p,sources,enabled:p.enabled&&sources.length>0});
+          }}/>{label}
         </label>)}
       </fieldset>
-      <details><summary>Schedule and limits</summary><div className="stack"><div className="form-grid">
+      <details><summary>Schedule and limits</summary><form key={formVersion} className="stack" onSubmit={saveSchedule}><div className="form-grid">
         <label className="field"><span>Scan interval (minutes)</span><Input type="number" name="minutes" min={5} max={1440} defaultValue={p.minutes} required/></label>
         <label className="field"><span>Maximum new suggestions per day</span><Input type="number" name="dailyLimit" min={1} max={20} defaultValue={p.dailyLimit} required/></label>
         <label className="field"><span>Maximum proposals per day</span><Input type="number" name="proposalLimit" min={1} max={5} defaultValue={p.proposalLimit} required/></label>
@@ -204,10 +224,10 @@ export function ProactiveSettings() {
       <p className="muted">Quiet hours use the workspace time zone. Clear both times to disable quiet hours.</p>
 
       <label className="check"><input type="checkbox" name="notifications" defaultChecked={p.notifications}/> Show an in-app notification for new suggestions</label>
-      </div></details>
-      <Button type="submit" disabled={busy}>Save monitoring settings</Button>
-      {saved && <p role="status">Monitoring settings saved.</p>}
-    </form>}
+      <Button type="submit" disabled={busy}>Apply schedule and limits</Button>
+      </form></details>
+      {saved && <p role="status">Monitoring settings updated.</p>}
+    </>}
     {metrics.data && <details><summary>Private feedback and processing metrics</summary>
       <dl className="payload">{Object.entries(metricLabels).map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{metrics.data![key]?.toLocaleString(undefined,{maximumFractionDigits:2})}</dd></div>)}</dl>
     </details>}

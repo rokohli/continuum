@@ -562,6 +562,7 @@ func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrieva
 	decisionQuery := strings.Contains(question, "decision") || strings.Contains(question, "decide") ||
 		strings.Contains(question, "contradict") || strings.Contains(question, "disagree") ||
 		strings.Contains(question, "abandon") || strings.Contains(question, "unfinished") || strings.Contains(question, "projects")
+	discussion := parseDatedDiscussion(p.Question, scope)
 	stage = time.Now()
 	rows, err := a.db.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
  ranked AS(SELECT s.id,s.title,
@@ -589,6 +590,7 @@ func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrieva
  AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
  AND ($10='' OR $10=ANY(linked.ids))
+ AND (NOT $18 OR (s.kind IN ('ai_conversation','ai_summary') AND linked.ids && $15::text[]))
  AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
  WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
  AND (s.kind NOT IN ('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN ('structure','system','tool','developer'))
@@ -597,13 +599,13 @@ func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrieva
  AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
  UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
  CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text FROM memories m CROSS JOIN q
- WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0),
+ WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18),
  ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 ELSE 0 END relevance
  FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
  spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
  SELECT id,title,left(body,12000),url,kind,provider,occurred_at,role,state,projects,raw_body,correction,decisions FROM spread
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 24`,
-		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations)
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "")
 	if err != nil {
 		internal(w, err)
 		return
@@ -624,6 +626,9 @@ func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrieva
 		}
 	}
 	assessment := assessSearchEvidence(p.Question, scope, results)
+	if discussion.date != "" {
+		assessment = discussion.assess(scope, results, cfg.Timezone)
+	}
 	scope.inferFromEvidence(p.Question, assessment.Citations)
 	if scope.Ambiguous && assessment.Status != "ambiguous" {
 		assessment = assessSearchEvidence(p.Question, scope, results)

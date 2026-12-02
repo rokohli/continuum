@@ -11,20 +11,19 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByLabel("Password").fill(password!);
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByText("Connections and folder permissions",{exact:true}).click();
-  await page.getByRole("button",{name:/^(Choose|Manage) folders$/}).click();
-  await page.getByLabel("Approved folder paths").fill("approved");
-  await page.getByRole("button",{name:"Save approved folders"}).click();
-  await page.getByRole("button",{name:"Manage folders"}).click();
+  await page.getByRole("button",{name:"Choose folders",exact:true}).click();
+  await page.getByRole("checkbox",{name:"approved",exact:true}).check();
+  await page.getByRole("button",{name:"Save folders",exact:true}).click();
+  await page.getByRole("button",{name:"Change folders",exact:true}).click();
+  await page.getByText("Indexing",{exact:true}).click();
   await expect(page.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
   await expect(page.getByRole("link",{name:"approved/notes.md"})).toBeVisible();
   await expect(page.getByRole("link",{name:/private\//})).toHaveCount(0);
-  await page.getByRole("button",{name:"Close",exact:true}).click();
-
   await page.getByRole("button",{name:"Pause indexing"}).click();
   await expect(page.getByRole("button",{name:"Resume indexing"})).toBeVisible();
   await page.getByRole("button",{name:"Resume indexing"}).click();
   await page.getByRole("button",{name:"Reindex files"}).click();
+  await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Memory",exact:true}).click();
   await page.getByLabel("Ask your memory").fill("sapphire calibration reference");
   await page.getByRole("button",{name:"Search",exact:true}).click();
@@ -35,7 +34,6 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await expect(page.locator("p.preline").filter({hasText:"The spectrometer uses a sapphire calibration reference."})).toBeVisible();
 
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByText("Connections and folder permissions",{exact:true}).click();
   await page.getByRole("button",{name:"Revoke access"}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();
   await expect(page.getByRole("button",{name:"Choose folders"})).toBeVisible();

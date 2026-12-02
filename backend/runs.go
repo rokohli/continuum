@@ -73,6 +73,26 @@ func safeMailbox(addr string) bool {
 	parsed, err := mail.ParseAddress(addr)
 	return err == nil && len(addr) <= 254 && parsed.Address == addr && !strings.ContainsAny(addr, "\r\n\x00")
 }
+func calendarTimesUsable(p action) bool {
+	start, err := time.Parse(time.RFC3339, p.Start)
+	if err != nil || !start.After(time.Now()) {
+		return false
+	}
+	end, err := time.Parse(time.RFC3339, p.End)
+	if err != nil || !end.After(start) || end.Sub(start) > 24*time.Hour {
+		return false
+	}
+	loc, err := time.LoadLocation(p.Timezone)
+	if err != nil || loc == time.Local {
+		return false
+	}
+	_, startOffset := start.Zone()
+	_, expectedStart := start.In(loc).Zone()
+	_, endOffset := end.Zone()
+	_, expectedEnd := end.In(loc).Zone()
+	return startOffset == expectedStart && endOffset == expectedEnd
+}
+
 func validateAction(tool string, p action) bool {
 	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 || strings.ContainsAny(p.Subject, "\r\n\x00") {
 		return false
@@ -117,7 +137,7 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Task, Tool, Connection, ParentRun, SourceHash string
 		Payload                                       action
-		Preview                                       bool
+		Preview, StartWork                            bool
 	}
 	if !decode(w, r, &req) {
 		return
@@ -197,6 +217,10 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		case "coding", "review", "triage":
 			tool = "coding.run"
 		}
+	}
+	if req.StartWork && (tool != "coding.run" && tool != "task.update" || req.Task != "" && t.Status != "open" && (tool != "coding.run" || t.Status != "in_progress")) {
+		fail(w, 409, "This item is no longer ready to start. Ask for the next open item again.")
+		return
 	}
 	if (t.Kind == "coding" || t.Kind == "review" || t.Kind == "triage") && tool != "coding.run" && req.ParentRun == "" {
 		fail(w, 400, "Technical tasks require a coding agent")
@@ -284,12 +308,12 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "Authorize write access on the Connections page first")
 		return
 	}
-	if tool == "coding.run" && c.Provider != "demo" && (!codingOwner(owner) || !allowedCodingRepo(p.Repository)) {
-		fail(w, 403, "Repository is outside the configured coding allowlist")
+	if tool == "coding.run" && c.Provider != "demo" && (codingSpool() == "" || len(codingRepos()) == 0) {
+		fail(w, 409, "Enable the isolated runner before requesting a live run")
 		return
 	}
-	if tool == "coding.run" && c.Provider != "demo" && codingSpool() == "" {
-		fail(w, 409, "Enable the isolated runner before requesting a live run")
+	if tool == "coding.run" && c.Provider != "demo" && (!codingOwner(owner) || !allowedCodingRepo(p.Repository)) {
+		fail(w, 403, "Repository is outside the configured coding allowlist")
 		return
 	}
 	if tool == "calendar.create" && p.Calendar == "" {
@@ -325,9 +349,17 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(ctx, `INSERT INTO runs(owner,task,connection,source,tool,payload,payload_hash,state,parent_run)
  SELECT $1,nullif($2,'')::uuid,nullif($3,'')::uuid,nullif($7,'')::uuid,$4,$5,$6,'approval',nullif($8,'')::uuid
  WHERE ($7='' OR EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=nullif($7,'')::uuid AND NOT suppressed AND content_hash=$9))
- AND ($8='' OR EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND id=nullif($8,'')::uuid AND state='observed')) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash).Scan(&run)
+ AND ($8='' OR EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND id=nullif($8,'')::uuid AND state='observed'))
+ AND (NOT $10 OR $2='' OR EXISTS(SELECT 1 FROM tasks t WHERE t.owner=$1 AND t.id=nullif($2,'')::uuid
+ AND (t.status='open' OR ($4='coding.run' AND t.status='in_progress'))
+ AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
+ WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash, req.StartWork).Scan(&run)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 409, "Source evidence changed or was removed")
+		if req.StartWork {
+			fail(w, 409, "This item or its evidence changed. Ask for the next open item again.")
+		} else {
+			fail(w, 409, "Source evidence changed or was removed")
+		}
 		return
 	}
 	if err == nil {
@@ -519,7 +551,8 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
  ORDER BY (r.state IN('approval','queued','executing','failed','uncertain')) DESC,r.created_at DESC LIMIT 100)x`, uid(r))
 }
 func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT to_jsonb(r)-'owner'||jsonb_build_object('provider',c.provider,'events',coalesce(
+	a.query(w, r, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
+ 'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]'))
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r))
 }

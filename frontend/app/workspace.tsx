@@ -2,24 +2,25 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, ArrowDownToLine, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, LayoutGrid, ListTodo, Mail, Moon, Plus, Search, Settings2, Sparkles, Sun, Unplug, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, ListTodo, Mail, MessageSquareText, Plus, Search, Settings2, Sparkles, Unplug, X } from "lucide-react";
 import { z } from "zod";
 import { Button, Input, Textarea } from "../components/ui";
-import { ApiError, actionStatus, api, date, kinds, pretty, safeLink, statuses, tools, type Action, type Connection, type Memory, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
+import { ApiError, api, date, kinds, pretty, safeLink, statuses, tools, type Action, type Connection, type Memory, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
 import { ProactiveSettings, useBriefing, type BriefingPlan } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
-import { FileWritePermissions, PersonalActions } from "./personal-actions";
-import { ImportSettings, ImportedConversation, ProjectTimelines } from "./imports";
+import { RunReview } from "./action-review";
+import { PersonalActions } from "./personal-actions";
+import { AgentConnections, ImportSettings, ImportedConversation, ProjectTimelines } from "./imports";
 
 const nav = [
-  {key:"home",name:"Home",icon:LayoutGrid}, {key:"agent",name:"Activity",icon:Activity},
+  {key:"home",name:"Home",icon:MessageSquareText}, {key:"agent",name:"Activity",icon:Activity},
   {key:"memory",name:"Memory",icon:Database}, {key:"settings",name:"Settings",icon:Settings2},
 ] as const;
 const providerNames:Record<string,string> = {demo:"Demo",gmail:"Gmail",github:"GitHub",calendar:"Google Calendar",files:"Local files",chatgpt:"ChatGPT",claude:"Claude",manual:"Manual"};
 const labels:Record<View,{title:string; description:string}> = {
-  home:{title:"Your assistant",description:""},
-  loops:{title:"Open Loops",description:"Review suggested commitments and manage work in progress."},
+  home:{title:"Home",description:""},
+  loops:{title:"Commitments",description:"Things you said you’d do, previously called Open Loops."},
   memory:{title:"Memory",description:"Search decisions, conversations, and events with source evidence."},
   agent:{title:"Activity",description:"Track work in progress, review outcomes, and recover interrupted actions."},
   coding:{title:"Coding Agent",description:"Delegate repository work to Codex or Claude Code and inspect the results."},
@@ -36,14 +37,13 @@ export default function Workspace(){
 }
 function Shell(){
   const [view,setView]=useState<View>("home");
-  const [dark,setDark]=useState(false);
   const [notice,setNotice]=useState("");
   const [turns,setTurns]=useState<Turn[]>([]);
   const [task,setTask]=useState("");
   const [newTask,setNewTask]=useState<string|null>(null);
   const [run,setRun]=useState("");
   const [workflowTask,setWorkflowTask]=useState("");
-  const [workflowRecord,setWorkflowRecord]=useState("");
+  const [selection,select]=useState<{id:string;kind:"workflow"|"run"}>();
   const [planner,setPlanner]=useState(false);
   const [briefingPlan,setBriefingPlan]=useState<BriefingPlan>();
   const [draft,setDraft]=useState<{task?:string;tool?:string;parentRun?:string}>();
@@ -53,9 +53,7 @@ function Shell(){
   const summary=useQuery({queryKey:["overview"],queryFn:()=>api<Summary>("overview"),enabled:!!me.data});
   useEffect(()=>{
     setView(lowerView());
-    const storage=localStorage.getItem("continuum-theme")==="dark";
-    setDark(storage);document.documentElement.dataset.theme=storage?"dark":"light";
-    const callback=()=>setView(lowerView());window.addEventListener("popstate",callback);
+    const callback=()=>{setView(lowerView());select(undefined);setPlanner(false);};window.addEventListener("popstate",callback);
     const oauth=new URLSearchParams(window.location.search).get("oauth");
     if(oauth)setNotice(oauth==="connected"?"Account connected":"Authorization ended: "+oauth.replaceAll("-"," "));
     return ()=>window.removeEventListener("popstate",callback);
@@ -68,11 +66,10 @@ function Shell(){
   },[]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
   function navigate(v:View){
-    setView(v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");setWorkflowRecord("");setBriefingPlan(undefined);setPlanner(false);window.history.pushState({}, "",v==="home"?"/":"?view="+(v==="agent"?"activity":v));
+    setView(v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);window.history.pushState({}, "",v==="home"?"/":"?view="+(v==="agent"?"activity":v));
   }
-  function reviewWorkflow(id:string){setTask("");setWorkflowRecord(id);}
+  function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
-  function theme(){setDark(!dark);document.documentElement.dataset.theme=dark?"light":"dark";localStorage.setItem("continuum-theme",dark?"light":"dark");}
   async function mutate<T>(path:string,method:string,body?:unknown){
     const out=await api<T>(path,method,body);await client.invalidateQueries();return out;
   }
@@ -87,6 +84,9 @@ function Shell(){
     if(me.error instanceof ApiError&&me.error.status===401)return <Auth done={()=>client.invalidateQueries({queryKey:["me"]})}/>;
     return <div className="splash"><Brand/><p role="alert">{errorText(me.error)}</p><Button onClick={()=>me.refetch()}>Retry</Button></div>;
   }
+  const renderRun=(id:string)=><RunReview key={id} id={id} publish={()=>{setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
+  const renderReview=(value:NonNullable<typeof selection>)=>value.kind==="run"?renderRun(value.id):
+    <PersonalActions key={value.id} initialWorkflow={value.id} onPrepared={id=>select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={setTask}/>;
   return <div className="shell">
     <aside className="sidebar">
       <Brand/>
@@ -98,48 +98,62 @@ function Shell(){
       </div>
     </aside>
     <div className="main-area">
-      <header className="topbar"><div className="breadcrumb"><span>Local workspace</span></div>
-        <div className="top-actions"><Button variant="ghost" className="icon" aria-label="Toggle theme" onClick={theme}>{dark?<Sun size={18}/>:<Moon size={18}/>}</Button></div>
-      </header>
       <main className={"content"+(view==="home"?" assistant-home":"")}>
-        <div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
+        {view!=="home"&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
           <h1>{labels[view].title}</h1>{labels[view].description&&<p>{labels[view].description}</p>}</div>
           {view==="loops"&&<Button onClick={()=>setNewTask("")}><Plus size={17}/> New task</Button>}
           {view==="coding"&&<Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>}
-        </div>
+        </div>}
         {view==="home"&&<>
-          <Assistant data={briefing.data} error={briefing.error} settings={()=>navigate("settings")} review={reviewWorkflow}
-            turns={turns} setTurns={setTurns} openRun={setRun} openTask={setTask} prepare={prepare} navigate={navigate}/>
-          {summary.data&&!summary.data.demo&&!briefing.data?.enabled&&<details className="assistant-extra"><summary>Try sample data</summary>
-            <p>Explore a sample workspace with simulated actions.</p><Button variant="outline" onClick={demo}>Load demo workspace</Button>
-          </details>}
+          <Assistant data={briefing.data} error={briefing.error} settings={()=>navigate("settings")}
+            turns={turns} setTurns={setTurns} openTask={setTask} navigate={navigate} renderRun={renderRun}
+            approvalCount={summary.data?.approval??0}/>
+          <aside className="home-companion" aria-label="Daily briefing">
+            <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>
+            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} selection={selection} select={select} renderReview={renderReview} turns={turns}/>
+            {summary.data&&!summary.data.demo&&!briefing.data?.enabled&&<details className="assistant-extra"><summary>Try sample data</summary>
+              <p>Explore a sample workspace with simulated actions.</p><Button variant="outline" onClick={demo}>Load demo workspace</Button>
+            </details>}
+          </aside>
         </>}
         {view==="loops"&&<Loops open={setTask}/>}
         {view==="memory"&&<MemoryView notify={setNotice} open={setTask}/>}
         {view==="agent"&&<>
-          <ActionInbox openWorkflow={reviewWorkflow} openRun={setRun} openTask={setTask} activity/>
-          <details className="assistant-extra"><summary>More ways to work</summary><div className="inline">
+          <ActionInbox openTask={setTask} selection={selection} select={select} renderReview={renderReview} activity/>
+          <section className="stack other-tools"><h2>Other tools</h2><p className="muted">Plan an explicit action, manage commitments, or inspect a coding session.</p><div className="inline">
             <Button variant="outline" onClick={()=>prepare()}>Plan a workflow</Button>
             <Button variant="outline" onClick={()=>setDraft({})}>Prepare a single action</Button>
-            <Button variant="outline" onClick={()=>navigate("loops")}>Manage Open Loops</Button>
-            <Button variant="outline" onClick={()=>navigate("coding")}>Coding Agent</Button>
-          </div></details>
+            <Button variant="outline" onClick={()=>navigate("loops")}>Commitments</Button>
+            <Button variant="outline" onClick={()=>navigate("coding")}>Coding sessions</Button>
+          </div></section>
         </>}
         {view==="coding"&&<Runs coding open={setRun}/>}
         {view==="connections"&&<Connections demo={demo} notify={setNotice}/>}
-        {view==="settings"&&<>
-          <ProactiveSettings/>
-          <details className="assistant-extra"><summary>Connections and folder permissions</summary><Connections demo={demo} notify={setNotice}/></details>
-          <details className="assistant-extra"><summary>Import conversations</summary><ImportSettings notify={setNotice}/></details>
-          <details className="assistant-extra"><summary>Models, privacy and advanced settings</summary><SettingsView accountId={me.data.id} logout={logout} notify={setNotice}/></details>
-        </>}
+        {view==="settings"&&<div className="settings-layout">
+          <nav className="settings-nav" aria-label="Settings sections">
+            {["Monitoring","Connections","Folders","Imports","Models and privacy","Account"].map((label,i)=>
+              <a key={label} href={"#"+["monitoring","connections","folders","data-memory","models-privacy","account"][i]}>{label}</a>)}
+          </nav>
+          <div className="stack settings-sections">
+            <ProactiveSettings/>
+            <section className="stack" id="connections"><h2>Connections</h2><Connections demo={demo} notify={setNotice} group="providers"/><AgentConnections/></section>
+            <section className="stack" id="folders"><h2>Folders</h2><Connections demo={demo} notify={setNotice} group="files"/></section>
+            <ImportSettings notify={setNotice}/>
+            <SettingsView accountId={me.data.id} logout={logout} notify={setNotice}/>
+          </div>
+        </div>}
+        {view!=="home"&&view!=="agent"&&selection&&<div className="stack below">
+          <div><Button variant="ghost" onClick={()=>select(undefined)}>Close review</Button></div>{renderReview(selection)}
+        </div>}
       </main>
     </div>
     {task&&<TaskSheet id={task} close={()=>setTask("")} notify={setNotice} workflow={()=>prepare(undefined,task)} openWorkflow={reviewWorkflow} plan={(tool)=>{setDraft({task,tool});setTask("");}}/>}
-    {(workflowRecord||planner)&&<Modal title={workflowRecord?"Workflow details":"Plan a workflow"} close={()=>{setWorkflowRecord("");setPlanner(false);}}><PersonalActions key={workflowRecord||workflowTask||briefingPlan?.suggestion} initialTask={workflowRecord?"":workflowTask} initialWorkflow={workflowRecord} briefingPlan={workflowRecord?undefined:briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setWorkflowRecord("");setPlanner(false);setTask(id);}}/></Modal>}
+    {planner&&<Modal title="Plan a workflow" close={()=>setPlanner(false)}><PersonalActions key={workflowTask||briefingPlan?.suggestion}
+      initialTask={workflowTask} briefingPlan={briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setPlanner(false);setTask(id);}}
+      onPrepared={id=>{setPlanner(false);reviewWorkflow(id);}}/></Modal>}
     {newTask!==null&&<TaskEditor initialTitle={newTask} close={()=>setNewTask(null)} notify={setNotice}/>}
     {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(view!=="home")navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
-    {run&&<RunSheet id={run} close={()=>setRun("")} notify={setNotice} publish={()=>{setDraft({tool:"github.comment",parentRun:run});setRun("");}}/>}
+    {run&&<Modal title="Action details" close={()=>setRun("")}>{renderRun(run)}</Modal>}
     {notice&&<div className="toast" role="status">{notice}<button aria-label="Dismiss notification" onClick={()=>setNotice("")}><X size={15}/></button></div>}
   </div>;
 }
@@ -164,7 +178,7 @@ function Auth({done}:{done:()=>void}){
     </div></div></main>;
 }
 function Field({label,children}:{label:string;children:ReactNode}){return <label className="field"><span>{label}</span>{children}</label>;}
-function ErrorLine({error}:{error:unknown}){return error?<p className="form-error" role="alert">{errorText(error)}</p>:null;}
+function ErrorLine({error}:{error:unknown}){if(!error)return null;return <p className="form-error" role="alert">{typeof error==="string"?error:errorText(error)}</p>;}
 function Empty({title,text,children}:{title:string;text?:string;children?:ReactNode}){return <div className="empty"><div className="empty-icon"><Inbox size={22}/></div><strong>{title}</strong>{text&&<p>{text}</p>}{children}</div>;}
 function Badge({state}:{state:string}){return <span className={"pill state-"+state}><span/>{pretty(state)}</span>;}
 function SourceIcon({provider,size=16}:{provider:string;size?:number}){
@@ -300,11 +314,14 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
         {!!projects.data?.length&&<label className="field"><span>Project</span><select value={entity} onChange={e=>setEntity(e.target.value)}><option value="">All projects</option>{projects.data.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
         <label className="field"><span>From</span><Input type="date" value={from} onChange={e=>setFrom(e.target.value)}/></label>
         <label className="field"><span>Before</span><Input type="date" value={to} onChange={e=>setTo(e.target.value)}/></label>
-        {searchSettings.data?.inference==="cloud"&&<label><input type="checkbox" checked={cloudConsent} onChange={e=>setCloudConsent(e.target.checked)}/> Allow the configured cloud model to receive this question and its retrieved excerpts</label>}
+        {/* TODO: Bind cloud consent to an exact excerpt preview and retain a consent record once supported. */}
+        {searchSettings.data?.inference==="cloud"&&<label className="check"><input type="checkbox" checked={cloudConsent} onChange={e=>setCloudConsent(e.target.checked)}/> Allow the configured cloud model to receive this question and its retrieved excerpts for this search</label>}
       </div>
       <ErrorLine error={error}/>
       {answer&&<div className="answer"><h3>Answer</h3><p className="preline">{answer.answer}</p>{answer.warning&&<p className="muted">{answer.warning}</p>}{answer.citations.length>0&&<><h3>Cited evidence</h3><Sources sources={answer.citations} numbered/></>}{!!answer.context.projects?.length&&<p className="muted">Project context · {answer.context.projects.map(project=>project.name).filter(Boolean).join(", ")}</p>}{answer.results.length>0&&<details open={answer.status==="sources"}><summary>Retrieved sources ({answer.results.length})</summary><Sources sources={answer.results}/></details>}</div>}
     </section>
+    <ProjectTimelines open={open}/>
+    <details className="assistant-extra"><summary>All memory records</summary>
     <section className="panel below"><div className="panel-head"><div className="tabs" aria-label="Memory view"><Button variant={tab==="timeline"?"outline":"ghost"} onClick={()=>setTab("timeline")}>Timeline</Button><Button variant={tab==="entities"?"outline":"ghost"} onClick={()=>setTab("entities")}>Entities</Button></div><Button variant="outline" onClick={()=>setEdit("new")}><Plus size={16}/> Add preference</Button></div>
     {tab==="timeline"?<>
       <div className="filters"><select aria-label="Memory category" value={category} onChange={e=>setCategory(e.target.value)}><option value="">All categories</option>{["semantic","episodic","operational","preference"].map(s=><option value={s} key={s}>{pretty(s)}</option>)}</select><label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/> Include history</label></div>
@@ -316,7 +333,7 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
       </li>)}</ul>:<Empty title={memories.isPending?"Loading memory…":"No memories match this view"}/>}
       </>:<><ErrorLine error={entities.error}/>{entities.data?.length?<ul className="records">{entities.data.map(e=><li key={e.id}><strong>{e.name}</strong><p>{pretty(e.kind)} · {e.evidence_count} source references</p></li>)}</ul>:<Empty title="No entities yet"/>}</>}
     </section>
-    <ProjectTimelines open={open}/>
+    </details>
     {edit&&<Modal title={edit==="new"?"Add preference":"Correct memory"} close={()=>setEdit(undefined)}><form className="stack" onSubmit={save}><Field label="Statement"><Textarea name="statement" maxLength={3000} defaultValue={edit==="new"?"":edit.statement} required/></Field><Button disabled={busy} type="submit">Save memory</Button></form></Modal>}
     {remove&&<Modal title={remove.title} close={()=>setRemove(undefined)}><div className="stack"><p>This removes the selected data from Continuum.</p><Button variant="danger" disabled={busy} onClick={async()=>{setBusy(true);try{await api(remove.kind+"/"+remove.id,"DELETE");setRemove(undefined);setAnswer(undefined);await client.invalidateQueries();notify("Data deleted");}catch(e){notify(errorText(e));}finally{setBusy(false);}}}>Confirm deletion</Button></div></Modal>}
   </>;
@@ -382,31 +399,7 @@ function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
       <span className="tile purple">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={r.state}/><ChevronRight size={16} className="row-chevron"/></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
   </>;
 }
-function RunSheet({id,close,notify,publish}:{id:string;close:()=>void;notify:Notify;publish:()=>void}){
-  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
-  const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
-  const client=useQueryClient();
-  const run=q.data;
-  async function decide(decision:string){
-    setBusy(true);setError("");try{await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await client.invalidateQueries();notify(decision==="approve"?"Action approved":decision==="reject"?"Proposal rejected":"Cancellation requested");}catch(e){setError(errorText(e));}finally{setBusy(false);}
-  }
-  const prettyValue=(value:unknown)=>typeof value==="string"?value:Array.isArray(value)&&value.every(x=>typeof x==="string")?value.join(", "):JSON.stringify(value,null,2);
-  return <Modal title={run?tools[run.tool]:"Run details"} close={close}><ErrorLine error={error||q.error}/>{run&&<div className="stack">
-    <div className="inline"><span className={"pill state-"+run.state}>{actionStatus(run.state)}</span>{run.provider==="demo"&&<span className="pill demo-pill">Simulation</span>}{run.state==="approval"&&<span>Expires {date(run.execute_until,true)}</span>}</div>
-    <div><h3>{run.state==="approval"?"Proposed payload":"Action payload"}</h3><dl className="payload">{Object.entries(run.payload).map(([key,value])=><div key={key}><dt>{pretty(key.replace(/([A-Z])/g," $1"))}</dt><dd className="preline">{prettyValue(value)}</dd></div>)}</dl></div>
-    {run.state==="approval"&&<div className="inline"><Button disabled={busy} onClick={()=>decide("approve")}><Check size={16}/> Approve action</Button><Button variant="outline" disabled={busy} onClick={()=>decide("reject")}>Reject</Button></div>}
-    {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>decide("cancel")}>Cancel run</Button>}
-    {run.outcome&&Object.keys(run.outcome).length>0&&<div><h3>Outcome</h3><dl className="payload">{Object.entries(run.outcome).map(([key,value])=><div key={key}><dt>{pretty(key)}</dt><dd>{key==="url"&&safeLink(String(value))?<a href={safeLink(String(value))} target="_blank" rel="noreferrer">Open provider receipt</a>:<pre>{prettyValue(value)}</pre>}</dd></div>)}</dl></div>}
-    {run.tool==="coding.run"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&<Button variant="outline" onClick={()=>{
-      const href=URL.createObjectURL(new Blob([String(run.outcome?.diff)],{type:"text/x-diff"}));
-      const link=document.createElement("a");link.href=href;link.download="continuum-"+run.id+".patch";link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
-    }}><ArrowDownToLine size={16}/> Download patch</Button>}
-    {run.tool==="coding.run"&&run.state==="observed"&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}
-    <details><summary>Execution log</summary><ul className="history">{run.events?.map(e=><li key={e.id}><span><b>{pretty(String(e.data.stage??e.stage))}</b><small className="event-data">{JSON.stringify(e.data.data??e.data)}</small></span><small>{date(e.created_at,true)}</small></li>)}</ul></details>
-  </div>}</Modal>;
-}
-
-function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
+function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"providers"|"files"}){
   const q=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),refetchInterval:5000});
   const client=useQueryClient();
   const activity=useQuery({queryKey:["diagnostics","sync"],queryFn:()=>api<{jobs:{provider?:string;active:boolean;kind:string}[]}>("diagnostics"),refetchInterval:4000});
@@ -414,14 +407,6 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
   const [folders,setFolders]=useState(false);
   async function connect(provider:string,write=false){
     setBusy(true);try{const result=await api<{url:string}>("connections/"+provider+"/start","POST",{write});window.location.assign(result.url);}catch(e){notify(errorText(e));setBusy(false);}
-  }
-  async function controlFiles(action:"pause"|"connect"|"reindex"){
-    setBusy(true);
-    try{
-      await api("connections/files/"+action,"POST");
-      await client.invalidateQueries();
-      notify(action==="pause"?"Indexing paused":"Local folder indexing scheduled");
-    }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   async function refresh(id:string, cancel=false){
     try{await api("connections/"+id+(cancel?"/cancel-sync":"/sync"),"POST",{});await client.invalidateQueries();notify(cancel?"Sync cancelled. The next poll is in 20 minutes.":"Synchronization scheduled");}catch(e){notify(errorText(e));}
@@ -435,24 +420,30 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
     }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   return <><ErrorLine error={q.error}/><div className="connection-grid">
-    {["gmail","github","calendar","files","demo"].map(provider=>{
+    {(group==="files"?["files"]:group==="providers"?["gmail","calendar","github","demo"]:["gmail","github","calendar","files","demo"]).map(provider=>{
       const c=q.data?.find(row=>row.provider===provider);
       const active=c?.status==="connected";
       const paused=provider==="files"&&c?.status==="paused";
-      return <section className="panel connection" key={provider}><div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={20}/></span><div><h2>{providerNames[provider]}</h2><p>{c?.account||({gmail:"Messages and conversation threads",github:"Issues, pull requests, and commits",calendar:"Events and availability",files:"Authorize a read-only folder in Compose",demo:"Synthetic sources and simulated writes"} as Record<string,string>)[provider]}</p></div><Badge state={paused?"paused":active?"connected":"disconnected"}/></div>
-        {active&&<><dl className="connection-meta"><div><dt>Last synced</dt><dd>{date(c.last_sync,true)}</dd></div><div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div></dl>{c.error&&<p className="form-error">{c.error}</p>}</>}
+      const chosen=c?.config.selected?.filter(Boolean)??[];
+      const folderName=(folder:string)=>folder==="."?"This folder":folder;
+      const summary=provider==="files"?(chosen.length?chosen.map(folderName).join(", "):"Pick the folders Continuum can use")
+        :provider==="github"?(active&&chosen.length?chosen.join(", "):c?.account||"Repositories, issues, and pull requests")
+        :c?.account||({gmail:"Messages and conversation threads",calendar:"Events and availability",demo:"Synthetic sources and simulated writes"} as Record<string,string>)[provider];
+      return <section className="panel connection" key={provider}><div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={20}/></span><div><h2>{providerNames[provider]}</h2><p>{summary}</p></div><Badge state={paused?"paused":active?"connected":"disconnected"}/></div>
+        {active&&provider!=="files"&&provider!=="github"&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{date(c.last_sync,true)}</dd></div>{c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
+        {c?.error&&<p className="form-error">{c.error}</p>}
         <div className="inline">
-          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider)}>{provider==="demo"?"Load demo":"Connect"}</Button>}
-          {provider==="files"&&<>
-            <Button variant={active||paused?"outline":"default"} onClick={()=>setFolders(true)}>{active||paused?"Manage folders":"Choose folders"}</Button>
-            {active&&<><Button variant="outline" disabled={busy} onClick={()=>controlFiles("pause")}>Pause indexing</Button>
-              <Button variant="outline" disabled={busy} onClick={()=>controlFiles("reindex")}>Reindex files</Button></>}
-            {paused&&<Button disabled={busy} onClick={()=>controlFiles("connect")}>Resume indexing</Button>}
-          </>}
-          {active&&provider!=="demo"&&provider!=="files"&&<>{activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
+          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,provider==="gmail"||provider==="calendar")}>{provider==="demo"?"Load demo":"Connect"}</Button>}
+          {provider==="files"&&<Button onClick={()=>setFolders(true)}>{active||paused?"Change folders":"Choose folders"}</Button>}
+          {active&&provider==="github"&&<Button variant={chosen.length?"outline":"default"} onClick={()=>setEditing(c)}>{chosen.length?"Change repositories":"Choose repositories"}</Button>}
+          {active&&provider!=="demo"&&provider!=="files"&&provider!=="github"&&<>{activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
             <Button variant="outline" onClick={()=>refresh(c.id,true)}>Cancel sync</Button>:
             <Button variant="outline" onClick={()=>refresh(c.id)}>Sync now</Button>}<Button variant="outline" onClick={()=>setEditing(c)}>Manage sources</Button></>}
+          {active&&provider==="github"&&(activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
+            <Button variant="outline" onClick={()=>refresh(c.id,true)}>Cancel sync</Button>:
+            <Button variant="outline" onClick={()=>refresh(c.id)}>Sync now</Button>)}
           {active&&(provider==="gmail"||provider==="calendar")&&!(provider==="gmail"?c.scopes.includes("gmail.compose"):c.scopes.includes("calendar.events"))&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,true)}>Authorize writes</Button>}
+          {active&&provider==="calendar"&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,c.scopes.includes("calendar.events"))}>Reconnect Google Calendar</Button>}
           {c&&<Button variant="ghost" onClick={()=>setDisconnect(c)}>{provider==="files"?"Revoke access":active?"Disconnect":"Manage data"}</Button>}
         </div></section>;
     })}
@@ -464,37 +455,67 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
 }
 
 function LocalFolders({connection,notify,close}:{connection?:Connection;notify:Notify;close:()=>void}){
-  const [offset,setOffset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
   const client=useQueryClient();
-  const files=useQuery({queryKey:["indexed-files",offset],queryFn:()=>api<{path:string;type?:string;modified_at:string;source:string;sections:number}[]>("connections/files/indexed?offset="+offset),enabled:!!connection,refetchInterval:5000,refetchIntervalInBackground:true});
+  const available=useQuery({queryKey:["file-folders"],queryFn:()=>api<{folders:string[];writes:boolean}>("connections/files/folders")});
+  const initial=connection?.config.selected??[];
+  const [picked,setPicked]=useState(initial);
+  const [edit,setEdit]=useState(Object.keys(connection?.config.writeFolders??{}).length>0);
+  const [busy,setBusy]=useState(false),[error,setError]=useState("");
+  const folders=[...new Set([...(available.data?.folders??[]),...picked])];
+  function toggle(folder:string, on:boolean){
+    setPicked(current=>{
+      if(folder===".") return on?["."]:current.filter(item=>item!==".");
+      const next=on?[...current.filter(item=>item!=="."),folder]:current.filter(item=>item!==folder);
+      return next;
+    });
+  }
   async function save(e:FormEvent<HTMLFormElement>){
     e.preventDefault();
-    const selected=String(new FormData(e.currentTarget).get("folders")).split("\n").map(folder=>folder.trim()).filter(Boolean);
-    setBusy(true);
+    if(!picked.length){setError("Choose at least one folder.");return;}
+    setBusy(true);setError("");
     try{
-      await api("connections/files/connect","POST",{selected});
+      await api("connections/files/connect","POST",{selected:picked});
+      if(available.data?.writes) await api("connections/files/permissions","PUT",{folders:edit?Object.fromEntries(picked.map(folder=>[folder,true])): {}});
       await client.invalidateQueries();
-      notify("Approved folders saved");
+      notify(edit?"Folders saved, including edits":"Folders saved");
       close();
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
-  return <Modal title="Local folders" close={close}><div className="stack">
-    <form onSubmit={save} className="stack">
-      <Field label="Approved folder paths"><Textarea name="folders" rows={4} required defaultValue={(connection?.config.selected??(connection?["."]:[])).join("\n")} placeholder="projects/continuum"/></Field>
-      <p>Enter one relative path per line inside the Compose mount. Enter . to approve the entire mount. Saving starts indexing and removes indexed data for folders you took off the list.</p>
-      <ErrorLine error={error}/>
-      <Button type="submit" disabled={busy}>Save approved folders</Button>
-    </form>
-    {connection?.status==="connected"&&<FileWritePermissions current={connection.config.writeFolders}/>}
-    {connection&&<><h3>Indexed files</h3><ErrorLine error={files.error}/>
-      {files.isPending?<p>Loading indexed files…</p>:files.data?.length===0?<p>No indexed files on this page.</p>:
-        <ul className="history">{files.data?.map(file=><li key={file.path}>
-          <span><a href={"/?view=memory&source="+file.source}><b>{file.path}</b></a><small>{[file.type, file.sections+" sections"].filter(Boolean).join(" · ")}</small></span>
-          <small>{date(file.modified_at,true)}</small>
-        </li>)}</ul>}
-      <div className="inline">{offset>0&&<Button variant="outline" onClick={()=>setOffset(offset-100)}>Previous files</Button>}{files.data?.length===100&&<Button variant="outline" onClick={()=>setOffset(offset+100)}>Next files</Button>}</div>
-    </>}
-  </div></Modal>;
+  return <Modal title="Local folders" close={close}><form onSubmit={save} className="stack">
+    <ErrorLine error={error}/>
+    {available.error&&!folders.length&&<p className="form-error">Folder access is not available for this account yet.</p>}
+    {available.isPending?<p>Looking for folders…</p>:folders.length?<div className="stack">{folders.map(folder=>
+      <label className="check" key={folder}><input type="checkbox" checked={picked.includes(folder)} onChange={event=>toggle(folder,event.target.checked)}/>{folder==="."?"This folder":folder}</label>)}</div>
+      :!available.error&&<p>No folders are available yet.</p>}
+    {available.data?.writes&&<label className="check"><input type="checkbox" checked={edit} onChange={event=>setEdit(event.target.checked)}/>Allow Continuum to edit these folders</label>}
+    <p>Continuum indexes the folders you select. Removing one also removes what it indexed from that folder.</p>
+    <Button type="submit" disabled={busy||available.isPending}>Save folders</Button>
+    {connection&&<FileIndexing connection={connection}/>}
+  </form></Modal>;
+}
+function FileIndexing({connection}:{connection:Connection}){
+  const [offset,setOffset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  const client=useQueryClient();
+  const paused=connection.status==="paused";
+  const files=useQuery({queryKey:["indexed-files",offset],queryFn:()=>api<{path:string;type?:string;modified_at:string;source:string;sections:number}[]>("connections/files/indexed?offset="+offset),refetchInterval:5000});
+  async function control(action:"pause"|"connect"|"reindex"){
+    setBusy(true);setError("");
+    try{await api("connections/files/"+action,"POST");await client.invalidateQueries();}
+    catch(e){setError(errorText(e));}finally{setBusy(false);}
+  }
+  return <details><summary>Indexing</summary><div className="stack">
+    <ErrorLine error={error||files.error}/>
+    <div className="inline">
+      {paused?<Button type="button" disabled={busy} onClick={()=>control("connect")}>Resume indexing</Button>:
+        <Button type="button" variant="outline" disabled={busy} onClick={()=>control("pause")}>Pause indexing</Button>}
+      {!paused&&<Button type="button" variant="outline" disabled={busy} onClick={()=>control("reindex")}>Reindex files</Button>}
+    </div>
+    {files.isPending?<p>Loading indexed files…</p>:files.data?.length?<ul className="history">{files.data.map(file=><li key={file.path}>
+      <span><a href={"/?view=memory&source="+file.source}><b>{file.path}</b></a><small>{[file.type, file.sections+" sections"].filter(Boolean).join(" · ")}</small></span>
+      <small>{date(file.modified_at,true)}</small>
+    </li>)}</ul>:<p>No indexed files yet.</p>}
+    <div className="inline">{offset>0&&<Button type="button" variant="outline" onClick={()=>setOffset(offset-100)}>Previous files</Button>}{files.data?.length===100&&<Button type="button" variant="outline" onClick={()=>setOffset(offset+100)}>Next files</Button>}</div>
+  </div></details>;
 }
 function ConnectionEditor({connection:c,notify,close}:{connection:Connection;notify:Notify;close:()=>void}){
   const [selected,setSelected]=useState(c.config.selected??[]),[error,setError]=useState(""),[busy,setBusy]=useState(false);
@@ -505,13 +526,16 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
     try{await api("connections/"+c.id,"PATCH",{selected,exclude:String(form.get("exclude")).split("\n").map(s=>s.trim()).filter(Boolean),historyDays:Number(form.get("days"))});
       await client.invalidateQueries();notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
-  return <Modal title="Manage sources" close={close}><form onSubmit={submit} className="stack">
+  const github=c.provider==="github";
+  return <Modal title={github?"Repositories":"Calendars"} close={close}><form onSubmit={submit} className="stack">
     <ErrorLine error={q.error||error}/>
-    {q.isFetching&&<p>Loading authorized sources…</p>}
-    {q.data&&<div className="stack"><h3>{c.provider==="github"?"Repositories":"Calendars"}</h3>{q.data.length?q.data.map(o=><label className="check" key={o.id}><input type="checkbox" checked={selected.includes(o.id)} onChange={e=>setSelected(e.target.checked?[...selected,o.id]:selected.filter(s=>s!==o.id))}/>{o.name||o.id}</label>):<p className="muted">No authorized sources are available.</p>}</div>}
-    <Field label="Initial history (days)"><Input type="number" name="days" min={1} max={365} defaultValue={c.config.historyDays??60} required/></Field>
-    <Field label="Exclude phrases, one per line"><Textarea name="exclude" defaultValue={c.config.exclude?.join("\n")}/></Field>
-    <Button type="submit" disabled={busy||q.isFetching}>Save source settings</Button>
+    {q.isFetching&&<p>Loading…</p>}
+    {q.data&&<div className="stack">{q.data.length?q.data.map(o=><label className="check" key={o.id}><input type="checkbox" checked={selected.includes(o.id)} onChange={e=>setSelected(e.target.checked?[...selected,o.id]:selected.filter(s=>s!==o.id))}/>{o.name||o.id}</label>):<p className="muted">{github?"No repositories are available for this GitHub account.":"No calendars are available."}</p>}</div>}
+    <details><summary>More options</summary><div className="stack">
+      <Field label="Initial history (days)"><Input type="number" name="days" min={1} max={365} defaultValue={c.config.historyDays??60} required/></Field>
+      <Field label="Exclude phrases, one per line"><Textarea name="exclude" defaultValue={c.config.exclude?.join("\n")}/></Field>
+    </div></details>
+    <Button type="submit" disabled={busy||q.isFetching}>{github?"Save repositories":"Save calendars"}</Button>
   </form></Modal>;
 }
 function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>void;notify:Notify}){
@@ -528,7 +552,7 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
     setBusy(true);setError("");try{await api("settings","PATCH",data);await client.invalidateQueries();notify("Settings saved");}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   return <>
-    <section className="panel"><div className="panel-head"><div><h2>Models and privacy</h2><p>Cloud answers send the retrieved source excerpts to the configured provider.</p></div></div>
+    <section className="panel" id="models-privacy"><div className="panel-head"><div><h2>Models and privacy</h2><p>Cloud answers send the retrieved source excerpts to the configured provider.</p></div></div>
     <ErrorLine error={q.error||error}/>
     {q.data&&<form className="settings-form stack" onSubmit={save}>
       <div className="form-grid">
@@ -544,8 +568,8 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
       </div><Button type="submit" disabled={busy}>Save settings</Button>
     </form>}
     </section>
-    <section className="panel below"><div className="panel-head"><div><h2>Account</h2><p>Local account ID <code>{accountId}</code></p></div></div><div className="settings-form inline"><Button variant="outline" onClick={logout}>Sign out</Button><Button variant="danger" onClick={()=>setRemove(true)}>Delete account</Button></div></section>
-    <section className="panel below"><div className="panel-head"><div><h2>Diagnostics</h2><p>Inference usage today (UTC) and recent worker activity</p></div></div>
+    <section className="panel" id="account"><div className="panel-head"><h2>Account</h2></div><div className="settings-form stack"><details><summary>Technical details</summary><p>Local account ID <code>{accountId}</code></p></details><div className="inline"><Button variant="outline" onClick={logout}>Sign out</Button><Button variant="danger" onClick={()=>setRemove(true)}>Delete account</Button></div></div></section>
+    <details className="panel settings-form"><summary>Diagnostics and audit log</summary>    <section className="panel below"><div className="panel-head"><div><h2>Diagnostics</h2><p>Inference usage today (UTC) and recent worker activity</p></div></div>
       <ErrorLine error={diagnostics.error}/>
       {models&&<div className="settings-form inline"><span>{models.requests} requests</span><span>· {models.tokens} tokens</span><span>· {models.reservedCents}¢ reserved</span><span>· {models.failures} failures</span><span>· {models.averageLatencyMs} ms average</span></div>}
       {!!diagnostics.data?.jobs.length&&<ul className="history audit">{diagnostics.data.jobs.map((job,i)=><li key={job.created_at+i}>
@@ -553,6 +577,7 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
       </li>)}</ul>}
     </section>
     <section className="panel below"><div className="panel-head"><div><h2>Audit log</h2><p>Recent integration, settings, and execution events</p></div></div><ErrorLine error={audit.error}/>{audit.data?.length?<ul className="history audit">{audit.data.map(e=><li key={e.id}><span>{e.event}</span><small>{date(e.created_at,true)}</small></li>)}</ul>:<Empty title="No audit events yet"/>}</section>
+    </details>
     {remove&&<Modal title="Delete local account" close={()=>setRemove(false)}><form className="stack" onSubmit={async e=>{e.preventDefault();const confirmation=new FormData(e.currentTarget).get("confirmation");setBusy(true);try{await api("me","DELETE",{confirmation});client.clear();window.location.assign("/");}catch(e){notify(errorText(e));setBusy(false);}}}><p>This permanently deletes this account and its database records.</p><Field label="Type DELETE to confirm"><Input name="confirmation" required/></Field><Button variant="danger" type="submit" disabled={busy}>Delete account and data</Button></form></Modal>}
   </>;
 }

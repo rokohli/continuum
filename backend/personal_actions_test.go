@@ -25,7 +25,7 @@ type fixtureWorkflow struct {
 	Planning        int  `json:"planning_ms"`
 	Calls           int  `json:"model_calls"`
 	Tokens          *int `json:"model_tokens"`
-	Evidence        map[string]string
+	Evidence        map[string]any
 	Steps           []struct {
 		ID, State, Tool string
 		Payload         action

@@ -1,0 +1,354 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var projectDefaultCalendar = regexp.MustCompile(`(?i)\bdefault (?:selected )?calendar\b`)
+var projectAvailableSlot = regexp.MustCompile(`(?i)(?:^|[.!?]\s+)(?:(?:use|pick|find) |schedule [^.!?]*\bat )(?:the )?next available (?:business[- ]hours? )?(?:time|slot)[.!?]?$`)
+var reviewLimitationHeading = regexp.MustCompile(`(?i)\b(?:limitations?|unmeasured|unverified|not verified)\b`)
+var reviewNamedExperiment = regexp.MustCompile(`(?i)\b(?:current|latest) ([^.,;!?]{3,100}?) experiment\b`)
+
+type reviewSource struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+type reviewEntry struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Kind     string `json:"kind"`
+	State    string `json:"state,omitempty"`
+	Heading  string `json:"heading,omitempty"`
+	Passage  string `json:"passage,omitempty"`
+	SourceID string `json:"-"`
+}
+
+type reviewDocument struct {
+	Body    string
+	Entries []reviewEntry
+	Used    map[string]bool
+}
+
+type reviewRecord struct {
+	reviewSource
+	Kind, State, Body string
+}
+
+type reviewTask struct{ Title, Status string }
+
+type checklistFile struct{ id, title, url, path string }
+
+func checklistChoices(project string, files []checklistFile) string {
+	var message strings.Builder
+	message.WriteString("Which checklist should I update for " + project + "? Reply with the number or path.")
+	for i, file := range files {
+		fmt.Fprintf(&message, "\n%d. %s", i+1, file.path)
+	}
+	return message.String()
+}
+
+var checklistReply = regexp.MustCompile(`^(\d+)\s*(?:[.):-]\s*)?(.*)$`)
+
+func chooseChecklist(files []checklistFile, choice string) (checklistFile, bool) {
+	choice = strings.TrimRight(strings.TrimSpace(choice), ".!?")
+	if choice == "" {
+		if len(files) == 1 {
+			return files[0], true
+		}
+		return checklistFile{}, false
+	}
+	if match := checklistReply.FindStringSubmatch(choice); match != nil {
+		n, _ := strconv.Atoi(match[1])
+		rest := strings.TrimSpace(match[2])
+		if n >= 1 && n <= len(files) && (rest == "" || rest == files[n-1].path || strings.HasSuffix(files[n-1].path, "/"+rest)) {
+			return files[n-1], true
+		}
+		if rest != "" {
+			choice = rest
+		}
+	}
+	var exact, suffix []checklistFile
+	for _, file := range files {
+		if file.path == choice {
+			exact = append(exact, file)
+		} else if strings.HasSuffix(file.path, "/"+choice) {
+			suffix = append(suffix, file)
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0], true
+	}
+	if len(exact) == 0 && len(suffix) == 1 {
+		return suffix[0], true
+	}
+	return checklistFile{}, false
+}
+
+func focusReviewEvidence(goal string, tasks []reviewTask, sources []reviewRecord) ([]reviewTask, []reviewRecord) {
+	focus := reviewNamedExperiment.FindStringSubmatch(goal)
+	if focus == nil {
+		return tasks, sources
+	}
+	terms := evidenceTerms(focus[1], nil)
+	if len(terms) == 0 {
+		return tasks, sources
+	}
+	minimum := min(2, len(terms))
+	matches := func(text string) bool {
+		count := 0
+		for _, term := range terms {
+			if includesTerms(text, []string{term}) {
+				count++
+			}
+		}
+		return count >= minimum
+	}
+	sources = slices.DeleteFunc(sources, func(s reviewRecord) bool { return !matches(s.Title + " " + s.Body) })
+	if slices.ContainsFunc(sources, func(s reviewRecord) bool { return s.Kind == "local_file" }) {
+		// For a named current experiment, use matching documents over archived pull-request descriptions.
+		sources = slices.DeleteFunc(sources, func(s reviewRecord) bool { return s.Kind == "pull" && s.State == "closed" })
+	}
+	return slices.DeleteFunc(tasks, func(t reviewTask) bool { return !matches(t.Title) }), sources
+}
+
+func reviewEntries(tasks []reviewTask, sources []reviewRecord) []reviewEntry {
+	entries := make([]reviewEntry, 0, 32)
+	appendEntry := func(entry reviewEntry) {
+		entry.ID = fmt.Sprintf("E%d", len(entries)+1)
+		entries = append(entries, entry)
+	}
+	for _, task := range tasks[:min(len(tasks), 10)] {
+		appendEntry(reviewEntry{Title: task.Title, Kind: "Tracked task", State: task.Status})
+	}
+	for _, s := range sources {
+		if len(entries) >= 32 {
+			break
+		}
+		label := strings.ReplaceAll(s.Kind, "_", " ")
+		if s.Kind == "agent_handoff" || s.Kind == "ai_conversation" || s.Kind == "ai_summary" {
+			label += " (reported)"
+		}
+		if (s.Kind == "issue" || s.Kind == "pull") && (s.State == "open" || s.State == "closed") {
+			appendEntry(reviewEntry{Title: s.Title, Kind: "GitHub " + label, State: s.State, SourceID: s.ID})
+		}
+		heading, added := "", 0
+		for _, block := range strings.Split(strings.ReplaceAll(s.Body, "\r\n", "\n"), "\n\n") {
+			if len(entries) >= 32 || added == 4 {
+				break
+			}
+			block = strings.TrimSpace(block)
+			if strings.HasPrefix(block, "#") && !strings.Contains(block, "\n") {
+				heading = strings.TrimSpace(strings.TrimLeft(block, "#"))
+				continue
+			}
+			// Keep whole passages together so qualifiers cannot be detached from a selected claim.
+			if len(block) < 24 || len(block) > 1200 || !strings.ContainsAny(block[len(block)-1:], ".!?") ||
+				importProject.MatchString(block) || strings.Contains(block, "```") || strings.Contains(block, "~~~") || strings.HasPrefix(block, "|") {
+				continue
+			}
+			appendEntry(reviewEntry{Title: s.Title, Kind: label, Heading: truncate(heading, 160), Passage: block, SourceID: s.ID})
+			added++
+		}
+	}
+	return entries
+}
+
+const reviewStart = "<!-- continuum:project-review -->"
+const reviewEnd = "<!-- /continuum:project-review -->"
+
+func renderProjectReview(doc *reviewDocument, ids []string) (string, error) {
+	if len(ids) == 0 || len(ids) > 8 {
+		return "", errors.New("The planner did not select enough cited project evidence")
+	}
+	byID := map[string]reviewEntry{}
+	for _, entry := range doc.Entries {
+		byID[entry.ID] = entry
+	}
+	var items, excerpts []string
+	used := make(map[string]bool)
+	plain := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "[", "\\[", "]", "\\]")
+	selected := make([]reviewEntry, 0, len(ids))
+	for _, id := range ids {
+		entry, ok := byID[id]
+		if !ok {
+			return "", errors.New("The planner selected unknown or duplicate project evidence")
+		}
+		delete(byID, id)
+		if entry.SourceID != "" {
+			used[entry.SourceID] = true
+		}
+		selected = append(selected, entry)
+	}
+	for _, entry := range doc.Entries {
+		if _, unselected := byID[entry.ID]; unselected && used[entry.SourceID] && reviewLimitationHeading.MatchString(entry.Heading) {
+			selected = append(selected, entry)
+		}
+	}
+	for _, entry := range selected {
+		title := plain.Replace(strings.Join(strings.Fields(entry.Title), " "))
+		if entry.Passage != "" {
+			if entry.Heading != "" {
+				title += " / " + plain.Replace(entry.Heading)
+			}
+			excerpts = append(excerpts, "- **"+title+"** ("+entry.Kind+")\n  > "+strings.ReplaceAll(plain.Replace(entry.Passage), "\n", "\n  > "))
+		} else if entry.Kind != "Tracked task" && entry.State == "closed" {
+			excerpts = append(excerpts, "- **"+title+"** ("+entry.Kind+" · closed)")
+		} else {
+			check := " "
+			if entry.Kind == "Tracked task" && entry.State == "completed" {
+				check = "x"
+			}
+			items = append(items, "- ["+check+"] "+title+" ("+entry.Kind+" · "+strings.ReplaceAll(entry.State, "_", " ")+")")
+		}
+	}
+	section := reviewStart + "\n## Project review\n"
+	if len(items) > 0 {
+		section += "\n### Tracked work\n\n" + strings.Join(items, "\n") + "\n"
+	}
+	if len(excerpts) > 0 {
+		section += "\n### Source excerpts\n\n" + strings.Join(excerpts, "\n\n") + "\n"
+	}
+	section += reviewEnd
+	before, after, found := strings.Cut(doc.Body, reviewStart)
+	if !found && !strings.Contains(doc.Body, reviewEnd) {
+		doc.Used = used
+		return doc.Body + "\n\n" + section + "\n", nil
+	}
+	_, suffix, ends := strings.Cut(after, reviewEnd)
+	if !ends || strings.Count(doc.Body, reviewStart) != 1 || strings.Count(doc.Body, reviewEnd) != 1 {
+		return "", errors.New("The checklist has an incomplete project review section")
+	}
+	doc.Used = used
+	return before + section + suffix, nil
+}
+
+func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req workflowInput, evidence *workflowContext) bool {
+	ctx, owner := r.Context(), uid(r)
+	name := strings.TrimSpace(req.Project)
+	query := req.Goal
+	if name != "" {
+		query = name
+	}
+	scope, err := a.resolveSearchContext(ctx, owner, query, "", "")
+	if err != nil {
+		internal(w, err)
+		return false
+	}
+	if name == "" && (strings.Contains(strings.ToLower(query), "my project") || strings.Contains(strings.ToLower(query), "this project")) && len(scope.Projects) == 0 && len(scope.catalog) == 1 {
+		for _, project := range scope.catalog {
+			scope.Projects = append(scope.Projects, project)
+		}
+	}
+	if scope.Ambiguous || len(scope.Projects) != 1 {
+		fail(w, 422, "Which project should I review? Reply with its name.")
+		return false
+	}
+	project := scope.Projects[0]
+	rows, err := a.db.Query(ctx, `SELECT DISTINCT ON (s.metadata->>'FilePath') s.id,s.title,s.url,s.metadata->>'FilePath'
+ FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+ WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
+ AND s.kind='local_file' AND s.metadata->>'FilePath' ~* '(^|/)checklist\.(md|txt)$'
+ ORDER BY s.metadata->>'FilePath',s.id LIMIT 8`, owner, project.ID)
+	if err != nil {
+		internal(w, err)
+		return false
+	}
+	checklists, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (checklistFile, error) {
+		var item checklistFile
+		err := row.Scan(&item.id, &item.title, &item.url, &item.path)
+		return item, err
+	})
+	if err != nil {
+		internal(w, err)
+		return false
+	}
+	checklists = slices.DeleteFunc(checklists, func(file checklistFile) bool {
+		if !validActionPath(file.path, false) {
+			return true
+		}
+		snapshot, err := inspectActionFile(file.path)
+		return err == nil && snapshot.version == ""
+	})
+	if len(checklists) == 0 {
+		fail(w, 409, "Link one indexed checklist.md or checklist.txt to "+project.Name+" in Memory, then try again.")
+		return false
+	}
+	var file checklistFile
+	ok := len(checklists) == 1
+	if ok {
+		file = checklists[0]
+	} else {
+		file, ok = chooseChecklist(checklists, req.Checklist)
+	}
+	if !ok {
+		fail(w, 422, checklistChoices(project.Name, checklists))
+		return false
+	}
+	c, err := a.workflowConnection(ctx, owner, "files")
+	if err != nil || !validActionPath(file.path, false) || !fileReadable(c, file.path) || !fileWritable(c, file.path, true) {
+		fail(w, 409, "Authorize file editing for the project checklist before planning")
+		return false
+	}
+	snapshot, err := inspectActionFile(file.path)
+	if err != nil || snapshot.version == "" {
+		fail(w, 409, "The project checklist could not be read safely")
+		return false
+	}
+	var taskJSON, sourceJSON json.RawMessage
+	err = a.db.QueryRow(ctx, `SELECT
+ (SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
+ SELECT title,status FROM tasks t
+ WHERE t.owner=e.owner AND t.origin<>'demo' AND t.status NOT IN('dismissed','historical_candidate','suggested')
+ AND (lower(t.project)=e.identifier OR EXISTS(SELECT 1 FROM task_evidence te
+ JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
+ JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed))
+ ORDER BY (status='completed'),priority,due_at NULLS LAST,updated_at DESC,id LIMIT 10)t),
+ (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
+ SELECT s.id,s.kind,s.title,left(s.body,1500) body,s.metadata->>'State' state
+ FROM sources s WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff')
+ AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
+ AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
+ AND s.metadata->>'FilePath' IS DISTINCT FROM $3
+ ORDER BY row_number() OVER (PARTITION BY CASE WHEN s.kind IN('ai_conversation','ai_summary') THEN 'discussion' ELSE s.kind END
+ ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s)
+ FROM entities e WHERE e.owner=$1 AND e.id=$2`, owner, project.ID, file.path).Scan(&taskJSON, &sourceJSON)
+	if err != nil {
+		internal(w, err)
+		return false
+	}
+	var sources []reviewRecord
+	var tasks []reviewTask
+	if err = json.Unmarshal(sourceJSON, &sources); err == nil {
+		err = json.Unmarshal(taskJSON, &tasks)
+	}
+	if err != nil {
+		internal(w, err)
+		return false
+	}
+	tasks, sources = focusReviewEvidence(req.Goal, tasks, sources)
+	entries := reviewEntries(tasks, sources)
+	if len(entries) == 0 {
+		fail(w, 409, "I couldn’t find enough linked project evidence to update the checklist")
+		return false
+	}
+	for _, s := range sources {
+		evidence.projectSources = append(evidence.projectSources, s.reviewSource)
+	}
+	evidence.projectReview = &reviewDocument{Body: snapshot.body, Entries: entries}
+	evidence.checklistVersion = snapshot.version
+	evidence.task.Project = project.Name
+	evidence.evidence = source{ID: file.id, Title: file.title, URL: file.url, Meta: metadata{FilePath: file.path}}
+	evidence.reason = "Prepared from the current checklist and linked project evidence. Review the changes before approval."
+	return true
+}

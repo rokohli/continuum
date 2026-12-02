@@ -47,12 +47,14 @@ func (a *app) routes() http.Handler {
 		a.signIn(w, r)
 	})
 	router.HandleFunc("GET /api/oauth/{provider}/callback", a.protected(a.oauthCallback))
+	router.HandleFunc("GET /api/agent-memory", a.agentMemory)
+	router.HandleFunc("POST /api/agent-memory", a.agentMemory)
 	handlers := map[string]http.HandlerFunc{
 		"GET /api/me": a.me, "POST /api/me/logout": a.logout, "DELETE /api/me": a.deleteAccount,
 		"GET /api/overview": a.overview, "POST /api/demo": a.demo,
 		"GET /api/tasks": a.tasks, "POST /api/tasks": a.createTask, "PATCH /api/tasks/{id}": a.updateTask,
 		"GET /api/tasks/{id}": a.taskDetail, "PUT /api/tasks/{id}/dependencies": a.setDependencies,
-		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search,
+		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/route": a.assistantRoute,
 		"POST /api/memory": a.createPreference, "PATCH /api/memory/{id}": a.correctMemory,
 		"DELETE /api/memory/{id}": a.deleteMemory, "DELETE /api/sources/{id}": a.deleteSource, "GET /api/sources/{id}": a.sourceDetail,
 		"GET /api/entities": a.entities,
@@ -61,7 +63,12 @@ func (a *app) routes() http.Handler {
 		"GET /api/imports/{id}/memories":     a.importMemories,
 		"GET /api/import-conversations/{id}": a.importedConversation,
 		"GET /api/projects":                  a.importProjects, "GET /api/projects/{id}": a.projectTimeline,
+		"GET /api/agent-grants":          a.agentMemoryGrants,
+		"POST /api/agent-grants/{agent}": a.agentMemoryGrant, "DELETE /api/agent-grants/{agent}": a.agentMemoryGrant,
+		"POST /api/projects/{id}/agent-grants/{agent}": a.agentMemoryGrant, "DELETE /api/projects/{id}/agent-grants/{agent}": a.agentMemoryGrant,
+		"POST /api/projects/{id}/codex-grant": a.agentMemoryGrant, "DELETE /api/projects/{id}/codex-grant": a.agentMemoryGrant,
 		"PATCH /api/sources/{id}/project":        a.correctImportProject,
+		"GET /api/connections/files/folders":     a.fileFolders,
 		"POST /api/connections/files/connect":    a.connectFiles,
 		"POST /api/connections/files/pause":      a.controlFiles,
 		"POST /api/connections/files/reindex":    a.controlFiles,
@@ -89,7 +96,8 @@ func (a *app) routes() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		origin := r.Header.Get("Origin")
-		if r.Method != "GET" && r.Method != "HEAD" && origin != a.origin && origin != a.apiOrigin {
+		if r.Method != "GET" && r.Method != "HEAD" && origin != a.origin && origin != a.apiOrigin &&
+			!(r.Method == "POST" && r.URL.Path == "/api/agent-memory" && origin == "") {
 			fail(w, 403, "Invalid request origin")
 			return
 		}

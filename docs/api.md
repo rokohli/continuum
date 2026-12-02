@@ -1,6 +1,6 @@
 # Local API
 
-JSON writes require the configured Origin. Authenticated routes use an HTTP-only session cookie and scope all queries to its account. Errors return an `error` string. See the [OpenAPI contract](openapi.yaml) for the core client workflow.
+Browser writes require the configured Origin and use an HTTP-only session cookie. The agent handoff endpoint uses project bearer tokens and accepts requests without an Origin. Errors return an `error` string. See the [OpenAPI contract](openapi.yaml) for the core client workflow.
 
 | Routes | Purpose |
 | --- | --- |
@@ -18,6 +18,10 @@ JSON writes require the configured Origin. Authenticated routes use an HTTP-only
 | POST /api/imports/{id}/start, /retry, /reprocess, /cancel, /delete | Select items, control the worker, or remove the batch and exclusive evidence |
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
 | GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association |
+| GET /api/agent-grants | List the signed-in owner’s agent grants with project scope and expiry |
+| POST/DELETE /api/agent-grants/{agent} | Issue or revoke one agent’s workspace grant. It covers current and future projects. |
+| POST/DELETE /api/projects/{id}/agent-grants/{agent} | Issue or revoke one project's grant for `codex` or `claude-code`. Issuing a token replaces that agent's previous token |
+| GET/POST /api/agent-memory | Read recent handoffs with optional `q` search or contribute a handoff using a project bearer token |
 | POST /api/connections/files/connect | Approve relative folder paths with `selected` inside the read-only mount. Omit `selected` to resume the saved selection |
 | POST /api/connections/files/pause, /reindex | Pause scheduled indexing or force a new reconciliation of the selected folders |
 | GET /api/connections/files/indexed | List indexed files by path with their type, modification time, section count and first citation. Supports `offset` in pages of 100 |
@@ -30,3 +34,37 @@ JSON writes require the configured Origin. Authenticated routes use an HTTP-only
 | GET/PATCH /api/settings, GET /api/audit, GET /api/diagnostics, GET /api/coding | Preferences, audit events and runner status |
 
 Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. For uncertainty, check the provider before making another proposal.
+
+## Shared project handoffs
+
+On macOS, install the launcher once from the Continuum checkout.
+```sh
+python3 scripts/agent_launcher.py install
+```
+
+Open **Memory → Agent shared memory** and choose **Connect Codex** or **Connect Claude Code**. The selected agent opens in Terminal. The launcher serves only the local Continuum web origin and launches the installed agent CLIs. Install it again if the checkout, web port, or CLI paths change.
+
+To connect without the launcher, use one of these commands from the Continuum checkout.
+
+```sh
+python3 scripts/agent_memory.py connect codex
+python3 scripts/agent_memory.py connect claude-code
+```
+
+Continuum opens in your browser. Sign in if prompted, match the code shown in the terminal, and confirm access to all projects. The terminal launches the agent with its connection ready. Run the other command in a separate terminal to connect a second agent. Set `CONTINUUM_WEB_PORT` if your web app uses a port other than 3000.
+
+A connected session reads project memory before its opening prompt and includes the command to contribute a handoff when the work is ready for another agent. Run `python3 scripts/agent_memory.py context` again to refresh that memory, using the path to this script if the session runs from another repository.
+
+```sh
+python3 scripts/agent_memory.py context
+python3 scripts/agent_memory.py contribute <<'JSON'
+{"project":"PROJECT_ID_FROM_CONTEXT","session":"example-codex-session","title":"Checklist review","summary":"Found one unchecked importer task.","artifacts":["work/checklist.md"],"tests":["Read checklist and compared it with Open Loops"],"remaining":"Test nested import fields."}
+JSON
+python3 scripts/agent_memory.py search 'importer'
+```
+
+The client uses the loopback API. Pass a session identifier with each contribution. Codex can also use `CODEX_THREAD_ID` when available. Workspace connections cover current and future projects in the signed-in account. The context command lists project IDs, and contributions must include the ID of the project they belong to. Use `search --project PROJECT_ID QUERY` to filter a search or `context --offset 100` to page through the project directory. Project-only tokens continue to support contributions without an explicit project ID. The grant determines which agent authored a contribution. Continuum keeps the first report when the same agent submits identical content again. Handoffs appear in the project timeline as agent reports.
+
+Each grant expires after 30 days and can be rotated or revoked independently. Revocation preserves project history. The original Codex CLI, `CONTINUUM_CODEX_TOKEN`, and `/api/projects/{id}/codex-grant` remain supported. Cursor and Antigravity can use the same contract when their provider grants are enabled in a future release.
+
+For manual setup or revocation, open **Terminal setup and tokens** under **Agent shared memory**. Existing project-only grants can be managed in each project timeline. A manually issued token uses `CONTINUUM_AGENT_TOKEN` and `CONTINUUM_API_PORT`. Keep tokens out of prompts and repository files.

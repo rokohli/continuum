@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,42 @@ import (
 func filesOwner(owner string) bool {
 	allowed := os.Getenv("CONTINUUM_FILES_OWNER")
 	return uuidRE.MatchString(allowed) && strings.EqualFold(owner, allowed)
+}
+
+func mountFolders(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || strings.HasPrefix(name, ".") || !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		names = append(names, name)
+		if len(names) == 32 {
+			break
+		}
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		names = []string{"."}
+	}
+	return names, nil
+}
+
+func (a *app) fileFolders(w http.ResponseWriter, r *http.Request) {
+	if !filesOwner(uid(r)) || os.Getenv("CONTINUUM_FILES_PATH") == "" {
+		fail(w, 403, "Enable a read-only folder for this local account in Compose first")
+		return
+	}
+	folders, err := mountFolders(os.Getenv("CONTINUUM_FILES_PATH"))
+	if err != nil {
+		fail(w, 409, "The authorized local folder could not be opened")
+		return
+	}
+	encode(w, 200, map[string]any{"folders": folders, "writes": os.Getenv("CONTINUUM_FILES_ENABLE_WRITES") == "1"})
 }
 
 func (a *app) connectFiles(w http.ResponseWriter, r *http.Request) {

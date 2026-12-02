@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 var (
@@ -33,6 +34,8 @@ var (
 var exampleBlock = regexp.MustCompile(`(?im)^[[:blank:]]*(?:[-*#]+[[:blank:]]*)?(?:example|hypothetical|quotation|quote)[[:blank:]]*:[[:blank:]]*\n[[:blank:]]*\S[^\n]*(?:\n[[:blank:]]*\S[^\n]*)*`)
 
 var comparisonConflict = regexp.MustCompile(`(?i)\b(?:disagree\w*|contradict\w*|conflict\w*)\b`)
+var datedDiscussion = regexp.MustCompile(`(?i)^what did (.+?\b(?:discussion|conversation|chat)) say about (.+?)[?.!]?$`)
+var discussionTopics = regexp.MustCompile(`(?i)\s+and\s+`)
 
 var comparisonSources = []struct {
 	provider string
@@ -110,6 +113,69 @@ type searchEvidence struct {
 	Status    string         `json:"status"`
 	Answer    string         `json:"answer"`
 	Citations []searchResult `json:"citations"`
+}
+
+type discussionQuery struct{ date, topics string }
+
+func parseDatedDiscussion(question string, scope searchContext) discussionQuery {
+	match := datedDiscussion.FindStringSubmatch(question)
+	if match == nil || scope.Ambiguous || len(scope.Projects) != 1 {
+		return discussionQuery{}
+	}
+	return discussionQuery{date: dateValue.FindString(match[1]), topics: match[2]}
+}
+
+// The date scopes the attributed source. Separate sentences can cover different topics.
+func (query discussionQuery) assess(scope searchContext, hits []searchResult, zone string) searchEvidence {
+	date := query.date
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		loc = time.UTC
+	}
+	var evidence []string
+	result := searchEvidence{Status: "attributed", Citations: []searchResult{}}
+	for _, topic := range discussionTopics.Split(query.topics, 4) {
+		terms := evidenceTerms(topic, scope.terms)
+		terms = slices.DeleteFunc(terms, func(term string) bool { return term == "result" })
+		for _, hit := range hits {
+			if !slices.Contains(hit.projects, scope.Projects[0].ID) {
+				continue
+			}
+			sameDate := false
+			if hit.Kind == "ai_conversation" && hit.At != nil {
+				at := hit.At.In(loc)
+				sameDate = strings.EqualFold(date, at.Format("January 2")) || strings.EqualFold(date, at.Format("Jan 2")) || date == at.Format(time.DateOnly)
+			}
+			if hit.Kind == "ai_summary" {
+				for _, line := range importEvidenceLines(hit.rawBody) {
+					if strings.HasPrefix(strings.ToLower(line), "historical ") && strings.EqualFold(date, dateValue.FindString(line)) {
+						sameDate = true
+						break
+					}
+				}
+			}
+			if !sameDate {
+				continue
+			}
+			span := assessSourceSpan(topic, terms, hit, true, true)
+			if !usableSpan(span, true, true) {
+				continue
+			}
+			index := slices.IndexFunc(result.Citations, func(c searchResult) bool { return c.ID == hit.ID })
+			if index == -1 {
+				index = len(result.Citations)
+				result.Citations = append(result.Citations, hit)
+			}
+			result.Citations[index].Evidence = append(result.Citations[index].Evidence, span)
+			evidence = append(evidence, fmt.Sprintf("%s [%d]", span.Text, index+1))
+			break
+		}
+	}
+	if len(evidence) == 0 {
+		return searchEvidence{Status: "unsupported", Answer: "I couldn’t find a linked discussion from that date that addresses the requested topics.", Citations: []searchResult{}}
+	}
+	result.Answer = "The linked discussion mentions:\n\n" + strings.Join(evidence, "\n")
+	return result
 }
 
 func assessSearchEvidence(question string, scope searchContext, hits []searchResult) searchEvidence {

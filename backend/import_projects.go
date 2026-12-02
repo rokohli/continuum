@@ -20,18 +20,21 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
  WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
  ), timeline AS(
- SELECT s.id AS source,s.title,s.body,s.url,s.kind,
+ SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind='agent_handoff' THEN c.provider END AS agent,
+ CASE WHEN s.kind='agent_handoff' THEN s.metadata->'Handoff' END AS handoff,
+ CASE WHEN s.kind='agent_handoff' THEN s.metadata->>'Session' END AS agent_session,
  coalesce(m.fact_at,CASE
  WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
  ELSE s.occurred_at END) AS occurred_at,
  m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement
  FROM linked s LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id))
  SELECT jsonb_build_object('id',p.id,'name',p.name,
  'first_discussed',(SELECT min(occurred_at) FROM timeline),
  'known_status',(SELECT statement FROM timeline WHERE statement ~* '^(status|blocker):' AND occurred_at IS NOT NULL ORDER BY occurred_at DESC LIMIT 1),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
- SELECT source,title,left(body,1600) body,url,kind,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
+ SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
  FROM timeline ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM (
  SELECT id,title,status,origin FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY updated_at DESC LIMIT 25)t),'[]'))

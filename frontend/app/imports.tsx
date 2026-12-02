@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Input, Textarea } from "../components/ui";
 import { api, date, pretty, safeLink, type Memory, type Source, type Task } from "./api";
@@ -26,16 +26,22 @@ type Conversation = {title: string; provider: string; current_node: string; crea
 type Project = {id: string; name: string; evidence_count: number; first_discussed?: string};
 type Timeline = {
   name: string; first_discussed?: string; known_status?: string;
-  events: {source: string; title: string; body: string; url: string; kind: string; occurred_at?: string; memory?: string; statement?: string; fact_type?: string; resolution?: string}[];
+  events: {
+    source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string;
+    handoff?:{summary:string; artifacts?:string[]; tests?:string[]; remaining?:string};
+    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string;
+  }[];
   tasks: Pick<Task,"id"|"title"|"status">[];
 };
 
 const providerName = (value: string) => value === "chatgpt" ? "ChatGPT" : "Claude";
 const message = (error: unknown) => error instanceof Error ? error.message : "Operation failed";
+const decisionStatus:Record<string,string>={proposal:"Proposed",current:"Current",superseded:"Superseded",needs_review:"Uncertain"};
 const processing = (status?: string) => status === "queued" || status === "running";
 
 function Problem({error}:{error:unknown}) {
-  return error ? <p role="alert" className="form-error">{message(error)}</p> : null;
+  if (!error) return null;
+  return <p role="alert" className="form-error">{typeof error==="string"?error:message(error)}</p>;
 }
 
 function Pages({page, size, count, setPage}:{page:number; size:number; count:number; setPage:(page:number)=>void}) {
@@ -71,7 +77,7 @@ export function ImportSettings({notify}:{notify:(text:string)=>void}) {
   }
 
   return <section className="panel below" id="data-memory">
-    <div className="panel-head"><div><h2>Data &amp; Memory</h2><p>Import AI conversations and memory summaries.</p></div></div>
+    <div className="panel-head"><div><h2>Imports</h2><p>Import AI conversations and memory summaries.</p></div></div>
     <form className="settings-form stack" onSubmit={preview} aria-label="Preview an AI import">
       <h3>Import</h3>
       <div className="form-grid">
@@ -130,16 +136,22 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
     <Problem error={batch.error||error}/>
     {b&&<>
       <p role="status">{providerName(b.provider)} · {pretty(b.status)}{b.error&&" · "+b.error}</p>
+      {b.status==="preview"&&<p className="muted">Project matches are available after import.</p>}
+      {/* TODO: Include project-match counts in the import preview once the backend computes them before import. */}
       <dl className="import-stats">
         <div><dt>Detected</dt><dd>{b.conversations}</dd></div>
         <div><dt>Messages processed</dt><dd>{b.messages_processed} / {b.messages_selected}</dd></div>
         <div><dt>Memories</dt><dd>{b.memories}</dd></div><div><dt>Entities</dt><dd>{b.entities}</dd></div>
         <div><dt>Potential tasks</dt><dd>{b.tasks}</dd></div><div><dt>Duplicate messages</dt><dd>{b.duplicates}</dd></div>
         <div><dt>Processing failures</dt><dd>{b.failures} excerpts · {b.failed_attempts} attempts</dd></div>
-        <div><dt>Input / output tokens</dt><dd>{b.input_tokens} / {b.output_tokens}</dd></div>
-        <div><dt>Embedding operations</dt><dd>{b.embedding_operations}</dd></div><div><dt>Estimated cost</dt><dd>{b.reserved_cents}¢</dd></div>
+
+        <div><dt>Estimated cost</dt><dd>{b.reserved_cents}¢</dd></div>
         {b.started_at&&b.completed_at&&<div><dt>Elapsed</dt><dd>{Math.round((Date.parse(b.completed_at)-Date.parse(b.started_at))/1000)}s</dd></div>}
       </dl>
+      <details><summary>Processing details</summary><dl className="import-stats">
+        <div><dt>Input / output tokens</dt><dd>{b.input_tokens} / {b.output_tokens}</dd></div>
+        <div><dt>Embedding operations</dt><dd>{b.embedding_operations}</dd></div>
+      </dl></details>
       {processing(b.status)&&b.messages_selected>0&&<progress aria-label="Messages processed" value={b.messages_processed} max={b.messages_selected}/>}
       {b.skipped_files>0&&<p>{b.skipped_files} archive entries were outside the supported formats. Original attachments and binaries are excluded.</p>}
       {b.raw_expires&&<p>Encrypted original retained until {date(b.raw_expires,true)}.</p>}
@@ -228,31 +240,187 @@ export function ImportedConversation({source,conversation}:{source:string;conver
   </section>;
 }
 
+const memoryAgents:Record<string,string> = {codex:"Codex", "claude-code":"Claude Code"};
+
 export function ProjectTimelines({open}:{open:(id:string)=>void}) {
   const [id,setId]=useState(""),[page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
+  const [tab,setTab]=useState("Timeline");
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
-  const timeline=useQuery({queryKey:["project",id,page],queryFn:()=>api<Timeline>(`projects/${id}?offset=${page*50}`),enabled:!!id});
+  const selected=id||projects.data?.[0]?.id||"";
+  const timeline=useQuery({queryKey:["project",selected,page],queryFn:()=>api<Timeline>(`projects/${selected}?offset=${page*50}`),enabled:!!selected});
   const p=timeline.data;
-  return <section className="panel below">
-    <div className="panel-head"><h2>Project timelines</h2></div>
-    <div className="settings-form stack">
-      <Problem error={projects.error||timeline.error}/>
-      {projects.data?.length===0&&<p>No projects have linked evidence yet.</p>}
-      {!!projects.data?.length&&<label className="field"><span>Project</span><select value={id} onChange={e=>{setId(e.target.value);setPage(0);}}><option value="">Select a project</option>
-        {projects.data.map(item=><option key={item.id} value={item.id}>{item.name} ({item.evidence_count})</option>)}
-      </select></label>}
-      {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={next=>{setProjectPage(next);setId("");}}/>}
-      {p&&<><h3>{p.name}</h3><p>First dated evidence · {date(p.first_discussed,true)}</p>
+  const seen=new Set<string>();
+  const entries=p?.events.filter(event=>{
+    if(tab==="Decisions")return event.fact_type==="decision";
+    if(tab==="Sources"){
+      if(seen.has(event.source))return false;
+      seen.add(event.source);
+    }
+    return true;
+  })??[];
+  return <div className="memory-layout">
+    <nav className="project-nav stack" aria-label="Projects">
+      <h2>Projects</h2>
+      <Problem error={projects.error}/>
+      {projects.data?.length===0&&<p className="muted">No projects have linked evidence yet.</p>}
+      {projects.data?.map(item=><Button key={item.id} variant={selected===item.id?"outline":"ghost"}
+        aria-pressed={selected===item.id} onClick={()=>{setId(item.id);setPage(0);}}>{item.name}</Button>)}
+      {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={next=>{setProjectPage(next);setId("");setPage(0);}}/>}
+    </nav>
+    <section className="panel stack project-timeline" aria-label="Project memory">
+      <Problem error={timeline.error}/>
+      {selected&&timeline.isPending&&<p role="status">Loading project…</p>}
+      {p&&<>
+        <h2>{p.name}</h2>
+        {p.first_discussed&&<small>First dated evidence · {date(p.first_discussed,true)}</small>}
         {p.known_status&&<p>{p.known_status}</p>}
-        {!!p.tasks.length&&<ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul>}
-        <ul className="history">{p.events.map(ev=><li key={ev.source+ev.memory}>
-          <div><strong>{ev.statement||ev.title}</strong><br/>
-            <small>{date(ev.occurred_at,true)}{ev.fact_type&&" · "+pretty(ev.fact_type)}{ev.resolution&&" · "+pretty(ev.resolution)}</small>
-            {safeLink(ev.url)&&<><br/><a href={safeLink(ev.url)}>View evidence</a></>}
+        <div className="tabs" aria-label="Project view">{["Timeline","Decisions","Sources"].map(name=><Button key={name}
+          aria-pressed={tab===name} variant={tab===name?"outline":"ghost"} onClick={()=>{setTab(name);setPage(0);}}>{name}</Button>)}</div>
+        {tab==="Timeline"&&!!p.tasks.length&&<details><summary>Commitments</summary><ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul></details>}
+        {!entries.length&&<p className="muted">No {tab==="Decisions"?"decisions":"entries"} on this page.</p>}
+        <ul className="history project-entries">{entries.map(ev=><li key={ev.source+(ev.memory??"")}>
+          <div className="stack"><strong>{tab==="Sources"?ev.title:ev.statement||ev.title}</strong>
+            <small>{ev.kind==="agent_handoff"&&"Agent report from "+(memoryAgents[ev.agent??""]??"connected agent")+" · "}{date(ev.occurred_at,true)}
+              {ev.fact_type&&" · "+pretty(ev.fact_type)}{ev.resolution&&" · "+(decisionStatus[ev.resolution]??pretty(ev.resolution))}</small>
+            {ev.kind==="agent_handoff"&&<div className="stack agent-report">
+              <p className="preline">{ev.handoff?.summary??(ev.body.split("\n").slice(1).join("\n")||ev.body)}</p>
+              <span className="pill">Agent reported</span>
+              {ev.handoff?.artifacts?.length?<div><strong>Artifacts</strong><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>:null}
+              {ev.handoff?.tests?.length?<div><strong>Reported checks</strong><ul>{ev.handoff.tests.map((test,i)=><li key={i}>{test}</li>)}</ul></div>:null}
+              {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
+              {ev.agent_session&&<details><summary>Technical details</summary><p>Agent session · {ev.agent_session}</p></details>}
+            </div>}
+            <a href={safeLink(ev.url)??"/?view=memory&source="+ev.source}>View evidence</a>
           </div>
         </li>)}</ul>
         {(page>0||p.events.length>=50)&&<Pages page={page} size={50} count={p.events.length} setPage={setPage}/>}
       </>}
+    </section>
+    <div className="stack"><AgentConnections project={p?selected:undefined}/><RetrievalLog/></div>
+  </div>;
+}
+
+function RetrievalLog() {
+  const [open,setOpen]=useState(false);
+  const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
+  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read handoffs ("));
+  // TODO: Show per-session project and evidence IDs when agent reads record that metadata.
+  return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>Codex retrieval log</summary>
+    <p className="muted">Recent workspace audit records show when Codex read handoffs and the scope of its grant.</p>
+    <Problem error={audit.error}/>
+    {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
+    {reads?.length===0&&<p>No recent Codex retrievals.</p>}
+    {!!reads?.length&&<ul className="history">{reads.map(row=><li key={row.id}>
+      <span>{row.event.endsWith("(project)")?"Project-only read":"Workspace read"}</span><small>{date(row.created_at,true)}</small>
+    </li>)}</ul>}
+  </details>;
+}
+
+async function macLauncher<T>(path:string, body:unknown):Promise<T> {
+  let response:Response;
+  try {
+    response=await fetch("http://127.0.0.1:8319/"+path,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+  } catch {
+    throw new Error("The Mac launcher is unavailable. Use the terminal command below.");
+  }
+  const data=await response.json().catch(()=>null);
+  if(!response.ok)throw new Error(data?.error??"The Mac launcher couldn't open this connection.");
+  return data as T;
+}
+
+export function AgentConnections({project}:{project?:string}) {
+  const client=useQueryClient();
+  const [pair,setPair]=useState<{agent:string;hash:string}>();
+  const [notice,setNotice]=useState("");
+  const [problem,setProblem]=useState<unknown>();
+  const [busy,setBusy]=useState(false);
+  const section=useRef<HTMLElement>(null);
+  useEffect(()=>{
+    const params=new URLSearchParams(window.location.search);
+    const agent=params.get("connectAgent")??"", hash=params.get("connectHash")??"";
+    if(params.get("connectScope")==="all"&&Object.hasOwn(memoryAgents,agent)&&/^[a-f0-9]{64}$/.test(hash)) {
+      setPair({agent,hash});
+      section.current?.focus();
+    }
+  },[]);
+  function clearPair() {
+    const url=new URL(window.location.href);
+    for(const name of ["connectAgent","connectHash","connectScope"])url.searchParams.delete(name);
+    window.history.replaceState(window.history.state,"",url);
+    setPair(undefined);
+  }
+  async function connect(agent:string) {
+    if(busy)return;
+    setBusy(true);setProblem(undefined);setNotice("");
+    try {
+      const {tokenHash}=pair?{tokenHash:pair.hash}:await macLauncher<{tokenHash:string}>("prepare",{agent});
+      await api(`agent-grants/${agent}`,"POST",{tokenHash});
+      await client.invalidateQueries({queryKey:["agent-grants"]});
+      if(pair) {
+        clearPair();
+        setNotice(memoryAgents[agent]+" connected. Return to Terminal.");
+      } else {
+        await macLauncher("launch",{tokenHash});
+        setNotice(memoryAgents[agent]+" was opened in Terminal.");
+      }
+    } catch(e) {setProblem(e);} finally {setBusy(false);}
+  }
+  return <section className="panel below" tabIndex={-1} ref={section}>
+    <div className="panel-head"><h2>Codex access</h2></div>
+    <div className="settings-form stack">
+      <p>Connect an agent across all current and future projects for 30 days. A new connection replaces its previous workspace connection.</p>
+      {pair&&<p>Check that your terminal shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
+      <div className="inline">
+        {(pair?[pair.agent]:Object.keys(memoryAgents)).map(agent=><Button key={agent} disabled={busy} onClick={()=>void connect(agent)}>Connect {memoryAgents[agent]}</Button>)}
+        {pair&&<Button variant="outline" disabled={busy} onClick={clearPair}>Cancel</Button>}
+      </div>
+      {notice&&<p role="status">{notice}</p>}
+      <Problem error={problem}/>
+      {!pair&&<><AgentMemoryGrant/>{project?<AgentMemoryGrant key={project} project={project}/>:
+        <small>Choose a project in Memory to issue a project-only token.</small>}</>}
     </div>
+  </section>;
+}
+
+function AgentMemoryGrant({project}:{project?:string}) {
+  const client=useQueryClient();
+  const grants=useQuery({queryKey:["agent-grants"],queryFn:()=>api<{agent:string;project:string|null;expires_at:string}[]>("agent-grants")});
+  const [agent,setAgent]=useState("codex");
+  const [token,setToken]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
+  const [error,setError]=useState<unknown>();
+  const command="python3 scripts/agent_memory.py connect "+agent;
+  const grant=grants.data?.find(item=>item.agent===agent&&(item.project??undefined)===project);
+  const active=!!grant&&Date.parse(grant.expires_at)>Date.now();
+  async function change(revoke:boolean) {
+    setBusy(true);setError(undefined);setNotice("");
+    try {
+      const result=await api<{token:string}>(`${project?`projects/${project}/`:""}agent-grants/${agent}`,revoke?"DELETE":"POST");
+      setToken(revoke?"":result.token);
+      await client.invalidateQueries({queryKey:["agent-grants"]});
+      setNotice(revoke?memoryAgents[agent]+" token revoked.":"Copy the token now. It is only shown once.");
+    } catch(e) {setError(e);} finally {setBusy(false);}
+  }
+  return <section className="stack grant-card" aria-label={project?"Project-only access":"Workspace access"}>
+    <h3>{project?"Project-only access":"Workspace access"}</h3>
+    <p className="muted">{project?"Read and contribute handoffs for this project.":"Read and contribute handoffs across current and future projects."}</p>
+    <label className="field"><span>Agent</span><select value={agent} disabled={busy} onChange={event=>{setAgent(event.target.value);setToken("");setNotice("");setError(undefined);}}>
+      {Object.entries(memoryAgents).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+    </select></label>
+    <Problem error={grants.error}/>
+    {grant?<p role="status">{active?"Expires":"Expired"} {date(grant.expires_at,true)}</p>:grants.data&&<p>No grant issued.</p>}
+    {!project&&<details><summary>Setup details</summary><p>Run this command from the Continuum checkout.</p><code>{command}</code>
+      <div className="inline"><Button variant="outline" onClick={async()=>{
+        try {await navigator.clipboard.writeText(command);setError(undefined);setNotice("Connect command copied.");}
+        catch {setError(new Error("Copy the command shown above."));}
+      }}>Copy connect command</Button></div></details>}
+    <div className="inline">
+      <Button variant="outline" disabled={busy} onClick={()=>void change(false)}>{active?"Replace":"Issue"} {memoryAgents[agent]} token</Button>
+      <Button variant="outline" disabled={busy||!grant} onClick={()=>void change(true)}>Revoke {memoryAgents[agent]} token</Button>
+    </div>
+    {token&&<label className="field"><span>{memoryAgents[agent]} token</span><Input value={token} readOnly autoComplete="off" onFocus={event=>event.target.select()}/></label>}
+    {notice&&<p role="status">{notice}</p>}
+    <Problem error={error}/>
   </section>;
 }

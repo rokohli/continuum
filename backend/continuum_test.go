@@ -618,6 +618,16 @@ func TestOAuthStateAndCredentialStorage(t *testing.T) {
 	if params.Get("scope") != gmailRead || params.Get("state") == "" || params.Get("code_challenge_method") != "S256" {
 		t.Fatalf("incorrect auth parameters: %s", authorization.RawQuery)
 	}
+	var writeStart struct{ URL string }
+	user.call("POST", "connections/gmail/start", map[string]bool{"write": true}, 200, &writeStart)
+	writeAuth, err := url.Parse(writeStart.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeScope := writeAuth.Query().Get("scope")
+	if !strings.Contains(writeScope, gmailRead) || !strings.Contains(writeScope, gmailCompose) || !strings.Contains(writeScope, gmailSend) {
+		t.Fatalf("connect should request read and write together: %s", writeScope)
+	}
 	callback := "oauth/gmail/callback?code=synthetic&state=" + url.QueryEscape(params.Get("state"))
 	other.call("GET", callback, nil, 400, nil)
 	user.call("GET", callback, nil, 303, nil)

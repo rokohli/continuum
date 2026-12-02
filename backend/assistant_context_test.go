@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -51,10 +53,91 @@ func TestAssistantProjectWork(t *testing.T) {
 	}
 }
 
+func TestAssistantNextItemFromSelectedGitHubRepository(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	const repo = "sift-jobs/job-application-agent"
+	const next = "i want to work on the next open item for sift"
+	const issue = "https://github.com/" + repo + "/issues/42"
+	ctx := t.Context()
+	credential := a.seal([]byte(`{"access_token":"fixture"}`), user.owner+":github")
+	if _, err := a.db.Exec(ctx, `WITH c AS (
+ INSERT INTO connections(owner,provider,account,credential,config) VALUES($1,'github','fixture-user',$2,'{"selected":[]}') RETURNING owner,id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT owner,id,'sift','repository','Sift','Alias: Sift','',now(),'{}','fixture' FROM c RETURNING owner,id
+ ), e AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'repository',$3,$3) RETURNING owner,id
+ ) INSERT INTO source_entities(owner,source,entity,relationship) SELECT e.owner,s.id,e.id,'confirmed' FROM e JOIN s USING(owner)`, user.owner, credential, repo); err != nil {
+		t.Fatal(err)
+	}
+	var checks int
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		checks++
+		if r.Method != "GET" || r.URL.Host != "api.github.com" || r.URL.Path != "/repos/"+repo+"/issues" ||
+			r.URL.Query().Get("state") != "open" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Fatalf("unexpected GitHub request: %s %s", r.Method, r.URL)
+		}
+		return respond(200, `[
+ {"number":40,"title":"Automated pull request","state":"open","pull_request":{}},
+ {"number":41,"title":"An unassigned issue","state":"open"},
+ {"number":42,"title":"Fix project matching","state":"open","assignees":[{"login":"fixture-user"}]},
+ {"number":43,"title":"Closed issue","state":"closed"}
+]`), nil
+	})
+	lookup := func(question string) assistantReply {
+		t.Helper()
+		var reply assistantReply
+		user.call("POST", "memory/search", map[string]any{"question": question, "assistant": true}, 200, &reply)
+		return reply
+	}
+	if reply := lookup(next); reply.Work != nil || !reply.GitHub || !strings.Contains(reply.Answer, repo) || checks != 0 {
+		t.Fatalf("unselected repo should surface a precise setup message: %+v", reply)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET config=jsonb_build_object('selected',jsonb_build_array($2::text)) WHERE owner=$1 AND provider='github'`, user.owner, repo); err != nil {
+		t.Fatal(err)
+	}
+	for _, question := range []string{next, repo, "Start the next open item for Sift"} {
+		reply := lookup(question)
+		if reply.Work == nil || reply.Work.URL != issue || reply.Work.Title != "#42 Fix project matching" || len(reply.Items) != 1 || len(reply.Citations) != 0 {
+			t.Fatalf("%q did not resolve to a current issue: %+v", question, reply)
+		}
+	}
+	spool := t.TempDir()
+	t.Setenv("CODING_OWNER_ID", user.owner)
+	t.Setenv("CODING_REPOSITORIES", repo)
+	t.Setenv("CODING_SPOOL", spool)
+	var run struct{ ID, Hash string }
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "startWork": true,
+		"payload": action{Repository: repo, Intent: "coding", Prompt: "Work on " + issue}}, 201, &run)
+	dir := filepath.Join(spool, run.ID)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("runner started before approval: %v", err)
+	}
+	user.call("POST", "runs/"+run.ID+"/approve", map[string]string{"hash": run.Hash}, 200, nil)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicFile(filepath.Join(dir, "result.json"), []byte(`{"status":"observed","result":{"summary":"Fixture coding report"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		State   string
+		Outcome map[string]any
+	}
+	user.call("GET", "runs/"+run.ID, nil, 200, &result)
+	if result.State != "observed" || result.Outcome["summary"] != "Fixture coding report" {
+		t.Fatalf("approved run did not produce a reviewable result: %+v", result)
+	}
+}
+
 func TestAssistantCalendarAgenda(t *testing.T) {
 	a := fixtureApp(t)
 	user, other := register(t, a), register(t, a)
-	const question = "do i have anything on my calendar for this coming week"
+	const question = "is there anything on my calendar for this coming week"
 	request := map[string]any{"question": question, "assistant": true}
 	var reply assistantReply
 	user.call("POST", "memory/search", request, 200, &reply)

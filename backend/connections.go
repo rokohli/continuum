@@ -429,7 +429,7 @@ func (a *app) conditionalGet(ctx context.Context, token, endpoint, etag string, 
 }
 
 func (a *app) connections(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(c)-'owner'-'credential'-'cursor' ORDER BY provider),'[]') FROM connections c WHERE owner=$1 AND provider NOT IN('chatgpt','claude')`, uid(r))
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(c)-'owner'-'credential'-'cursor' ORDER BY provider),'[]') FROM connections c WHERE owner=$1 AND provider NOT IN('chatgpt','claude','codex','claude-code')`, uid(r))
 }
 
 var repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -541,7 +541,7 @@ func (a *app) disconnect(w http.ResponseWriter, r *http.Request) {
 	var provider string
 	var credential []byte
 	var busy bool
-	err = tx.QueryRow(ctx, `SELECT provider,credential,EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND (connection=$2 OR source IN(SELECT id FROM sources WHERE owner=$1 AND connection=$2)) AND state='executing') FROM connections WHERE owner=$1 AND id=$2 AND provider NOT IN('chatgpt','claude') FOR UPDATE`, owner, id).Scan(&provider, &credential, &busy)
+	err = tx.QueryRow(ctx, `SELECT provider,credential,EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND (connection=$2 OR source IN(SELECT id FROM sources WHERE owner=$1 AND connection=$2)) AND state='executing') FROM connections WHERE owner=$1 AND id=$2 AND provider NOT IN('chatgpt','claude','codex','claude-code') FOR UPDATE`, owner, id).Scan(&provider, &credential, &busy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Connection not found")
 		return
