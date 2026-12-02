@@ -103,6 +103,17 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	if _, err = a.db.Exec(t.Context(), `INSERT INTO tasks(owner,title,project,status) VALUES($1,'Finish pagination','atlas','open')`, user.owner); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = a.db.Exec(t.Context(), `WITH tasks_inserted AS (
+ INSERT INTO tasks(owner,title,project,status,origin) VALUES
+ ($1,'Private mail appointment','atlas','open','gmail'),
+ ($1,'Private calendar appointment','atlas','open','calendar'),
+ ($1,'Task associated only by private evidence','','open','manual')
+ RETURNING id, title
+ ) INSERT INTO task_evidence(owner,task,source) SELECT $1,t.id,s.id FROM tasks_inserted t
+ JOIN sources s ON s.owner=$1 AND s.remote_id='private-mail'
+ WHERE t.title='Task associated only by private evidence'`, user.owner); err != nil {
+		t.Fatal(err)
+	}
 	contextView := call("GET", "?view=context", keyA, "", 200)
 	for _, want := range []string{"Finish pagination", "Keep checklist state in checklist.md", "Quartz import", "agent_reported"} {
 		if !strings.Contains(contextView, want) {
@@ -111,6 +122,9 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	}
 	if strings.Contains(contextView, "Private mail") || strings.Contains(contextView, "9999") || strings.Contains(contextView, "Quartz invoice") {
 		t.Fatalf("project context exposed personal mail: %s", contextView)
+	}
+	if strings.Contains(contextView, "Private calendar") || strings.Contains(contextView, "private evidence") {
+		t.Fatalf("project context exposed tasks from private sources: %s", contextView)
 	}
 	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "9999") || strings.Contains(searched, "Private mail") {
 		t.Fatalf("project search leaked or missed evidence: %s", searched)

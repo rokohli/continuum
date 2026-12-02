@@ -153,10 +153,15 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			err = tx.QueryRow(ctx, `SELECT
  (SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
  SELECT t.id,t.title,t.status,t.due_at FROM tasks t
- WHERE t.owner=$1 AND t.origin<>'demo' AND t.status IN('open','in_progress','waiting','awaiting_review','blocked')
+ WHERE t.owner=$1 AND t.origin NOT IN('demo','gmail','calendar')
+ AND t.status IN('open','in_progress','waiting','awaiting_review','blocked')
  AND (lower(t.project)=(SELECT lower(identifier) FROM entities WHERE owner=$1 AND id=$2::uuid)
  OR EXISTS(SELECT 1 FROM task_evidence te JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=$2::uuid AND x.relationship<>'excluded'))
+ JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=$2::uuid AND x.relationship<>'excluded'
+ AND NOT s.suppressed AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND NOT EXISTS(SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
+ AND excluded.relationship='excluded')))
  ORDER BY t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(m)),'[]') FROM (
  SELECT m.statement,m.decision_state,m.fact_type,s.id AS source FROM memories m
