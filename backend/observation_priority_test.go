@@ -1,0 +1,135 @@
+package main
+
+import (
+	"context"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Compare the published trial candidates in briefing API order. The shadow
+// cannot publish additional candidates or modify their feedback or positions.
+func observationPrioritySnapshot(ctx context.Context, conn *pgx.Conn, owner string) ([]observationPriority, error) {
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	rows, err := tx.Query(ctx, `WITH listed AS (
+ SELECT DISTINCT ON (coalesce(p.task,p.id)) p.id,p.reason,p.due_at,p.confidence,
+        coalesce(t.status,'') AS status,coalesce(t.priority,0) AS priority,t.due_at AS task_due,
+        EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
+        WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS unfinished_dependency
+ FROM proactive_current p LEFT JOIN proactive_confirmed_tasks t ON (t.owner,t.id)=(p.owner,p.task)
+ WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task
+ AND prior.observation_trial AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
+ ORDER BY coalesce(p.task,p.id),(p.reason='task_blocked') DESC,p.due_at NULLS LAST,p.confidence DESC,p.observed_at DESC,p.id
+ ) SELECT now(),id,reason,due_at,confidence,status,priority,task_due,unfinished_dependency
+ FROM listed ORDER BY due_at NULLS LAST,confidence DESC,id LIMIT 20`, owner)
+	if err != nil {
+		return nil, err
+	}
+	var now time.Time
+	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (observationPriorityCandidate, error) {
+		var c observationPriorityCandidate
+		err := row.Scan(&now, &c.id, &c.reason, &c.due, &c.confidence, &c.taskStatus, &c.taskPriority, &c.taskDue, &c.unfinishedDependency)
+		return c, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rankObservationPriorities(candidates, now), nil
+}
+
+func TestObservationPriorityReadOnlyShadow(t *testing.T) {
+	dsn, owner := os.Getenv("CONTINUUM_OBSERVATION_SHADOW_DSN"), os.Getenv("CONTINUUM_OBSERVATION_SHADOW_OWNER")
+	if dsn == "" || !uuidRE.MatchString(owner) {
+		t.Skip("set the authorized local shadow DSN and account ID")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal("could not connect to the authorized local shadow database")
+	}
+	defer conn.Close(context.Background())
+	start := time.Now()
+	ranked, err := observationPrioritySnapshot(ctx, conn, owner)
+	if err != nil {
+		t.Fatal("could not read the observation trial snapshot")
+	}
+	for i, item := range ranked {
+		t.Logf("baseline=%d shadow=%d reason=%s score=%d evidence=%s", item.baselineRank, i+1, item.candidate.reason, item.points, strings.Join(item.explanations, "; "))
+	}
+	t.Logf("compared=%d snapshot_and_rank_time=%s model_calls=0 model_tokens=0", len(ranked), time.Since(start))
+}
+
+func TestObservationPriorityRank(t *testing.T) {
+	now := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	due := func(after time.Duration) *time.Time { due := now.Add(after); return &due }
+	candidates := []observationPriorityCandidate{
+		{id: "incidental due date", reason: "file_note", due: due(time.Hour), confidence: 80},
+		{id: "schedule conflict", reason: "calendar_conflict", due: due(3 * time.Hour), confidence: 90},
+		{id: "important blocked deadline", taskStatus: "blocked", taskPriority: 1, taskDue: due(48 * time.Hour), confidence: 100, unfinishedDependency: true},
+		{id: "waiting commitment", taskStatus: "waiting", taskPriority: 2, confidence: 100},
+		{id: "direct commitment", reason: "mail_commitment", confidence: 90},
+		{id: "first tie", reason: "file_note", confidence: 80},
+		{id: "second tie", reason: "file_note", confidence: 80},
+	}
+	ranked := rankObservationPriorities(candidates, now)
+	want := []int{3, 2, 1, 4, 5, 6, 7}
+	for i, item := range ranked {
+		if item.baselineRank != want[i] || item.candidate.id != candidates[want[i]-1].id {
+			t.Fatalf("rank %d: got %q in baseline position %d, want position %d", i+1, item.candidate.id, item.baselineRank, want[i])
+		}
+	}
+	for _, explanation := range []string{"Confirmed commitment deadline is within 7 days", "Commitment is marked high priority", "A dependency remains unfinished", "Observation confidence 100/100"} {
+		if !slices.Contains(ranked[0].explanations, explanation) {
+			t.Fatalf("missing evidence %q in %v", explanation, ranked[0].explanations)
+		}
+	}
+}
+
+func TestObservationPrioritySnapshot(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a).owner
+	ctx := t.Context()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO proactive_monitor(owner,config) VALUES($1,'{"enabled":true,"observationTrial":true,"sources":["tasks"],"confidence":75}')`, owner)
+	exec(`INSERT INTO tasks(owner,title,status,priority,due_at) VALUES
+ ($1,'Routine due soon','open',3,now()+interval '1 hour'),
+ ($1,'Important blocker','blocked',1,now()+interval '2 days'),
+ ($1,'Old source observation','open',1,now()+interval '1 hour'),
+ ($1,'Already resolved','open',1,now()+interval '1 hour'),
+ ($1,'Low confidence noise','open',1,now()+interval '1 hour'),
+ ($1,'Not shown','open',1,now()+interval '1 hour')`, owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,shown_at,observation_trial,expires_at,trial_feedback)
+ SELECT owner,title,'tasks',id,CASE WHEN status='blocked' THEN 'task_blocked' ELSE 'task_due' END,
+ CASE WHEN title='Low confidence noise' THEN 60 ELSE 100 END,due_at,now(),CASE WHEN title<>'Not shown' THEN now() END,true,
+ CASE WHEN title='Old source observation' THEN now()-interval '1 day' END,
+ CASE WHEN title='Already resolved' THEN 'resolved' ELSE '' END FROM tasks WHERE owner=$1`, owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,shown_at,observation_trial)
+ SELECT owner,'same commitment','tasks',id,'task_due',100,due_at,now(),now(),true FROM tasks WHERE owner=$1 AND title='Important blocker'`, owner)
+	conn, err := a.db.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	ranked, err := observationPrioritySnapshot(ctx, conn.Conn(), owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ranked) != 2 || ranked[0].baselineRank != 2 || ranked[0].candidate.reason != "task_blocked" || ranked[1].baselineRank != 1 || ranked[1].candidate.reason != "task_due" {
+		t.Fatalf("expected the high priority blocker before the routine deadline, with one row per task and stale, resolved, noisy and unpublished rows excluded: %+v", ranked)
+	}
+}
