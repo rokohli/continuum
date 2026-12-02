@@ -16,6 +16,11 @@ func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
+	view := r.URL.Query().Get("view")
+	if view != "" && view != "decisions" && view != "sources" {
+		fail(w, 400, "Choose a project timeline view")
+		return
+	}
 	a.query(w, r, `WITH linked AS (
  SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
  WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
@@ -29,16 +34,34 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement
  FROM linked s LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id))
+ LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ ), visible AS (
+ SELECT * FROM timeline WHERE $4='' OR ($4='decisions' AND fact_type='decision')
+ UNION ALL
+ SELECT * FROM (SELECT DISTINCT ON (source) * FROM timeline WHERE $4='sources'
+ ORDER BY source,occurred_at DESC NULLS LAST,memory) one_per_source
+ )
  SELECT jsonb_build_object('id',p.id,'name',p.name,
  'first_discussed',(SELECT min(occurred_at) FROM timeline),
  'known_status',(SELECT statement FROM timeline WHERE statement ~* '^(status|blocker):' AND occurred_at IS NOT NULL ORDER BY occurred_at DESC LIMIT 1),
+ 'objectives',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.source,item.statement) FROM (
+ SELECT DISTINCT s.id AS source,left(objective,500) AS statement FROM linked s
+ CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,objective}','[]')) goal(objective)
+ ORDER BY s.id,statement LIMIT 8) item),'[]'),
+ 'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
+ SELECT DISTINCT ON (e.id) e.id,e.name,e.kind,x.relationship,s.id AS source,s.title AS source_title
+ FROM linked s JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
+ JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
+ WHERE e.id<>p.id AND x.relationship<>'excluded' AND e.kind IN('person','project','repository')
+ AND NOT EXISTS(SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
+ AND excluded.relationship='excluded')
+ ORDER BY e.id,s.occurred_at DESC,s.id,x.relationship LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
  SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
- FROM timeline ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
+ FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM (
  SELECT id,title,status,origin FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY updated_at DESC LIMIT 25)t),'[]'))
- FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r))
+ FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view)
 }
 
 func (a *app) correctImportProject(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,56 @@
+package main
+
+import "testing"
+
+func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
+	a := fixtureApp(t)
+	owner, other := register(t, a), register(t, a)
+	var project, source string
+	err := a.db.QueryRow(t.Context(), `WITH p AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), person AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'person','ava','Ava') RETURNING id
+ ), c AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'github') RETURNING id
+ ), docs AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,n::text,'issue','Project evidence '||n,'','',now()+n*interval '1 day',
+ CASE WHEN n=0 THEN '{"FileNote":{"properties":{"objective":["Complete the verified cutover"]}}}'::jsonb ELSE '{}'::jsonb END,n::text
+ FROM c CROSS JOIN generate_series(0,52) AS n RETURNING id,remote_id
+ ), attached AS (
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,docs.id,p.id,'confirmed' FROM docs CROSS JOIN p
+ UNION ALL SELECT $1,docs.id,person.id,'references' FROM docs CROSS JOIN person WHERE docs.remote_id='0'
+ ), memories_added AS (
+ INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_type,fact_key)
+ SELECT $1,docs.id,'semantic',v.statement,'user',1,'manual',v.kind,v.kind FROM docs
+ CROSS JOIN (VALUES ('Adopt the revised plan','decision'),('Keep the earlier notes','event')) AS v(statement,kind)
+ WHERE docs.remote_id='0'
+ ) SELECT p.id,docs.id FROM p CROSS JOIN docs WHERE docs.remote_id='0'`, owner.owner).Scan(&project, &source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "projects/" + project
+	type result struct {
+		Events, Objectives []struct{ Source, Statement string }
+		Related            []struct{ Source, Name, Kind, Relationship string }
+	}
+	var timeline result
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.Events) != 50 {
+		t.Fatalf("expected original timeline page size: %d", len(timeline.Events))
+	}
+	if len(timeline.Objectives) != 1 || timeline.Objectives[0].Source != source ||
+		len(timeline.Related) != 1 || timeline.Related[0].Source != source || timeline.Related[0].Relationship != "references" {
+		t.Fatalf("project overview lost supporting references: %+v", timeline)
+	}
+	owner.call("GET", path+"?view=decisions", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Source != source || timeline.Events[0].Statement != "Adopt the revised plan" {
+		t.Fatalf("older decision was lost behind unrelated entries: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=sources&offset=50", nil, 200, &timeline)
+	if len(timeline.Events) != 3 || timeline.Events[2].Source != source {
+		t.Fatalf("source pagination included repeated memories: %+v", timeline.Events)
+	}
+	other.call("GET", path+"?view=decisions", nil, 404, nil)
+}

@@ -64,6 +64,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/imports/{id}/memories":     a.importMemories,
 		"GET /api/import-conversations/{id}": a.importedConversation,
 		"GET /api/projects":                  a.importProjects, "GET /api/projects/{id}": a.projectTimeline,
+		"GET /api/projects/{id}/export":  a.projectExport,
 		"GET /api/agent-grants":          a.agentMemoryGrants,
 		"POST /api/agent-grants/{agent}": a.agentMemoryGrant, "DELETE /api/agent-grants/{agent}": a.agentMemoryGrant,
 		"POST /api/projects/{id}/agent-grants/{agent}": a.agentMemoryGrant, "DELETE /api/projects/{id}/agent-grants/{agent}": a.agentMemoryGrant,
