@@ -18,6 +18,10 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/imports/{id}/start, /retry, /reprocess, /cancel, /delete | Select items, control the worker, or remove the batch and exclusive evidence |
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
 | GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association |
+| GET /api/projects/{id}?view=decisions or view=sources | Filter decisions or distinct sources before paginating |
+| GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
+| GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
+| GET /api/proactive/feedback | Inspect the latest ratings on previously surfaced trial observations |
 | GET /api/agent-grants | List the signed-in owner’s agent grants with project scope and expiry |
 | POST/DELETE /api/agent-grants/{agent} | Issue or revoke one agent’s workspace grant. It covers current and future projects. |
 | POST/DELETE /api/projects/{id}/agent-grants/{agent} | Issue or revoke one project's grant for `codex` or `claude-code`. Issuing a token replaces that agent's previous token |
@@ -34,6 +38,10 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/PATCH /api/settings, GET /api/audit, GET /api/diagnostics, GET /api/coding | Preferences, audit events and runner status |
 
 Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. For uncertainty, check the provider before making another proposal.
+
+An observation rating can be corrected or cleared with the existing `POST /api/proactive/suggestions/{id}` endpoint. Clearing uses `{"decision":"clear"}`. A cleared observation can appear in Home while its evidence remains current.
+
+A project export preserves source, memory, provenance and relationship references within its scope. Markdown includes the same structured snapshot. Its limits are 1,000 combined records and 1 MiB. Oversized exports return HTTP 413 and contain no partial download. Continuum does not restore workspaces from these snapshots.
 
 ## Shared project handoffs
 

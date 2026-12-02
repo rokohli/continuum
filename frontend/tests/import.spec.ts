@@ -34,7 +34,22 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.locator(".import-detail [role=status]")).toContainText("Completed");
 
   await page.getByRole("button",{name:"Memory",exact:true}).click();
-  await page.getByRole("navigation",{name:"Projects"}).getByRole("button",{name:/atlas/i}).first().click();
+  const projectResponse=await page.request.get("/api/projects");
+  expect(projectResponse.ok()).toBeTruthy();
+  const atlas=(await projectResponse.json() as {id:string;name:string}[]).find(project=>project.name.toLowerCase()==="org/atlas")!;
+  await page.goto("/?view=memory&project="+atlas.id+"#project-memory");
+  const timeline=page.getByRole("region",{name:"Project memory"});
+  await expect(timeline.getByRole("heading",{name:atlas.name,exact:true})).toBeVisible();
+  await timeline.getByRole("button",{name:"Decisions",exact:true}).click();
+  await expect(timeline.getByText(/We decided to use MySQL/)).toBeVisible();
+  await page.screenshot({path:test.info().outputPath("project-decisions.png")});
+  await timeline.getByText("Export project memory",{exact:true}).click();
+  const downloaded=page.waitForEvent("download");
+  await timeline.getByRole("link",{name:"Download JSON",exact:true}).click();
+  const data=JSON.parse(await readFile(await (await downloaded).path(),"utf8"));
+  expect(data.project.id).toBe(atlas.id);
+  expect(data.memories.some((memory:{statement:string})=>memory.statement.includes("use MySQL"))).toBeTruthy();
+  await page.getByText("Agent access",{exact:true}).click();
   const scope=page.getByRole("region",{name:"Project-only access"});
   await scope.getByRole("button",{name:"Issue Codex token"}).click();
   await expect(scope.getByText(/^Expires /)).toBeVisible();
@@ -49,13 +64,13 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
     expect(read.ok()).toBeTruthy();
     expect(await read.text()).toContain("GPU profiling handoff");
     await page.reload();
-    const timeline=page.getByRole("region",{name:"Project memory"});
     await expect(timeline.getByText(/Agent report from Codex/)).toBeVisible();
     await expect(timeline.getByText("The timing fixture is ready.")).toBeVisible();
     await expect(timeline.getByText("benchmarks/gpu.json",{exact:true})).toBeVisible();
     await expect(timeline.getByText("Fixture timing check passed.",{exact:true})).toBeVisible();
     await page.getByText("Codex retrieval log",{exact:true}).click();
     await expect(page.getByText("Project-only read",{exact:true})).toBeVisible();
+    await page.getByText("Agent access",{exact:true}).click();
     await scope.getByRole("button",{name:"Revoke Codex token"}).click();
     await expect(scope.getByText("No grant issued.")).toBeVisible();
     expect((await agent.get("/api/agent-memory")).status()).toBe(401);
@@ -69,6 +84,15 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await page.goto((await citation.getAttribute("href"))!);
   await expect(page.getByRole("heading",{name:"Conversation turns"})).toBeVisible();
   await expect(page.getByText("Alternate branch")).toBeVisible();
+
+  await page.getByRole("button",{name:"Home",exact:true}).click();
+  const question="What did I decide about the database for org/atlas?";
+  await page.getByLabel("Ask Continuum").fill(question);
+  await page.getByLabel("Ask Continuum").press("Enter");
+  await page.getByRole("link",{name:atlas.name,exact:true}).click();
+  await expect(timeline.getByRole("heading",{name:atlas.name,exact:true})).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("region",{name:"Conversation"}).locator(".assistant-question")).toContainText(question);
 
   await page.getByRole("button",{name:"Activity",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();

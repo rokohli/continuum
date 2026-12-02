@@ -28,6 +28,8 @@ type Conversation = {title: string; provider: string; current_node: string; crea
 type Project = {id: string; name: string; evidence_count: number; first_discussed?: string};
 type Timeline = {
   name: string; first_discussed?: string; known_status?: string;
+  objectives:{source:string;statement:string}[];
+  related:{id:string;name:string;kind:string;relationship:string;source:string;source_title:string}[];
   events: {
     source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string;
     handoff?:{summary:string; artifacts?:string[]; tests?:string[]; remaining?:string};
@@ -218,9 +220,9 @@ export function ImportedConversation({source,conversation}:{source:string;conver
   const id=conversation||evidence.data?.conversation_id;
   const thread=useQuery({queryKey:["import-conversation",id,page],queryFn:()=>api<Conversation>(`import-conversations/${id}?offset=${page*100}`),enabled:!!id});
   const selected=evidence.data;
+  const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
   async function correctProject(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();setBusy(true);setError(undefined);
-  const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
     try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});await client.invalidateQueries();}
     catch(e){setError(e);}finally{setBusy(false);}
   }
@@ -230,8 +232,6 @@ export function ImportedConversation({source,conversation}:{source:string;conver
     <div className="settings-form stack">
       <Problem error={evidence.error||thread.error||error}/>
       {selected&&<>{selected.metadata.FilePath&&<p>{selected.metadata.FilePath} · {selected.metadata.FilePage?"Page "+selected.metadata.FilePage:"Section "+selected.metadata.FileSection}</p>}<h3>Cited excerpt</h3><p className="preline">{selected.body||"This turn contains only context or content references."}</p>
-        {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Project association</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
-          defaultValue={selected.projects.join(", ")} placeholder="Leave empty to remove association"/></label><Button disabled={busy} type="submit" variant="outline">Save association</Button></form>}</>}
         {note&&(note.links.length>0||note.backlinks.length>0||!!note.attachments?.length||note.properties)&&<details>
           <summary>Note properties and relationships</summary>
           {note.properties&&<dl>{Object.entries(note.properties).map(([key,values])=><div key={key}><dt>{key}</dt><dd>{values.join(", ")}</dd></div>)}</dl>}
@@ -240,6 +240,8 @@ export function ImportedConversation({source,conversation}:{source:string;conver
           </div>)}
           {!!note.attachments?.length&&<div><h3>Attachment references</h3><ul>{note.attachments.map(path=><li key={path}>{path}</li>)}</ul></div>}
         </details>}
+        {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Project association</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
+          defaultValue={selected.projects.join(", ")} placeholder="Leave empty to remove association"/></label><Button disabled={busy} type="submit" variant="outline">Save association</Button></form>}</>}
       {c&&<><h3>Conversation turns</h3><ul className="source-list">{c.messages.map(m=><li key={m.id} className="stack">
         <strong>{pretty(m.metadata.Role||"unknown")} · {date(m.metadata.Created,true)}{m.metadata.ExcludedBranch&&" · Alternate branch"}</strong>
         <p className="preline">{m.body||"Content reference or conversation node"}</p>
@@ -253,22 +255,15 @@ export function ImportedConversation({source,conversation}:{source:string;conver
 
 const memoryAgents:Record<string,string> = {codex:"Codex", "claude-code":"Claude Code"};
 
-export function ProjectTimelines({open}:{open:(id:string)=>void}) {
+export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;project?:string}) {
   const [id,setId]=useState(""),[page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [tab,setTab]=useState("Timeline");
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
-  const selected=id||projects.data?.[0]?.id||"";
-  const timeline=useQuery({queryKey:["project",selected,page],queryFn:()=>api<Timeline>(`projects/${selected}?offset=${page*50}`),enabled:!!selected});
+  const selected=id||project||projects.data?.[0]?.id||"";
+  const view=tab==="Timeline"?"":tab.toLowerCase();
+  const timeline=useQuery({queryKey:["project",selected,page,view],queryFn:()=>api<Timeline>(`projects/${selected}?offset=${page*50}&view=${view}`),enabled:!!selected});
   const p=timeline.data;
-  const seen=new Set<string>();
-  const entries=p?.events.filter(event=>{
-    if(tab==="Decisions")return event.fact_type==="decision";
-    if(tab==="Sources"){
-      if(seen.has(event.source))return false;
-      seen.add(event.source);
-    }
-    return true;
-  })??[];
+  const entries=p?.events??[];
   return <div className="memory-layout">
     <nav className="project-nav stack" aria-label="Projects">
       <h2>Projects</h2>
@@ -278,13 +273,25 @@ export function ProjectTimelines({open}:{open:(id:string)=>void}) {
         aria-pressed={selected===item.id} onClick={()=>{setId(item.id);setPage(0);}}>{item.name}</Button>)}
       {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={next=>{setProjectPage(next);setId("");setPage(0);}}/>}
     </nav>
-    <section className="panel stack project-timeline" aria-label="Project memory">
+    <section id="project-memory" className="panel stack project-timeline" aria-label="Project memory">
       <Problem error={timeline.error}/>
       {selected&&timeline.isPending&&<p role="status">Loading project…</p>}
       {p&&<>
         <h2>{p.name}</h2>
         {p.first_discussed&&<small>First dated evidence · {date(p.first_discussed,true)}</small>}
         {p.known_status&&<p>{p.known_status}</p>}
+        <details><summary>Export project memory</summary><div className="inline">
+          <a href={"/api/projects/"+selected+"/export?format=json"}>Download JSON</a>
+          <a href={"/api/projects/"+selected+"/export?format=markdown"}>Download Markdown</a>
+        </div></details>
+        {!!p.objectives?.length&&<div><h3>Stated objectives</h3><ul>{p.objectives.map(item=><li key={item.source+item.statement}>{item.statement} <a href={"/?view=memory&source="+item.source}>View evidence</a></li>)}</ul></div>}
+        {!!p.related?.length&&<details><summary>Related entities</summary><div className="project-graph" role="group" aria-label="Project entities that share evidence">
+          <strong>{p.name}</strong>
+          <ul className="history">{p.related.map(item=><li key={item.id}>
+            <span>{item.kind==="person"?item.name:<a href={"/?view=memory&project="+item.id+"#project-memory"}>{item.name}</a>} <small>{pretty(item.kind)}</small></span>
+            <a href={"/?view=memory&source="+item.source}>{item.source_title}</a>
+          </li>)}</ul>
+        </div></details>}
         <div className="tabs" aria-label="Project view">{["Timeline","Decisions","Sources"].map(name=><Button key={name}
           aria-pressed={tab===name} variant={tab===name?"outline":"ghost"} onClick={()=>{setTab(name);setPage(0);}}>{name}</Button>)}</div>
         {tab==="Timeline"&&!!p.tasks.length&&<details><summary>Commitments</summary><ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul></details>}
@@ -307,7 +314,7 @@ export function ProjectTimelines({open}:{open:(id:string)=>void}) {
         {(page>0||p.events.length>=50)&&<Pages page={page} size={50} count={p.events.length} setPage={setPage}/>}
       </>}
     </section>
-    <div className="stack"><AgentConnections project={p?selected:undefined}/><RetrievalLog/></div>
+    <div className="stack"><details className="panel settings-form"><summary>Agent access</summary><AgentConnections project={p?selected:undefined}/></details><RetrievalLog/></div>
   </div>;
 }
 

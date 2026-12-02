@@ -117,7 +117,7 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
 export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,renderRun,approvalCount}:{
   data?:Briefing; error:unknown; settings:()=>void;
   openTask:(id:string)=>void; renderRun:(id:string)=>ReactNode; approvalCount:number;
-  navigate:(view:View)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
+  navigate:(view:View,project?:string)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
 }) {
   const client = useQueryClient();
   const [question,setQuestion] = useState("");
@@ -493,6 +493,7 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
       </div>}
       {!!turns.length&&<ol className="assistant-turns" aria-live="polite">{turns.map((turn,index)=>{
         const answer = turn.answer;
+        const project = !answer?.context?.ambiguous&&answer?.context?.projects?.length===1?answer.context.projects[0]:undefined;
         const related = ["sources","ambiguous","unsupported"].includes(answer?.status??"");
         const showRanked = answer?.status==="sources"||answer?.status==="ambiguous";
         const sources = (answer?.citations?.length ? answer.citations : showRanked ? answer?.results??[] : [])
@@ -502,8 +503,11 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
           {(turn.text||answer||turn.action||turn.workflow||turn.run)&&<div className="assistant-reply">
             <span className="assistant-avatar"><Sparkles size={16} aria-hidden="true"/><span className="sr-only">Continuum: </span></span>
             <div className="assistant-reply-content">
-              {!answer?.context?.ambiguous&&answer?.context?.projects?.length===1&&answer.context.projects[0].name&&
-                <p className="project-context">Project · <strong>{answer.context.projects[0].name}</strong></p>}
+              {project?.name&&<p className="project-context">Project · <a href={"/?view=memory&project="+project.id+"#project-memory"} onClick={event=>{
+                  if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){
+                    event.preventDefault();navigate("memory",project.id);
+                  }
+                }}>{project.name}</a></p>}
               {(turn.text||answer?.answer)&&<p className="preline">{turn.text||answer?.answer}</p>}
               {!!answer?.items?.length&&<ul className="assistant-rows">{answer.items.map((item,i)=>{
                 const link = safeLink(item.url);

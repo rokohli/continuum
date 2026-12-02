@@ -65,8 +65,10 @@ function Shell(){
     window.addEventListener("keydown",command);return ()=>window.removeEventListener("keydown",command);
   },[]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
-  function navigate(v:View){
-    setView(v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);window.history.pushState({}, "",v==="home"?"/":"?view="+(v==="agent"?"activity":v));
+  function navigate(v:View,project?:string){
+    const url=v==="home"?"/":v==="agent"?"?view=activity":"?view="+v;
+    window.history.pushState({}, "",project?url+"&project="+encodeURIComponent(project)+"#project-memory":url);
+    setView(v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);
   }
   function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
@@ -283,12 +285,15 @@ function Sources({sources,numbered=false}:{sources:Source[];numbered?:boolean}){
   return <ul className="source-list">{sources.map((s,i)=><li key={s.id}><div><span className="tile neutral"><SourceIcon provider={s.provider??s.kind}/></span><strong>{numbered?"["+(i+1)+"] ":""}{s.title}</strong>{safeLink(s.url)&&<a href={safeLink(s.url)} target="_blank" rel="noreferrer" aria-label={"Open source "+s.title}><ExternalLink size={15}/></a>}</div>{numbered&&s.evidence?.length?s.evidence.map((span,index)=><p className="preline" key={index}>{span.text}</p>):<p className="preline">{s.body}</p>}<small>{s.provider&&providerNames[s.provider]+" · "}{date(s.occurred_at,true)}</small></li>)}</ul>;
 }
 function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
-  const [location,setLocation]=useState({source:"",conversation:""});
+  const [location,setLocation]=useState({source:"",conversation:"",project:""});
   const [provider,setProvider]=useState(""),[entity,setEntity]=useState(""),[from,setFrom]=useState(""),[to,setTo]=useState(""),[cloudConsent,setCloudConsent]=useState(false);
   const searchSettings=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   useEffect(()=>{
     const params=new URLSearchParams(window.location.search);
-    setLocation({source:params.get("source")??"",conversation:params.get("conversation")??""});
+    const requested=params.get("project")??"";
+    const project=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requested)?requested:"";
+    setLocation({source:params.get("source")??"",conversation:params.get("conversation")??"",project});
+    if(project)setEntity(project);
   },[]);
   const [tab,setTab]=useState("timeline"),[category,setCategory]=useState(""),[question,setQuestion]=useState(""),[error,setError]=useState(""),[busy,setBusy]=useState(false),[history,setHistory]=useState(false);
   const [answer,setAnswer]=useState<{answer:string;citations:Source[];results:Source[];status:string;warning:string;context:{method:string;ambiguous?:boolean;projects?:{id:string;name:string}[]}}>();
@@ -298,6 +303,9 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
   const memories=useQuery({queryKey:["memory",category,history],queryFn:()=>api<Memory[]>("memory?category="+category+"&history="+history)});
   const projects=useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects")});
   const entities=useQuery({queryKey:["entities"],queryFn:()=>api<{id:string;kind:string;name:string;evidence_count:number}[]>("entities"),enabled:tab==="entities"});
+  useEffect(()=>{
+    if(location.project&&window.location.hash==="#project-memory")document.getElementById("project-memory")?.scrollIntoView();
+  },[location.project]);
   async function search(e:FormEvent<HTMLFormElement>){
     e.preventDefault();setBusy(true);setError("");try{setAnswer(await api("memory/search","POST",{question,provider,entity,recentEntity:!answer?.context.ambiguous&&answer?.context.projects?.length===1?answer.context.projects[0].id:undefined,from:from?new Date(from+"T00:00:00").toISOString():undefined,to:to?new Date(to+"T00:00:00").toISOString():undefined,cloudConsent}));}catch(e){setError(errorText(e));}finally{setBusy(false);setCloudConsent(false);}
   }
@@ -320,7 +328,7 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
       <ErrorLine error={error}/>
       {answer&&<div className="answer"><h3>Answer</h3><p className="preline">{answer.answer}</p>{answer.warning&&<p className="muted">{answer.warning}</p>}{answer.citations.length>0&&<><h3>Cited evidence</h3><Sources sources={answer.citations} numbered/></>}{!!answer.context.projects?.length&&<p className="muted">Project context · {answer.context.projects.map(project=>project.name).filter(Boolean).join(", ")}</p>}{answer.results.length>0&&<details open={answer.status==="sources"}><summary>Retrieved sources ({answer.results.length})</summary><Sources sources={answer.results}/></details>}</div>}
     </section>
-    <ProjectTimelines open={open}/>
+    <ProjectTimelines open={open} project={location.project}/>
     <details className="assistant-extra"><summary>All memory records</summary>
     <section className="panel below"><div className="panel-head"><div className="tabs" aria-label="Memory view"><Button variant={tab==="timeline"?"outline":"ghost"} onClick={()=>setTab("timeline")}>Timeline</Button><Button variant={tab==="entities"?"outline":"ghost"} onClick={()=>setTab("entities")}>Entities</Button></div><Button variant="outline" onClick={()=>setEdit("new")}><Plus size={16}/> Add preference</Button></div>
     {tab==="timeline"?<>

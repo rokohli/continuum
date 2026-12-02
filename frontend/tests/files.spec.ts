@@ -39,6 +39,8 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByText("Note properties and relationships",{exact:true}).click();
   await expect(page.getByText("calibration, fixture",{exact:true})).toBeVisible();
   await expect(page.getByText("attachments/reference.png",{exact:true})).toBeVisible();
+  await expect(page.getByRole("region",{name:"Project memory"}).getByText("Verify the calibration before instrument review.")).toBeVisible();
+  await page.screenshot({path:test.info().outputPath("vault-evidence.png")});
   await page.getByRole("link",{name:"approved/vault-context.md",exact:true}).first().click();
   await page.getByText("Note properties and relationships",{exact:true}).click();
   await expect(page.getByRole("heading",{name:"Backlinks",exact:true})).toBeVisible();

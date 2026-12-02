@@ -1,5 +1,6 @@
 ---
 tags: [calibration, fixture]
+objective: Verify the calibration before instrument review.
 ---
 Project: Orchard Studio
 TODO: Review the spectrometer calibration.
