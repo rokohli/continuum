@@ -250,7 +250,17 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 		return errors.New("Sync is waiting for an action using its source evidence")
 	}
 	for _, item := range b.Reset {
-		if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND NOT suppressed AND (metadata->>'Repository'=$3 OR metadata->>'Calendar'=$3)`, j.owner, j.target, item); err != nil {
+		// A complete Calendar resync keeps existing evidence identities for returned events.
+		current := []string{}
+		if c.Provider == "calendar" {
+			for _, s := range b.Sources {
+				if s.Meta.Calendar == item && !s.Deleted {
+					current = append(current, s.ID)
+				}
+			}
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND NOT suppressed
+ AND (metadata->>'Repository'=$3 OR metadata->>'Calendar'=$3) AND NOT(remote_id=ANY($4))`, j.owner, j.target, item, current); err != nil {
 			return err
 		}
 	}

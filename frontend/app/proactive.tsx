@@ -12,11 +12,13 @@ type Provider = keyof typeof providers;
 export type MonitoringConfig = {
   enabled: boolean; sources: Provider[]; minutes: number; quietStart: string; quietEnd: string;
   dailyLimit: number; confidence: number; mode: "observe" | "prepare"; proposalLimit: number; perScanLimit:number; attemptLimit:number; prepare: boolean; notifications: boolean;
+  observationTrial?: boolean; observationBatch?: number;
 };
 type Suggestion = {
   id: string; title: string; provider: Provider; reason: keyof typeof reasons; classification: "confirmed" | "likely" | "informational";
   confidence: number; due_at?: string; task?: string; task_status?: string; accepted_at?: string;
   source?: string; related?: string; workflow?: string; project: string; file_path?: string;
+  observation_trial?: boolean; trial_feedback?: string; prior_schedule?: string;
 };
 export type Briefing = {
   mode?: "observe" | "prepare"; unhealthy?: boolean;
@@ -30,6 +32,9 @@ const reasons = {
   mail_commitment: "A sent message includes a commitment.",
   mail_followup: "A recent request you sent may still need a reply.",
   github_attention: "An open issue or pull request is assigned to you or requests your review.",
+  github_blocker: "An assigned issue or review explicitly reports a blocker.",
+  calendar_moved: "An upcoming event’s schedule changed.",
+  file_blocker: "A project document explicitly marks a blocker.",
   calendar_conflict: "Two upcoming events overlap.",
   calendar_deadline: "An upcoming event is explicitly labeled as a deadline.",
   file_note: "A project document includes a TODO or blocker.",
@@ -101,19 +106,26 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
     return true;
   });
   const list = (informational:boolean) => <ul className="briefing-list stack">{items.filter(item=>(item.classification==="informational")===informational).map(item => {
-      const plan = prepareFrom(item);
+      const plan = item.observation_trial ? undefined : prepareFrom(item);
       return <li key={item.id} className="stack">
         <details>
           <summary><strong>{item.title}</strong>{item.due_at && <small> · {item.reason === "calendar_conflict" ? "Overlap " : "Due "}{date(item.due_at, true)}</small>}</summary>
           <div className="stack">
             <p>{reasons[item.reason]}</p>
+            {item.observation_trial && item.project && <p>Project · {item.project}</p>}
+            {item.prior_schedule && <p>Previous start · {date(item.prior_schedule, true)}</p>}
             <div className="inline">
               {item.source && <a href={"/?view=memory&source=" + item.source}>Inspect source</a>}
               {item.related && <a href={"/?view=memory&source=" + item.related}>Inspect overlapping event</a>}
               {item.task && <Button variant="ghost" onClick={() => openTask(item.task!)}>View commitment</Button>}
             </div>
             {plan && !informational && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
-            <div className="inline">
+            {item.observation_trial ? <div className="inline" aria-label="Observation feedback">
+              {item.trial_feedback==="useful" ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "useful")}>Useful</Button>}
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "irrelevant")}>Irrelevant</Button>
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "false_positive")}>Incorrect</Button>
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "resolved")}>Already resolved</Button>
+            </div> : <div className="inline">
               {item.accepted_at ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "accept")}>
                 {item.classification === "likely" && item.task ? "Confirm commitment" : "Mark useful"}</Button>}
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "snooze")}>Snooze 24 hours</Button>
@@ -121,7 +133,7 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "dismiss")}>Don’t suggest again</Button>
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "false_positive")}>Incorrect</Button>
               {item.task && <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "completed")}>Already completed</Button>}
-            </div>
+            </div>}
           </div>
         </details>
       </li>;
@@ -147,6 +159,11 @@ const metricLabels: Record<string, string> = {
   workflowsCompleted: "Workflows completed", executionFailures: "Workflow failures or uncertain outcomes",
   modelCalls: "Background model calls", modelTokens: "Background model tokens", averageLatencyMs: "Average scan (ms)",
   scans: "Monitor scans", inspected: "Source revisions inspected",
+  trialShown: "Trial observations surfaced", trialUseful: "Trial observations marked useful",
+  trialIrrelevant: "Trial observations marked irrelevant", trialIncorrect: "Trial observations marked incorrect",
+  trialResolved: "Trial observations marked already resolved", trialScans: "Trial scans", trialInspected: "Trial source revisions inspected",
+  trialBytes: "Trial title and body bytes inspected", trialDuplicates: "Trial duplicate candidates skipped",
+  trialAverageMs: "Average trial scan (ms)", trialMaxMs: "Slowest trial scan (ms)",
   proposals: "Automatic proposals", proposalsApproved: "Automatic proposals approved",
   proposalsDismissed: "Automatic proposals rejected", averagePlanningMs: "Average preparation (ms)", proposalsPerScan: "Proposals per scan",
 };
@@ -183,7 +200,7 @@ export function ProactiveSettings() {
       quietStart: String(form.get("quietStart")), quietEnd: String(form.get("quietEnd")), dailyLimit: Number(form.get("dailyLimit")),
       confidence: Number(form.get("confidence")), proposalLimit:Number(form.get("proposalLimit")),
       perScanLimit:Number(form.get("perScanLimit")), attemptLimit:Number(form.get("attemptLimit")),
-      notifications: form.has("notifications"),
+      notifications: form.has("notifications"), observationBatch: Number(form.get("observationBatch")),
     });
   }
   const p = updating??config.data;
@@ -198,10 +215,13 @@ export function ProactiveSettings() {
       <label className="check"><input type="checkbox" checked={p.enabled} disabled={busy||!p.sources.length}
         onChange={event=>void update({...p,enabled:event.target.checked})}/> Enable proactive monitoring</label>
       {!p.sources.length&&<p className="muted">Choose a source to enable monitoring.</p>}
-      <label className="field"><span>Mode</span><select value={p.mode} disabled={busy} onChange={event=>void update({...p,mode:event.target.value as MonitoringConfig["mode"],prepare:false})}>
-        <option value="observe">Observe</option><option value="prepare">Prepare</option>
+      <label className="field"><span>Mode</span><select value={p.observationTrial?"trial":p.mode} disabled={busy} onChange={event=>{
+        const mode=event.target.value;
+        void update({...p,observationTrial:mode==="trial",mode:mode==="prepare"?"prepare":"observe",prepare:false});
+      }}>
+        <option value="observe">Observe</option><option value="trial">Observation trial</option><option value="prepare">Prepare</option>
       </select></label>
-      <p className="muted">Observe surfaces noteworthy updates. Prepare also drafts proposals for you to review.</p>
+      <p className="muted">Choose Observation trial and enable monitoring to see source-backed observations on Home and leave optional feedback.</p>
       {p.prepare&&<p className="muted">Your earlier Gmail acknowledgment setting stays active until you change mode or pause preparation.</p>}
       <fieldset className="stack"><legend>Sources to monitor</legend>
         {Object.entries(providers).map(([id,label])=><label className="check" key={id}>
@@ -215,6 +235,7 @@ export function ProactiveSettings() {
         <label className="field"><span>Scan interval (minutes)</span><Input type="number" name="minutes" min={5} max={1440} defaultValue={p.minutes} required/></label>
         <label className="field"><span>Maximum new suggestions per day</span><Input type="number" name="dailyLimit" min={1} max={20} defaultValue={p.dailyLimit} required/></label>
         <label className="field"><span>Maximum proposals per day</span><Input type="number" name="proposalLimit" min={1} max={5} defaultValue={p.proposalLimit} required/></label>
+        <label className="field"><span>Maximum source revisions per trial scan</span><Input type="number" name="observationBatch" min={10} max={200} defaultValue={p.observationBatch??100} required/></label>
         <label className="field"><span>Maximum candidates per scan</span><Input type="number" name="perScanLimit" min={1} max={3} defaultValue={p.perScanLimit} required/></label>
         <label className="field"><span>Preparation attempts per candidate</span><Input type="number" name="attemptLimit" min={1} max={3} defaultValue={p.attemptLimit} required/></label>
         <label className="field"><span>Minimum confidence (1–100)</span><Input type="number" name="confidence" min={1} max={100} defaultValue={p.confidence} required/></label>

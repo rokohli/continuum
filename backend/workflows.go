@@ -275,7 +275,7 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 				internal(w, err)
 				return
 			}
-			tag, linkErr := tx.Exec(ctx, `UPDATE proactive_suggestions p SET workflow=$3 WHERE p.owner=$1 AND p.id=$2
+			tag, linkErr := tx.Exec(ctx, `UPDATE proactive_suggestions p SET workflow=$3 WHERE p.owner=$1 AND p.id=$2 AND NOT p.observation_trial
  AND (p.workflow IS NULL OR p.workflow=nullif($4,'')::uuid OR EXISTS(SELECT 1 FROM workflows w
  WHERE (w.owner,w.id)=(p.owner,p.workflow) AND (w.cancelled_at IS NOT NULL OR w.expires_at<=now())))
  AND EXISTS(SELECT 1 FROM proactive_current cur WHERE (cur.owner,cur.id)=(p.owner,p.id)

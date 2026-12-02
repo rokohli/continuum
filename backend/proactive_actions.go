@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, providers []string) error {
+func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, providers []string, trial bool) error {
 	_, err := tx.Exec(ctx, `WITH signals AS (
  SELECT t.id,t.due_at,CASE WHEN t.status='blocked' OR EXISTS(
  SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
@@ -19,11 +19,11 @@ func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, provider
  WHEN t.priority=1 THEN 'task_priority' END AS reason
  FROM proactive_confirmed_tasks t WHERE t.owner=$1 AND (t.origin='manual' OR t.origin=ANY($2))
  )
- INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at)
- SELECT $1,'task:'||id,'tasks',id,reason,100,due_at,now() FROM signals WHERE reason IS NOT NULL
+ INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,observation_trial)
+ SELECT $1,(CASE WHEN $3 THEN 'trial:' ELSE '' END)||'task:'||id,'tasks',id,reason,100,due_at,now(),$3 FROM signals WHERE reason IS NOT NULL
  ON CONFLICT(owner,key) DO UPDATE SET reason=excluded.reason,due_at=excluded.due_at,observed_at=excluded.observed_at
  WHERE proactive_suggestions.dismissed_at IS NULL AND
- (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, providers)
+ (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, providers, trial)
 	return err
 }
 
@@ -31,12 +31,13 @@ func promoteProactive(ctx context.Context, tx pgx.Tx, owner string, midnight tim
 	_, err := tx.Exec(ctx, `WITH ranked AS(
  SELECT p.id,row_number() OVER(PARTITION BY coalesce(p.task,p.id) ORDER BY (p.reason='task_blocked') DESC,
  (p.shown_at IS NOT NULL) DESC,p.due_at NULLS LAST,p.confidence DESC,p.observed_at DESC,p.id) AS rank,p.due_at,p.confidence,p.observed_at,p.shown_at
- FROM proactive_current p WHERE p.owner=$1 AND p.accepted_at IS NULL
- AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
+ FROM proactive_current p JOIN proactive_monitor m USING(owner)
+ WHERE p.owner=$1 AND p.observation_trial=coalesce(m.config->>'observationTrial'='true',false) AND p.accepted_at IS NULL AND p.trial_feedback<>'useful'
+ AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.observation_trial=p.observation_trial AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
  ), fresh AS (
  SELECT id FROM ranked WHERE rank=1 AND shown_at IS NULL
  ORDER BY due_at NULLS LAST,confidence DESC,observed_at DESC,id
- LIMIT greatest(0,$3-(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND shown_at>=$2))
+ LIMIT greatest(0,$3-(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND shown_at>=$2 AND observation_trial=(SELECT coalesce(config->>'observationTrial'='true',false) FROM proactive_monitor WHERE owner=$1)))
  )
  UPDATE proactive_suggestions SET shown_at=now() WHERE owner=$1 AND id IN(SELECT id FROM fresh)`, owner, midnight, limit)
 	return err
@@ -45,21 +46,22 @@ func promoteProactive(ctx context.Context, tx pgx.Tx, owner string, midnight tim
 func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH listed AS (
  SELECT DISTINCT ON (coalesce(p.task,p.id)) p.id,p.title,p.reason,p.provider,p.classification,p.confidence,p.due_at,p.source,p.related,
- p.task,p.task_status,p.accepted_at,p.project,
+ p.task,p.task_status,p.accepted_at,p.project,p.observation_trial,p.trial_feedback,p.prior_schedule,
  (SELECT s.metadata->>'FilePath' FROM sources s WHERE (s.owner,s.id)=(p.owner,p.source)) AS file_path,
  CASE WHEN wf.expires_at>now() AND wf.approved_at IS NULL AND wf.cancelled_at IS NULL AND (p.source IS NULL OR wf.source_hash=p.source_hash)
  AND (wf.task IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE (t.owner,t.id)=(wf.owner,wf.task)
  AND t.updated_at=wf.task_version AND t.status IN('open','in_progress','waiting','awaiting_review')))
  THEN p.workflow END AS workflow
- FROM proactive_current p LEFT JOIN workflows wf ON (wf.owner,wf.id)=(p.owner,p.workflow)
- WHERE p.owner=$1 AND (p.shown_at IS NOT NULL OR p.workflow IS NOT NULL)
- AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
+ FROM proactive_current p JOIN proactive_monitor m USING(owner) LEFT JOIN workflows wf ON (wf.owner,wf.id)=(p.owner,p.workflow)
+ WHERE p.owner=$1 AND (p.observation_trial=coalesce(m.config->>'observationTrial'='true',false) OR p.workflow IS NOT NULL)
+ AND (p.shown_at IS NOT NULL OR p.workflow IS NOT NULL)
+ AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.observation_trial=p.observation_trial AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
  ORDER BY coalesce(p.task,p.id),(p.reason='task_blocked') DESC,(wf.id IS NOT NULL AND wf.expires_at>now() AND wf.approved_at IS NULL AND wf.cancelled_at IS NULL) DESC,p.due_at NULLS LAST,p.confidence DESC,p.observed_at DESC,p.id
  ), notifications AS (
  SELECT EXISTS(
  SELECT 1 FROM proactive_current p JOIN proactive_monitor m USING(owner) JOIN users u ON u.id=p.owner
- WHERE p.owner=$1 AND p.id IN(SELECT id FROM listed) AND m.config->>'notifications'='true' AND p.accepted_at IS NULL
- AND p.shown_at >= date_trunc('day',now(),coalesce(u.settings->>'timezone','America/Los_Angeles'))
+ WHERE p.owner=$1 AND p.observation_trial=coalesce(m.config->>'observationTrial'='true',false) AND p.id IN(SELECT id FROM listed) AND m.config->>'notifications'='true' AND p.accepted_at IS NULL
+ AND p.trial_feedback<>'useful' AND p.shown_at >= date_trunc('day',now(),coalesce(u.settings->>'timezone','America/Los_Angeles'))
  AND NOT (CASE
  WHEN m.config->>'quietStart'>m.config->>'quietEnd' THEN local.clock>=m.config->>'quietStart' OR local.clock<m.config->>'quietEnd'
  ELSE local.clock>=m.config->>'quietStart' AND local.clock<m.config->>'quietEnd' END)
@@ -94,7 +96,7 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch input.Decision {
-	case "accept", "dismiss", "irrelevant", "false_positive", "snooze", "completed":
+	case "accept", "dismiss", "irrelevant", "false_positive", "snooze", "completed", "useful", "resolved":
 	default:
 		fail(w, 400, "Choose a valid feedback action")
 		return
@@ -110,26 +112,30 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var task *string
-	var likely bool
+	var likely, trial bool
 	err = tx.QueryRow(ctx, `WITH candidate AS MATERIALIZED (
- SELECT owner,id,classification FROM proactive_current WHERE owner=$1 AND id=$2 AND shown_at IS NOT NULL
+ SELECT owner,id,classification,observation_trial FROM proactive_current WHERE owner=$1 AND id=$2 AND shown_at IS NOT NULL
  )
- UPDATE proactive_suggestions p SET accepted_at=CASE WHEN $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
- dismissed_at=CASE WHEN $3 IN('dismiss','false_positive','completed') THEN now() ELSE dismissed_at END,
- false_positive=$3='false_positive',
- snoozed_until=CASE WHEN $3='snooze' THEN now()+interval '24 hours' WHEN $3='irrelevant' THEN now()+interval '7 days' ELSE snoozed_until END
- FROM candidate WHERE (p.owner,p.id)=(candidate.owner,candidate.id) RETURNING p.task,candidate.classification='likely'`,
-		owner, id, input.Decision).Scan(&task, &likely)
+ UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN $3 ELSE p.trial_feedback END,
+ accepted_at=CASE WHEN NOT p.observation_trial AND $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
+ dismissed_at=CASE WHEN NOT p.observation_trial AND $3 IN('dismiss','false_positive','completed') THEN now() ELSE dismissed_at END,
+ false_positive=NOT p.observation_trial AND $3='false_positive',
+ snoozed_until=CASE WHEN p.observation_trial THEN snoozed_until WHEN $3='snooze' THEN now()+interval '24 hours' WHEN $3='irrelevant' THEN now()+interval '7 days' ELSE snoozed_until END
+ FROM candidate WHERE (p.owner,p.id)=(candidate.owner,candidate.id)
+ AND (p.observation_trial AND $3 IN('useful','irrelevant','false_positive','resolved')
+ OR NOT p.observation_trial AND $3 NOT IN('useful','resolved'))
+ RETURNING p.task,candidate.classification='likely',p.observation_trial`,
+		owner, id, input.Decision).Scan(&task, &likely, &trial)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 409, "Suggestion changed or is no longer available")
 		return
 	}
-	if err == nil && input.Decision == "accept" && task != nil && likely {
+	if err == nil && !trial && input.Decision == "accept" && task != nil && likely {
 		_, err = tx.Exec(ctx, `WITH confirmed AS(UPDATE tasks SET status=CASE WHEN status='suggested' THEN 'open' ELSE status END,updated_at=now()
  WHERE owner=$1 AND id=$2 AND status IN('suggested','open','in_progress','waiting','awaiting_review','blocked') RETURNING id,status)
  INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,'Confirmed in briefing' FROM confirmed`, owner, *task)
 	}
-	if err == nil && input.Decision == "completed" && task != nil {
+	if err == nil && !trial && input.Decision == "completed" && task != nil {
 		_, err = tx.Exec(ctx, `WITH completed AS(UPDATE tasks SET status='completed',updated_at=now()
  WHERE owner=$1 AND id=$2 AND status IN('suggested','open','in_progress','waiting','awaiting_review','blocked') RETURNING id)
  INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,'completed','Marked complete in briefing' FROM completed`, owner, *task)
@@ -160,6 +166,17 @@ func (a *app) proactiveMetrics(w http.ResponseWriter, r *http.Request) {
  'executionFailures',(SELECT count(*) FROM run_events e JOIN runs r ON (r.owner,r.id)=(e.owner,e.run)
  WHERE e.owner=$1 AND r.workflow IS NOT NULL AND e.stage IN('failed','uncertain')),
  'modelCalls',0,'modelTokens',0,
+ 'trialScans',coalesce((SELECT trial_scans FROM proactive_monitor WHERE owner=$1),0),
+ 'trialInspected',coalesce((SELECT trial_inspected FROM proactive_monitor WHERE owner=$1),0),
+ 'trialBytes',coalesce((SELECT trial_bytes FROM proactive_monitor WHERE owner=$1),0),
+ 'trialDuplicates',coalesce((SELECT trial_duplicates FROM proactive_monitor WHERE owner=$1),0),
+ 'trialAverageMs',coalesce((SELECT trial_processing_ms::numeric/nullif(trial_scans,0) FROM proactive_monitor WHERE owner=$1),0),
+ 'trialMaxMs',coalesce((SELECT trial_max_ms FROM proactive_monitor WHERE owner=$1),0),
+ 'trialShown',(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND observation_trial AND shown_at IS NOT NULL),
+ 'trialUseful',(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND observation_trial AND trial_feedback='useful'),
+ 'trialIrrelevant',(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND observation_trial AND trial_feedback='irrelevant'),
+ 'trialIncorrect',(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND observation_trial AND trial_feedback='false_positive'),
+ 'trialResolved',(SELECT count(*) FROM proactive_suggestions WHERE owner=$1 AND observation_trial AND trial_feedback='resolved'),
  'proposals',(SELECT count(*) FROM workflows WHERE owner=$1 AND automatic),
  'proposalsApproved',(SELECT count(*) FROM workflows WHERE owner=$1 AND automatic AND approved_at IS NOT NULL),
  'proposalsDismissed',(SELECT count(*) FROM workflows WHERE owner=$1 AND automatic AND cancelled_at IS NOT NULL AND approved_at IS NULL),

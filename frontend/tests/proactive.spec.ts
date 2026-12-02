@@ -53,3 +53,43 @@ test("opt in, review evidence, and dismiss a confirmed task suggestion", async (
     await page.request.delete("/api/me", {headers, data: {confirmation: "DELETE"}});
   }
 });
+
+test("the observation trial records feedback without completing the commitment", async ({page, baseURL}) => {
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("observation-" + Date.now() + "@example.test");
+  await page.getByLabel("Password").fill("Synthetic observation test passphrase");
+  await page.getByRole("button", {name: "Create account", exact: true}).click();
+  const headers = {Origin: new URL(baseURL!).origin};
+  const controls = page.getByRole("region", {name: "Proactive monitoring"});
+  const briefing = page.getByRole("region", {name: "You might want to act"});
+  const title = "Verify the trial fixture";
+  await expect(page.getByText("Monitoring paused")).toBeVisible();
+  try {
+    const task = await page.request.post("/api/tasks", {headers, data: {title, priority: 1}});
+    expect(task.ok()).toBeTruthy();
+    const {id} = await task.json();
+    await page.getByRole("button", {name: "Monitoring settings"}).click();
+    await controls.getByLabel("Mode").selectOption("trial");
+    await controls.getByLabel("Confirmed commitments", {exact: true}).check();
+    await controls.getByText("Schedule and limits", {exact: true}).click();
+    await controls.getByLabel("Quiet hours start").fill("");
+    await controls.getByLabel("Quiet hours end").fill("");
+    await controls.getByRole("button", {name: "Apply schedule and limits"}).click();
+    await expect(controls.getByRole("status")).toHaveText("Monitoring settings updated.");
+    await controls.getByLabel("Enable proactive monitoring", {exact: true}).check();
+    await expect(controls.getByLabel("Enable proactive monitoring", {exact: true})).toBeChecked();
+    await page.getByRole("button", {name: "Home", exact: true}).click();
+    await expect(briefing.getByText(title, {exact: true})).toBeVisible({timeout: 30000});
+    await briefing.getByText(title, {exact: true}).click();
+    await expect(briefing.getByRole("button", {name: "Plan next action"})).toHaveCount(0);
+    await briefing.getByRole("button", {name: "Useful", exact: true}).click();
+    await expect(briefing.getByText("Marked useful", {exact: true})).toBeVisible();
+    await briefing.getByRole("button", {name: "Already resolved"}).click();
+    await expect(briefing.getByText(title, {exact: true})).toHaveCount(0);
+    const current = await page.request.get("/api/tasks/" + id);
+    expect(current.ok()).toBeTruthy();
+    expect((await current.json()).status).toBe("open");
+  } finally {
+    await page.request.delete("/api/me", {headers, data: {confirmation: "DELETE"}});
+  }
+});

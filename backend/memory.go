@@ -237,7 +237,16 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
  SELECT id,$1,$2,$3,$4,$5,$6,CASE WHEN $4='local_file' THEN '/?view=memory&source='||id ELSE $7 END,$8,$9,$10
  FROM (SELECT gen_random_uuid() id) fresh
  ON CONFLICT(owner,connection,remote_id) DO UPDATE SET title=excluded.title,body=excluded.body,url=CASE WHEN excluded.kind='local_file' THEN sources.url ELSE excluded.url END,
- occurred_at=excluded.occurred_at,metadata=excluded.metadata||CASE WHEN excluded.kind='local_file' AND coalesce((sources.metadata->>'ProjectReviewed')::boolean,false)
+ occurred_at=excluded.occurred_at,
+ prior_schedule=CASE WHEN sources.kind='event' AND sources.metadata->>'State' IN('confirmed','tentative')
+ AND excluded.metadata->>'State' IN('confirmed','tentative') AND sources.metadata->>'Start' LIKE '%T%'
+ AND excluded.metadata->>'Start' LIKE '%T%' AND sources.occurred_at<>excluded.occurred_at
+ THEN sources.metadata->>'Start' WHEN excluded.metadata->>'State'='cancelled' THEN '' ELSE sources.prior_schedule END,
+ schedule_changed_at=CASE WHEN sources.kind='event' AND sources.metadata->>'State' IN('confirmed','tentative')
+ AND excluded.metadata->>'State' IN('confirmed','tentative') AND sources.metadata->>'Start' LIKE '%T%'
+ AND excluded.metadata->>'Start' LIKE '%T%' AND sources.occurred_at<>excluded.occurred_at
+ THEN now() WHEN excluded.metadata->>'State'='cancelled' THEN NULL ELSE sources.schedule_changed_at END,
+ metadata=excluded.metadata||CASE WHEN excluded.kind='local_file' AND coalesce((sources.metadata->>'ProjectReviewed')::boolean,false)
  THEN '{"ProjectReviewed":true}'::jsonb ELSE '{}'::jsonb END,content_hash=excluded.content_hash
  WHERE NOT sources.suppressed AND sources.content_hash<>excluded.content_hash RETURNING id`,
 		owner, connection, s.ID, s.Kind, s.Title, s.Body, s.URL, s.At, meta, h).Scan(&id)
@@ -771,7 +780,7 @@ func (a *app) deleteSource(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	tag, err := tx.Exec(ctx, `UPDATE sources SET suppressed=true,title='',body='',url='',metadata='{}',content_hash='' WHERE owner=$1 AND id=$2`, owner, id)
+	tag, err := tx.Exec(ctx, `UPDATE sources SET suppressed=true,title='',body='',url='',metadata='{}',content_hash='',prior_schedule='',schedule_changed_at=NULL WHERE owner=$1 AND id=$2`, owner, id)
 	if err == nil && tag.RowsAffected() == 0 {
 		fail(w, 404, "Source not found")
 		return

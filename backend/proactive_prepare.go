@@ -53,7 +53,7 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
  FROM proactive_current p JOIN proactive_suggestions prep USING(owner,id) LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source)
  LEFT JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN proactive_confirmed_tasks t ON (t.owner,t.id)=(p.owner,p.task) AND t.status IN('open','in_progress')
- WHERE p.owner=$1 AND p.workflow IS NULL AND (p.shown_at IS NOT NULL OR ($3 AND t.id IS NOT NULL AND EXISTS(
+ WHERE p.owner=$1 AND NOT p.observation_trial AND p.workflow IS NULL AND (p.shown_at IS NOT NULL OR ($3 AND t.id IS NOT NULL AND EXISTS(
  SELECT 1 FROM proactive_current surfaced WHERE surfaced.owner=p.owner AND surfaced.task=p.task AND surfaced.shown_at IS NOT NULL)))
  AND (p.accepted_at IS NULL OR p.classification='confirmed')
  AND (
