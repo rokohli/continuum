@@ -200,9 +200,11 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
   const ask = page.getByLabel("Ask Continuum");
   const submit = async (text:string) => {await ask.fill(text);await ask.press("Enter");};
   const writes:string[]=[];
+  let classifierCalls=0;
   page.on("request",request=>{
     if(request.method()!=="POST")return;
     const path=new URL(request.url()).pathname;
+    if(path==="/api/assistant/route")classifierCalls++;
     if(path==="/api/workflows"||path.startsWith("/api/runs"))writes.push(path);
   });
 
@@ -260,6 +262,16 @@ test("Home stages exact proposals without an intermediate form",async ({page})=>
   await expect(page.getByText("Connect the required account",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Open Connections",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Connections",exact:true})).toBeVisible();
+  expect(classifierCalls).toBe(0);
+  const explicitWrites=[...writes];
+
+  await page.route("**/api/assistant/route",route=>route.fulfill({json:{action:"memory"}}));
+  await page.route("**/api/memory/search",route=>route.fulfill({json:{answer:"The repository uses a Go worker."}}));
+  await page.getByRole("navigation").getByRole("button",{name:"Home"}).click();
+  await submit("Review the repository history");
+  await expect(page.getByText("The repository uses a Go worker.",{exact:true})).toBeVisible();
+  expect(classifierCalls).toBe(1);
+  expect(writes).toEqual(explicitWrites);
 });
 
 test("Home routes a project checklist and scheduling request directly to review",async ({page})=>{

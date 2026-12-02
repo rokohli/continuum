@@ -341,29 +341,6 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
       add({text:finished.length?finished.join(" · "):dated?"I didn’t find any completed actions from yesterday.":"Your activity history shows completed actions and receipts.",
         action:{label:"Open Activity",run:()=>navigate("agent")}});
     } else {
-      setBusy(true);
-      let coordinated: {action:string; note?:string} = {action:"fallback"};
-      try { coordinated = await api("assistant/route","POST",{message:prompt}); }
-      catch { coordinated = {action:"fallback"}; }
-      setBusy(false);
-      if (coordinated.action==="workflow" || coordinated.action==="project_review") {
-        add({});
-        void stage("workflows", coordinated.action==="project_review"?{goal:prompt,projectReview:true}:{goal:prompt}, coordinated.action==="project_review"?prompt:"");
-        return;
-      }
-      if (coordinated.action==="coding") {
-        const repository = repositoryFrom(prompt);
-        const intent = /\b(?:review|audit)\b/.test(q) ? "review" : /\btriage\b/.test(q) ? "triage" : "coding";
-        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" : undefined;
-        add({});
-        collect("coding.run",{repository,prompt,intent,agent});
-        return;
-      }
-      if (coordinated.action==="clarify" && coordinated.note) {
-        add({text:coordinated.note});
-        return;
-      }
-      if (coordinated.action!=="memory") {
       const task = prompt.match(/^(?:please\s+)?(?:(?:create|add|make) (?:a )?task(?: (?:to|for))?|remind me to)(?:[: ]+)\s*(.+)$/i);
       if (task) {
         const title = task[1].slice(0,240);
@@ -374,24 +351,8 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         add({text:"Coding sessions contains previous reviews, patches, and runner results.",action:{label:"Open coding sessions",run:()=>navigate("coding")}});
         return;
       }
-      const outcome=/^(?:review|check|look at|go through|finish|handle)\b/.test(q)
-        && /\b(?:update|edit|revise|create|write|schedule|reserve|block|book|draft|file|open)\b/.test(q)
-        && /\b(?:checklist|calendar|event|email|issue|document|\.md|\.txt)\b/.test(q);
-      if (outcome) {
-        add({});
-        void stage("workflows",{goal:prompt});
-        return;
-      }
       const repository = repositoryFrom(prompt);
-      const coding = /^(?:use|ask|have|run|start|prepare|delegate)\b.*\b(?:codex|claude code|coding agent|coding run)\b/.test(q)
-        || /^(?:fix|debug|refactor|implement|review|triage|audit)\b/.test(q) && (!!repository || /\b(?:code|repository|repo|pull request|pr|tests?)\b/.test(q));
-      if (coding) {
-        const intent = /\b(?:review|audit)\b/.test(q) ? "review" : /\btriage\b/.test(q) ? "triage" : "coding";
-        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" : undefined;
-        add({});
-        collect("coding.run",{repository,prompt,intent,agent});
-        return;
-      }
+      const explicitCoding = /^(?:use|ask|have|run|start|prepare|delegate)\b.*\b(?:codex|claude code|coding agent|coding run)\b/.test(q);
       const destination: [RegExp,View,string][] = [
         [/^(?:open|show|browse|manage)\b.*\b(?:memory|indexed (?:sources|documents)|project history)\b|\b(?:cloud|advanced) memory search\b/,"memory","Open Memory"],
         [/^(?:open|show|manage|view)\b.*\b(?:open loops|commitments|my tasks|task list)\b/,"loops","Open tasks"],
@@ -436,6 +397,33 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         void stage("workflows",{goal,steps:[{tool,payload:{file:{path:file[2]},body:file[3]}}]});
         return;
       }
+      let coordinated: {action:string; note?:string} = {action:explicitCoding?"coding":"fallback"};
+      if (!explicitCoding) {
+        setBusy(true);
+        try { coordinated = await api("assistant/route","POST",{message:prompt}); }
+        catch { coordinated = {action:"fallback"}; }
+        setBusy(false);
+      }
+      const fallback = coordinated.action==="fallback";
+      const outcome = fallback && /^(?:review|check|look at|go through|finish|handle)\b/.test(q)
+        && /\b(?:update|edit|revise|create|write|schedule|reserve|block|book|draft|file|open)\b/.test(q)
+        && /\b(?:checklist|calendar|event|email|issue|document|\.md|\.txt)\b/.test(q);
+      if (outcome || coordinated.action==="workflow" || coordinated.action==="project_review") {
+        add({});
+        void stage("workflows", coordinated.action==="project_review"?{goal:prompt,projectReview:true}:{goal:prompt}, coordinated.action==="project_review"?prompt:"");
+        return;
+      }
+      if (coordinated.action==="coding" || fallback && /^(?:fix|debug|refactor|implement|review|triage|audit)\b/.test(q)
+        && (!!repository || /\b(?:code|repository|repo|pull request|pr|tests?)\b/.test(q))) {
+        const intent = /\b(?:review|audit)\b/.test(q) ? "review" : /\btriage\b/.test(q) ? "triage" : "coding";
+        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" : undefined;
+        add({});
+        collect("coding.run",{repository,prompt,intent,agent});
+        return;
+      }
+      if (coordinated.action==="clarify" && coordinated.note) {
+        add({text:coordinated.note});
+        return;
       }
       setBusy(true);
       try {
@@ -485,6 +473,7 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
           <h1>Assistant</h1>
           <div className="assistant-status">
             <span className={data?.enabled&&!data.unhealthy?"monitor-on":""}>{error||data?.unhealthy?"Monitoring needs attention":data?.enabled?"Monitoring active":data?"Monitoring paused":"Checking monitoring"}</span>
+            {" "}<span role="status">{data?.notify?"New briefing items":""}</span>
           </div>
         </div>
       </div>

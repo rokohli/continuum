@@ -39,7 +39,12 @@ def write_session_context(directory, port, token, fetch=None, name="continuum-co
         result = {"notice": "Continuum context was unavailable at session start. Use the context command before relying on prior work."}
     text = json.dumps(result, indent=2, ensure_ascii=False)
     if len(text) > 12000:
-        text = text[:12000]
+        result["notice"] = "Startup context was shortened. Use the context command for more records."
+        for key in ("handoffs", "projects"):
+            records = result.get(key, [])
+            while records and len(text) > 12000:
+                records.pop()
+                text = json.dumps(result, indent=2, ensure_ascii=False)
     path.write_text(text)
     path.chmod(0o600)
     return path

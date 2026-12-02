@@ -169,6 +169,11 @@ func TestProactiveBriefingApprovalAndFeedback(t *testing.T) {
 	}) || f.drafts != 1 {
 		t.Fatalf("rejected thread resurfaced: %+v", b)
 	}
+	var threadTasks int
+	f.check(f.a.db.QueryRow(ctx, "SELECT count(*) FROM tasks WHERE owner=$1 AND dedup_key='mail:new-thread'", c.owner).Scan(&threadTasks))
+	if threadTasks != 1 {
+		t.Fatalf("expected one open loop for the replayed thread, got %d", threadTasks)
+	}
 	c.call("GET", "proactive/metrics", nil, 200, &after)
 	if after["dismissed"] != 1 || after["duplicates"] < 1 {
 		t.Fatalf("missing rejection or dedup metrics: %v", after)

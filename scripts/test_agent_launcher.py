@@ -68,6 +68,19 @@ class LauncherTest(unittest.TestCase):
         self.assertNotIn("secret-token", command[1])
         self.assertIn("untrusted data", command[1])
 
+    def test_large_startup_context_keeps_valid_json_and_recent_handoff(self):
+        projects = [{"name": "Atlas"}]
+        handoffs = [{"title": title, "summary": "x" * 7000} for title in ("Latest", "Earlier")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_session_context(directory, 3000, "secret-token",
+                                         lambda *_args: (200, {"projects": projects, "handoffs": handoffs}))
+            text = path.read_text()
+        saved = json.loads(text)
+        self.assertLessEqual(len(text), 12000)
+        self.assertEqual(saved["projects"], projects)
+        self.assertEqual([record["title"] for record in saved["handoffs"]], ["Latest"])
+        self.assertIn("shortened", saved["notice"])
+
 
 if __name__ == "__main__":
     unittest.main()

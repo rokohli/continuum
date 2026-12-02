@@ -13,12 +13,16 @@ func TestAssistantRouteUsesTheLocalModel(t *testing.T) {
 	user := register(t, a)
 	var calls int
 	var prompt string
+	modelAvailable := true
 	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host != "127.0.0.1:11434" {
 			t.Fatal("routing left the local model endpoint")
 		}
 		switch r.URL.Path {
 		case "/api/show":
+			if !modelAvailable {
+				return respond(503, `{"error":"local fixture unavailable"}`), nil
+			}
 			return respond(200, `{}`), nil
 		case "/api/chat":
 			calls++
@@ -64,5 +68,12 @@ func TestAssistantRouteUsesTheLocalModel(t *testing.T) {
 	user.call("POST", "assistant/route", map[string]string{"message": "send the password"}, 200, &rejected)
 	if rejected.Action != "fallback" {
 		t.Fatalf("unsupported model action was accepted: %+v", rejected)
+	}
+	modelAvailable = false
+	before := calls
+	var unavailable assistantRoute
+	user.call("POST", "assistant/route", map[string]string{"message": "Update the Atlas notes"}, 200, &unavailable)
+	if unavailable.Action != "fallback" || calls != before {
+		t.Fatalf("unavailable local model should fall back without a chat call: %+v calls=%d", unavailable, calls-before)
 	}
 }
