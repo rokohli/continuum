@@ -492,3 +492,60 @@ func TestProactivePrepareConfirmedDocument(t *testing.T) {
 		t.Fatalf("unexpected document plan or premature write: %+v", plan.Steps)
 	}
 }
+
+func TestProactivePrepareReplacesChangedEvidence(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	ctx, c := t.Context(), f.user
+	p := defaultProactive()
+	p.Enabled, p.Mode = true, "prepare"
+	p.Sources, p.QuietStart, p.QuietEnd = []string{"gmail"}, "", ""
+	c.call("PUT", "proactive/settings", p, 200, nil)
+	proposal := func() (proactiveTestSuggestion, fixtureWorkflow) {
+		t.Helper()
+		b := proactiveRead(c)
+		if len(b.Suggestions) != 1 || b.Suggestions[0].Workflow == "" {
+			t.Fatalf("expected one actionable proposal, got %+v", b)
+		}
+		item := b.Suggestions[0]
+		var plan struct {
+			ID       string
+			PlanHash string `json:"plan_hash"`
+			Version  int
+		}
+		c.call("GET", "workflows/"+item.Workflow, nil, 200, &plan)
+		return item, fixtureWorkflow{ID: plan.ID, Hash: plan.PlanHash, Version: plan.Version}
+	}
+
+	now := time.Now()
+	original := proactiveMail("original", "same-thread", "Could you review the original proposal?", now.Add(-time.Hour))
+	f.proactiveIngest("gmail", original)
+	f.proactiveScan()
+	originalItem, originalPlan := proposal()
+
+	changed := proactiveMail("updated", "same-thread", "Could you review the revised proposal?", now)
+	f.proactiveIngest("gmail", changed)
+	f.decide(originalPlan, "approve", 409)
+	f.proactiveScan()
+	newItem, replacement := proposal()
+	if newItem.ID != originalItem.ID || newItem.Task != originalItem.Task || newItem.Source == originalItem.Source || replacement.ID == originalPlan.ID {
+		t.Fatalf("expected new source and approval on the same observation and task: %+v -> %+v", originalItem, newItem)
+	}
+	f.load(originalPlan, "expired", "expired")
+	f.decide(originalPlan, "approve", 409)
+	view := f.load(replacement, "awaiting_approval", "approval")
+	if view.Steps[0].Payload.ReplyTo != changed.Meta.MessageID {
+		t.Fatalf("replacement was not prepared for the updated message: %+v", view.Steps[0].Payload)
+	}
+
+	f.proactiveIngest("gmail", changed)
+	f.proactiveScan()
+	_, replayed := proposal()
+	var queued int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE owner=$1 AND kind='run'`, c.owner).Scan(&queued))
+	var metrics map[string]float64
+	c.call("GET", "proactive/metrics", nil, 200, &metrics)
+	if replayed.ID != replacement.ID || replayed.Hash != replacement.Hash || queued != 0 || f.drafts != 0 || metrics["proposals"] != 2 || metrics["dismissed"] != 0 || metrics["proposalsDismissed"] != 0 {
+		t.Fatalf("replacement must be deduplicated, private, and leave user feedback intact: queued=%d drafts=%d metrics=%v", queued, f.drafts, metrics)
+	}
+}

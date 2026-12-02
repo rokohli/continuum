@@ -39,6 +39,21 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 			return err
 		}
 	}
+	// Expire proposals for superseded source revisions without recording user rejection.
+	if _, err := tx.Exec(ctx, `WITH obsolete AS (
+ UPDATE workflows w SET expires_at=least(w.expires_at,now()) FROM proactive_current p
+ WHERE (w.owner,w.id)=(p.owner,p.workflow) AND w.owner=$1 AND w.automatic
+ AND w.approved_at IS NULL AND w.cancelled_at IS NULL AND NOT p.observation_trial
+ AND w.source IS NOT NULL AND p.source IS NOT NULL AND (w.source,w.source_hash) IS DISTINCT FROM (p.source,p.source_hash)
+ RETURNING w.id
+ ), detached AS (
+ UPDATE proactive_suggestions SET workflow=NULL WHERE owner=$1 AND workflow IN(SELECT id FROM obsolete)
+ ), expired AS (
+ UPDATE runs SET state='expired' WHERE owner=$1 AND state='approval' AND workflow IN(SELECT id FROM obsolete) RETURNING id
+ ) INSERT INTO run_events(owner,run,stage,data)
+ SELECT $1,id,'expired','{"reason":"Observation source changed"}'::jsonb FROM expired`, owner); err != nil {
+		return err
+	}
 	// Bound work per scan and per day. The account lock serializes preparation with sync and approvals.
 	rows, err := tx.Query(ctx, `WITH candidates AS (
  SELECT p.id,p.title,p.due_at,
@@ -68,7 +83,9 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
  AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
  AND NOT EXISTS(SELECT 1 FROM workflows w WHERE w.owner=p.owner AND (w.source=p.source OR w.task=p.task
-   OR EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.workflow=w.id)))
+   OR EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.workflow=w.id))
+   AND (NOT w.automatic OR w.approved_at IS NOT NULL OR w.cancelled_at IS NOT NULL OR w.expires_at>now()
+   OR w.source IS NULL OR p.source IS NULL OR (w.source,w.source_hash) IS NOT DISTINCT FROM (p.source,p.source_hash)))
  )
  SELECT id,title,due_at,source,source_hash,source_title,source_url,metadata,source_connection,source_account,task,updated_at,task_title,project,document_request,mail,evidence_key
  FROM candidates WHERE rank=1 AND (preparation_attempts<$9 OR preparation_key<>evidence_key)
