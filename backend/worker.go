@@ -174,7 +174,7 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	if j.kind == "sync" && cause != nil {
-		if _, err = tx.Exec(ctx, `UPDATE connections SET error=$3,next_sync=greatest(now()+interval '20 minutes',now()+$4*interval '1 millisecond')
+		if _, err = tx.Exec(ctx, `UPDATE connections SET error=$3,sync_warning='',next_sync=greatest(now()+interval '20 minutes',now()+$4*interval '1 millisecond')
   WHERE owner=$1 AND id=$2 AND status='connected'`, j.owner, j.target, message, delay.Milliseconds()); err != nil {
 			return err
 		}
@@ -291,7 +291,7 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 			nextSync = int(gmailQuotaWindow / time.Second)
 		}
 	}
-	if _, err = tx.Exec(ctx, `UPDATE connections SET cursor=$3,last_sync=now(),next_sync=now()+$4*interval '1 second',error=$5 WHERE owner=$1 AND id=$2`,
+	if _, err = tx.Exec(ctx, `UPDATE connections SET cursor=$3,last_sync=now(),next_sync=now()+$4*interval '1 second',error='',sync_warning=$5 WHERE owner=$1 AND id=$2`,
 		j.owner, j.target, raw, nextSync, b.Warning); err != nil {
 		return err
 	}

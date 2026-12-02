@@ -51,6 +51,7 @@ func TestApprovedFileFolders(t *testing.T) {
 		"docs/decision.md":   "Project: org/atlas\n[2023-01-01] - We decided to migrate to PostgreSQL for the database.\nTODO: Follow up on org/atlas#42",
 		"code/settings.json": `{"engine":"pendulum"}`,
 		"code/main.go":       "package pendulum",
+		"docs/empty.txt":     "",
 		"private/notes.txt":  "privatecanary",
 	} {
 		full := filepath.Join(root, name)
@@ -131,6 +132,22 @@ func TestApprovedFileFolders(t *testing.T) {
 		ModifiedAt         time.Time `json:"modified_at"`
 	}
 	syncNow()
+	var connections []struct {
+		Provider, Error string
+		LastSync        *time.Time `json:"last_sync"`
+		SyncWarning     string     `json:"sync_warning"`
+	}
+	c.call("GET", "connections", nil, 200, &connections)
+	var foundFileWarning bool
+	for _, connection := range connections {
+		if connection.Provider == "files" {
+			foundFileWarning = connection.LastSync != nil && connection.Error == "" &&
+				connection.SyncWarning == "Skipped 1 unreadable, oversized, empty, or textless files."
+		}
+	}
+	if !foundFileWarning {
+		t.Fatalf("partial file scan should report a warning with successful sync: %+v", connections)
+	}
 	c.call("GET", "connections/files/indexed", nil, 200, &files)
 	if len(files) != 3 || files[0].Type != "code" || files[1].Type != "json" || files[2].Path != "docs/decision.md" {
 		t.Fatalf("indexed files differ from selection: %+v", files)

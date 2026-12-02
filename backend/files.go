@@ -103,7 +103,7 @@ func (a *app) connectFiles(w http.ResponseWriter, r *http.Request) {
 	config, _ := json.Marshal(connectionConfig{Selected: selection.Selected})
 	err = tx.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,scopes,config)
  VALUES($1,'files','Authorized local folders','Read only',$2) ON CONFLICT(owner,provider)
- DO UPDATE SET status='connected',scopes=excluded.scopes,next_sync=now(),error='',
+ DO UPDATE SET status='connected',scopes=excluded.scopes,next_sync=now(),error='',sync_warning='',
  config=CASE WHEN $3 THEN excluded.config ELSE connections.config END RETURNING id`, owner, config, selection.Selected != nil).Scan(&id)
 	if err == nil && selection.Selected != nil {
 		_, err = tx.Exec(ctx, `WITH kept AS(
@@ -181,7 +181,7 @@ func (a *app) controlFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	var id string
 	err = tx.QueryRow(ctx, `WITH changed AS(UPDATE connections SET
- status=CASE WHEN $2 THEN status ELSE 'paused' END, error='',
+ status=CASE WHEN $2 THEN status ELSE 'paused' END, error='',sync_warning='',
  next_sync=CASE WHEN $2 THEN now() ELSE next_sync END,
  cursor=CASE WHEN $2 THEN coalesce((SELECT jsonb_object_agg(key,'reset:'||regexp_replace(value,'^.*:',''))
  FROM jsonb_each_text(cursor)), '{}') ELSE cursor END

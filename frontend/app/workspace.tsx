@@ -430,8 +430,9 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
         :provider==="github"?(active&&chosen.length?chosen.join(", "):c?.account||"Repositories, issues, and pull requests")
         :c?.account||({gmail:"Messages and conversation threads",calendar:"Events and availability",demo:"Synthetic sources and simulated writes"} as Record<string,string>)[provider];
       return <section className="panel connection" key={provider}><div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={20}/></span><div><h2>{providerNames[provider]}</h2><p>{summary}</p></div><Badge state={paused?"paused":active?"connected":"disconnected"}/></div>
-        {active&&provider!=="files"&&provider!=="github"&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{date(c.last_sync,true)}</dd></div>{c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
+        {active&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{date(c.last_sync,true)}</dd></div>{provider!=="files"&&provider!=="github"&&c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
         {c?.error&&<p className="form-error">{c.error}</p>}
+        {active&&c.sync_warning&&<p className="muted">{c.sync_warning}</p>}
         <div className="inline">
           {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,provider==="gmail"||provider==="calendar")}>{provider==="demo"?"Load demo":"Connect"}</Button>}
           {provider==="files"&&<Button onClick={()=>setFolders(true)}>{active||paused?"Change folders":"Choose folders"}</Button>}
