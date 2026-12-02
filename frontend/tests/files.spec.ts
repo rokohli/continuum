@@ -17,7 +17,9 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByRole("button",{name:"Change folders",exact:true}).click();
   await page.getByText("Indexing",{exact:true}).click();
   await expect(page.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
-  await expect(page.getByRole("link",{name:"approved/notes.md"})).toBeVisible();
+  const note=page.getByRole("link",{name:"approved/notes.md"});
+  await expect(note).toBeVisible();
+  const noteURL=(await note.getAttribute("href"))!;
   await expect(page.getByRole("link",{name:/private\//})).toHaveCount(0);
   await page.getByRole("button",{name:"Pause indexing"}).click();
   await expect(page.getByRole("button",{name:"Resume indexing"})).toBeVisible();
@@ -32,6 +34,15 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.goto((await citation.getAttribute("href"))!);
   await expect(page.getByText("approved/architecture.pdf · Page 2")).toBeVisible();
   await expect(page.locator("p.preline").filter({hasText:"The spectrometer uses a sapphire calibration reference."})).toBeVisible();
+
+  await page.goto(noteURL);
+  await page.getByText("Note properties and relationships",{exact:true}).click();
+  await expect(page.getByText("calibration, fixture",{exact:true})).toBeVisible();
+  await expect(page.getByText("attachments/reference.png",{exact:true})).toBeVisible();
+  await page.getByRole("link",{name:"approved/vault-context.md",exact:true}).first().click();
+  await page.getByText("Note properties and relationships",{exact:true}).click();
+  await expect(page.getByRole("heading",{name:"Backlinks",exact:true})).toBeVisible();
+  await expect(page.getByRole("link",{name:"approved/notes.md",exact:true}).last()).toBeVisible();
 
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("button",{name:"Revoke access"}).click();

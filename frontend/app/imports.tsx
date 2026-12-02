@@ -17,7 +17,9 @@ type ImportItem = {
   created_at?: string; updated_at?: string; selected: boolean;
 };
 type ImportMemory = Memory & {fact_type: string; decision_state: string; resolution?: string; corroboration: number; similar?: string};
-type ImportedSource = Source & {conversation_id: string; projects: string[]; metadata: {FilePath?:string; FileSection?:number; FilePage?:number}};
+type ImportedSource = Source & {conversation_id: string; projects: string[]; metadata: {FilePath?:string; FileType?:string; FileSection?:number; FilePage?:number}};
+type NoteLink = {id:string;path:string};
+type NoteDetails = {properties:Record<string,string[]>|null;links:NoteLink[];backlinks:NoteLink[];attachments:string[]|null};
 type Message = {
   id: string; body: string; ordinal: number; part: number;
   metadata: {ID: string; Node: string; Parent: string; Role: string; Created?: string; Updated?: string; ContentType: string; ExcludedBranch: boolean; References?: unknown[]; Metadata?: unknown};
@@ -218,6 +220,7 @@ export function ImportedConversation({source,conversation}:{source:string;conver
   const selected=evidence.data;
   async function correctProject(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();setBusy(true);setError(undefined);
+  const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
     try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});await client.invalidateQueries();}
     catch(e){setError(e);}finally{setBusy(false);}
   }
@@ -229,6 +232,14 @@ export function ImportedConversation({source,conversation}:{source:string;conver
       {selected&&<>{selected.metadata.FilePath&&<p>{selected.metadata.FilePath} · {selected.metadata.FilePage?"Page "+selected.metadata.FilePage:"Section "+selected.metadata.FileSection}</p>}<h3>Cited excerpt</h3><p className="preline">{selected.body||"This turn contains only context or content references."}</p>
         {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Project association</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
           defaultValue={selected.projects.join(", ")} placeholder="Leave empty to remove association"/></label><Button disabled={busy} type="submit" variant="outline">Save association</Button></form>}</>}
+        {note&&(note.links.length>0||note.backlinks.length>0||!!note.attachments?.length||note.properties)&&<details>
+          <summary>Note properties and relationships</summary>
+          {note.properties&&<dl>{Object.entries(note.properties).map(([key,values])=><div key={key}><dt>{key}</dt><dd>{values.join(", ")}</dd></div>)}</dl>}
+          {([["Linked notes",note.links],["Backlinks",note.backlinks]] as const).map(([label,links])=>links.length>0&&<div key={label}>
+            <h3>{label}</h3><ul>{links.map(link=><li key={link.id}><a href={"/?view=memory&source="+link.id}>{link.path}</a></li>)}</ul>
+          </div>)}
+          {!!note.attachments?.length&&<div><h3>Attachment references</h3><ul>{note.attachments.map(path=><li key={path}>{path}</li>)}</ul></div>}
+        </details>}
       {c&&<><h3>Conversation turns</h3><ul className="source-list">{c.messages.map(m=><li key={m.id} className="stack">
         <strong>{pretty(m.metadata.Role||"unknown")} · {date(m.metadata.Created,true)}{m.metadata.ExcludedBranch&&" · Alternate branch"}</strong>
         <p className="preline">{m.body||"Content reference or conversation node"}</p>

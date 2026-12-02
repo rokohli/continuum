@@ -371,6 +371,16 @@ func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBat
 				pages = strings.Split(body, "\f")
 			}
 			project := explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
+			var note *fileNote
+			if fileType == "markdown" {
+				note = readFileNote(body)
+				if note != nil && len(note.Properties["project"]) == 1 {
+					label := note.Properties["project"][0]
+					if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
+						project = label
+					}
+				}
+			}
 			part := 0
 			for page, text := range pages {
 				if strings.TrimSpace(text) == "" {
@@ -383,6 +393,9 @@ func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBat
 						return errors.New("The folder exceeds 2,500 text sections. Select a narrower folder.")
 					}
 					meta := metadata{FilePath: name, FileSection: part + 1, FileProject: project, FileType: fileType, FileHash: hash, FileStart: offset, FileEnd: offset + len(chunk)}
+					if part == 0 {
+						meta.FileNote = note
+					}
 					if fileType == "pdf" {
 						meta.FilePage = page + 1
 					}

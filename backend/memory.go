@@ -24,11 +24,12 @@ type source struct {
 }
 type metadata struct {
 	Thread, From, To, MessageID, Repository, Calendar, Number, State, End, Start string
-	FileProject                                                                  string `json:",omitempty"`
-	FilePath                                                                     string `json:",omitempty"`
-	FileHash, FileType                                                           string `json:",omitempty"`
-	FileSection                                                                  int    `json:",omitempty"`
-	FilePage, FileStart, FileEnd                                                 int    `json:",omitempty"`
+	FileProject                                                                  string    `json:",omitempty"`
+	FilePath                                                                     string    `json:",omitempty"`
+	FileHash, FileType                                                           string    `json:",omitempty"`
+	FileSection                                                                  int       `json:",omitempty"`
+	FilePage, FileStart, FileEnd                                                 int       `json:",omitempty"`
+	FileNote                                                                     *fileNote `json:",omitempty"`
 	People, Attachments, Recurrence                                              []string
 	Outbound, Assigned, Review, Answered                                         bool
 	SkipMailSuggestions                                                          bool `json:",omitempty"`
@@ -214,7 +215,9 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
 	}
 	s.Title = truncate(s.Title, 500)
 	s.Body = truncate(s.Body, 24000)
-	raw, err := json.Marshal(s)
+	revision := s
+	revision.Meta.FileNote = nil
+	raw, err := json.Marshal(revision)
 	if err != nil {
 		return err
 	}
@@ -227,7 +230,7 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
 		tag, err := tx.Exec(ctx, `UPDATE sources SET occurred_at=$4,metadata=$7::jsonb||CASE WHEN metadata->>'ProjectReviewed'='true'
  THEN '{"ProjectReviewed":true}'::jsonb ELSE '{}'::jsonb END WHERE owner=$1 AND connection=$2 AND remote_id=$3
  AND NOT suppressed AND title=$5 AND body=$6
- AND metadata-ARRAY['ProjectReviewed','FileHash','FileStart','FileEnd']=$7::jsonb-ARRAY['FileHash','FileStart','FileEnd']`, owner, connection, s.ID, s.At, s.Title, s.Body, meta)
+ AND metadata-ARRAY['ProjectReviewed','FileHash','FileStart','FileEnd','FileNote']=$7::jsonb-ARRAY['FileHash','FileStart','FileEnd','FileNote']`, owner, connection, s.ID, s.At, s.Title, s.Body, meta)
 		if err != nil || tag.RowsAffected() > 0 {
 			return err
 		}
