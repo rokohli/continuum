@@ -9,6 +9,8 @@ import (
 
 type observationPriorityCandidate struct {
 	id, reason, taskStatus   string
+	provider, subject        string
+	shownAt                  time.Time
 	confidence, taskPriority int
 	due, taskDue             *time.Time
 	unfinishedDependency     bool
