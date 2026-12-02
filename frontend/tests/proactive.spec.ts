@@ -89,6 +89,14 @@ test("the observation trial records feedback without completing the commitment",
     const current = await page.request.get("/api/tasks/" + id);
     expect(current.ok()).toBeTruthy();
     expect((await current.json()).status).toBe("open");
+    await page.getByRole("button", {name: "Settings", exact: true}).click();
+    await controls.getByText("Observation ratings", {exact: true}).click();
+    const rating = controls.getByRole("combobox", {name: new RegExp(title)});
+    await expect(rating).toHaveValue("resolved");
+    await rating.selectOption("clear");
+    await expect(rating).toHaveCount(0);
+    await page.getByRole("button", {name: "Home", exact: true}).click();
+    await expect(briefing.getByText(title, {exact: true})).toBeVisible();
   } finally {
     await page.request.delete("/api/me", {headers, data: {confirmation: "DELETE"}});
   }

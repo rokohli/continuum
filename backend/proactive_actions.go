@@ -85,6 +85,16 @@ func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
  ORDER BY w.created_at DESC LIMIT 10) q),'[]'))`, uid(r))
 }
 
+func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rating.shown_at DESC,rating.id),'[]') FROM (
+ SELECT p.id,p.provider,p.reason,p.trial_feedback,p.shown_at,coalesce(s.title,t.title,'') AS title
+ FROM proactive_suggestions p
+ LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source) AND NOT s.suppressed AND s.content_hash=p.source_hash
+ LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
+ WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL AND p.trial_feedback<>''
+ ORDER BY p.shown_at DESC,p.id LIMIT 50 OFFSET $2) rating`, uid(r), queryOffset(r))
+}
+
 func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 	ctx, owner, id := r.Context(), uid(r), sqlID(r)
 	var input struct{ Decision string }
@@ -96,7 +106,7 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch input.Decision {
-	case "accept", "dismiss", "irrelevant", "false_positive", "snooze", "completed", "useful", "resolved":
+	case "accept", "dismiss", "irrelevant", "false_positive", "snooze", "completed", "useful", "resolved", "clear":
 	default:
 		fail(w, 400, "Choose a valid feedback action")
 		return
@@ -114,17 +124,20 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 	var task *string
 	var likely, trial bool
 	err = tx.QueryRow(ctx, `WITH candidate AS MATERIALIZED (
- SELECT owner,id,classification,observation_trial FROM proactive_current WHERE owner=$1 AND id=$2 AND shown_at IS NOT NULL
+ SELECT p.owner,p.id,coalesce(visible.classification='likely',false) AS likely
+ FROM proactive_suggestions p LEFT JOIN proactive_current visible ON (visible.owner,visible.id)=(p.owner,p.id)
+ WHERE p.owner=$1 AND p.id=$2 AND p.shown_at IS NOT NULL
+ AND (visible.id IS NOT NULL OR (p.observation_trial AND p.trial_feedback<>''))
  )
- UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN $3 ELSE p.trial_feedback END,
+ UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN CASE WHEN $3='clear' THEN '' ELSE $3 END ELSE p.trial_feedback END,
  accepted_at=CASE WHEN NOT p.observation_trial AND $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
  dismissed_at=CASE WHEN NOT p.observation_trial AND $3 IN('dismiss','false_positive','completed') THEN now() ELSE dismissed_at END,
  false_positive=NOT p.observation_trial AND $3='false_positive',
  snoozed_until=CASE WHEN p.observation_trial THEN snoozed_until WHEN $3='snooze' THEN now()+interval '24 hours' WHEN $3='irrelevant' THEN now()+interval '7 days' ELSE snoozed_until END
  FROM candidate WHERE (p.owner,p.id)=(candidate.owner,candidate.id)
- AND (p.observation_trial AND $3 IN('useful','irrelevant','false_positive','resolved')
- OR NOT p.observation_trial AND $3 NOT IN('useful','resolved'))
- RETURNING p.task,candidate.classification='likely',p.observation_trial`,
+ AND (p.observation_trial AND ($3 IN('useful','irrelevant','false_positive','resolved') OR $3='clear' AND p.trial_feedback<>'')
+ OR NOT p.observation_trial AND $3 NOT IN('useful','resolved','clear'))
+ RETURNING p.task,candidate.likely,p.observation_trial`,
 		owner, id, input.Decision).Scan(&task, &likely, &trial)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 409, "Suggestion changed or is no longer available")

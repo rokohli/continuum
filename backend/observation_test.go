@@ -167,6 +167,64 @@ func TestObservationTrialEvaluation(t *testing.T) {
 		t.Fatalf("trial feedback or safety mismatch: %v", metrics)
 	}
 	t.Logf("final: %v", metrics)
+	originalShown := metrics["trialShown"]
+
+	type rating struct {
+		ID, Title string
+		Decision  string    `json:"trial_feedback"`
+		ShownAt   time.Time `json:"shown_at"`
+	}
+	var ratings []rating
+	c.call("GET", "proactive/feedback", nil, 200, &ratings)
+	if len(ratings) != 4 {
+		t.Fatalf("expected four ratings including hidden observations: %+v", ratings)
+	}
+	followup := ids["mail_followup"]
+	index := slices.IndexFunc(ratings, func(r rating) bool { return r.ID == followup })
+	if index < 0 || ratings[index].Decision != "resolved" || ratings[index].Title == "" {
+		t.Fatalf("missing prior rating or title: %+v", ratings)
+	}
+	originalShownAt := ratings[index].ShownAt
+	other := register(t, f.a)
+	other.call("GET", "proactive/feedback", nil, 200, &ratings)
+	if len(ratings) != 0 {
+		t.Fatalf("another user could inspect ratings: %+v", ratings)
+	}
+	path := "proactive/suggestions/" + followup
+	other.call("POST", path, map[string]string{"decision": "clear"}, 409, nil)
+	c.call("POST", path, map[string]string{"decision": "useful"}, 200, nil)
+	c.call("GET", "proactive/feedback", nil, 200, &ratings)
+	if !slices.ContainsFunc(ratings, func(r rating) bool {
+		return r.ID == followup && r.Decision == "useful" && r.ShownAt.Equal(originalShownAt)
+	}) {
+		t.Fatalf("correction lost the original observation: %+v", ratings)
+	}
+	c.call("POST", path, map[string]string{"decision": "clear"}, 200, nil)
+	c.call("GET", "proactive/feedback", nil, 200, &ratings)
+	if len(ratings) != 3 || slices.ContainsFunc(ratings, func(r rating) bool { return r.ID == followup }) {
+		t.Fatalf("cleared rating remained visible: %+v", ratings)
+	}
+	deadline := ids["calendar_deadline"]
+	_, err = f.a.db.Exec(ctx, "UPDATE proactive_suggestions SET expires_at=now() WHERE owner=$1 AND id=$2", c.owner, deadline)
+	f.check(err)
+	c.call("POST", "proactive/suggestions/"+deadline, map[string]string{"decision": "clear"}, 200, nil)
+	var want, got []string
+	for _, item := range b.Suggestions {
+		if item.ID == followup || item.Reason == "mail_commitment" {
+			want = append(want, item.ID)
+		}
+	}
+	for _, item := range proactiveRead(c).Suggestions {
+		got = append(got, item.ID)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("current observation order did not recover, or expired evidence returned: got %v, want %v", got, want)
+	}
+	c.call("GET", "proactive/metrics", nil, 200, &metrics)
+	f.check(f.a.db.QueryRow(ctx, "SELECT status FROM tasks WHERE owner=$1 AND dedup_key='mail:sent'", c.owner).Scan(&status))
+	if metrics["trialShown"] != originalShown || status != "waiting" {
+		t.Fatalf("correction republished an observation or changed its task: %v, %s", metrics, status)
+	}
 }
 
 func TestObservationCalendarResetKeepsCurrentEvidence(t *testing.T) {

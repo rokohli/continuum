@@ -168,6 +168,36 @@ const metricLabels: Record<string, string> = {
   proposalsDismissed: "Automatic proposals rejected", averagePlanningMs: "Average preparation (ms)", proposalsPerScan: "Proposals per scan",
 };
 
+function ObservationRatings() {
+  const client=useQueryClient();
+  const [open,setOpen]=useState(false),[page,setPage]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string};
+  const ratings=useQuery({queryKey:["observation-feedback",page],queryFn:()=>api<Rating[]>("proactive/feedback?offset="+page*50),enabled:open});
+  async function rate(id:string,decision:string) {
+    setBusy(true);setError("");
+    try {
+      await api("proactive/suggestions/"+id,"POST",{decision});
+      await Promise.all(["observation-feedback","proactive-metrics","briefing"].map(key=>client.invalidateQueries({queryKey:[key]})));
+    } catch (e) {setError(errorMessage(e));}
+    finally {setBusy(false);}
+  }
+  return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Observation ratings</summary>
+    {(error||ratings.error)&&<p role="alert" className="form-error">{error||errorMessage(ratings.error)}</p>}
+    {ratings.data?.length===0&&<p className="muted">No ratings on this page.</p>}
+    <ul className="history">{ratings.data?.map(item=><li key={item.id}><label className="field">
+      <span>{item.title||providers[item.provider]+" observation"}</span><small>{date(item.shown_at,true)}</small>
+      <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item.id,event.target.value)}>
+        <option value="useful">Useful</option><option value="irrelevant">Irrelevant</option>
+        <option value="false_positive">Incorrect</option><option value="resolved">Already resolved</option>
+        <option value="clear">Clear rating</option>
+      </select></label></li>)}</ul>
+    <div className="inline">
+      {page>0&&<Button variant="outline" disabled={busy} onClick={()=>setPage(page-1)}>Previous ratings</Button>}
+      {ratings.data?.length===50&&<Button variant="outline" disabled={busy} onClick={()=>setPage(page+1)}>Next ratings</Button>}
+    </div>
+  </details>;
+}
+
 export function ProactiveSettings() {
   const client = useQueryClient();
   const config = useQuery({ queryKey: ["proactive-settings"], queryFn: () => api<MonitoringConfig>("proactive/settings") });
@@ -249,6 +279,7 @@ export function ProactiveSettings() {
       </form></details>
       {saved && <p role="status">Monitoring settings updated.</p>}
     </>}
+    <ObservationRatings/>
     {metrics.data && <details><summary>Private feedback and processing metrics</summary>
       <dl className="payload">{Object.entries(metricLabels).map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{metrics.data![key]?.toLocaleString(undefined,{maximumFractionDigits:2})}</dd></div>)}</dl>
     </details>}
