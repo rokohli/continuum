@@ -9,14 +9,32 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
 var projectDefaultCalendar = regexp.MustCompile(`(?i)\bdefault (?:selected )?calendar\b`)
 var projectAvailableSlot = regexp.MustCompile(`(?i)(?:^|[.!?]\s+)(?:(?:use|pick|find) |schedule [^.!?]*\bat )(?:the )?next available (?:business[- ]hours? )?(?:time|slot)[.!?]?$`)
+var projectSlotDuration = regexp.MustCompile(`(?i)\b(?:schedule|reserve|block|book)\b[^.!?]*?\b([0-9]{1,4})[- ]+(minute|hour)s?\b`)
 var reviewLimitationHeading = regexp.MustCompile(`(?i)\b(?:limitations?|unmeasured|unverified|not verified)\b`)
 var reviewNamedExperiment = regexp.MustCompile(`(?i)\b(?:current|latest) ([^.,;!?]{3,100}?) experiment\b`)
+
+func projectReviewDuration(goal string) (time.Duration, error) {
+	match := projectSlotDuration.FindStringSubmatch(goal)
+	if match == nil {
+		return 30 * time.Minute, nil
+	}
+	amount, _ := strconv.Atoi(match[1])
+	duration := time.Duration(amount) * time.Minute
+	if strings.EqualFold(match[2], "hour") {
+		duration *= 60
+	}
+	if duration <= 0 || duration > 8*time.Hour {
+		return 0, errors.New("Choose a work session between one minute and eight hours")
+	}
+	return duration, nil
+}
 
 type reviewSource struct {
 	ID    string `json:"id"`
@@ -283,14 +301,9 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		fail(w, 409, "Link one indexed checklist.md or checklist.txt to "+project.Name+" in Memory, then try again.")
 		return false
 	}
-	var file checklistFile
-	ok := len(checklists) == 1
-	if ok {
-		file = checklists[0]
-	} else {
-		file, ok = chooseChecklist(checklists, req.Checklist)
-	}
-	if !ok {
+	file, ok := chooseChecklist(checklists, req.Checklist)
+	// Home resolves numbered replies against the choices it showed and sends the exact path.
+	if !ok || req.Checklist != "" && req.Checklist != file.path {
 		fail(w, 422, checklistChoices(project.Name, checklists))
 		return false
 	}

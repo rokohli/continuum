@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProjectReviewReplacesOnlyManagedSection(t *testing.T) {
@@ -106,7 +107,10 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		reply, _ := json.Marshal(map[string]any{"message": map[string]string{"content": string(content)}, "prompt_eval_count": 250, "eval_count": 80})
 		return respond(200, string(reply)), nil
 	})
-	input := workflowInput{Goal: "Review unfinished work on my project and update the checklist. Schedule a 30-minute session on the default selected calendar at the next available business-hour time.", ProjectReview: true}
+	input := workflowInput{Goal: "Review unfinished work on my project and update the checklist. Schedule a 60-minute session on the default selected calendar at the next available business-hour time.", ProjectReview: true}
+	staleChoice := input
+	staleChoice.Checklist = "checklist.md"
+	f.user.call("POST", "workflows", staleChoice, 422, nil)
 	f.user.call("POST", "workflows", input, 409, nil)
 	badSelection = false
 	plan := f.request(input)
@@ -125,8 +129,13 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		view.Calls != 1 || view.Tokens == nil || *view.Tokens != 330 || f.writes != 0 {
 		t.Fatalf("unexpected proposal: %+v", view)
 	}
-	if p := view.Steps[1].Payload; p.Calendar != "primary" || p.Start == "invalid" || p.End == "invalid" || p.Timezone == "invalid" {
-		t.Fatalf("expected an available slot on the selected calendar: %+v", p)
+	p := view.Steps[1].Payload
+	start, err := time.Parse(time.RFC3339, p.Start)
+	f.check(err)
+	end, err := time.Parse(time.RFC3339, p.End)
+	f.check(err)
+	if p.Calendar != "primary" || end.Sub(start) != time.Hour || start.Hour() < 9 || end.Hour() > 17 {
+		t.Fatalf("expected a one-hour business-hours slot on the selected calendar: %+v", p)
 	}
 	revised := view.Steps[0].Payload.Body
 	if !strings.HasPrefix(revised, original) || !strings.Contains(revised, "- [ ] Test the quartz importer (Tracked task · open)") ||
@@ -171,4 +180,26 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		t.Fatalf("expected project-only, verified outcomes with the event time: %+v", reply)
 	}
 	t.Logf("planning_ms=%d model_calls=%d fixture_model_tokens=%d verified_file_edits=1 calendar_writes=%d calendar_readbacks=%d", view.Planning, view.Calls, *view.Tokens, f.writes, f.reads)
+}
+
+func TestProjectReviewSlotSkipsWeekendAndBusyTime(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+	c, err := f.a.workflowConnection(ctx, f.user.owner, "calendar")
+	f.check(err)
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/freeBusy") {
+			return f.provider(req)
+		}
+		return respond(200, `{"calendars":{"owner@example.test":{"busy":[
+ {"start":"2030-04-01T10:00:00Z","end":"2030-04-01T11:00:00Z"},
+ {"start":"2030-04-01T08:00:00Z","end":"2030-04-01T09:30:00Z"}
+]}}}`), nil
+	})
+	saturday := time.Date(2030, time.March, 30, 10, 0, 0, 0, time.UTC)
+	p, err := f.a.nextProjectReviewSlot(ctx, c, action{Calendar: "primary", Timezone: "UTC"}, saturday, time.Hour)
+	f.check(err)
+	if p.Start != "2030-04-01T11:00:00Z" || p.End != "2030-04-01T12:00:00Z" {
+		t.Fatalf("wrong next available slot: %+v", p)
+	}
 }

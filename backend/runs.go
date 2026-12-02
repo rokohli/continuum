@@ -276,7 +276,7 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Preview {
-		p, err = a.draft(ctx, owner, tool, c, cfg, s, t, p)
+		p, err = a.draft(ctx, owner, tool, c, cfg, s, t, p, 0)
 		if err != nil {
 			fail(w, 409, err.Error())
 			return
@@ -387,7 +387,7 @@ func selectedCalendar(c connection, calendar string) bool {
 	return len(c.Config.Selected) == 0 && calendar == "primary" || containsFold(c.Config.Selected, calendar)
 }
 
-func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg settings, s source, t taskInput, p action) (action, error) {
+func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg settings, s source, t taskInput, p action, calendarDuration time.Duration) (action, error) {
 	switch tool {
 	case "task.update":
 		p.Status = "in_progress"
@@ -441,6 +441,9 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 				return p, errors.New("Choose a valid time zone")
 			}
 			now := time.Now().In(loc)
+			if calendarDuration > 0 {
+				return a.nextProjectReviewSlot(ctx, c, p, now, calendarDuration)
+			}
 			day := time.Date(now.Year(), now.Month(), now.Day(), 14, 0, 0, 0, loc)
 			for d := 0; d < 7; d++ {
 				start := day.AddDate(0, 0, d)
@@ -507,30 +510,87 @@ func (a *app) checkAvailability(ctx context.Context, c connection, p action) err
 		}
 		return nil
 	}
+	busy, err := a.calendarFreeBusy(ctx, c, p)
+	if err != nil {
+		return err
+	}
+	if len(busy) > 0 {
+		return errBusy
+	}
+	return nil
+}
+
+type calendarBusyInterval struct{ Start, End time.Time }
+
+func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]calendarBusyInterval, error) {
 	if c.Provider != "calendar" {
-		return errors.New("Connect Google Calendar before checking availability")
+		return nil, errors.New("Connect Google Calendar before checking availability")
 	}
 	token, err := a.access(ctx, c)
 	if err != nil {
-		return errors.New("Calendar authorization unavailable")
+		return nil, errors.New("Calendar authorization unavailable")
 	}
 	id := p.Calendar
 	if id == "primary" {
 		id = c.Account
 	}
 	var response struct {
-		Calendars map[string]struct{ Busy, Errors []json.RawMessage }
+		Calendars map[string]struct {
+			Busy   []calendarBusyInterval
+			Errors []json.RawMessage
+		}
 	}
 	payload := map[string]any{"timeMin": p.Start, "timeMax": p.End, "timeZone": p.Timezone, "items": []map[string]string{{"id": id}}}
 	err = a.providerRequest(ctx, token, "POST", calendarBase+"/freeBusy", payload, &response)
 	busy, ok := response.Calendars[id]
 	if err != nil || !ok || len(busy.Errors) > 0 {
-		return errors.New("Could not verify calendar availability")
+		return nil, errors.New("Could not verify calendar availability")
 	}
-	if len(busy.Busy) > 0 {
-		return errBusy
+	for _, interval := range busy.Busy {
+		if interval.Start.IsZero() || !interval.End.After(interval.Start) {
+			return nil, errors.New("Could not verify calendar availability")
+		}
 	}
-	return nil
+	return busy.Busy, nil
+}
+
+func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action, now time.Time, duration time.Duration) (action, error) {
+	if !selectedCalendar(c, p.Calendar) {
+		return p, errors.New("Select the calendar in Connections first")
+	}
+	// shortcut: 9 to 5 weekdays for one week, upgrade when working-hours preferences exist.
+	day := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location())
+	p.Start, p.End = now.Format(time.RFC3339), day.AddDate(0, 0, 7).Format(time.RFC3339)
+	busy, err := a.calendarFreeBusy(ctx, c, p)
+	if err != nil {
+		return p, err
+	}
+	slices.SortFunc(busy, func(a, b calendarBusyInterval) int { return a.Start.Compare(b.Start) })
+	earliest := now.Truncate(time.Minute).Add(time.Minute)
+	for d := 0; d < 7; d++ {
+		open := day.AddDate(0, 0, d)
+		if open.Weekday() == time.Saturday || open.Weekday() == time.Sunday {
+			continue
+		}
+		start := open
+		if start.Before(earliest) {
+			start = earliest
+		}
+		for _, interval := range busy {
+			if !interval.Start.Before(start.Add(duration)) {
+				break
+			}
+			if interval.End.After(start) {
+				start = interval.End.In(now.Location())
+			}
+		}
+		close := time.Date(open.Year(), open.Month(), open.Day(), 17, 0, 0, 0, now.Location())
+		if end := start.Add(duration); !end.After(close) {
+			p.Start, p.End = start.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano)
+			return p, nil
+		}
+	}
+	return p, errors.New("No available block during weekday business hours was found in the next week. Choose a time manually.")
 }
 
 func event(ctx context.Context, tx pgx.Tx, owner, id, stage string, data any) error {

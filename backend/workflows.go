@@ -357,6 +357,7 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		return action{}, errors.New("Only file actions accept a file payload")
 	}
 	t, s := evidence.task, evidence.evidence
+	var calendarDuration time.Duration
 	if t.Title == "" {
 		t.Title = truncate(goal, 160)
 	}
@@ -378,6 +379,11 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		}
 		if evidence.projectReview != nil && !calendarTimesUsable(p) {
 			p.Start, p.End, p.Timezone = "", "", ""
+			var err error
+			calendarDuration, err = projectReviewDuration(goal)
+			if err != nil {
+				return action{}, err
+			}
 		}
 	case "github.issue":
 		p.Repository = strings.ToLower(p.Repository)
@@ -386,7 +392,7 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		}
 	}
 	var err error
-	p, err = a.draft(ctx, c.Owner, step.Tool, c, cfg, s, t, p)
+	p, err = a.draft(ctx, c.Owner, step.Tool, c, cfg, s, t, p, calendarDuration)
 	if err != nil {
 		return action{}, err
 	}
