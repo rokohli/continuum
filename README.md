@@ -40,7 +40,7 @@ Continuum supports up to 32 non-overlapping folder trees inside the operator-sel
 
 1. Create a Google Cloud project. Enable **Gmail API** and **Google Calendar API**. For independent Google grant revocation, use separate projects and clients for Gmail and Calendar.
 2. In Google Auth Platform set **Branding**, the support contact, and **Audience**. Choose External and add your Google account under **Test users**, or choose Internal if an eligible Workspace organization owns it.
-3. In **Data Access** add `https://www.googleapis.com/auth/gmail.readonly` and `https://www.googleapis.com/auth/calendar.readonly` to the respective projects. For writes also add `https://www.googleapis.com/auth/gmail.compose`, `https://www.googleapis.com/auth/gmail.send`, and `https://www.googleapis.com/auth/calendar.events`. Continuum requests each Google write scope through **Authorize writes**.
+3. In **Data Access** add `https://www.googleapis.com/auth/gmail.readonly` and `https://www.googleapis.com/auth/calendar.readonly` to the respective projects. For writes also add `https://www.googleapis.com/auth/gmail.compose`, `https://www.googleapis.com/auth/gmail.send`, and `https://www.googleapis.com/auth/calendar.events`. **Connect** requests read and write permissions together. Existing read-only connections can use **Authorize writes**. Individual actions still require approval.
 4. Under **Clients**, create a **Web application** OAuth client. Register both callback URIs, using the API port for your installation.
    - `http://localhost:8080/api/oauth/gmail/callback`
    - `http://localhost:8080/api/oauth/calendar/callback`

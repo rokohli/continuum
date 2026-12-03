@@ -10,4 +10,4 @@ The connector keeps file scope, versioning and write-back approvals. It records 
 
 ## Google connection permissions
 
-New Gmail and Calendar connections request read access. Authorize writes is a separate action for a connected account, and reconnect keeps the existing scope. Chromium verified both requests with fixture OAuth responses. A fresh live OAuth grant and upstream revocation remain open.
+Connect requests read and write permissions together for new Gmail and Calendar connections. Existing read-only accounts can use Authorize writes. Reconnect keeps the existing scope. Chromium verified both requests with fixture OAuth responses. A fresh live OAuth grant and upstream revocation remain open.

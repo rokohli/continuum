@@ -14,7 +14,7 @@ test.afterEach(async ({page,baseURL})=>{
   await page.request.delete("/api/me",{headers:{Origin:new URL(baseURL!).origin},data:{confirmation:"DELETE"}});
 });
 
-test("Google connections request read-only access before a separate write upgrade", async ({page})=>{
+test("Google Connect requests write scopes on the first authorization", async ({page})=>{
   let connected=false;
   const providers=[["gmail","Gmail","gmail.readonly"],["calendar","Google Calendar","calendar.readonly"]];
   await page.route("**/api/connections", async route=>{
@@ -29,8 +29,8 @@ test("Google connections request read-only access before a separate write upgrad
   for(const [provider,name] of providers){
     const card=page.locator("section.connection").filter({has:page.getByRole("heading",{name,exact:true})});
     const request=page.waitForRequest("**/api/connections/"+provider+"/start");
-    await card.getByRole("button",{name:"Connect read-only",exact:true}).click();
-    expect((await request).postDataJSON()).toEqual({write:false});
+    await card.getByRole("button",{name:"Connect",exact:true}).click();
+    expect((await request).postDataJSON()).toEqual({write:true});
   }
   connected=true;
   await page.reload();

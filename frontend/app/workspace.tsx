@@ -449,7 +449,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
         {c?.error&&<p className="form-error">{c.error}</p>}
         {active&&c.sync_warning&&<p className="muted">{c.sync_warning}</p>}
         <div className="inline">
-          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider)}>{provider==="demo"?"Load demo":google?"Connect read-only":"Connect"}</Button>}
+          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,google)}>{provider==="demo"?"Load demo":"Connect"}</Button>}
           {provider==="files"&&<Button onClick={()=>setFolders(true)}>{active||paused?"Change folders":"Choose folders"}</Button>}
           {active&&provider==="github"&&<Button variant={chosen.length?"outline":"default"} onClick={()=>setEditing(c)}>{chosen.length?"Change repositories":"Choose repositories"}</Button>}
           {active&&provider!=="demo"&&provider!=="files"&&provider!=="github"&&<>{activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
