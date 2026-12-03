@@ -1,10 +1,10 @@
 # Execution status through December 3, 2026
 
-The implementation is local on `codex/phase-6a-observation`. The starting commit was `85fa738`. The installed stack is on migration `018.sql` after the authorized December 3 rollout. The first post-rollout check found one monitor in Prepare mode, zero active observation trials, and zero queued or executing actions.
+The implementation is local on `codex/phase-6a-observation`. The starting commit was `85fa738`. The first December 3 rollout applied migration `018.sql`, and its first check found one monitor in Prepare mode, zero active observation trials, and zero queued or executing actions. The follow-up rollout applied migration `019.sql` with the existing database volume and file mounts.
 
 | Milestone | Commit | Status |
 | --- | --- | --- |
-| Home reliability | `1d62317` | **Verified synthetic.** Exact selection, duration, approval and outcome checks. Real Calendar writes from this revision await a named test destination and approval. [Home](HOME.md) |
+| Home reliability | `1d62317`, `67cfa0e`, `fb46239` | **Verified live.** The owner approved a Home-origin DecisionCore file edit and event on Test 1. The file matched the reviewed bytes, the Calendar step verified and Home showed Complete. [Home](HOME.md) |
 | Codex memory | `b55f067` | **Verified live with synthetic data.** Two independent authenticated Codex sessions exchanged a persisted handoff. Claude-scoped client isolation passed. An actual Claude Code model-session handoff remains unevaluated. [Codex memory](AGENT_MEMORY.md) |
 | 6A File health and trial | `3a25169` | **Verified live** for sync health, migration 018 and owner-approved trial activation. The first scan checked 100 revisions and published zero observations. Sustained usefulness remains open. [Phase 6A](PHASE_6A.md) |
 | 6B Contextual ranking | `ff278fd` | **Verified synthetic, shadow only.** Owner-rated usefulness, discovery recall and live ordering remain unevaluated. [Phase 6B](PHASE_6B.md) |
