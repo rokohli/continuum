@@ -255,7 +255,9 @@ func (a *app) overview(w http.ResponseWriter, r *http.Request) {
  'approval',(SELECT count(*) FROM runs WHERE owner=$1 AND workflow IS NULL AND state='approval' AND execute_until>now())+
  (SELECT count(*) FROM workflows WHERE owner=$1 AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()),
  'done',(SELECT count(*) FROM tasks WHERE owner=$1 AND status='completed'),
- 'demo',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider='demo' AND status='connected'))`, uid(r))
+ 'demo',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider='demo' AND status='connected'),
+ 'hasSources',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider IN('gmail','calendar','github','files','chatgpt','claude')
+ AND status IN('connected','paused','import')))`, uid(r))
 }
 
 const tasksJSON = `SELECT coalesce(jsonb_agg(to_jsonb(t)-'owner'-'dedup_key'-'mail_actionable'),'[]') FROM (

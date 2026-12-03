@@ -21,14 +21,14 @@ const providerNames:Record<string,string> = {demo:"Demo",gmail:"Gmail",github:"G
 const codingProviders={codex:"OpenAI Codex",claude:"Claude Code",grok:"Grok Build",antigravity:"Google Antigravity"} as const;
 const labels:Record<View,{title:string; description:string}> = {
   home:{title:"Home",description:""},
-  loops:{title:"Commitments",description:"Things you said you’d do, previously called Open Loops."},
+  loops:{title:"Commitments",description:"Track commitments and suggested next steps."},
   memory:{title:"Memory",description:"Search decisions, conversations, and events with source evidence."},
   agent:{title:"Activity",description:"Track work in progress, review outcomes, and recover interrupted actions."},
-  coding:{title:"Coding Agent",description:"Delegate repository work to Codex or Claude Code and inspect the results."},
+  coding:{title:"Coding sessions",description:"Review coding runs and their receipts."},
   connections:{title:"Connections",description:"Choose the accounts and sources Continuum can access."},
   settings:{title:"Settings",description:"Manage inference, synchronization, and local data."},
 };
-const lowerView=()=>{const v=new URLSearchParams(window.location.search).get("view");return v==="activity"?"agent":v && Object.hasOwn(labels,v)?v as View:"home";};
+const lowerView=()=>{const v=new URLSearchParams(window.location.search).get("view");return v==="activity"?"agent":v==="connections"?"settings":v && Object.hasOwn(labels,v)?v as View:"home";};
 const errorText=(e:unknown)=>e instanceof Error?e.message:"Something went wrong";
 type Notify=(message:string)=>void;
 
@@ -65,11 +65,16 @@ function Shell(){
     }
     window.addEventListener("keydown",command);return ()=>window.removeEventListener("keydown",command);
   },[]);
+  useEffect(()=>{
+    if(view==="settings"&&(window.location.hash==="#connections"||new URLSearchParams(window.location.search).get("view")==="connections")){
+      document.getElementById("connections")?.scrollIntoView();
+    }
+  },[view]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
   function navigate(v:View,project?:string){
-    const url=v==="home"?"/":v==="agent"?"?view=activity":"?view="+v;
+    const url=v==="home"?"/":v==="agent"?"?view=activity":v==="connections"?"?view=settings#connections":"?view="+v;
     window.history.pushState({}, "",project?url+"&project="+encodeURIComponent(project)+"#project-memory":url);
-    setView(v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);
+    setView(v==="connections"?"settings":v);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);
   }
   function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
@@ -94,7 +99,7 @@ function Shell(){
     <aside className="sidebar">
       <Brand/>
       <nav className="nav-section" aria-label="Main navigation">
-        {nav.map(n=><button key={n.key} className={(view===n.key||(n.key==="agent"&&["loops","coding"].includes(view))||(n.key==="settings"&&view==="connections"))?"nav active":"nav"} aria-label={n.name} aria-current={view===n.key?"page":undefined} onClick={()=>navigate(n.key)}><n.icon size={18}/><span>{n.name}</span></button>)}
+        {nav.map(n=><button key={n.key} className={(view===n.key||(n.key==="agent"&&["loops","coding"].includes(view)))?"nav active":"nav"} aria-label={n.name} aria-current={view===n.key?"page":undefined} onClick={()=>navigate(n.key)}><n.icon size={18}/><span>{n.name}</span></button>)}
       </nav>
       <div className="sidebar-bottom">
         <button className="profile" title="Account settings" onClick={()=>navigate("settings")}><b>{me.data.email.charAt(0).toUpperCase()}</b><span><strong>{me.data.email.split("@")[0]}</strong><small>{me.data.email}</small></span><ChevronRight size={14}/></button>
@@ -114,9 +119,14 @@ function Shell(){
           <aside className="home-companion" aria-label="Daily briefing">
             <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>
             <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} selection={selection} select={select} renderReview={renderReview} turns={turns}/>
-            {summary.data&&!summary.data.demo&&!briefing.data?.enabled&&<details className="assistant-extra"><summary>Try sample data</summary>
-              <p>Explore a sample workspace with simulated actions.</p><Button variant="outline" onClick={demo}>Load demo workspace</Button>
-            </details>}
+            {summary.data&&!summary.data.demo&&!summary.data.hasSources&&<section className="panel settings-form stack" aria-label="Set up your workspace">
+              <h3>Add your first source</h3>
+              <p>Connect an account, choose local folders, or import past conversations so Home can use your context.</p>
+              <div><Button onClick={()=>navigate("connections")}>Set up sources</Button></div>
+              <details><summary>Try sample data</summary>
+                <Button variant="outline" onClick={demo}>Load demo workspace</Button>
+              </details>
+            </section>}
           </aside>
         </>}
         {view==="loops"&&<Loops open={setTask}/>}
@@ -131,17 +141,16 @@ function Shell(){
           </div></section>
         </>}
         {view==="coding"&&<Runs coding open={setRun}/>}
-        {view==="connections"&&<Connections demo={demo} notify={setNotice}/>}
         {view==="settings"&&<div className="settings-layout">
           <nav className="settings-nav" aria-label="Settings sections">
-            {["Monitoring","Connections","Folders","Imports","Models and privacy","Account"].map((label,i)=>
-              <a key={label} href={"#"+["monitoring","connections","folders","data-memory","models-privacy","account"][i]}>{label}</a>)}
+            {["Connections","Folders","Imports","Monitoring","Models and privacy","Account"].map((label,i)=>
+              <a key={label} href={"#"+["connections","folders","data-memory","monitoring","models-privacy","account"][i]}>{label}</a>)}
           </nav>
           <div className="stack settings-sections">
-            <ProactiveSettings/>
             <section className="stack" id="connections"><h2>Connections</h2><Connections demo={demo} notify={setNotice} group="providers"/><AgentConnections/></section>
             <section className="stack" id="folders"><h2>Folders</h2><Connections demo={demo} notify={setNotice} group="files"/></section>
             <ImportSettings notify={setNotice}/>
+            <ProactiveSettings/>
             <SettingsView accountId={me.data.id} logout={logout} notify={setNotice}/>
           </div>
         </div>}
@@ -407,13 +416,13 @@ function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
         info.data.providers?.length?<ul>{info.data.providers.map(item=><li key={item.agent}>{codingProviders[item.agent]} · {item.model} · {item.intents.join(", ")}{item.experimental&&" · Experimental"}</li>)}</ul>:
           <p>The runner has no configured providers.</p>}
     </section>}
-    <section className="panel"><div className="panel-head"><div><h2>{coding?"Coding sessions":"Execution history"}</h2><p>{coding?"Provider activity and review artifacts":"Approval state and provider receipts"}</p></div></div>
+    <section className="panel"><div className="panel-head"><div><h2>{coding?"Run history":"Execution history"}</h2></div></div>
     <ErrorLine error={q.error}/>
     {list.length?<ul className="task-list">{list.map(r=><li key={r.id}><button className="task-row" onClick={()=>open(r.id)}>
       <span className="tile purple">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={runState(r)}/><ChevronRight size={16} className="row-chevron"/></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
   </>;
 }
-function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"providers"|"files"}){
+function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group:"providers"|"files"}){
   const q=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),refetchInterval:5000});
   const client=useQueryClient();
   const activity=useQuery({queryKey:["diagnostics","sync"],queryFn:()=>api<{jobs:{provider?:string;active:boolean;kind:string}[]}>("diagnostics"),refetchInterval:4000});
@@ -434,7 +443,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
     }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   return <><ErrorLine error={q.error}/><div className="connection-grid">
-    {(group==="files"?["files"]:group==="providers"?["gmail","calendar","github","demo"]:["gmail","github","calendar","files","demo"]).map(provider=>{
+    {(group==="files"?["files"]:["gmail","calendar","github","demo"]).map(provider=>{
       const c=q.data?.find(row=>row.provider===provider);
       const google=provider==="gmail"||provider==="calendar";
       const active=c?.status==="connected";

@@ -13,9 +13,16 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   const nav = page.getByRole("navigation",{name:"Main navigation"});
   await expect(nav.getByRole("button")).toHaveText(["Home","Activity","Memory","Settings"]);
+  const setup = page.getByRole("region",{name:"Set up your workspace"});
+  await setup.getByRole("button",{name:"Set up sources"}).click();
+  await expect(page).toHaveURL(/view=settings#connections$/);
+  await expect(page.getByRole("heading",{name:"Connections",exact:true})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Gmail",exact:true})).toBeVisible();
+  await page.goBack();
   await page.getByText("Try sample data",{exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
+  await expect(setup).toHaveCount(0);
   await page.getByRole("button",{name:"Dismiss notification"}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
   const input = conversation.getByLabel("Ask Continuum");

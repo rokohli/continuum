@@ -50,7 +50,11 @@ test("correcting a preference clears the previous Memory answer", async ({page})
   const corrected="I prefer tangerine as my document scanner color.";
   await page.getByLabel("Statement",{exact:true}).fill(original);
   await page.getByRole("button",{name:"Save memory",exact:true}).click();
-  await page.getByLabel("Ask your memory").fill("What is my document scanner color preference?");
+  await expect(page.getByRole("dialog",{name:"Add preference"})).toBeHidden();
+  await expect(page.getByText("Memory saved",{exact:true})).toBeVisible();
+  const question=page.getByRole("textbox",{name:"Ask your memory",exact:true});
+  await question.fill("What is my document scanner color preference?");
+  await expect(question).toHaveValue("What is my document scanner color preference?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.locator(".answer")).toContainText("amethyst");
   await page.locator(".records li").filter({hasText:original}).getByRole("button",{name:"Correct",exact:true}).click();
