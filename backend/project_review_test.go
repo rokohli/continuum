@@ -131,6 +131,13 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	if exact.Calendar != "primary" || exact.Start != "2099-10-07T10:00:00Z" || exact.End != "2099-10-07T10:30:00Z" {
 		t.Fatalf("expected the explicit time when the next available time was declined: %+v", exact)
 	}
+	explicit.Goal = "Review Atlas, update the checklist, and schedule a session on the default calendar. Start 2099-10-08T14:00:00-05:00. End 2099-10-08T14:15:00-05:00. Time zone America/Chicago."
+	exact = f.load(f.request(explicit), "awaiting_approval", "approval", "approval").Steps[1].Payload
+	if exact.Calendar != "primary" || exact.Start != "2099-10-08T14:00:00-05:00" || exact.End != "2099-10-08T14:15:00-05:00" || exact.Timezone != "America/Chicago" {
+		t.Fatalf("expected the supplied timestamps and zone over the model values: %+v", exact)
+	}
+	explicit.Goal = strings.Replace(explicit.Goal, "America/Chicago", "UTC", 1)
+	f.user.call("POST", "workflows", explicit, 409, nil)
 	plan := f.request(input)
 	recap := func(question string) assistantReply {
 		t.Helper()

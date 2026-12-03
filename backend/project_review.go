@@ -17,9 +17,42 @@ import (
 var projectDefaultCalendar = regexp.MustCompile(`(?i)\bdefault (?:selected )?calendar\b`)
 var projectAvailableSlot = regexp.MustCompile(`(?i)\bnext available (?:business[- ]hours? )?(?:time|slot)\b`)
 var projectDeclinedSlot = regexp.MustCompile(`(?i)\b(?:not|never|avoid|instead of|rather than|without)(?: (?:use|using|choose|choosing|pick|picking))?(?: at)? (?:the )?next available\b`)
+var projectCalendarField = regexp.MustCompile(`(?i)\b(start|end|time zone)[: \t]+(\S+)`)
+var projectCalendarDate = regexp.MustCompile(`(?i)\b(?:tomorrow|today|tonight|(?:this|next) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening)|(?:january|february|march|april|may|june|july|august|september|october|november|december) \d{1,2}|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}(?:\s*[ap]m)?|\d{1,2}\s*[ap]m)\b`)
 var projectSlotDuration = regexp.MustCompile(`(?i)\b(?:schedule|reserve|block|book)\b[^.!?]*?\b([0-9]{1,4})[- ]+(minute|hour)s?\b`)
 var reviewLimitationHeading = regexp.MustCompile(`(?i)\b(?:limitations?|unmeasured|unverified|not verified)\b`)
 var reviewNamedExperiment = regexp.MustCompile(`(?i)\b(?:current|latest) ([^.,;!?]{3,100}?) experiment\b`)
+
+func projectCalendarTiming(goal, defaultZone string, p *action) error {
+	fields := map[string]string{}
+	for _, match := range projectCalendarField.FindAllStringSubmatch(goal, -1) {
+		name := strings.ToLower(match[1])
+		value := strings.TrimRight(match[2], ".,;")
+		if name != "time zone" && !projectCalendarDate.MatchString(value) {
+			continue
+		}
+		if _, exists := fields[name]; exists {
+			return errors.New("Provide one Calendar start, end, and time zone")
+		}
+		fields[name] = value
+	}
+	if fields["start"] != "" || fields["end"] != "" {
+		p.Start, p.End, p.Timezone = fields["start"], fields["end"], fields["time zone"]
+		if p.Timezone == "" {
+			p.Timezone = defaultZone
+		}
+		if !calendarTimesUsable(*p) {
+			return errors.New("Provide a future Calendar start and end in RFC3339 with offsets matching the time zone")
+		}
+		return nil
+	}
+	if projectAvailableSlot.MatchString(goal) && !projectDeclinedSlot.MatchString(goal) {
+		p.Start, p.End, p.Timezone = "", "", ""
+	} else if projectCalendarDate.MatchString(goal) && !calendarTimesUsable(*p) {
+		return errors.New("I couldn’t confirm the requested Calendar time. Provide the start, end, and time zone, or ask for the next available slot")
+	}
+	return nil
+}
 
 func projectReviewDuration(goal string) (time.Duration, error) {
 	match := projectSlotDuration.FindStringSubmatch(goal)
