@@ -177,8 +177,9 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 			if projectDefaultCalendar.MatchString(req.Goal) {
 				p.Calendar = ""
 			}
-			if projectAvailableSlot.MatchString(req.Goal) && !projectDeclinedSlot.MatchString(req.Goal) {
-				p.Start, p.End, p.Timezone = "", "", ""
+			if err := projectCalendarTiming(req.Goal, cfg.Timezone, p); err != nil {
+				fail(w, 409, err.Error())
+				return
 			}
 		}
 		if evidence.task.Kind == "scheduling" && evidence.evidence.ID == "" &&
