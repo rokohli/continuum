@@ -6,7 +6,7 @@ The implementation is local on `codex/phase-6a-observation`. The starting commit
 | --- | --- | --- |
 | Home reliability | `1d62317` | **Verified synthetic.** Exact selection, duration, approval and outcome checks. Real Calendar writes from this revision await a named test destination and approval. [Home](HOME.md) |
 | Codex memory | `b55f067` | **Verified live with synthetic data.** Two independent authenticated Codex sessions exchanged a persisted handoff. Claude-scoped client isolation passed. An actual Claude Code model-session handoff remains unevaluated. [Codex memory](AGENT_MEMORY.md) |
-| 6A File health and trial | `3a25169` | **Verified live, read-only** for sync health and migration 018 after the local rollout. Active trial operation awaits opt-in. [Phase 6A](PHASE_6A.md) |
+| 6A File health and trial | `3a25169` | **Verified live** for sync health, migration 018 and owner-approved trial activation. The first scan checked 100 revisions and published zero observations. Sustained usefulness remains open. [Phase 6A](PHASE_6A.md) |
 | 6B Contextual ranking | `ff278fd` | **Verified synthetic, shadow only.** Owner-rated usefulness, discovery recall and live ordering remain unevaluated. [Phase 6B](PHASE_6B.md) |
 | 6C Preparation | `fefd57a` | **Verified synthetic** for obsolete-evidence replacement, duplicate protection, approval and recovery. Live tests for autonomous preparation and exact approval remain open. [Phase 6C](PHASE_6C.md) |
 | 6D Feedback | `26872fc` | **Verified synthetic** for owner correction and clearing. Learned recommendations are evaluated separately in shadow. [Phase 6D](PHASE_6D.md) |

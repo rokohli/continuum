@@ -4,7 +4,7 @@ The original mission and the supplemental requirements are acceptance criteria f
 
 | Phase | Working slice | Remaining acceptance |
 | --- | --- | --- |
-| 6A Observation | Opt-in mode, replay-safe publication, feedback and file-sync diagnostics. Installed migration `018.sql` and service readiness were verified after the authorized rollout. | Opt in to an owner-scoped trial. Collect usefulness, missed observations and sustained resource measurements. |
+| 6A Observation | Opt-in mode, replay-safe publication, feedback and file-sync diagnostics. The owner opted in after local rollout to migration `018.sql`. The first live scan inspected 100 revisions and published zero observations. | Collect usefulness, missed observations and sustained resource measurements. |
 | 6B Prioritization | Compare the fixed trial order and contextual ranking in Monitoring. Display evidence behind each score. | Validate candidate discovery, owner-goal and availability ranking, recall and noise against real owner-reviewed observations before enabling a new order. |
 | 6C Preparation | Existing private drafts, scheduling and exact document-change proposals. Duplicate evidence is suppressed and stale proposals expire. | Validate live preparation and read-back across authorized providers. Broader preparation for meeting packets, task breakdowns and coding packages still needs product acceptance. |
 | 6D Adaptation | Inspect, correct and clear explicit ratings. Preview the effect without changing the trial. | Measure out-of-sample usefulness. Establish how accepted, rejected, corrected and resolved recommendations affect future proposals and verify that the owner can reverse each effect. |
