@@ -6,6 +6,8 @@ The project review uses the existing Home conversation, project resolver, eviden
 
 Chromium verified the Home prompt, checklist clarification, a single exact review, keyboard navigation and the receipt UI. The checklist-and-Calendar UI path intercepts provider-facing responses. A separate browser test uses a writable disposable file mount and verifies an approved edit through the running worker.
 
-**Blocked for live write acceptance.** A live Home-origin run still needs an authorized test calendar and file, followed by approval of the exact payload.
+**Verified live on December 3, 2026.** The local installation applied migration 019. Home read the existing DecisionCore checklist and proposed a two-step workflow after project clarification. Two initial proposals substituted an available slot for the requested time and were discarded before approval. Commit `fb46239` preserves explicit RFC3339 Calendar start and end fields, validates the offsets against the time zone, and asks for clarification when the planner cannot confirm a dated request.
+
+The owner approved version 1 of the corrected review. Continuum updated the checklist and created one event on the authorized Test 1 calendar for December 4, 2:00–2:15 p.m. Central, with no attendees. Both steps produced verified receipts. A separate SHA-256 comparison matched the file on disk to the approved body, and Home showed **Complete**.
 
 Run `go test -run '^TestProjectReview' -v` from `backend/` with disposable PostgreSQL in `TEST_DATABASE_URL`. Run `npm --prefix frontend run e2e -- assistant.spec.ts personal-actions.spec.ts` against a disposable stack. The live-file browser test needs the fixture credentials and mount described in [Phase 4](../phase-4-personal-actions.md).
