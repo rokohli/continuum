@@ -177,7 +177,7 @@ function ObservationRatings() {
     setBusy(true);setError("");
     try {
       await api("proactive/suggestions/"+id,"POST",{decision});
-      await Promise.all(["observation-feedback","proactive-metrics","briefing"].map(key=>client.invalidateQueries({queryKey:[key]})));
+      await Promise.all(["observation-feedback","observation-priority-preview","proactive-metrics","briefing"].map(key=>client.invalidateQueries({queryKey:[key]})));
     } catch (e) {setError(errorMessage(e));}
     finally {setBusy(false);}
   }
@@ -195,6 +195,24 @@ function ObservationRatings() {
       {page>0&&<Button variant="outline" disabled={busy} onClick={()=>setPage(page-1)}>Previous ratings</Button>}
       {ratings.data?.length===50&&<Button variant="outline" disabled={busy} onClick={()=>setPage(page+1)}>Next ratings</Button>}
     </div>
+  </details>;
+}
+
+function ObservationPriorityPreview() {
+  const [open,setOpen]=useState(false);
+  type Rank = {id:string;title:string;baseline:number;contextual:number;personalized:number;explanations:string[]};
+  const preview=useQuery({queryKey:["observation-priority-preview"],queryFn:()=>api<Rank[]>("proactive/priority-preview"),enabled:open});
+  return <details onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>Preview observation ranking</summary>
+    <p className="muted">Compare the trial order with context and your explicit ratings. Home keeps the trial order.</p>
+    {preview.isPending&&<p role="status">Loading comparison…</p>}
+    {preview.error&&<p role="alert" className="form-error">{errorMessage(preview.error)}</p>}
+    {preview.data?.length===0&&<p>No trial observations are available to compare.</p>}
+    {!!preview.data?.length&&<ol className="history">{preview.data.map(item=><li key={item.id}>
+      <div><strong>{item.title||"Trial observation"}</strong>
+        <p>Trial {item.baseline} · With context {item.contextual} · With ratings {item.personalized}</p>
+        <small>{item.explanations.join(" · ")}</small></div>
+    </li>)}</ol>}
   </details>;
 }
 
@@ -280,6 +298,7 @@ export function ProactiveSettings() {
       {saved && <p role="status">Monitoring settings updated.</p>}
     </>}
     <ObservationRatings/>
+    <ObservationPriorityPreview/>
     {metrics.data && <details><summary>Private feedback and processing metrics</summary>
       <dl className="payload">{Object.entries(metricLabels).map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{metrics.data![key]?.toLocaleString(undefined,{maximumFractionDigits:2})}</dd></div>)}</dl>
     </details>}

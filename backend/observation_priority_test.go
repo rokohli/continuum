@@ -1,9 +1,7 @@
 package main
 
 import (
-	"cmp"
 	"context"
-	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -12,102 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 )
-
-// Compare the published trial candidates in briefing API order. The shadow
-// cannot publish additional candidates or modify their feedback or positions.
-func observationPrioritySnapshot(ctx context.Context, conn *pgx.Conn, owner string) (observationPriorityComparison, error) {
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead})
-	if err != nil {
-		return observationPriorityComparison{}, err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	rows, err := tx.Query(ctx, `WITH listed AS (
- SELECT DISTINCT ON (coalesce(p.task,p.id)) p.id,p.reason,p.due_at,p.confidence,p.provider,p.shown_at,coalesce(p.task,p.source)::text AS subject,
-        coalesce(t.status,'') AS status,coalesce(t.priority,0) AS priority,t.due_at AS task_due,
-        EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
-        WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS unfinished_dependency
- FROM proactive_current p LEFT JOIN proactive_confirmed_tasks t ON (t.owner,t.id)=(p.owner,p.task)
- WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL
- AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task
- AND prior.observation_trial AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
- ORDER BY coalesce(p.task,p.id),(p.reason='task_blocked') DESC,p.due_at NULLS LAST,p.confidence DESC,p.observed_at DESC,p.id
- ) SELECT now(),id,reason,due_at,confidence,status,priority,task_due,unfinished_dependency,provider,coalesce(subject,''),shown_at
- FROM listed ORDER BY due_at NULLS LAST,confidence DESC,id LIMIT 20`, owner)
-	if err != nil {
-		return observationPriorityComparison{}, err
-	}
-	var now time.Time
-	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (observationPriorityCandidate, error) {
-		var c observationPriorityCandidate
-		err := row.Scan(&now, &c.id, &c.reason, &c.due, &c.confidence, &c.taskStatus, &c.taskPriority, &c.taskDue, &c.unfinishedDependency, &c.provider, &c.subject, &c.shownAt)
-		return c, err
-	})
-	if err != nil {
-		return observationPriorityComparison{}, err
-	}
-	comparison := observationPriorityComparison{contextual: rankObservationPriorities(candidates, now)}
-	if len(candidates) == 0 {
-		return comparison, nil
-	}
-	rows, err = tx.Query(ctx, `SELECT provider,reason,coalesce(task,source)::text,trial_feedback,shown_at FROM proactive_suggestions
- WHERE owner=$1 AND observation_trial AND shown_at>=now()-interval '60 days'
- AND (task IS NOT NULL OR source IS NOT NULL) AND trial_feedback IN('useful','irrelevant')
- ORDER BY shown_at DESC,id LIMIT 500`, owner)
-	if err != nil {
-		return observationPriorityComparison{}, err
-	}
-	ratings, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (observationRating, error) {
-		var rating observationRating
-		err := row.Scan(&rating.provider, &rating.reason, &rating.subject, &rating.decision, &rating.shownAt)
-		return rating, err
-	})
-	if err != nil {
-		return observationPriorityComparison{}, err
-	}
-	comparison.personalized = personalizeObservationPriorities(comparison.contextual, ratings)
-	return comparison, nil
-}
-
-type observationRating struct {
-	provider, reason, subject, decision string
-	shownAt                             time.Time
-}
-
-type observationPriorityComparison struct {
-	contextual, personalized []observationPriority
-}
-
-// Ratings are ordered newest first. Count each linked task or source once in
-// its provider and reason group, and exclude the candidate's own evidence.
-// shortcut: the earlier shown time is a proxy for prior evidence, use a rating timestamp before historical replay.
-func personalizeObservationPriorities(contextual []observationPriority, ratings []observationRating) []observationPriority {
-	personalized := slices.Clone(contextual)
-	for i, item := range personalized {
-		c := item.candidate
-		seen := map[string]bool{c.subject: true}
-		useful, irrelevant := 0, 0
-		for _, rating := range ratings {
-			if rating.provider != c.provider || rating.reason != c.reason || !rating.shownAt.Before(c.shownAt) || seen[rating.subject] {
-				continue
-			}
-			seen[rating.subject] = true
-			if rating.decision == "useful" {
-				useful++
-			} else {
-				irrelevant++
-			}
-		}
-		if total := useful + irrelevant; total >= 3 {
-			if adjustment := 5 * (useful - irrelevant) / total; adjustment != 0 {
-				personalized[i].points += adjustment
-				personalized[i].explanations = append(slices.Clone(item.explanations),
-					fmt.Sprintf("Prior %s ratings for this reason: %d useful, %d irrelevant (%+d)", c.provider, useful, irrelevant, adjustment))
-			}
-		}
-	}
-	slices.SortStableFunc(personalized, func(a, b observationPriority) int { return cmp.Compare(b.points, a.points) })
-	return personalized
-}
 
 func TestObservationPriorityReadOnlyShadow(t *testing.T) {
 	dsn, owner := os.Getenv("CONTINUUM_OBSERVATION_SHADOW_DSN"), os.Getenv("CONTINUUM_OBSERVATION_SHADOW_OWNER")
@@ -236,6 +138,20 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 	ranked := comparison.contextual
 	if len(ranked) != 2 || ranked[0].baselineRank != 2 || ranked[0].candidate.reason != "task_blocked" || ranked[1].baselineRank != 1 || ranked[1].candidate.reason != "task_due" {
 		t.Fatalf("expected the high priority blocker before the routine deadline, with one row per task and stale, resolved, noisy and unpublished rows excluded: %+v", ranked)
+	}
+	var preview []struct {
+		Title                              string
+		Baseline, Contextual, Personalized int
+		Explanations                       []string
+	}
+	user.call("GET", "proactive/priority-preview", nil, 200, &preview)
+	if len(preview) != 2 || preview[0].Title != "Important blocker" || preview[0].Baseline != 2 ||
+		preview[0].Contextual != 1 || preview[0].Personalized != 1 || len(preview[0].Explanations) == 0 {
+		t.Fatalf("unexpected ranking preview: %+v", preview)
+	}
+	register(t, a).call("GET", "proactive/priority-preview", nil, 200, &preview)
+	if len(preview) != 0 {
+		t.Fatalf("ranking preview exposed another owner's observations: %+v", preview)
 	}
 
 	exec(`INSERT INTO tasks(owner,title,status) SELECT $1,title,'open' FROM unnest($2::text[]) title`, owner,

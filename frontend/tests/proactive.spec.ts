@@ -95,6 +95,10 @@ test("the observation trial records feedback without completing the commitment",
     await expect(rating).toHaveValue("resolved");
     await rating.selectOption("clear");
     await expect(rating).toHaveCount(0);
+    await controls.getByText("Preview observation ranking", {exact: true}).click();
+    const comparison=controls.locator("details").filter({has:page.getByText("Preview observation ranking", {exact: true})});
+    await expect(comparison.getByText(title,{exact:true})).toBeVisible();
+    await expect(comparison.getByText(/Trial \d+ · With context \d+ · With ratings \d+/).first()).toBeVisible();
     await page.getByRole("button", {name: "Home", exact: true}).click();
     await expect(briefing.getByText(title, {exact: true})).toBeVisible();
   } finally {

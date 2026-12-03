@@ -88,6 +88,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/proactive/settings": a.proactiveSettings, "PUT /api/proactive/settings": a.proactiveSettings,
 		"GET /api/proactive/briefing": a.proactiveBriefing, "GET /api/proactive/metrics": a.proactiveMetrics,
 		"GET /api/proactive/feedback":          a.proactiveFeedbackHistory,
+		"GET /api/proactive/priority-preview":  a.observationPriorityPreview,
 		"POST /api/proactive/suggestions/{id}": a.proactiveFeedback,
 		"GET /api/settings":                    a.settings, "PATCH /api/settings": a.saveSettings,
 		"GET /api/audit": a.auditLog, "GET /api/diagnostics": a.diagnostics, "GET /api/coding": a.codingInfo,
