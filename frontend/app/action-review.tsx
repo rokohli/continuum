@@ -16,6 +16,9 @@ const fieldLabels:Record<string,string> = {
   to:"Recipient",subject:"Subject",start:"Starts",end:"Ends",timezone:"Time zone",repository:"Repository",
   calendar:"Calendar",thread:"Gmail thread",replyTo:"Reply reference",number:"Issue or pull request",
   base:"Approved base commit",agent:"Provider",model:"Provider model",
+  wireModel:"Gemini model",
+  fallbackAgent:"Pre-start fallback provider",fallbackModel:"Fallback model",
+  projectContext:"Project handoffs (agent-reported)",
 };
 function calendarTime(value:string,timezone?:string) {
   try {
@@ -107,7 +110,7 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
   return <div className="stack">
     {q.isPending&&<p role="status">Loading action…</p>}
     {(error||q.error)&&<p role="alert" className="form-error">{error||q.error?.message}</p>}
-    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[run]} version={1} expires={run.execute_until}
+    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[{...run,state}]} version={1} expires={run.execute_until}
       body={run.provider==="demo"&&<span className="pill demo-pill">Simulation</span>}
       controls={<>
         {state==="approval"&&<>

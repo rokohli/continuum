@@ -25,8 +25,12 @@ npm --prefix frontend run check
 npm --prefix runner run check
 npm --prefix frontend run build
 python3 -m unittest discover -s scripts -p 'test_*.py'
+node --test runner/antigravity.test.mjs runner/grok.test.mjs runner/gateway.test.mjs
+node runner/sandbox-test.mjs
 ```
 
 Run `npm --prefix frontend run e2e` against a disposable API, worker and web stack via `PLAYWRIGHT_BASE_URL`. The file and workflow cases require the synthetic account and writable fixture mount described in [Phase 4](../phase-4-personal-actions.md). Start with `backend/testdata/files` and a disposable writable copy. The vault fixture contains an objective, wikilink, backlink and attachment reference.
 
 For a live approval run, use specifically authorized test resources and approve the exact displayed payload. Running the Phase 6A trial requires a local rollout of the new schema and explicit opt-in. Complete the approved observation trial before relying on adaptation to order normal Home recommendations.
+
+The coding smoke requires the local runner image from `make coding-image`. Experimental provider setup and the remaining native CLI and authenticated tests are documented in [Phase 9](PHASE_9.md).

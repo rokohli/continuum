@@ -14,6 +14,8 @@ The implementation is local on `codex/phase-6a-observation`. The starting commit
 | 7B Project memory | `46e84ce` | **Verified synthetic** for one-hop evidence exploration, decision and source navigation and portable exports. Deeper graph exploration and restoration remain open. [Phase 7B](PHASE_7B.md) |
 | 7C Navigation | `9049696` | **Verified synthetic** for direct project navigation and progressive disclosure. Integrated live usability remains unevaluated. [Phase 7C](PHASE_7C.md) |
 | 8 Personalization | `b49ea63` | **Verified synthetic, shadow only.** Preference-driven changes remain disabled in normal ranking. No live relevance lift has been established. [Phase 8](PHASE_8.md) |
-| 9 Orchestration | Research | Official interfaces verified and existing isolation exercised synthetically. New adapters, automatic routing, fallback and provider comparisons remain open. [Phase 9](PHASE_9.md) |
+| 9 Orchestration | `680fa52` and subsequent Phase 9 work | **Verified synthetic.** Exact commit and model approvals, optional automatic routing with one approved pre-start fallback, scoped handoffs, cancellation, separate-checkout concurrency, and the experimental adapter protocols. Native Linux CLI and authenticated provider acceptance, quotas and live routing comparisons remain open. [Phase 9](PHASE_9.md) |
 
 Home, file indexing and feedback changes are available with the new build. Vault metadata is incremental. Shadow experiments are invoked explicitly. No hosted deployment or provider mutations were part of this run. [Evaluation](EVALUATION.md) · [Reproduction](HANDOFF.md)
+
+The Phase 9 read-only recheck found the installed stack still on migration `016.sql`, with zero active observation trials and zero queued or executing coding runs.

@@ -61,7 +61,7 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if zoneErr != nil || p.Timezone == "Local" || !modelRE.MatchString(p.Model) || !modelRE.MatchString(p.EmbeddingModel) ||
 		(p.Inference != "off" && (p.Model == "" || (p.Inference != "ollama" && p.Inference != "cloud"))) ||
 		p.RetentionDays < 7 || p.RetentionDays > 3650 || p.SyncMinutes < 5 || p.SyncMinutes > 1440 || p.DailyCents < 0 || p.DailyCents > 100000 ||
-		!codingProvider(p.CodingProvider) || p.CodingMinutes < 1 || p.CodingMinutes > 30 {
+		!(codingProvider(p.CodingProvider) || p.CodingProvider == "auto") || p.CodingMinutes < 1 || p.CodingMinutes > 30 {
 		fail(w, 400, "Invalid settings")
 		return
 	}

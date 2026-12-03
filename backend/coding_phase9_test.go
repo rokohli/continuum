@@ -1,0 +1,154 @@
+package main
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCodingRoutingSealsProviderFallbackAndHandoffs(t *testing.T) {
+	a := fixtureApp(t)
+	user, other := register(t, a), register(t, a)
+	const repo = "fixture/project"
+	const base = "1111111111111111111111111111111111111111"
+	spool := t.TempDir()
+	path := filepath.Join(spool, "status.json")
+	t.Setenv("CODING_OWNER_ID", user.owner)
+	t.Setenv("CODING_REPOSITORIES", repo)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", path)
+	registry := codingRegistry{
+		UpdatedAt: time.Now(), Repositories: map[string]string{repo: base},
+		Providers: []codingRunnerProvider{
+			{Agent: "codex", Model: "fixture-codex", Intents: []string{"review"}},
+			{Agent: "claude", Model: "fixture-claude", Intents: []string{"review"}},
+			{Agent: "grok", Model: "fixture-grok", Intents: []string{"review"}, Experimental: true},
+		},
+	}
+	publish := func() {
+		t.Helper()
+		b, err := json.Marshal(registry)
+		if err == nil {
+			err = atomicFile(path, b)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
+ SELECT $1,'coding.run','{"intent":"review"}','fixture',
+ CASE WHEN p.agent='codex' AND i=1 THEN 'failed' ELSE 'observed' END,
+ jsonb_build_object('provider',p.agent,'model','fixture-'||p.agent,'elapsedMs',75)
+ FROM (VALUES ('codex'),('claude')) p(agent) CROSS JOIN generate_series(1,3) i`, user.owner); err != nil {
+		t.Fatal(err)
+	}
+	var project string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name)
+ VALUES($1,'repository',$2,$2) RETURNING id`, user.owner, repo).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'codex') RETURNING id
+ ), note AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'fixture-handoff','agent_handoff','Prior review','private fixture body','',now(),
+ '{"Handoff":{"summary":"Reviewed branch coverage."}}','fixture'
+ FROM c
+ RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,note.id,$2,'agent_reported' FROM note`, user.owner, project); err != nil {
+		t.Fatal(err)
+	}
+	input := action{Repository: repo, Intent: "review", Prompt: "Review the fixture", Agent: "auto", FallbackAgent: "grok", ProjectContext: "unsealed"}
+	var run struct{ ID, Hash string }
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 201, &run)
+	var reviewed struct{ Payload action }
+	user.call("GET", "runs/"+run.ID, nil, 200, &reviewed)
+	p := reviewed.Payload
+	if p.Base != base || p.Agent != "claude" || p.Model != "fixture-claude" ||
+		p.FallbackAgent != "codex" || p.FallbackModel != "fixture-codex" ||
+		!strings.Contains(p.ProjectContext, "Prior review") || !strings.Contains(p.ProjectContext, "Reviewed branch coverage.") ||
+		strings.Contains(p.ProjectContext, "unsealed") || strings.Contains(p.ProjectContext, "private fixture body") {
+		t.Fatalf("unexpected review payload: %+v", p)
+	}
+	user.call("POST", "runs/"+run.ID+"/approve", map[string]string{"hash": "changed"}, 409, nil)
+	other.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 403, nil)
+	input.Agent = "codex"
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 201, &run)
+	reviewed.Payload = action{}
+	user.call("GET", "runs/"+run.ID, nil, 200, &reviewed)
+	if reviewed.Payload.Agent != "codex" || reviewed.Payload.FallbackAgent != "" {
+		t.Fatalf("explicit override changed: %+v", reviewed.Payload)
+	}
+	zero := int64(0)
+	registry.Providers[0].QuotaRemaining = &zero
+	publish()
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT owner,source,entity,'excluded' FROM source_entities WHERE owner=$1 AND entity=$2`, user.owner, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
+ SELECT $1,'coding.run',jsonb_build_object('repository',repo),'fixture',state,
+ jsonb_build_object('provider','codex','summary',report,'diff','private patch')
+ FROM (VALUES ($2::text,'observed','Prior runner report'),($2,'failed','Failed report'),
+ ('other/project','observed','Other repository report')) AS receipts(repo,state,report)`, user.owner, repo); err != nil {
+		t.Fatal(err)
+	}
+	input.Agent = "auto"
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 201, &run)
+	reviewed.Payload = action{}
+	user.call("GET", "runs/"+run.ID, nil, 200, &reviewed)
+	context := reviewed.Payload.ProjectContext
+	if reviewed.Payload.Agent != "claude" || reviewed.Payload.FallbackAgent != "" ||
+		!strings.Contains(context, "[run ") || !strings.Contains(context, "Prior runner report") ||
+		strings.Contains(context, "Prior review") || strings.Contains(context, "Failed report") ||
+		strings.Contains(context, "Other repository report") || strings.Contains(context, "private patch") {
+		t.Fatalf("unexpected fallback or handoff context: %+v", reviewed.Payload)
+	}
+	input.Agent = "codex"
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 409, nil)
+	registry.UpdatedAt = time.Now().Add(-3 * time.Minute)
+	publish()
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 409, nil)
+}
+
+func TestCodingLegacyApprovalAndUncertainCancellation(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	t.Setenv("CODING_OWNER_ID", user.owner)
+	t.Setenv("CODING_REPOSITORIES", "fixture/project")
+	t.Setenv("CODING_SPOOL", t.TempDir())
+	p := action{Base: "1111111111111111111111111111111111111111", Agent: "codex", Repository: "fixture/project"}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := digest(raw)
+	run := runRecord{Owner: user.owner, Tool: "coding.run", Payload: p}
+	if err := a.db.QueryRow(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state)
+ VALUES($1,'coding.run',$2,$3,'approval') RETURNING id`, user.owner, raw, hash).Scan(&run.ID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs/"+run.ID+"/approve", map[string]string{"hash": hash}, 409, nil)
+	if _, state, err := a.executeCoding(ctx, job{}, run); err != nil || state != "failed" {
+		t.Fatalf("dispatched model-less action: state=%q error=%v", state, err)
+	}
+	user.call("POST", "runs/"+run.ID+"/cancel", map[string]string{"hash": hash}, 200, nil)
+	var j job
+	if err := a.db.QueryRow(ctx, `INSERT INTO jobs(owner,kind,target,lease_token,lease_until)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '1 minute') RETURNING id,lease_token`, user.owner, run.ID).Scan(&j.id, &j.lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishRun(ctx, j, run, "uncertain", effect{result: map[string]any{"error": "Sandbox stop could not be confirmed"}}); err != nil {
+		t.Fatal(err)
+	}
+	var state, stage string
+	if err := a.db.QueryRow(ctx, `SELECT state,(SELECT stage FROM run_events e WHERE e.run=r.id ORDER BY e.id DESC LIMIT 1)
+ FROM runs r WHERE r.owner=$1 AND r.id=$2`, user.owner, run.ID).Scan(&state, &stage); err != nil || state != "uncertain" || stage != "uncertain" {
+		t.Fatalf("outcome state=%q timeline stage=%q error=%v", state, stage, err)
+	}
+}

@@ -3,6 +3,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 WORKDIR /opt/continuum
 COPY package*.json ./
 RUN npm ci --omit=dev
-COPY agent.ts gateway.mjs ./
+COPY agent.ts gateway.mjs antigravity.mjs grok.mjs ./
 USER node
 CMD ["node","/opt/continuum/agent.ts"]

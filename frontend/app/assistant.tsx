@@ -352,7 +352,7 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         return;
       }
       const repository = repositoryFrom(prompt);
-      const explicitCoding = /^(?:use|ask|have|run|start|prepare|delegate)\b.*\b(?:codex|claude code|coding agent|coding run)\b/.test(q);
+      const explicitCoding = /^(?:use|ask|have|run|start|prepare|delegate)\b.*\b(?:codex|claude code|grok build|antigravity|coding agent|coding run)\b/.test(q);
       const destination: [RegExp,View,string][] = [
         [/^(?:open|show|browse|manage)\b.*\b(?:memory|indexed (?:sources|documents)|project history)\b|\b(?:cloud|advanced) memory search\b/,"memory","Open Memory"],
         [/^(?:open|show|manage|view)\b.*\b(?:open loops|commitments|my tasks|task list)\b/,"loops","Open tasks"],
@@ -416,7 +416,8 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
       if (coordinated.action==="coding" || fallback && /^(?:fix|debug|refactor|implement|review|triage|audit)\b/.test(q)
         && (!!repository || /\b(?:code|repository|repo|pull request|pr|tests?)\b/.test(q))) {
         const intent = /\b(?:review|audit)\b/.test(q) ? "review" : /\btriage\b/.test(q) ? "triage" : "coding";
-        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" : undefined;
+        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" :
+          /\bgrok build\b/.test(q) ? "grok" : /\bantigravity\b/.test(q) ? "antigravity" : undefined;
         add({});
         collect("coding.run",{repository,prompt,intent,agent});
         return;

@@ -7,3 +7,4 @@
 - A related project or person shares evidence. The project overview does not infer a person's role or a project dependency from that association.
 - Project portability uses an owner-scoped snapshot of typed records with closed references. Raw provider bodies, credentials and execution state belong to other systems. Export integrity depends on stable snapshot IDs, explicit size errors and visible reimport limits.
 - Provider isolation and exact approval determine available routing choices. Token and cost fields remain unknown when a provider cannot report them reliably.
+- Bind each approved coding run to a commit, model and optional pre-launch fallback. Use scoped summaries from existing handoffs and completed receipts for cross-provider context. Release routing remains opt-in and waits for comparable owner-scoped evidence to rank providers on observed metrics.

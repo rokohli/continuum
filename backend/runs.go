@@ -20,27 +20,31 @@ import (
 )
 
 type action struct {
-	Status     string      `json:"status,omitempty"`
-	To         string      `json:"to,omitempty"`
-	Subject    string      `json:"subject,omitempty"`
-	Body       string      `json:"body,omitempty"`
-	Title      string      `json:"title,omitempty"`
-	Repository string      `json:"repository,omitempty"`
-	Number     string      `json:"number,omitempty"`
-	Thread     string      `json:"thread,omitempty"`
-	ReplyTo    string      `json:"replyTo,omitempty"`
-	Calendar   string      `json:"calendar,omitempty"`
-	Start      string      `json:"start,omitempty"`
-	End        string      `json:"end,omitempty"`
-	Timezone   string      `json:"timezone,omitempty"`
-	Attendees  []string    `json:"attendees,omitempty"`
-	Agent      string      `json:"agent,omitempty"`
-	Model      string      `json:"model,omitempty"`
-	Intent     string      `json:"intent,omitempty"`
-	Prompt     string      `json:"prompt,omitempty"`
-	Base       string      `json:"base,omitempty"`
-	Minutes    int         `json:"minutes,omitempty"`
-	File       *fileAction `json:"file,omitempty"`
+	Status         string      `json:"status,omitempty"`
+	To             string      `json:"to,omitempty"`
+	Subject        string      `json:"subject,omitempty"`
+	Body           string      `json:"body,omitempty"`
+	Title          string      `json:"title,omitempty"`
+	Repository     string      `json:"repository,omitempty"`
+	Number         string      `json:"number,omitempty"`
+	Thread         string      `json:"thread,omitempty"`
+	ReplyTo        string      `json:"replyTo,omitempty"`
+	Calendar       string      `json:"calendar,omitempty"`
+	Start          string      `json:"start,omitempty"`
+	End            string      `json:"end,omitempty"`
+	Timezone       string      `json:"timezone,omitempty"`
+	Attendees      []string    `json:"attendees,omitempty"`
+	Agent          string      `json:"agent,omitempty"`
+	Model          string      `json:"model,omitempty"`
+	WireModel      string      `json:"wireModel,omitempty"`
+	FallbackAgent  string      `json:"fallbackAgent,omitempty"`
+	FallbackModel  string      `json:"fallbackModel,omitempty"`
+	ProjectContext string      `json:"projectContext,omitempty"`
+	Intent         string      `json:"intent,omitempty"`
+	Prompt         string      `json:"prompt,omitempty"`
+	Base           string      `json:"base,omitempty"`
+	Minutes        int         `json:"minutes,omitempty"`
+	File           *fileAction `json:"file,omitempty"`
 }
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
@@ -128,11 +132,13 @@ func validateAction(tool string, p action) bool {
 		}
 		return true
 	case "coding.run":
-		return validRepo(p.Repository) && codingProvider(p.Agent) && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && p.Minutes > 0 && p.Minutes <= 30
+		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && p.Minutes > 0 && p.Minutes <= 30
 	}
 	return false
 }
-func codingProvider(name string) bool { return name == "codex" || name == "claude" }
+func codingProvider(name string) bool {
+	return name == "codex" || name == "claude" || name == "grok" || name == "antigravity"
+}
 
 func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -310,8 +316,12 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tool == "coding.run" {
-		p.Model = ""
-		if c.Provider != "demo" {
+		p.Model, p.WireModel, p.FallbackAgent, p.FallbackModel, p.ProjectContext = "", "", "", "", ""
+		if c.Provider == "demo" {
+			if p.Agent == "auto" {
+				p.Agent = "codex"
+			}
+		} else {
 			if codingSpool() == "" || len(codingRepos()) == 0 {
 				fail(w, 409, "Enable the isolated runner before requesting a live run")
 				return
@@ -320,8 +330,21 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 				fail(w, 403, "Repository is outside the configured coding allowlist")
 				return
 			}
-			if err := bindCodingSnapshot(&p, loadCodingRegistry()); err != nil {
+			var history map[[2]string]codingProviderStatus
+			if p.Agent == "auto" {
+				history, err = a.codingHistory(ctx, owner, p.Intent)
+				if err != nil {
+					internal(w, err)
+					return
+				}
+			}
+			if err := bindCodingSnapshot(&p, loadCodingRegistry(), history); err != nil {
 				fail(w, 409, err.Error())
+				return
+			}
+			p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository)
+			if err != nil {
+				internal(w, err)
 				return
 			}
 		}
@@ -642,12 +665,13 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	var state, hash, tool, base string
+	var state, hash, tool, base, agent, model, wireModel string
 	var demo bool
 	var until time.Time
 	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,coalesce(payload->>'base',''),
+ coalesce(payload->>'agent',''),coalesce(payload->>'model',''),coalesce(payload->>'wireModel',''),
  EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo')
- FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &base, &demo)
+ FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &base, &agent, &model, &wireModel, &demo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Run not found")
 		return
@@ -663,8 +687,8 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "Approval changed, expired, or was already decided")
 			return
 		}
-		if tool == "coding.run" && !demo && !shaRE.MatchString(base) {
-			fail(w, 409, "Prepare a fresh coding proposal with an exact base commit")
+		if tool == "coding.run" && !demo && !sealedCodingSnapshot(base, agent, model, wireModel) {
+			fail(w, 409, "Prepare a fresh coding proposal with an exact commit and model")
 			return
 		}
 		stage = "queued"

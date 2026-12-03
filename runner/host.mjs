@@ -17,12 +17,37 @@ const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
 const providers = {
   codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",intents:["coding","review","triage"]},
   claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",intents:["coding","review","triage"]},
+  grok:{key:"XAI_API_KEY",model:"CONTINUUM_GROK_MODEL",binary:"/usr/local/bin/grok",intents:["review","triage"]},
+  antigravity:{key:"GEMINI_API_KEY",model:"CONTINUUM_ANTIGRAVITY_MODEL",wireModel:"CONTINUUM_GEMINI_MODEL",binary:"/usr/local/bin/agy",intents:["review","triage"]},
 };
+const experimental = new Set((process.env.CODING_EXPERIMENTAL_PROVIDERS ?? "").split(",").map(item=>item.trim()));
+const installed = new Set();
+let checkedImage;
+function providerAvailable(agent,model,intent,wireModel) {
+  const provider = Object.hasOwn(providers,agent) ? providers[agent] : null;
+  return provider && provider.intents.includes(intent) && !!process.env[provider.key] &&
+    modelName.test(process.env[provider.model] ?? "") && (!model || model === process.env[provider.model]) &&
+    (!provider.binary || experimental.has(agent) && installed.has(agent)) &&
+    (!provider.wireModel || modelName.test(wireModel ?? "") && wireModel === process.env[provider.wireModel]);
+}
+
+function reportedUsage(data) {
+  const usage = data?.usage ?? data;
+  const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return {
+    inputTokens:tokens(usage?.input_tokens ?? usage?.inputTokens),
+    cachedInputTokens:tokens(usage?.cached_input_tokens ?? usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? usage?.cachedInputTokens),
+    outputTokens:tokens(usage?.output_tokens ?? usage?.outputTokens),
+    costUSD:Number.isFinite(data?.usd ?? data?.reportedUsd) && (data.usd ?? data.reportedUsd) >= 0 ? data.usd ?? data.reportedUsd : null,
+    contextTokens:tokens(data?.contextTokens),
+    quotaRemaining:null,
+  };
+}
 let stopping = false;
 process.on("SIGINT", () => { stopping = true; });
 process.on("SIGTERM", () => { stopping = true; });
 
-const gitEnv = { PATH: process.env.PATH, HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
+const gitEnv = { PATH: process.env.PATH, HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1",
   GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/dev/null",
   GIT_CONFIG_KEY_1: "core.fsmonitor", GIT_CONFIG_VALUE_1: "false" };
 const sandbox = [
@@ -66,9 +91,21 @@ async function publishRegistry() {
   }
   let configured = [];
   try {
-    docker(["image","inspect","--format","{{.Id}}",image]);
-    configured = Object.entries(providers).flatMap(([agent,{key,model,intents}]) =>
-      process.env[key] && modelName.test(process.env[model] ?? "") ? [{agent,model:process.env[model],intents}] : []);
+    const imageID = docker(["image","inspect","--format","{{.Id}}",image]).trim();
+    if (imageID !== checkedImage) {
+      installed.clear();
+      for (const [agent,{binary}] of Object.entries(providers)) {
+        if (!binary || !experimental.has(agent)) continue;
+        try {
+          docker(["run","--rm",...sandbox,"--network","none",image,"/usr/bin/test","-x",binary]);
+          installed.add(agent);
+        } catch { /* An unprovisioned adapter remains unavailable. */ }
+      }
+      checkedImage = imageID;
+    }
+    configured = Object.entries(providers).flatMap(([agent,{model,wireModel,intents,binary}]) =>
+      providerAvailable(agent,undefined,intents[0],process.env[wireModel]) ?
+        [{agent,model:process.env[model],wireModel:process.env[wireModel],intents,experimental:!!binary}] : []);
   } catch { /* The image is not ready. */ }
   const tmp = join(registry,".pending");
   await writeFile(tmp,JSON.stringify({updatedAt:new Date().toISOString(),repositories,providers:configured}),{mode:0o644});
@@ -80,11 +117,12 @@ async function run(dir, id) {
   const names = Object.fromEntries(["agent","gateway","network","verify"].map(kind => [kind,"continuum-"+kind+"-"+id]));
   if (await exists(join(dir, "started"))) {
     cleanup(names);
-    await publish(dir,{status:"uncertain",result:{error:"Runner restarted during execution. The previous sandbox was stopped."}});
+    await publish(dir,{status:"uncertain",result:{error:"Runner restarted during execution. Confirm that the previous sandbox stopped."}});
     return;
   }
   await writeFile(join(dir,"started"),"",{flag:"wx",mode:0o600});
   let root, repository, branch, checkout;
+  let selected, selectedModel, providerStarted, usage;
   let output = {status:"failed",result:{error:"Coding setup failed"}};
   let logBytes = 0;
   const log = async (stage, data) => {
@@ -98,14 +136,22 @@ async function run(dir, id) {
     const deadline = Date.parse(request.deadline);
     if (request.id !== id || !Number.isFinite(deadline) || !repoName.test(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
         !Object.hasOwn(providers,p.agent) || !providers[p.agent].intents.includes(p.intent) ||
-        typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base)) throw new Error("Invalid or unauthorized request");
+        typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base) || !modelName.test(p.model ?? "") ||
+        (p.agent === "antigravity" && !modelName.test(p.wireModel ?? "")) ||
+        (p.projectContext !== undefined && (typeof p.projectContext !== "string" || p.projectContext.length > 2400))) throw new Error("Invalid or unauthorized request");
     if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
       output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
       return;
     }
-    const {key,model} = providers[p.agent];
-    if (!process.env[key] || !process.env[model]) throw new Error("Provider requires a dedicated API key and configured model");
-    if (p.model && p.model !== process.env[model]) throw new Error("The provider model changed since approval");
+    selected = p.agent;
+    if (!providerAvailable(selected,p.model,p.intent,p.wireModel)) {
+      if (p.fallbackAgent === selected || !modelName.test(p.fallbackModel ?? "") ||
+          !providerAvailable(p.fallbackAgent,p.fallbackModel,p.intent)) throw new Error("The approved provider or model is unavailable");
+      selected = p.fallbackAgent;
+      await log("routing",{requested:p.agent,selected,reason:"Approved provider unavailable before launch"});
+    }
+    const {key,model,wireModel} = providers[selected];
+    selectedModel = process.env[model];
     if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
     repository = await realpath(allowlist[p.repository]);
     const top = git(["-C",repository,"rev-parse","--show-toplevel"]).trim();
@@ -123,23 +169,30 @@ async function run(dir, id) {
     await mkdir(workspace);
     command("tar",["-xf",archive,"-C",workspace]);
     await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
-    await log("sandbox",{base,repo:p.repository,provider:p.agent,intent:p.intent});
+    await log("sandbox",{base,repo:p.repository,provider:selected,intent:p.intent});
     docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
     docker(["run","-d","--name",names.gateway,...sandbox,"--network","bridge","--env",key,"--env",model,
+      ...(wireModel ? ["--env",wireModel] : []),
       "--env","CONTINUUM_CALL_LIMIT=20",image,"node","/opt/continuum/gateway.mjs"]);
     docker(["network","connect","--alias","gateway",names.network,names.gateway]);
+    if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
+      output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
+      return;
+    }
     const mount = p.intent === "coding" ? workspace+":/work:rw" : workspace+":/work:ro";
+    providerStarted = Date.now();
     const child = spawn("docker",["run","--rm","-i","--name",names.agent,...sandbox,"--network",names.network,
       "--env",model,"--env","CONTINUUM_CLAUDE_BUDGET","--volume",mount,image],{stdio:["pipe","pipe","pipe"]});
     child.stdin.on("error",()=>{});
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(JSON.stringify({id,deadline:request.deadline,action:{agent:selected,intent:p.intent,prompt:p.prompt,projectContext:p.projectContext}}));
     child.stderr.resume();
     const exited = new Promise(resolve => { child.on("close",resolve); child.on("error",()=>resolve(-1)); });
     let cancelled = false;
+    let stopped = false;
     const check = setInterval(async () => {
       if (!cancelled && (stopping || Date.now()>=deadline || await exists(join(dir,"cancel")))) {
         cancelled = true;
-        spawnSync("docker",["rm","-f",names.agent],{stdio:"ignore",timeout:15000});
+        stopped = spawnSync("docker",["rm","-f",names.agent],{stdio:"ignore",timeout:15000}).status===0;
         child.kill();
       }
     },500);
@@ -151,13 +204,20 @@ async function run(dir, id) {
         try {
           const e = JSON.parse(line);
           if (e.stage === "result") result=e.data;
-          else await log(e.stage,e.data);
+          else {
+            if (e.stage === "usage") usage=reportedUsage(e.data);
+            await log(e.stage,e.data);
+          }
         } catch {
           // SDK stderr and non-JSON diagnostic output are excluded from the event stream.
         }
       }
       const code = await exited;
-      if (cancelled) { output = {status:"cancelled",result:{summary:"Sandbox stopped"}}; return; }
+      if (cancelled) {
+        output = stopped ? {status:"cancelled",result:{summary:"Sandbox stop confirmed"}} :
+          {status:"uncertain",result:{error:"Sandbox stop could not be confirmed"}};
+        return;
+      }
       if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
     } finally { clearInterval(check); }
     // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
@@ -174,6 +234,8 @@ async function run(dir, id) {
   } catch (error) {
     output = {status:"failed",result:{error:(error instanceof Error?error.message:"Runner failed").slice(0,400)}};
   } finally {
+    if (providerStarted) Object.assign(output.result,{provider:selected,model:selectedModel,
+      elapsedMs:Date.now()-providerStarted,usage:usage??reportedUsage()});
     cleanup(names);
     if (repository && checkout && checkout.startsWith(root ?? "-")) {
       try { git(["-C",repository,"worktree","remove","--force",checkout]); } catch {
@@ -191,6 +253,7 @@ const lock = join(spool,".runner-lock");
 try { await mkdir(lock); } catch { throw new Error("Another runner is active, or .runner-lock remains from a crash. Confirm it stopped before removing the lock."); }
 let refreshing = Promise.resolve();
 let refreshTimer;
+const active = new Map();
 try {
   await mkdir(registry,{recursive:true,mode:0o755});
   await publishRegistry();
@@ -200,13 +263,20 @@ try {
   while (!stopping) {
     for (const id of await readdir(spool)) {
       if (stopping) break;
+      if (active.size >= 2) break;
       const dir = join(spool,id);
-      if (uuid.test(id) && await exists(join(dir,"request.json")) && !await exists(join(dir,"result.json"))) await run(dir,id);
+      if (!uuid.test(id) || active.has(id) || !await exists(join(dir,"request.json")) || await exists(join(dir,"result.json"))) continue;
+      const name = await readFile(join(dir,"request.json"),"utf8").then(raw=>JSON.parse(raw).action?.repository).catch(()=>undefined);
+      const repo = Object.hasOwn(allowlist,name) ? await realpath(allowlist[name]).catch(()=>name) : name;
+      if ([...active.values()].some(entry=>entry.repo===repo)) continue;
+      active.set(id,{repo,task:run(dir,id).catch(()=>console.error("Could not finish a coding request")).finally(()=>active.delete(id))});
     }
     if (!stopping) await pause(900);
   }
 } finally {
+  stopping = true;
   clearInterval(refreshTimer);
+  await Promise.all([...active.values()].map(entry=>entry.task));
   await refreshing;
   try { await rm(join(registry,"status.json"),{force:true}); }
   finally { await rm(lock,{recursive:true}); }

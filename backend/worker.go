@@ -473,15 +473,16 @@ func (a *app) finishRun(ctx context.Context, j job, r runRecord, state string, r
 
 func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, state string, result effect) error {
 	raw, _ := json.Marshal(result.result)
-	tag, err := tx.Exec(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' THEN state ELSE $3 END,
+	err := tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' AND $3<>'uncertain' THEN state ELSE $3 END,
  provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
  WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool='coding.run')
- AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)`, r.Owner, r.ID, state, result.ref, raw, j.id, j.lease)
+ AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)
+ RETURNING state`, r.Owner, r.ID, state, result.ref, raw, j.id, j.lease).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return nil
 	}
 	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
 		return err

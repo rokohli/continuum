@@ -18,6 +18,7 @@ const nav = [
   {key:"memory",name:"Memory",icon:Database}, {key:"settings",name:"Settings",icon:Settings2},
 ] as const;
 const providerNames:Record<string,string> = {demo:"Demo",gmail:"Gmail",github:"GitHub",calendar:"Google Calendar",files:"Local files",chatgpt:"ChatGPT",claude:"Claude",manual:"Manual"};
+const codingProviders={codex:"OpenAI Codex",claude:"Claude Code",grok:"Grok Build",antigravity:"Google Antigravity"} as const;
 const labels:Record<View,{title:string; description:string}> = {
   home:{title:"Home",description:""},
   loops:{title:"Commitments",description:"Things you said you’d do, previously called Open Loops."},
@@ -386,7 +387,7 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
           const raw=preview.data.payload[field];const value=Array.isArray(raw)?raw.join(", "):String(raw??"");
           if(field==="repository"&&parentRun)return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
           if(field==="status")return <Field label={label} key={field}><select name={field} defaultValue={value}>{statuses.filter(s=>s!=="suggested").map(s=><option value={s} key={s}>{pretty(s)}</option>)}</select></Field>;
-          if(field==="agent")return <Field label={label} key={field}><select name={field} defaultValue={value||"codex"}><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>;
+          if(field==="agent")return <Field label={label} key={field}><select name={field} defaultValue={value||"codex"}><option value="auto">Automatic with approved fallback</option>{Object.entries(codingProviders).map(([id,name])=><option key={id} value={id}>{name}{id==="grok"||id==="antigravity"?" (experimental)":""}</option>)}</select></Field>;
           if(field==="intent")return <Field label={label} key={field}><select name={field} defaultValue={value||"triage"} disabled={!!task}>{["coding","review","triage"].map(s=><option key={s} value={s}>{pretty(s)}</option>)}</select></Field>;
           return <Field label={label} key={field}>{long?<Textarea name={field} defaultValue={value} rows={5}/>:<Input name={field} defaultValue={value}/>}</Field>;
         })}
@@ -397,13 +398,13 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
 }
 function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
   const q=useQuery({queryKey:["runs"],queryFn:()=>api<Run[]>("runs"),refetchInterval:3000});
-  const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;available:boolean;repositories:string[];providers:{agent:string;model:string;intents:string[]}[]}>("coding"),enabled:coding,refetchInterval:15000});
+  const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;available:boolean;repositories:string[];providers:{agent:keyof typeof codingProviders;model:string;intents:string[];experimental?:boolean}[]}>("coding"),enabled:coding,refetchInterval:15000});
   const list=(q.data??[]).filter(r=>(r.tool==="coding.run")===coding);
   return <>
     {coding&&<section className="panel coding-info"><span className="tile purple"><Code2 size={20}/></span><div><h2>Repository access</h2><p>{info.data?.enabled?(info.data.repositories.join(", ")||"No repositories on the allowlist."):"Live runner disabled. Sample GitHub tasks can run in the demo workspace."}</p></div></section>}
     {coding&&info.data?.enabled&&<section className="panel settings-form"><h2>Runner providers</h2>
       {!info.data.available?<p>Start the isolated runner to check its configuration.</p>:
-        info.data.providers?.length?<ul>{info.data.providers.map(item=><li key={item.agent}>{pretty(item.agent)} · {item.model} · {item.intents.join(", ")}</li>)}</ul>:
+        info.data.providers?.length?<ul>{info.data.providers.map(item=><li key={item.agent}>{codingProviders[item.agent]} · {item.model} · {item.intents.join(", ")}{item.experimental&&" · Experimental"}</li>)}</ul>:
           <p>The runner has no configured providers.</p>}
     </section>}
     <section className="panel"><div className="panel-head"><div><h2>{coding?"Coding sessions":"Execution history"}</h2><p>{coding?"Provider activity and review artifacts":"Approval state and provider receipts"}</p></div></div>
@@ -577,7 +578,7 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
         <Field label="Daily cloud budget (cents)"><Input type="number" name="dailyCents" min={0} max={100000} defaultValue={q.data.dailyCents}/></Field>
         <Field label="Data retention (days)"><Input type="number" name="retentionDays" min={7} max={3650} defaultValue={q.data.retentionDays}/></Field>
         <Field label="Sync interval (minutes)"><Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={q.data.syncMinutes}/></Field>
-        <Field label="Default coding provider"><select name="codingProvider" defaultValue={q.data.codingProvider}><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
+        <Field label="Default coding provider"><select name="codingProvider" defaultValue={q.data.codingProvider}><option value="auto">Automatic with approved fallback</option><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
         <Field label="Coding run limit (minutes)"><Input type="number" name="codingMinutes" min={1} max={30} defaultValue={q.data.codingMinutes}/></Field>
       </div><Button type="submit" disabled={busy}>Save settings</Button>
     </form>}
