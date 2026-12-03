@@ -54,3 +54,60 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	}
 	other.call("GET", path+"?view=decisions", nil, 404, nil)
 }
+
+func TestProjectRelatedEntityFiltersBeforeCap(t *testing.T) {
+	a := fixtureApp(t)
+	owner, other := register(t, a), register(t, a)
+	var project, evidence string
+	err := a.db.QueryRow(t.Context(), `WITH p AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), people AS (
+ INSERT INTO entities(owner,kind,identifier,name)
+ SELECT $1,'person','person-'||n,'Person '||n FROM generate_series(1,13) n RETURNING id
+ ), repo AS (
+ INSERT INTO entities(id,owner,kind,identifier,name)
+ VALUES('ffffffff-ffff-4fff-8fff-ffffffffffff',$1,'repository','forge','Forge') RETURNING id
+ ), c AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'github') RETURNING id
+ ), docs AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,n::text,'issue','Fixture '||n,'','',now()+n*interval '1 day','{}',n::text
+ FROM c CROSS JOIN generate_series(1,2) n RETURNING id,remote_id
+ ), attached AS (
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,docs.id,p.id,'confirmed' FROM docs CROSS JOIN p
+ UNION ALL SELECT $1,docs.id,people.id,'references' FROM docs CROSS JOIN people WHERE docs.remote_id='2'
+ UNION ALL SELECT $1,docs.id,repo.id,CASE WHEN docs.remote_id='1' THEN 'import' ELSE 'references' END FROM docs CROSS JOIN repo
+ ) SELECT p.id,docs.id FROM p CROSS JOIN docs WHERE docs.remote_id='1'`, owner.owner).Scan(&project, &evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "projects/" + project
+	var timeline struct {
+		Related []struct{ Source, Name, Kind, Relationship string }
+	}
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.Related) != 12 {
+		t.Fatalf("unexpected default graph size: %d", len(timeline.Related))
+	}
+	for _, entity := range timeline.Related {
+		if entity.Kind != "person" {
+			t.Fatalf("expected the repository to fall beyond the cap: %+v", entity)
+		}
+	}
+	owner.call("GET", path+"?entity_query=forGe", nil, 200, &timeline)
+	if len(timeline.Related) != 1 || timeline.Related[0].Name != "Forge" {
+		t.Fatalf("search did not find the repository beyond the default graph cap: %+v", timeline.Related)
+	}
+	owner.call("GET", path+"?entity_kind=repository&relationship=import", nil, 200, &timeline)
+	if len(timeline.Related) != 1 || timeline.Related[0].Name != "Forge" ||
+		timeline.Related[0].Relationship != "import" || timeline.Related[0].Source != evidence {
+		t.Fatalf("filter lost the older matching project relationship and evidence: %+v", timeline.Related)
+	}
+	owner.call("GET", path+"?entity_kind=person&relationship=import", nil, 200, &timeline)
+	if len(timeline.Related) != 0 {
+		t.Fatalf("combined filters included unrelated entity types: %+v", timeline.Related)
+	}
+	owner.call("GET", path+"?relationship=excluded", nil, 400, nil)
+	other.call("GET", path+"?entity_kind=repository&relationship=import", nil, 404, nil)
+}

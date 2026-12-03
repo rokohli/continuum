@@ -17,7 +17,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET /api/imports/{id}, /memories | Read preview, progress, or extracted memory with evidence |
 | POST /api/imports/{id}/start, /retry, /reprocess, /cancel, /delete | Select items, control the worker, or remove the batch and exclusive evidence |
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
-| GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association |
+| GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association. Use `entity_kind`, `relationship`, and `entity_query` on the project detail endpoint to filter related entities by type, source link, and name |
 | GET /api/projects/{id}?view=decisions or view=sources | Filter decisions or distinct sources before paginating |
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |

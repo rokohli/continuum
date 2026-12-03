@@ -20,9 +20,8 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   const conversation = page.getByRole("region",{name:"Conversation"});
   const input = conversation.getByLabel("Ask Continuum");
   await conversation.getByRole("button",{name:"Find a project decision"}).click();
-  await expect(input).toHaveValue("What did I decide about my project?");
+  await expect(input).toHaveValue("What did I decide about my project architecture?");
   await expect(input).toBeFocused();
-  await input.fill("What did I decide about my project architecture?");
   await input.press("Enter");
   await expect(conversation.getByText(/Go modular monolith/).first()).toBeVisible();
   await conversation.getByText("Supporting sources",{exact:true}).click();

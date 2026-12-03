@@ -475,7 +475,7 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 			}
 			now := time.Now().In(loc)
 			if calendarDuration > 0 {
-				return a.nextProjectReviewSlot(ctx, c, p, now, calendarDuration)
+				return a.nextProjectReviewSlot(ctx, c, p, now, calendarDuration, cfg.WeekdayHours)
 			}
 			day := time.Date(now.Year(), now.Month(), now.Day(), 14, 0, 0, 0, loc)
 			for d := 0; d < 7; d++ {
@@ -587,12 +587,15 @@ func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]c
 	return busy.Busy, nil
 }
 
-func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action, now time.Time, duration time.Duration) (action, error) {
+func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action, now time.Time, duration time.Duration, hours *weekdayHours) (action, error) {
 	if !selectedCalendar(c, p.Calendar) {
 		return p, errors.New("Select the calendar in Connections first")
 	}
-	// shortcut: 9 to 5 weekdays for one week, upgrade when working-hours preferences exist.
-	day := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location())
+	opening, closing, ok := hours.clocks()
+	if !ok || duration > closing.Sub(opening) {
+		return p, errors.New("Choose a duration that fits your weekday hours or pick a time manually")
+	}
+	day := time.Date(now.Year(), now.Month(), now.Day(), opening.Hour(), opening.Minute(), 0, 0, now.Location())
 	p.Start, p.End = now.Format(time.RFC3339), day.AddDate(0, 0, 7).Format(time.RFC3339)
 	busy, err := a.calendarFreeBusy(ctx, c, p)
 	if err != nil {
@@ -617,7 +620,7 @@ func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action,
 				start = interval.End.In(now.Location())
 			}
 		}
-		close := time.Date(open.Year(), open.Month(), open.Day(), 17, 0, 0, 0, now.Location())
+		close := time.Date(open.Year(), open.Month(), open.Day(), closing.Hour(), closing.Minute(), 0, 0, now.Location())
 		if end := start.Add(duration); !end.After(close) {
 			p.Start, p.End = start.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano)
 			return p, nil

@@ -444,7 +444,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
         :provider==="github"?(active&&chosen.length?chosen.join(", "):c?.account||"Repositories, issues, and pull requests")
         :c?.account||({gmail:"Messages and conversation threads",calendar:"Events and availability",demo:"Synthetic sources and simulated writes"} as Record<string,string>)[provider];
       return <section className="panel connection" key={provider}><div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={20}/></span><div><h2>{providerNames[provider]}</h2><p>{summary}</p></div><Badge state={paused?"paused":active?"connected":"disconnected"}/></div>
-        {active&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{date(c.last_sync,true)}</dd></div>{provider!=="files"&&provider!=="github"&&c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
+        {active&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{c.last_sync?date(c.last_sync,true):"Waiting for the first successful sync"}</dd></div>{provider!=="files"&&provider!=="github"&&c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
         {c?.error&&<p className="form-error">{c.error}</p>}
         {active&&c.sync_warning&&<p className="muted">{c.sync_warning}</p>}
         <div className="inline">
@@ -459,6 +459,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
             <Button variant="outline" onClick={()=>refresh(c.id)}>Sync now</Button>)}
           {active&&(provider==="gmail"||provider==="calendar")&&!(provider==="gmail"?c.scopes.includes("gmail.compose"):c.scopes.includes("calendar.events"))&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,true)}>Authorize writes</Button>}
           {active&&provider==="calendar"&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,c.scopes.includes("calendar.events"))}>Reconnect Google Calendar</Button>}
+          {active&&provider==="gmail"&&c.error&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,c.scopes.includes("gmail.compose"))}>Reconnect Gmail</Button>}
           {c&&<Button variant="ghost" onClick={()=>setDisconnect(c)}>{provider==="files"?"Revoke access":active?"Disconnect":"Manage data"}</Button>}
         </div></section>;
     })}
@@ -561,9 +562,10 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
   const client=useQueryClient();
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[remove,setRemove]=useState(false);
   async function save(e:FormEvent<HTMLFormElement>){
-    e.preventDefault();const values=Object.fromEntries(new FormData(e.currentTarget));
+    e.preventDefault();const {weekdayStart,weekdayEnd,...values}=Object.fromEntries(new FormData(e.currentTarget));
     const numbers=["retentionDays","syncMinutes","dailyCents","codingMinutes"];
-    const data=Object.fromEntries(Object.entries(values).map(([k,v])=>[k,numbers.includes(k)?Number(v):v]));
+    const data={...Object.fromEntries(Object.entries(values).map(([k,v])=>[k,numbers.includes(k)?Number(v):v])),
+      weekdayHours:{start:weekdayStart,end:weekdayEnd}};
     setBusy(true);setError("");try{await api("settings","PATCH",data);await client.invalidateQueries();notify("Settings saved");}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   return <>
@@ -580,7 +582,13 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
         <Field label="Sync interval (minutes)"><Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={q.data.syncMinutes}/></Field>
         <Field label="Default coding provider"><select name="codingProvider" defaultValue={q.data.codingProvider}><option value="auto">Automatic with approved fallback</option><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
         <Field label="Coding run limit (minutes)"><Input type="number" name="codingMinutes" min={1} max={30} defaultValue={q.data.codingMinutes}/></Field>
-      </div><Button type="submit" disabled={busy}>Save settings</Button>
+      </div>
+      <fieldset className="form-grid"><legend>Project work hours</legend>
+        <Field label="Weekday start"><Input type="time" name="weekdayStart" defaultValue={q.data.weekdayHours?.start??"09:00"} required/></Field>
+        <Field label="Weekday end"><Input type="time" name="weekdayEnd" defaultValue={q.data.weekdayHours?.end??"17:00"} required/></Field>
+      </fieldset>
+      <p className="muted">Home uses this window in your selected time zone when finding the next available project work session.</p>
+      <Button type="submit" disabled={busy}>Save settings</Button>
     </form>}
     </section>
     <section className="panel" id="account"><div className="panel-head"><h2>Account</h2></div><div className="settings-form stack"><details><summary>Technical details</summary><p>Local account ID <code>{accountId}</code></p></details><div className="inline"><Button variant="outline" onClick={logout}>Sign out</Button><Button variant="danger" onClick={()=>setRemove(true)}>Delete account</Button></div></div></section>

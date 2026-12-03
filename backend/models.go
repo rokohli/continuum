@@ -17,16 +17,32 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type weekdayHours struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+func (p *weekdayHours) clocks() (time.Time, time.Time, bool) {
+	if p == nil {
+		p = &weekdayHours{Start: "09:00", End: "17:00"}
+	}
+	const layout = "15:04"
+	start, startErr := time.Parse(layout, p.Start)
+	end, endErr := time.Parse(layout, p.End)
+	return start, end, startErr == nil && endErr == nil && start.Format(layout) == p.Start && end.Format(layout) == p.End && start.Before(end)
+}
+
 type settings struct {
-	Timezone       string `json:"timezone"`
-	Inference      string `json:"inference"`
-	Model          string `json:"model"`
-	EmbeddingModel string `json:"embeddingModel"`
-	RetentionDays  int    `json:"retentionDays"`
-	SyncMinutes    int    `json:"syncMinutes"`
-	DailyCents     int    `json:"dailyCents"`
-	CodingProvider string `json:"codingProvider"`
-	CodingMinutes  int    `json:"codingMinutes"`
+	Timezone       string        `json:"timezone"`
+	Inference      string        `json:"inference"`
+	Model          string        `json:"model"`
+	EmbeddingModel string        `json:"embeddingModel"`
+	RetentionDays  int           `json:"retentionDays"`
+	SyncMinutes    int           `json:"syncMinutes"`
+	DailyCents     int           `json:"dailyCents"`
+	CodingProvider string        `json:"codingProvider"`
+	CodingMinutes  int           `json:"codingMinutes"`
+	WeekdayHours   *weekdayHours `json:"weekdayHours,omitempty"`
 }
 
 func defaults() settings {
@@ -57,6 +73,10 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &p) {
 		return
 	}
+	if _, _, ok := p.WeekdayHours.clocks(); !ok {
+		fail(w, 400, "Choose a weekday start time before the end time")
+		return
+	}
 	_, zoneErr := time.LoadLocation(p.Timezone)
 	if zoneErr != nil || p.Timezone == "Local" || !modelRE.MatchString(p.Model) || !modelRE.MatchString(p.EmbeddingModel) ||
 		(p.Inference != "off" && (p.Model == "" || (p.Inference != "ollama" && p.Inference != "cloud"))) ||
@@ -79,7 +99,7 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 	raw, _ := json.Marshal(p)
-	_, err = tx.Exec(ctx, `UPDATE users SET settings=$2,retention_check_at=now() WHERE id=$1`, owner, raw)
+	err = tx.QueryRow(ctx, `UPDATE users SET settings=settings||$2::jsonb,retention_check_at=now() WHERE id=$1 RETURNING settings`, owner, raw).Scan(&p)
 	if err == nil {
 		_, err = tx.Exec(ctx, `UPDATE connections SET next_sync=now() WHERE owner=$1`, owner)
 	}

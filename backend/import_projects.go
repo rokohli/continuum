@@ -16,9 +16,27 @@ func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
-	view := r.URL.Query().Get("view")
+	params := r.URL.Query()
+	view, kind, relationship := params.Get("view"), params.Get("entity_kind"), params.Get("relationship")
+	entityQuery := strings.TrimSpace(params.Get("entity_query"))
+	if len(entityQuery) > 240 || strings.ContainsRune(entityQuery, 0) {
+		fail(w, 400, "Provide a shorter related entity search")
+		return
+	}
 	if view != "" && view != "decisions" && view != "sources" {
 		fail(w, 400, "Choose a project timeline view")
+		return
+	}
+	switch kind {
+	case "", "person", "project", "repository":
+	default:
+		fail(w, 400, "Choose a related entity type")
+		return
+	}
+	switch relationship {
+	case "", "confirmed", "references", "import", "agent_reported":
+	default:
+		fail(w, 400, "Choose a source link type")
 		return
 	}
 	a.query(w, r, `WITH linked AS (
@@ -53,6 +71,8 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  FROM linked s JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
  JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
  WHERE e.id<>p.id AND x.relationship<>'excluded' AND e.kind IN('person','project','repository')
+ AND ($5='' OR e.kind=$5) AND ($6='' OR x.relationship=$6)
+ AND ($7='' OR strpos(lower(e.name),lower($7))>0)
  AND NOT EXISTS(SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
  AND excluded.relationship='excluded')
  ORDER BY e.id,s.occurred_at DESC,s.id,x.relationship LIMIT 12) item),'[]'),
@@ -61,7 +81,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM (
  SELECT id,title,status,origin FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY updated_at DESC LIMIT 25)t),'[]'))
- FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view)
+ FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view, kind, relationship, entityQuery)
 }
 
 func (a *app) correctImportProject(w http.ResponseWriter, r *http.Request) {

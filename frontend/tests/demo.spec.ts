@@ -14,8 +14,32 @@ test.afterEach(async ({page,baseURL})=>{
   await page.request.delete("/api/me",{headers:{Origin:new URL(baseURL!).origin},data:{confirmation:"DELETE"}});
 });
 
+test("Gmail recovery keeps the requested scope and explains initial sync", async ({page})=>{
+  await page.route("**/api/connections", async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:[...await response.json(),{
+      id:"fixture-gmail",provider:"gmail",account:"fixture@example.test",status:"connected",
+      scopes:"https://www.googleapis.com/auth/gmail.readonly",error:"Provider authorization failed",config:{},
+    }]});
+  });
+  await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await expect(page.getByText("Waiting for the first successful sync")).toBeVisible();
+  const reconnect=page.waitForRequest("**/api/connections/gmail/start");
+  await page.getByRole("button",{name:"Reconnect Gmail",exact:true}).click();
+  expect((await reconnect).postDataJSON()).toEqual({write:false});
+});
+
 test("local account, source evidence, and simulated agent approvals", async ({page})=>{
   await page.getByRole("button",{name:"Memory",exact:true}).click();
+  const project=page.getByRole("region",{name:"Project memory"});
+  await project.getByText("Related entities",{exact:true}).click();
+  await project.getByRole("combobox",{name:"Entity type",exact:true}).selectOption("person");
+  await project.getByLabel("Entity name",{exact:true}).fill("Devon");
+  await project.getByRole("button",{name:"Search entities",exact:true}).click();
+  const related=project.getByRole("group",{name:"Project entities that share evidence"});
+  await expect(related.getByRole("link",{name:"Architecture decision for Studio Relay"})).toHaveCount(1);
+  await expect(related.getByText("devon@example.test",{exact:false})).toBeVisible();
   await page.getByRole("textbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Answer",exact:true})).toBeVisible();

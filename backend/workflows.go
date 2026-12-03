@@ -203,6 +203,9 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "Authorize the required provider permission before planning")
 			return
 		}
+		if hours := cfg.WeekdayHours; req.ProjectReview && hours != nil && step.Tool == "calendar.create" && !calendarTimesUsable(step.Payload) {
+			evidence.reason += " The work session uses your weekday hours (" + hours.Start + "–" + hours.End + " in " + cfg.Timezone + ")."
+		}
 		step.Payload, err = a.prepareWorkflowStep(ctx, c, cfg, step, req.Goal, evidence, req.Restore)
 		if err != nil {
 			fail(w, 409, err.Error())

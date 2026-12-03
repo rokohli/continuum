@@ -25,7 +25,7 @@ export type Action = {file?:FileAction;status?:string;title?:string;subject?:str
 export type Run = {id:string;task?:string;account?:string;started_at?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
 export type Memory = {id:string;source?:string;source_title?:string;url?:string;statement:string;provenance:string;confidence:number;category:string;created_at:string;occurred_at?:string;invalidated_at?:string;resolution?:string};
 export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;sync_warning?:string;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>}};
-export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number};
+export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number;weekdayHours?:{start:string;end:string}};
 export const date = (v?:string, withTime=false) => v ? new Intl.DateTimeFormat(undefined, withTime ? {dateStyle:"medium",timeStyle:"short"} : {month:"short",day:"numeric"}).format(new Date(v)) : "—";
 export const pretty = (v:string) => v.replaceAll("_"," ").replace(/^./,x=>x.toUpperCase());
 export function safeLink(value?:string) {

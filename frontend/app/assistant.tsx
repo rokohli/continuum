@@ -39,7 +39,7 @@ function chosenChecklist(prompt:string, paths:string[]) {
   return paths.find(path=>path===text) ?? (paths.filter(path=>path.endsWith("/"+text)).length===1 ? paths.find(path=>path.endsWith("/"+text)) : undefined);
 }
 const starters = [
-  {label:"Find a project decision", prompt:"What did I decide about my project?", icon:Search},
+  {label:"Find a project decision", prompt:"What did I decide about my project architecture?", icon:Search},
   {label:"See my calendar", prompt:"What’s on my calendar this week?", icon:CalendarDays},
   {label:"Plan a project review", prompt:"Review my project, update the checklist, and schedule 30 minutes to finish it.", icon:ClipboardCheck},
 ];

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -66,8 +67,19 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	_, err = f.a.db.Exec(ctx, `INSERT INTO tasks(owner,title,project,status) VALUES
  ($1,'Test the quartz importer','Atlas','open'),($1,'Token migration','Atlas','completed'),($1,'Unrelated private task','Other','open')`, f.user.owner)
 	f.check(err)
-	_, err = f.a.db.Exec(ctx, `UPDATE users SET settings='{"inference":"ollama","model":"fixture"}' WHERE id=$1`, f.user.owner)
-	f.check(err)
+	settingsInput := map[string]any{"inference": "ollama", "model": "fixture", "timezone": "America/Chicago"}
+	settingsInput["weekdayHours"] = weekdayHours{Start: "16:45", End: "13:15"}
+	f.user.call("PATCH", "settings", settingsInput, 400, nil)
+	hours := weekdayHours{Start: "13:15", End: "16:45"}
+	settingsInput["weekdayHours"] = hours
+	f.user.call("PATCH", "settings", settingsInput, 200, nil)
+	delete(settingsInput, "weekdayHours")
+	var saved settings
+	f.user.call("PATCH", "settings", settingsInput, 200, &saved)
+	if saved.WeekdayHours == nil || *saved.WeekdayHours != hours {
+		t.Fatalf("updating other settings cleared weekday hours: %+v", saved)
+	}
+	f.deferProviderSync()
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other"}, 422, nil)
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other", Steps: []workflowStepInput{eventStep()}}, 400, nil)
 	badSelection := true
@@ -134,8 +146,10 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.check(err)
 	end, err := time.Parse(time.RFC3339, p.End)
 	f.check(err)
-	if p.Calendar != "primary" || end.Sub(start) != time.Hour || start.Hour() < 9 || end.Hour() > 17 {
-		t.Fatalf("expected a one-hour business-hours slot on the selected calendar: %+v", p)
+	if p.Calendar != "primary" || p.Timezone != "America/Chicago" || end.Sub(start) != time.Hour ||
+		start.Format("15:04") < hours.Start || end.Format("15:04") > hours.End ||
+		!strings.Contains(fmt.Sprint(view.Evidence["reason"]), "13:15–16:45 in America/Chicago") {
+		t.Fatalf("expected a one-hour slot in the saved hours with an explanation: %+v, %v", p, view.Evidence)
 	}
 	revised := view.Steps[0].Payload.Body
 	if !strings.HasPrefix(revised, original) || !strings.Contains(revised, "- [ ] Test the quartz importer (Tracked task · open)") ||
@@ -197,7 +211,7 @@ func TestProjectReviewSlotSkipsWeekendAndBusyTime(t *testing.T) {
 ]}}}`), nil
 	})
 	saturday := time.Date(2030, time.March, 30, 10, 0, 0, 0, time.UTC)
-	p, err := f.a.nextProjectReviewSlot(ctx, c, action{Calendar: "primary", Timezone: "UTC"}, saturday, time.Hour)
+	p, err := f.a.nextProjectReviewSlot(ctx, c, action{Calendar: "primary", Timezone: "UTC"}, saturday, time.Hour, nil)
 	f.check(err)
 	if p.Start != "2030-04-01T11:00:00Z" || p.End != "2030-04-01T12:00:00Z" {
 		t.Fatalf("wrong next available slot: %+v", p)
