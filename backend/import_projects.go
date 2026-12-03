@@ -86,8 +86,11 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
  SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
- 'tasks',coalesce((SELECT jsonb_agg(to_jsonb(t)) FROM (
- SELECT id,title,status,origin FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY updated_at DESC LIMIT 25)t),'[]'))
+ 'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status,'origin',t.origin)
+ ORDER BY t.group_order,t.updated_at DESC,t.id) FROM (
+ SELECT id,title,status,origin,updated_at,CASE WHEN status='blocked' THEN 0
+ WHEN status IN('open','in_progress','waiting','awaiting_review') THEN 1 ELSE 2 END AS group_order
+ FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY group_order,updated_at DESC,id LIMIT 25)t),'[]'))
  FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view, kind, relationship, entityQuery)
 }
 

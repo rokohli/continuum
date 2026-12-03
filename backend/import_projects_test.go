@@ -37,16 +37,27 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "projects/" + project
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO tasks(owner,project,title,status,updated_at)
+ SELECT $1::uuid,'atlas','Completed '||n,'completed',now() FROM generate_series(1,30) n
+ UNION ALL SELECT $1,'atlas','Old open commitment','open',now()-interval '8 days'
+ UNION ALL SELECT $1,'atlas','Old blocked commitment','blocked',now()-interval '9 days'
+ UNION ALL SELECT $1,'other','Unrelated blocker','blocked',now()`, owner.owner); err != nil {
+		t.Fatal(err)
+	}
 	type result struct {
 		KnownStatus                  string `json:"known_status"`
 		StatusSource                 string `json:"status_source"`
 		Events, Objectives, Blockers []struct{ Source, Statement string }
 		Related                      []struct{ Source, Name, Kind, Relationship string }
+		Tasks                        []struct{ Title, Status string }
 	}
 	var timeline result
 	owner.call("GET", path, nil, 200, &timeline)
 	if len(timeline.Events) != 50 {
 		t.Fatalf("expected original timeline page size: %d", len(timeline.Events))
+	}
+	if len(timeline.Tasks) != 25 || timeline.Tasks[0].Title != "Old blocked commitment" || timeline.Tasks[1].Title != "Old open commitment" {
+		t.Fatalf("recent completed work crowded out project commitments: %+v", timeline.Tasks)
 	}
 	if len(timeline.Objectives) != 1 || timeline.Objectives[0].Source != source ||
 		len(timeline.Related) != 1 || timeline.Related[0].Source != source || timeline.Related[0].Relationship != "references" {

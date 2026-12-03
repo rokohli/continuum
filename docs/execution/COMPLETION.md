@@ -20,6 +20,8 @@ While the live trial runs, build independent changes against disposable database
 
 Project memory now displays reported blockers separately from current status and links both to their evidence. The PostgreSQL fixture checks evidence identity and the exclusion of invalidated blockers. This change has not been rolled out to the trial stack.
 
+The project timeline orders blocked and open commitments before recent completed work within the existing 25-item limit. A disposable PostgreSQL fixture verified that 30 recent completions cannot hide older open or blocked commitments and that another project's blocker stays out. Focused project tests and frontend TypeScript passed. This is a local change pending rollout.
+
 ## December 3 verification and rollout
 
 - The integrated Go race suite with PostgreSQL and pgvector passed in 148.7 seconds. Go vet, both TypeScript checks, 12 adapter and gateway tests, and the Docker runner smoke passed. Chromium passed 14 journeys in the integrated run. The remaining graph scenario timed out on a label locator and passed on rerun using the accessible combobox locator.

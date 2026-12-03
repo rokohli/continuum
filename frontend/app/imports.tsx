@@ -323,7 +323,7 @@ export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;proje
         </details>}
         <div className="tabs" aria-label="Project view">{["Timeline","Decisions","Sources"].map(name=><Button key={name}
           aria-pressed={tab===name} variant={tab===name?"outline":"ghost"} onClick={()=>{setTab(name);setPage(0);}}>{name}</Button>)}</div>
-        {tab==="Timeline"&&!!p.tasks.length&&<details><summary>Commitments</summary><ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul></details>}
+        {tab==="Timeline"&&!!p.tasks.length&&<details open={p.tasks[0]?.status==="blocked"||undefined}><summary>Commitments</summary><ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul></details>}
         {!entries.length&&<p className="muted">No {tab==="Decisions"?"decisions":"entries"} on this page.</p>}
         <ul className="history project-entries">{entries.map(ev=><li key={ev.source+(ev.memory??"")}>
           <div className="stack"><strong>{tab==="Sources"?ev.title:ev.statement||ev.title}</strong>
