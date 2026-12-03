@@ -4,4 +4,6 @@ The read-only ranking diagnostic compares contextual ranks with a small adjustme
 
 **Verified synthetic.** Three independent useful ratings broke a routine tie while an imminent deadline stayed first. Correcting and clearing a rating changed its adjustment from +5 to +1 to zero. The candidate set and contextual scores stayed constant. The comparison invokes zero models.
 
-**Not evaluated live.** This is a shadow diagnostic. It uses original publication time since there is no rating timestamp. It cannot measure historical lift or the relevance of production recommendations. Project-specific learning, personal routines and owner-rated improvement remain open. Run it with the same authorization and command described for [Phase 6B](PHASE_6B.md).
+**Shadow diagnostic.** Migration 020 records when a rating is set or corrected. The comparison only learns from timestamped ratings that predate the candidate. Legacy ratings stay visible with an unknown date. A correction or clear changes the current model input, so the diagnostic is not a full historical replay. Home keeps the established trial order. Project-specific learning, personal routines and owner-rated improvement remain open. Run it with the same authorization and command described for [Phase 6B](PHASE_6B.md).
+
+Settings lets an owner reset weekday work hours to the default 09:00–17:00. Browser and database fixtures verified persistence, reset, and preservation of the other workspace settings. Production relevance remains unevaluated.

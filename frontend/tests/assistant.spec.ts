@@ -466,3 +466,27 @@ test("Home prepares a mixed outcome and lets the user choose among tasks", async
   await submit("2");
   await expect.poll(()=>workflow).toEqual({task:"11111111-2222-4444-8888-bbbbbbbbbbbb",goal});
 });
+
+test("Settings can restore the default project work hours", async ({page}) => {
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("hours-" + Date.now() + "@example.test");
+  await page.getByLabel("Password").fill("Synthetic hours workspace passphrase");
+  await page.getByRole("button", {name:"Create account", exact:true}).click();
+  await page.getByRole("button", {name:"Settings", exact:true}).click();
+  const custom = page.getByRole("checkbox", {name:"Use custom weekday hours"});
+  await expect(custom).not.toBeChecked();
+  await custom.check();
+  await page.getByLabel("Weekday start").fill("13:15");
+  await page.getByLabel("Weekday end").fill("16:45");
+  await page.getByRole("button", {name:"Save settings", exact:true}).click();
+  await expect(page.getByText("Settings saved", {exact:true})).toBeVisible();
+  await page.reload();
+  await expect(custom).toBeChecked();
+  await expect(page.getByLabel("Weekday start")).toHaveValue("13:15");
+  await custom.uncheck();
+  await page.getByRole("button", {name:"Save settings", exact:true}).click();
+  await expect(page.getByText("Settings saved", {exact:true})).toBeVisible();
+  await page.reload();
+  await expect(custom).not.toBeChecked();
+  await expect(page.getByText("Default weekday hours are 09:00–17:00.")).toBeVisible();
+});

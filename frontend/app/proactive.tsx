@@ -171,7 +171,7 @@ const metricLabels: Record<string, string> = {
 function ObservationRatings() {
   const client=useQueryClient();
   const [open,setOpen]=useState(false),[page,setPage]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string};
+  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null};
   const ratings=useQuery({queryKey:["observation-feedback",page],queryFn:()=>api<Rating[]>("proactive/feedback?offset="+page*50),enabled:open});
   async function rate(id:string,decision:string) {
     setBusy(true);setError("");
@@ -185,7 +185,8 @@ function ObservationRatings() {
     {(error||ratings.error)&&<p role="alert" className="form-error">{error||errorMessage(ratings.error)}</p>}
     {ratings.data?.length===0&&<p className="muted">No ratings on this page.</p>}
     <ul className="history">{ratings.data?.map(item=><li key={item.id}><label className="field">
-      <span>{item.title||providers[item.provider]+" observation"}</span><small>{date(item.shown_at,true)}</small>
+      <span>{item.title||providers[item.provider]+" observation"}</span>
+      <small>Shown {date(item.shown_at,true)} · {item.trial_feedback_at?"Rated "+date(item.trial_feedback_at,true):"Rating date unavailable"}</small>
       <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item.id,event.target.value)}>
         <option value="useful">Useful</option><option value="irrelevant">Irrelevant</option>
         <option value="false_positive">Incorrect</option><option value="resolved">Already resolved</option>
@@ -204,7 +205,7 @@ function ObservationPriorityPreview() {
   const preview=useQuery({queryKey:["observation-priority-preview"],queryFn:()=>api<Rank[]>("proactive/priority-preview"),enabled:open});
   return <details onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Preview observation ranking</summary>
-    <p className="muted">Compare the trial order with context and your explicit ratings. Home keeps the trial order.</p>
+    <p className="muted">Compare the trial order with context and ratings recorded before each observation was shown. Home keeps the trial order.</p>
     {preview.isPending&&<p role="status">Loading comparison…</p>}
     {preview.error&&<p role="alert" className="form-error">{errorMessage(preview.error)}</p>}
     {preview.data?.length===0&&<p>No trial observations are available to compare.</p>}

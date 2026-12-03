@@ -320,10 +320,11 @@ summary { cursor:pointer; padding-block:8px; }
 .project-nav .button { justify-content:flex-start; white-space:normal; text-align:left; }
 .project-timeline { padding:16px; min-width:0; overflow-wrap:anywhere; }
 .project-entries > li { padding-inline:0; }
-.project-graph { margin-block:.7rem; }
-.project-graph > strong { display:inline-block; padding:.35rem .6rem; border:1px solid var(--line); border-radius:.5rem; }
+.project-graph { overflow:auto; max-height:24rem; padding:.3rem; }
+.project-graph > h3 { display:inline-block; font-size:1em; margin:0; padding:.35rem .6rem; border:1px solid var(--line); border-radius:.5rem; }
 .project-graph > ul { margin:0 0 0 .8rem; padding-left:.9rem; border-left:1px solid var(--line); }
-.project-graph li { position:relative; min-width:0; flex-wrap:wrap; }
+.project-graph li { position:relative; min-width:0; flex-wrap:wrap; font-size:.89em; }
+.project-graph .inline, .project-graph .button { font-size:inherit; }
 .project-graph li::before { content:""; position:absolute; left:-.9rem; top:50%; width:.7rem; border-top:1px solid var(--line); }
 .agent-report .pill { justify-self:start; }
 .agent-report ul { list-style:disc; padding-left:18px; }

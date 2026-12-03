@@ -14,6 +14,57 @@ test.afterEach(async ({page,baseURL})=>{
   await page.request.delete("/api/me",{headers:{Origin:new URL(baseURL!).origin},data:{confirmation:"DELETE"}});
 });
 
+test("Google connections request read-only access before a separate write upgrade", async ({page})=>{
+  let connected=false;
+  const providers=[["gmail","Gmail","gmail.readonly"],["calendar","Google Calendar","calendar.readonly"]];
+  await page.route("**/api/connections", async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:[...await response.json(),...connected?providers.map(([provider,,scope])=>({
+      id:"fixture-"+provider,provider,account:"fixture@example.test",status:"connected",
+      scopes:"https://www.googleapis.com/auth/"+scope,config:{},
+    })):[]]});
+  });
+  await page.route("**/api/connections/*/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  for(const [provider,name] of providers){
+    const card=page.locator("section.connection").filter({has:page.getByRole("heading",{name,exact:true})});
+    const request=page.waitForRequest("**/api/connections/"+provider+"/start");
+    await card.getByRole("button",{name:"Connect read-only",exact:true}).click();
+    expect((await request).postDataJSON()).toEqual({write:false});
+  }
+  connected=true;
+  await page.reload();
+  for(const [provider,name] of providers){
+    const card=page.locator("section.connection").filter({has:page.getByRole("heading",{name,exact:true})});
+    const request=page.waitForRequest("**/api/connections/"+provider+"/start");
+    await card.getByRole("button",{name:"Authorize writes",exact:true}).click();
+    expect((await request).postDataJSON()).toEqual({write:true});
+  }
+});
+
+test("correcting a preference clears the previous Memory answer", async ({page})=>{
+  await page.getByRole("button",{name:"Memory",exact:true}).click();
+  await page.getByText("All memory records",{exact:true}).click();
+  await page.getByRole("button",{name:"Add preference",exact:true}).click();
+  const original="I prefer amethyst as my document scanner color.";
+  const corrected="I prefer tangerine as my document scanner color.";
+  await page.getByLabel("Statement",{exact:true}).fill(original);
+  await page.getByRole("button",{name:"Save memory",exact:true}).click();
+  await page.getByLabel("Ask your memory").fill("What is my document scanner color preference?");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await expect(page.locator(".answer")).toContainText("amethyst");
+  await page.locator(".records li").filter({hasText:original}).getByRole("button",{name:"Correct",exact:true}).click();
+  const editor=page.getByRole("dialog",{name:"Correct memory",exact:true});
+  const statement=editor.getByRole("textbox",{name:"Statement",exact:true});
+  await expect(statement).toHaveValue(original);
+  await statement.fill(corrected);
+  await editor.getByRole("button",{name:"Save memory",exact:true}).click();
+  await expect(page.locator(".answer")).toHaveCount(0);
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await expect(page.locator(".answer")).toContainText("tangerine");
+  await expect(page.locator(".answer")).not.toContainText("amethyst");
+});
+
 test("Gmail recovery keeps the requested scope and explains initial sync", async ({page})=>{
   await page.route("**/api/connections", async route=>{
     const response=await route.fetch();
@@ -40,6 +91,15 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   const related=project.getByRole("group",{name:"Project entities that share evidence"});
   await expect(related.getByRole("link",{name:"Architecture decision for Studio Relay"})).toHaveCount(1);
   await expect(related.getByText("devon@example.test",{exact:false})).toBeVisible();
+  await related.getByRole("button",{name:"Explore devon@example.test",exact:true}).press("Enter");
+  const person=project.getByRole("group",{name:"Entities that share evidence with devon@example.test"});
+  await expect(person.getByRole("heading",{name:/devon@example.test/})).toBeFocused();
+  await expect(person.getByRole("button",{name:"Explore studio/relay",exact:true})).toBeVisible();
+  await expect(person.getByRole("link",{name:"Architecture decision for Studio Relay"}).first()).toBeVisible();
+  await project.getByRole("combobox",{name:"Zoom",exact:true}).selectOption("150");
+  await expect(person).toHaveCSS("font-size","24px");
+  await project.getByRole("button",{name:"Back to studio/relay",exact:true}).click();
+  await expect(related).toBeVisible();
   await page.getByRole("textbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Answer",exact:true})).toBeVisible();

@@ -7,3 +7,7 @@ Choose the existing authorized vault folder in Local files. Continuum stores sca
 The connector keeps file scope, versioning and write-back approvals. It records up to 32 properties, 64 note links and 32 attachment references per note. It displays up to 50 backlinks. Resolution uses exact paths, then a unique filename inside the selected folder. Attachment references are text and do not read the binary target. Existing unchanged files acquire metadata on edit or with the existing Reindex files control. There is no automatic backfill.
 
 **Not evaluated live.** No personal vault was opened or reindexed. Fresh real OAuth onboarding and owner-reviewed workflow acceptance remain open.
+
+## Google connection permissions
+
+New Gmail and Calendar connections request read access. Authorize writes is a separate action for a connected account, and reconnect keeps the existing scope. Chromium verified both requests with fixture OAuth responses. A fresh live OAuth grant and upstream revocation remain open.

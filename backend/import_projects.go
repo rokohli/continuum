@@ -15,33 +15,78 @@ func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
  GROUP BY e.id ORDER BY e.name,e.id LIMIT 100 OFFSET $2)p`, uid(r), queryOffset(r))
 }
 
-func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
+const relatedSources = `SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
+ WHERE x.owner=$1 AND x.entity=$2 AND NOT s.suppressed AND ` + activeRelationship
+
+const activeRelationship = `x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(
+ SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
+ AND excluded.relationship='excluded'))`
+
+const relatedEntityRows = `SELECT DISTINCT ON (e.id) e.id,e.name,e.kind,x.relationship,s.id AS source,s.title AS source_title,
+ CASE WHEN s.kind NOT IN('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END AS occurred_at
+ FROM linked s JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
+ JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
+ CROSS JOIN filters f
+ WHERE e.id<>p.id AND e.kind IN('person','project','repository') AND ` + activeRelationship + `
+ AND (f.kind='' OR e.kind=f.kind) AND (f.relationship='' OR x.relationship=f.relationship)
+ AND (f.name='' OR strpos(lower(e.name),lower(f.name))>0)
+ ORDER BY e.id,s.occurred_at DESC,s.id,x.relationship`
+
+func relatedEntityFilters(w http.ResponseWriter, r *http.Request) (kind, relationship, name string, ok bool) {
 	params := r.URL.Query()
-	view, kind, relationship := params.Get("view"), params.Get("entity_kind"), params.Get("relationship")
-	entityQuery := strings.TrimSpace(params.Get("entity_query"))
-	if len(entityQuery) > 240 || strings.ContainsRune(entityQuery, 0) {
+	kind, relationship = params.Get("entity_kind"), params.Get("relationship")
+	name = strings.TrimSpace(params.Get("entity_query"))
+	if len(name) > 240 || strings.ContainsRune(name, 0) {
 		fail(w, 400, "Provide a shorter related entity search")
-		return
-	}
-	if view != "" && view != "decisions" && view != "sources" {
-		fail(w, 400, "Choose a project timeline view")
-		return
+		return "", "", "", false
 	}
 	switch kind {
 	case "", "person", "project", "repository":
 	default:
 		fail(w, 400, "Choose a related entity type")
-		return
+		return "", "", "", false
 	}
 	switch relationship {
 	case "", "confirmed", "references", "import", "agent_reported":
 	default:
 		fail(w, 400, "Choose a source link type")
+		return "", "", "", false
+	}
+	return kind, relationship, name, true
+}
+
+func (a *app) entityRelated(w http.ResponseWriter, r *http.Request) {
+	if !uuidRE.MatchString(sqlID(r)) {
+		fail(w, 404, "Entity not found")
 		return
 	}
-	a.query(w, r, `WITH linked AS (
- SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
- WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
+	kind, relationship, name, ok := relatedEntityFilters(w, r)
+	if !ok {
+		return
+	}
+	a.query(w, r, `WITH linked AS (`+relatedSources+`),
+ filters AS (SELECT $3::text kind,$4::text relationship,$5::text name)
+ SELECT jsonb_build_object('id',p.id,'name',p.name,'kind',p.kind,'related',page.items-12,
+ 'has_more',jsonb_array_length(page.items)>12)
+ FROM entities p CROSS JOIN LATERAL (
+ SELECT coalesce(jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id),'[]') items
+ FROM (SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 13 OFFSET $6)item
+ )page WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('person','project','repository')`,
+		uid(r), sqlID(r), kind, relationship, name, queryOffset(r))
+}
+
+func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
+	view := r.URL.Query().Get("view")
+	if view != "" && view != "decisions" && view != "sources" {
+		fail(w, 400, "Choose a project timeline view")
+		return
+	}
+	kind, relationship, entityQuery, ok := relatedEntityFilters(w, r)
+	if !ok {
+		return
+	}
+	a.query(w, r, `WITH linked AS (`+relatedSources+`),
+ filters AS (SELECT $5::text kind,$6::text relationship,$7::text name
  ), timeline AS(
  SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind='agent_handoff' THEN c.provider END AS agent,
  CASE WHEN s.kind='agent_handoff' THEN s.metadata->'Handoff' END AS handoff,
@@ -74,15 +119,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,objective}','[]')) goal(objective)
  ORDER BY s.id,statement LIMIT 8) item),'[]'),
  'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
- SELECT DISTINCT ON (e.id) e.id,e.name,e.kind,x.relationship,s.id AS source,s.title AS source_title
- FROM linked s JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
- JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
- WHERE e.id<>p.id AND x.relationship<>'excluded' AND e.kind IN('person','project','repository')
- AND ($5='' OR e.kind=$5) AND ($6='' OR x.relationship=$6)
- AND ($7='' OR strpos(lower(e.name),lower($7))>0)
- AND NOT EXISTS(SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
- AND excluded.relationship='excluded')
- ORDER BY e.id,s.occurred_at DESC,s.id,x.relationship LIMIT 12) item),'[]'),
+ SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
  SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),

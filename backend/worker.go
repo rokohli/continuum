@@ -190,11 +190,15 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	if j.kind == "run" && !retry && cause != nil {
-		var state string
-		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE state WHEN 'executing' THEN 'uncertain' ELSE 'failed' END,
-  outcome=jsonb_build_object('error','Worker could not finalize the execution') WHERE owner=$1 AND id=$2 AND state IN('executing','queued') RETURNING state`, j.owner, j.target).Scan(&state)
+		var state, reason string
+		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'uncertain' END,
+ outcome=jsonb_build_object('error',CASE WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
+ ELSE 'Worker could not finalize the execution' END)
+ WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
+ OR state='cancelled' AND tool='coding.run' AND started_at IS NOT NULL AND outcome='{}'::jsonb)
+ RETURNING state,outcome->>'error'`, j.owner, j.target).Scan(&state, &reason)
 		if err == nil {
-			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": "Worker could not finalize execution"})
+			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

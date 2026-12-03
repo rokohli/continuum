@@ -6,6 +6,12 @@ The scoped changes and regressions are in implementation commit `67cfa0e`.
 
 The current implementation cycle covers Home task execution and Codex shared memory. The audit traces the wider requested scope, including work that needs another implementation cycle. The installed stack and owner-approved observation trial were outside this run's fixture environment. The last recorded installed schema was 018 and the observed trial published zero suggestions on its first 100-revision scan. Those are historical observations from [the local rollout record](COMPLETION.md) and commit `d12f22d`. Hosted activation and owner usefulness remain unevaluated.
 
+## December 3 follow-through
+
+The installed stack completed the approved DecisionCore file-and-Calendar workflow. The exact-time fix, verified file contents, and provider receipt are recorded in [Home acceptance](HOME.md).
+
+The isolated Phase 7–9 branch adds separate read and write authorization for new Google connections, navigable Memory relationships, correction-aware search, a weekday-hours reset, rating timestamps for shadow comparisons, targeted repository handoffs, cancellation receipts, and complete-or-omitted patches. The phase reports record the implemented scope and fixture checks. Broader live OAuth onboarding, learned recommendations in Home, and multi-run coding orchestration remain open. [Integrations](PHASE_7A.md) · [Memory](PHASE_7B.md) · [Personalization](PHASE_8.md) · [Coding](PHASE_9.md)
+
 ## Changes in this cycle
 
 - Home sends polite checklist-and-scheduling requests through the existing project review workflow before invoking the optional classifier. Questions with missing details still use the same conversation and exact review. Explicit file commands and pending-action replies retain their own handling.

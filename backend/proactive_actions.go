@@ -87,7 +87,7 @@ func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rating.shown_at DESC,rating.id),'[]') FROM (
- SELECT p.id,p.provider,p.reason,p.trial_feedback,p.shown_at,coalesce(s.title,t.title,'') AS title
+ SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,coalesce(s.title,t.title,'') AS title
  FROM proactive_suggestions p
  LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source) AND NOT s.suppressed AND s.content_hash=p.source_hash
  LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
@@ -130,6 +130,8 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
  AND (visible.id IS NOT NULL OR (p.observation_trial AND p.trial_feedback<>''))
  )
  UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN CASE WHEN $3='clear' THEN '' ELSE $3 END ELSE p.trial_feedback END,
+ trial_feedback_at=CASE WHEN NOT p.observation_trial THEN p.trial_feedback_at WHEN $3='clear' THEN NULL
+ WHEN p.trial_feedback<>$3 OR p.trial_feedback_at IS NULL THEN clock_timestamp() ELSE p.trial_feedback_at END,
  accepted_at=CASE WHEN NOT p.observation_trial AND $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
  dismissed_at=CASE WHEN NOT p.observation_trial AND $3 IN('dismiss','false_positive','completed') THEN now() ELSE dismissed_at END,
  false_positive=NOT p.observation_trial AND $3='false_positive',

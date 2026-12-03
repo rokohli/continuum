@@ -101,6 +101,9 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
   const client=useQueryClient();
   const run=q.data;
   const state=run?runState(run):"";
+  const diff=typeof run?.outcome?.diff==="string"?run.outcome.diff:"";
+  // Older runners cut the string at 500,000 characters without recording completeness.
+  const legacyPatchMayBeIncomplete=diff.length>=500000;
   async function decide(decision:string) {
     setBusy(true);setError("");
     try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await client.invalidateQueries();}
@@ -120,8 +123,9 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
         {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
-        {run.tool==="coding.run"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&<Button variant="outline" onClick={()=>{
-          const href=URL.createObjectURL(new Blob([String(run.outcome?.diff)],{type:"text/x-diff"}));
+        {run.tool==="coding.run"&&legacyPatchMayBeIncomplete&&<p className="muted">The stored result may contain an incomplete patch. Prepare a smaller coding run for a downloadable patch.</p>}
+        {run.tool==="coding.run"&&diff&&!legacyPatchMayBeIncomplete&&<Button variant="outline" onClick={()=>{
+          const href=URL.createObjectURL(new Blob([diff],{type:"text/x-diff"}));
           const link=document.createElement("a");link.href=href;link.download="continuum-"+run.id+".patch";link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
         }}>Download patch</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&publish&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}

@@ -342,7 +342,7 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 				fail(w, 409, err.Error())
 				return
 			}
-			p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository)
+			p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
 			if err != nil {
 				internal(w, err)
 				return
@@ -639,7 +639,7 @@ func event(ctx context.Context, tx pgx.Tx, owner, id, stage string, data any) er
 }
 func (a *app) runs(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
- FROM (SELECT r.*,c.provider,
+ FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,
  CASE WHEN r.state IN('observed','verified') THEN (SELECT max(e.created_at) FROM run_events e
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
@@ -714,6 +714,9 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	_, err = tx.Exec(ctx, `UPDATE runs SET state=$3,approved_at=CASE WHEN $3='queued' THEN now() ELSE approved_at END WHERE owner=$1 AND id=$2`, owner, id, stage)
 	if err == nil && stage == "queued" {
 		_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, id)
+	}
+	if stage == "cancelled" && state == "executing" {
+		stage = "cancelling"
 	}
 	if err == nil {
 		err = event(ctx, tx, owner, id, stage, map[string]string{"actor": "user"})

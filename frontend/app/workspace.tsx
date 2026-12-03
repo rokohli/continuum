@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tan
 import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, ListTodo, Mail, MessageSquareText, Plus, Search, Settings2, Sparkles, Unplug, X } from "lucide-react";
 import { z } from "zod";
 import { Button, Input, Textarea } from "../components/ui";
-import { ApiError, api, date, kinds, pretty, safeLink, statuses, tools, type Action, type Connection, type Memory, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
+import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type Connection, type Memory, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
 import { ProactiveSettings, useBriefing, type BriefingPlan } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
@@ -312,10 +312,10 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
   }
   async function save(e:FormEvent<HTMLFormElement>){
     e.preventDefault();const statement=new FormData(e.currentTarget).get("statement");
-    setBusy(true);try{await api(edit==="new"?"memory":"memory/"+edit?.id,edit==="new"?"POST":"PATCH",{statement});setEdit(undefined);await client.invalidateQueries();notify("Memory saved");}catch(e){notify(errorText(e));}finally{setBusy(false);}
+    setBusy(true);try{await api(edit==="new"?"memory":"memory/"+edit?.id,edit==="new"?"POST":"PATCH",{statement});setEdit(undefined);setAnswer(undefined);await client.invalidateQueries();notify("Memory saved");}catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   return <>
-    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation}/>}
+    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setAnswer(undefined)}/>}
     <section className="search-panel panel"><div className="search-intro"><span className="tile purple"><Search size={20}/></span><div><h2>Ask your memory</h2><p>Search your sources and see the evidence behind the answer.</p></div></div>
       <form className="search-form" onSubmit={search}><Input aria-label="Ask your memory" value={question} onChange={e=>setQuestion(e.target.value)} placeholder="What did I decide about my project architecture?" required maxLength={1000}/><Button disabled={busy} type="submit"><Search size={16}/> {busy?"Searching…":"Search"}</Button></form>
       <div className="inline search-filters">
@@ -410,7 +410,7 @@ function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
     <section className="panel"><div className="panel-head"><div><h2>{coding?"Coding sessions":"Execution history"}</h2><p>{coding?"Provider activity and review artifacts":"Approval state and provider receipts"}</p></div></div>
     <ErrorLine error={q.error}/>
     {list.length?<ul className="task-list">{list.map(r=><li key={r.id}><button className="task-row" onClick={()=>open(r.id)}>
-      <span className="tile purple">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={r.state}/><ChevronRight size={16} className="row-chevron"/></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
+      <span className="tile purple">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={runState(r)}/><ChevronRight size={16} className="row-chevron"/></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
   </>;
 }
 function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"providers"|"files"}){
@@ -436,6 +436,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
   return <><ErrorLine error={q.error}/><div className="connection-grid">
     {(group==="files"?["files"]:group==="providers"?["gmail","calendar","github","demo"]:["gmail","github","calendar","files","demo"]).map(provider=>{
       const c=q.data?.find(row=>row.provider===provider);
+      const google=provider==="gmail"||provider==="calendar";
       const active=c?.status==="connected";
       const paused=provider==="files"&&c?.status==="paused";
       const chosen=c?.config.selected?.filter(Boolean)??[];
@@ -448,7 +449,7 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group?:"pr
         {c?.error&&<p className="form-error">{c.error}</p>}
         {active&&c.sync_warning&&<p className="muted">{c.sync_warning}</p>}
         <div className="inline">
-          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,provider==="gmail"||provider==="calendar")}>{provider==="demo"?"Load demo":"Connect"}</Button>}
+          {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider)}>{provider==="demo"?"Load demo":google?"Connect read-only":"Connect"}</Button>}
           {provider==="files"&&<Button onClick={()=>setFolders(true)}>{active||paused?"Change folders":"Choose folders"}</Button>}
           {active&&provider==="github"&&<Button variant={chosen.length?"outline":"default"} onClick={()=>setEditing(c)}>{chosen.length?"Change repositories":"Choose repositories"}</Button>}
           {active&&provider!=="demo"&&provider!=="files"&&provider!=="github"&&<>{activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
@@ -561,11 +562,13 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
   const models=diagnostics.data?.models;
   const client=useQueryClient();
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[remove,setRemove]=useState(false);
+  const [customHours,setCustomHours]=useState<boolean>();
+  const useCustomHours=customHours??!!q.data?.weekdayHours;
   async function save(e:FormEvent<HTMLFormElement>){
     e.preventDefault();const {weekdayStart,weekdayEnd,...values}=Object.fromEntries(new FormData(e.currentTarget));
     const numbers=["retentionDays","syncMinutes","dailyCents","codingMinutes"];
     const data={...Object.fromEntries(Object.entries(values).map(([k,v])=>[k,numbers.includes(k)?Number(v):v])),
-      weekdayHours:{start:weekdayStart,end:weekdayEnd}};
+      ...(useCustomHours?{weekdayHours:{start:weekdayStart,end:weekdayEnd}}:{resetWeekdayHours:true})};
     setBusy(true);setError("");try{await api("settings","PATCH",data);await client.invalidateQueries();notify("Settings saved");}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   return <>
@@ -583,9 +586,12 @@ function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>voi
         <Field label="Default coding provider"><select name="codingProvider" defaultValue={q.data.codingProvider}><option value="auto">Automatic with approved fallback</option><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
         <Field label="Coding run limit (minutes)"><Input type="number" name="codingMinutes" min={1} max={30} defaultValue={q.data.codingMinutes}/></Field>
       </div>
-      <fieldset className="form-grid"><legend>Project work hours</legend>
-        <Field label="Weekday start"><Input type="time" name="weekdayStart" defaultValue={q.data.weekdayHours?.start??"09:00"} required/></Field>
-        <Field label="Weekday end"><Input type="time" name="weekdayEnd" defaultValue={q.data.weekdayHours?.end??"17:00"} required/></Field>
+      <fieldset className="stack"><legend>Project work hours</legend>
+        <label className="check"><input type="checkbox" checked={useCustomHours} onChange={e=>setCustomHours(e.target.checked)}/>Use custom weekday hours</label>
+        {useCustomHours?<div className="form-grid">
+          <Field label="Weekday start"><Input type="time" name="weekdayStart" defaultValue={q.data.weekdayHours?.start??"09:00"} required/></Field>
+          <Field label="Weekday end"><Input type="time" name="weekdayEnd" defaultValue={q.data.weekdayHours?.end??"17:00"} required/></Field>
+        </div>:<p className="muted">Default weekday hours are 09:00–17:00.</p>}
       </fieldset>
       <p className="muted">Home uses this window in your selected time zone when finding the next available project work session.</p>
       <Button type="submit" disabled={busy}>Save settings</Button>

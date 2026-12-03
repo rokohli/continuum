@@ -30,7 +30,6 @@ type Timeline = {
   name: string; first_discussed?: string; known_status?: string; status_source?: string;
   blockers?:{memory:string;source:string;statement:string}[];
   objectives:{source:string;statement:string}[];
-  related:{id:string;name:string;kind:string;relationship:string;source:string;source_title:string}[];
   events: {
     source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string;
     handoff?:{summary:string; artifacts?:string[]; tests?:string[]; remaining?:string};
@@ -214,7 +213,7 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
   </div>;
 }
 
-export function ImportedConversation({source,conversation}:{source:string;conversation:string}) {
+export function ImportedConversation({source,conversation,onChanged}:{source:string;conversation:string;onChanged:()=>void}) {
   const client=useQueryClient();
   const [page,setPage]=useState(0),[error,setError]=useState<unknown>(),[busy,setBusy]=useState(false);
   const evidence=useQuery({queryKey:["import-source",source],queryFn:()=>api<ImportedSource>("sources/"+source),enabled:!!source});
@@ -224,7 +223,7 @@ export function ImportedConversation({source,conversation}:{source:string;conver
   const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
   async function correctProject(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();setBusy(true);setError(undefined);
-    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});await client.invalidateQueries();}
+    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});onChanged();await client.invalidateQueries();}
     catch(e){setError(e);}finally{setBusy(false);}
   }
   const c=thread.data;
@@ -261,17 +260,81 @@ const relatedSourceLinks:Record<string,string> = {
   "":"All source links",confirmed:"Confirmed association",references:"Source reference",import:"Extracted association",agent_reported:"Agent report",
 };
 
+type GraphNode = {id:string;name:string;kind?:string};
+type RelatedPage = {related:(GraphNode&{relationship:string;source:string;source_title:string;occurred_at?:string})[];has_more:boolean};
+
+function RelatedEntities({project}:{project:GraphNode}) {
+  const [open,setOpen]=useState(false),[page,setPage]=useState(0),[zoom,setZoom]=useState(100);
+  const [kind,setKind]=useState(""),[relationship,setRelationship]=useState(""),[name,setName]=useState("");
+  const [trail,setTrail]=useState([project]);
+  const heading=useRef<HTMLHeadingElement>(null);
+  const node=trail[trail.length-1];
+  const root=node.id===project.id;
+  const relations=useQuery({
+    queryKey:["related-entities",node.id,page,kind,relationship,name],
+    queryFn:()=>api<RelatedPage>("entities/"+node.id+"/related?"+new URLSearchParams({
+      offset:String(page*12),entity_kind:kind,relationship,entity_query:name,
+    })),
+    enabled:open,
+  });
+  function explore(next:GraphNode) {
+    const existing=trail.findIndex(item=>item.id===next.id);
+    setTrail(existing<0?[...trail,next]:trail.slice(0,existing+1));
+    setKind("");setRelationship("");setName("");setPage(0);
+    heading.current?.focus();
+  }
+  return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Related entities</summary>
+    {open&&<div className="stack">
+      {trail.length>1&&<div className="inline" aria-label="Relationship path">
+        {trail.slice(0,-1).map(item=><Button key={item.id} variant="ghost" onClick={()=>explore(item)}>Back to {item.name}</Button>)}
+      </div>}
+      <form className="inline" onSubmit={event=>{
+        event.preventDefault();
+        setName(String(new FormData(event.currentTarget).get("entity")??"").trim());setPage(0);
+      }}>
+        <label className="field">Entity name<Input key={node.id} name="entity" defaultValue={name} maxLength={60}/></label>
+        <Button variant="outline" type="submit">Search entities</Button>
+      </form>
+      <div className="inline">
+        <label className="field">Entity type<select value={kind} onChange={event=>{setKind(event.target.value);setPage(0);}}>
+          {Object.entries(relatedEntityTypes).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="field">Source link<select value={relationship} onChange={event=>{setRelationship(event.target.value);setPage(0);}}>
+          {Object.entries(relatedSourceLinks).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="field">Zoom<select value={zoom} onChange={event=>setZoom(Number(event.target.value))}>
+          {[80,100,125,150].map(level=><option key={level} value={level}>{level}%</option>)}
+        </select></label>
+      </div>
+      <div className="project-graph" role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}
+        tabIndex={0} style={{fontSize:zoom+"%"}}>
+        <h3 ref={heading} tabIndex={-1}>{node.name}{node.kind&&<> <small>{pretty(node.kind)}</small></>}</h3>
+        <Problem error={relations.error}/>
+        {relations.isPending?<p role="status">Loading related entities…</p>:!!relations.data&&
+          (relations.data.related.length?<ul className="history">{relations.data.related.map(item=><li key={item.id}>
+            <div className="inline">
+              <Button variant="ghost" aria-label={"Explore "+item.name} onClick={()=>explore(item)}>{item.name}</Button>
+              <small>{pretty(item.kind??"")}</small>
+              {item.kind!=="person"&&<a href={"/?view=memory&project="+item.id+"#project-memory"}>Open project</a>}
+            </div>
+            <span>{relatedSourceLinks[item.relationship]??pretty(item.relationship)} · <a href={"/?view=memory&source="+item.source}>{item.source_title}</a>
+              {item.occurred_at&&<> · {date(item.occurred_at,true)}</>}</span>
+          </li>)}</ul>:<p className="muted">No related entities match these filters.</p>)}
+      </div>
+      {(page>0||relations.data?.has_more)&&<Pages page={page} size={1} count={relations.data?.has_more?1:0} setPage={setPage}/>}
+    </div>}
+  </details>;
+}
+
 export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;project?:string}) {
   const [id,setId]=useState(""),[page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [tab,setTab]=useState("Timeline");
-  const [kind,setKind]=useState(""),[relationship,setRelationship]=useState("");
-  const [entityQuery,setEntityQuery]=useState("");
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
   const selected=id||project||projects.data?.[0]?.id||"";
   const view=tab==="Timeline"?"":tab.toLowerCase();
   const timeline=useQuery({
-    queryKey:["project",selected,page,view,kind,relationship,entityQuery],
-    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view,entity_kind:kind,relationship,entity_query:entityQuery})),
+    queryKey:["project",selected,page,view],
+    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view})),
     enabled:!!selected,
     placeholderData:(previous,query)=>query?.queryKey[1]===selected&&query?.queryKey[2]===page&&query?.queryKey[3]===view?previous:undefined,
   });
@@ -299,28 +362,7 @@ export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;proje
           <a href={"/api/projects/"+selected+"/export?format=markdown"}>Download Markdown</a>
         </div></details>
         {!!p.objectives?.length&&<div><h3>Stated objectives</h3><ul>{p.objectives.map(item=><li key={item.source+item.statement}>{item.statement} <a href={"/?view=memory&source="+item.source}>View evidence</a></li>)}</ul></div>}
-        {(!!p.related?.length||kind!==""||relationship!==""||entityQuery!=="")&&<details><summary>Related entities</summary>
-          <form className="inline" onSubmit={event=>{event.preventDefault();setEntityQuery(String(new FormData(event.currentTarget).get("entity")??"").trim());}}>
-            <label className="field">Entity name<Input name="entity" defaultValue={entityQuery} maxLength={60}/></label>
-            <Button variant="outline" type="submit">Search entities</Button>
-          </form>
-          <div className="inline">
-            <label className="field">Entity type<select value={kind} onChange={event=>setKind(event.target.value)}>
-              {Object.entries(relatedEntityTypes).map(([value,label])=><option key={value} value={value}>{label}</option>)}
-            </select></label>
-            <label className="field">Source link<select value={relationship} onChange={event=>setRelationship(event.target.value)}>
-              {Object.entries(relatedSourceLinks).map(([value,label])=><option key={value} value={value}>{label}</option>)}
-            </select></label>
-          </div>
-          {timeline.isPlaceholderData?<p role="status">Loading related entities…</p>:p.related?.length?
-            <div className="project-graph" role="group" aria-label="Project entities that share evidence">
-              <strong>{p.name}</strong>
-              <ul className="history">{p.related.map(item=><li key={item.id}>
-                <span>{item.kind==="person"?item.name:<a href={"/?view=memory&project="+item.id+"#project-memory"}>{item.name}</a>} <small>{pretty(item.kind)}</small></span>
-                <span>{relatedSourceLinks[item.relationship]??pretty(item.relationship)} · <a href={"/?view=memory&source="+item.source}>{item.source_title}</a></span>
-              </li>)}</ul>
-            </div>:<p className="muted">No related entities match these filters.</p>}
-        </details>}
+        <RelatedEntities key={selected} project={{id:selected,name:p.name}}/>
         <div className="tabs" aria-label="Project view">{["Timeline","Decisions","Sources"].map(name=><Button key={name}
           aria-pressed={tab===name} variant={tab===name?"outline":"ghost"} onClick={()=>{setTab(name);setPage(0);}}>{name}</Button>)}</div>
         {tab==="Timeline"&&!!p.tasks.length&&<details open={p.tasks[0]?.status==="blocked"||undefined}><summary>Commitments</summary><ul className="history">{p.tasks.map(t=><li key={t.id}><Button variant="ghost" onClick={()=>open(t.id)}>{t.title}</Button><small>{pretty(t.status)}</small></li>)}</ul></details>}

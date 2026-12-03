@@ -75,16 +75,16 @@ func TestObservationPersonalizationOrder(t *testing.T) {
 	}
 	baseline := rankObservationPriorities(candidates, now)
 	ratings := []observationRating{
-		{provider: "github", reason: "github_review", subject: "not prior", decision: "irrelevant", shownAt: now},
-		{provider: "github", reason: "github_review", subject: "current", decision: "irrelevant", shownAt: now.Add(-time.Hour)},
-		{provider: "github", reason: "github_review", subject: "a", decision: "useful", shownAt: now.Add(-2 * time.Hour)},
-		{provider: "github", reason: "github_review", subject: "a", decision: "useful", shownAt: now.Add(-3 * time.Hour)},
-		{provider: "github", reason: "github_review", subject: "b", decision: "useful", shownAt: now.Add(-4 * time.Hour)},
+		{provider: "github", reason: "github_review", subject: "not prior", decision: "irrelevant", ratedAt: now},
+		{provider: "github", reason: "github_review", subject: "current", decision: "irrelevant", ratedAt: now.Add(-time.Hour)},
+		{provider: "github", reason: "github_review", subject: "a", decision: "useful", ratedAt: now.Add(-2 * time.Hour)},
+		{provider: "github", reason: "github_review", subject: "a", decision: "useful", ratedAt: now.Add(-3 * time.Hour)},
+		{provider: "github", reason: "github_review", subject: "b", decision: "useful", ratedAt: now.Add(-4 * time.Hour)},
 	}
 	if ranked := personalizeObservationPriorities(baseline, ratings); ranked[2].candidate.id != "routine review" || ranked[2].points != baseline[2].points {
 		t.Fatalf("duplicate, same-subject, or contemporaneous labels created a preference: %+v", ranked)
 	}
-	ratings = append(ratings, observationRating{provider: "github", reason: "github_review", subject: "c", decision: "useful", shownAt: now.Add(-5 * time.Hour)})
+	ratings = append(ratings, observationRating{provider: "github", reason: "github_review", subject: "c", decision: "useful", ratedAt: now.Add(-5 * time.Hour)})
 	ranked := personalizeObservationPriorities(baseline, ratings)
 	if ranked[0].candidate.id != "upcoming deadline" || ranked[1].candidate.id != "routine review" || ranked[2].candidate.id != "routine file" ||
 		ranked[1].points-baseline[2].points != 5 ||
@@ -155,11 +155,12 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 	}
 
 	exec(`INSERT INTO tasks(owner,title,status) SELECT $1,title,'open' FROM unnest($2::text[]) title`, owner,
-		[]string{"Rated one", "Rated two", "Rated three", "Resolved rating", "Ignored rating"})
-	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,expires_at,trial_feedback)
+		[]string{"Rated one", "Rated two", "Rated three", "Resolved rating", "Ignored rating", "Legacy rating", "Later rating"})
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,expires_at,trial_feedback,trial_feedback_at)
  SELECT owner,title,'tasks',id,'task_due',100,now()-interval '7 days',now()-interval '7 days',true,now()-interval '1 day',
- CASE WHEN title='Resolved rating' THEN 'resolved' WHEN title='Ignored rating' THEN '' ELSE 'useful' END
- FROM tasks WHERE owner=$1 AND (title LIKE 'Rated %' OR title IN('Resolved rating','Ignored rating'))`, owner)
+ CASE WHEN title='Resolved rating' THEN 'resolved' WHEN title='Ignored rating' THEN '' WHEN title='Later rating' THEN 'irrelevant' ELSE 'useful' END,
+ CASE WHEN title='Later rating' THEN now() WHEN title NOT IN('Ignored rating','Legacy rating') THEN now()-interval '6 days' END
+ FROM tasks WHERE owner=$1 AND (title LIKE 'Rated %' OR title IN('Resolved rating','Ignored rating','Legacy rating','Later rating'))`, owner)
 	var ratingID string
 	if err := a.db.QueryRow(ctx, `SELECT id FROM proactive_suggestions WHERE owner=$1 AND key='Rated one'`, owner).Scan(&ratingID); err != nil {
 		t.Fatal(err)
@@ -179,7 +180,12 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 	}
 	checkAdjustment(5)
 	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "irrelevant"}, 200, nil)
+	checkAdjustment(0)
+	// Advance the fixture's publication cutoff to compare the same candidates with later information.
+	exec(`UPDATE proactive_suggestions SET shown_at=clock_timestamp() WHERE owner=$1 AND id=$2`, owner, ranked[1].candidate.id)
+	checkAdjustment(0)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "useful"}, 200, nil)
 	checkAdjustment(1)
 	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear"}, 200, nil)
-	checkAdjustment(0)
+	checkAdjustment(1)
 }

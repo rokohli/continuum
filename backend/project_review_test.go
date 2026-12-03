@@ -79,6 +79,21 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	if saved.WeekdayHours == nil || *saved.WeekdayHours != hours {
 		t.Fatalf("updating other settings cleared weekday hours: %+v", saved)
 	}
+	settingsInput["resetWeekdayHours"] = true
+	settingsInput["weekdayHours"] = hours
+	f.user.call("PATCH", "settings", settingsInput, 400, nil)
+	delete(settingsInput, "weekdayHours")
+	f.user.call("PATCH", "settings", settingsInput, 200, nil)
+	saved = settings{}
+	f.user.call("GET", "settings", nil, 200, &saved)
+	defaultStart, defaultEnd, ok := saved.WeekdayHours.clocks()
+	if saved.WeekdayHours != nil || saved.Timezone != "America/Chicago" || saved.Model != "fixture" || !ok ||
+		defaultStart.Format("15:04") != "09:00" || defaultEnd.Format("15:04") != "17:00" {
+		t.Fatalf("reset must remove the custom window and preserve workspace settings: %+v", saved)
+	}
+	delete(settingsInput, "resetWeekdayHours")
+	settingsInput["weekdayHours"] = hours
+	f.user.call("PATCH", "settings", settingsInput, 200, nil)
 	f.deferProviderSync()
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other"}, 422, nil)
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other", Steps: []workflowStepInput{eventStep()}}, 400, nil)

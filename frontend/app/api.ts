@@ -22,7 +22,7 @@ export type TaskDetail = Task & {evidence:Source[];workflows:{id:string;goal:str
 export type Summary = {open:number;waiting:number;approval:number;done:number;demo:boolean};
 export type FileAction = {path:string;destination?:string;displayPath?:string;displayDestination?:string;diff?:string;consequence?:string};
 export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;model?:string;wireModel?:string;fallbackAgent?:string;fallbackModel?:string;projectContext?:string;intent?:string;base?:string;minutes?:number};
-export type Run = {id:string;task?:string;account?:string;started_at?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
+export type Run = {id:string;task?:string;account?:string;started_at?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;has_outcome?:boolean;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
 export type Memory = {id:string;source?:string;source_title?:string;url?:string;statement:string;provenance:string;confidence:number;category:string;created_at:string;occurred_at?:string;invalidated_at?:string;resolution?:string};
 export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;sync_warning?:string;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>}};
 export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number;weekdayHours?:{start:string;end:string}};
@@ -46,6 +46,7 @@ export function actionStatus(state:string) {
 
 export function runState(run:Run) {
   if(run.state==="approval"&&Date.parse(run.execute_until)<=Date.now())return "expired";
-  if(run.state==="cancelled"&&run.tool==="coding.run"&&run.started_at&&!Object.keys(run.outcome??{}).length)return "cancelling";
+  const hasOutcome=run.has_outcome??(Object.keys(run.outcome??{}).length>0);
+  if(run.state==="cancelled"&&run.tool==="coding.run"&&run.started_at&&!hasOutcome)return "cancelling";
   return run.state;
 }

@@ -1,6 +1,6 @@
 # Phase 7B project memory and portability
 
-The existing Memory surface now exposes a compact project overview from indexed evidence. Explicit vault objectives link to their source. The related-entity view shows one hop through shared evidence with the referenced person or project type. The existing timeline shows decisions, status, activity and commitments. The Decisions and Sources views filter before pagination.
+The existing Memory surface now exposes a compact project overview from indexed evidence. Explicit vault objectives link to their source. The related-entity view shows shared evidence, relationship type and recorded source time for people, projects and repositories. The existing timeline shows decisions, status, activity and commitments. The Decisions and Sources views filter before pagination.
 
 **Verified synthetic.** An older decision became visible on the first Decisions page behind 52 unrelated entries. Sources yielded 53 distinct evidence records across pages despite one source carrying two memories. The database checks verified objective and relationship provenance, including account boundaries. Chromium opened the imported project and decision, then downloaded and decoded its JSON export.
 
@@ -8,4 +8,4 @@ JSON and Markdown exports include active project memory, typed source and entity
 
 Exports are reference snapshots. Original source bodies, raw metadata, attachments, off-project note links, sessions, credentials, approvals and execution history are outside the snapshot. Authored titles and statements are included. Reimport and workspace restoration remain unimplemented.
 
-The graph is a bounded one-hop view. Multi-hop exploration, relationship correction beyond existing project reassignment, and graph usability at larger scales remain unevaluated.
+Each related entity can become the root for another hop, including people. The view preserves the relationship path, supports keyboard navigation and zoom, and pages 12 results at a time after filtering. Database fixtures verified stable pagination, evidence relationships, confirmed associations and account isolation. Chromium traversed a person link and verified that correcting a preference clears the old answer and changes subsequent retrieval. The UI uses a tree-style relationship view. Free-form layout, explicit conflict adjudication and performance on large owner collections remain open.

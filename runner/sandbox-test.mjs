@@ -40,7 +40,11 @@ try{
       console.log(JSON.stringify({stage:"usage",data:{input_tokens:3}}));
       process.exit(1);
     }
-    if(p.intent==="coding") await writeFile("/work/sample.txt","after\\n");
+    if (p.prompt === "oversized file") await writeFile("/work/oversized.txt","x".repeat(525000)+"\\n");
+    else if (p.prompt === "verification overflow") await writeFile("/work/oversized.txt","x".repeat(660000)+"\\n");
+    else if (p.prompt === "oversized encoded receipt") await writeFile("/work/escaped.txt",String.fromCharCode(1).repeat(177000)+"\\n");
+    else if (p.prompt === "binary file") await writeFile("/work/image.bin",Buffer.from([0,1,2,3]));
+    else if(p.intent==="coding") await writeFile("/work/sample.txt","after\\n");
     else await assert.rejects(writeFile("/work/sample.txt","should fail"));
     const usage = p.agent === "claude" ?
       {usage:{input_tokens:45,cache_read_input_tokens:8,cache_creation_input_tokens:6,output_tokens:12}} :
@@ -92,6 +96,19 @@ try{
     else assert.equal(outcome.result.diff,"");
     assert.equal(await readFile(join(repo,"sample.txt"),"utf8"),"newer HEAD\n");
   }
+  for (const prompt of ["oversized file","verification overflow","oversized encoded receipt"]) {
+    const outcome=await request({agent:"codex",intent:"coding",base,model:"fixture",prompt});
+    assert.equal(outcome.status,"observed",JSON.stringify(outcome));
+    assert.equal(outcome.result.diff,undefined);
+    assert.match(outcome.result.patchUnavailable,/complete patch exceeds/);
+    assert.ok(Buffer.byteLength(JSON.stringify(outcome))<=1<<20);
+  }
+  const binary=await request({agent:"codex",intent:"coding",base,model:"fixture",prompt:"binary file"});
+  assert.equal(binary.status,"observed",JSON.stringify(binary));
+  assert.match(binary.result.diff,/GIT binary patch/);
+  const binaryPatch=join(dir,"verified.patch");
+  await writeFile(binaryPatch,binary.result.diff);
+  command("git",["-C",otherRepo,"apply","--check","-p2",binaryPatch]);
   assert.equal((await request({agent:"codex",intent:"review"})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base,model:"changed-model"})).status,"failed");
@@ -122,7 +139,7 @@ try{
   assert.equal(stopped.status,"cancelled");
   assert.equal(stopped.result.provider,"codex");
   assert.equal((await finish(same)).status,"observed");
-  console.log("Verified pinning, sealed pre-start fallback, usage, cancellation and repository concurrency");
+  console.log("Verified pinning, sealed pre-start fallback, usage, cancellation, patch integrity and repository concurrency");
 }finally{
   if(runner){runner.kill("SIGTERM");await runnerExit;}
   try{command("docker",["image","rm",image]);}catch{}

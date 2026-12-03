@@ -123,16 +123,16 @@ func observationPrioritySnapshot(ctx context.Context, conn interface {
 	if len(candidates) == 0 {
 		return comparison, nil
 	}
-	rows, err = tx.Query(ctx, `SELECT provider,reason,coalesce(task,source)::text,trial_feedback,shown_at FROM proactive_suggestions
- WHERE owner=$1 AND observation_trial AND shown_at>=now()-interval '60 days'
+	rows, err = tx.Query(ctx, `SELECT provider,reason,coalesce(task,source)::text,trial_feedback,trial_feedback_at FROM proactive_suggestions
+ WHERE owner=$1 AND observation_trial AND trial_feedback_at>=now()-interval '60 days'
  AND (task IS NOT NULL OR source IS NOT NULL) AND trial_feedback IN('useful','irrelevant')
- ORDER BY shown_at DESC,id LIMIT 500`, owner)
+ ORDER BY trial_feedback_at DESC,id LIMIT 500`, owner)
 	if err != nil {
 		return observationPriorityComparison{}, err
 	}
 	ratings, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (observationRating, error) {
 		var rating observationRating
-		err := row.Scan(&rating.provider, &rating.reason, &rating.subject, &rating.decision, &rating.shownAt)
+		err := row.Scan(&rating.provider, &rating.reason, &rating.subject, &rating.decision, &rating.ratedAt)
 		return rating, err
 	})
 	if err != nil {
@@ -144,7 +144,7 @@ func observationPrioritySnapshot(ctx context.Context, conn interface {
 
 type observationRating struct {
 	provider, reason, subject, decision string
-	shownAt                             time.Time
+	ratedAt                             time.Time
 }
 
 type observationPriorityComparison struct {
@@ -177,9 +177,8 @@ func (a *app) observationPriorityPreview(w http.ResponseWriter, r *http.Request)
 	encode(w, 200, result)
 }
 
-// Ratings are ordered newest first. Count each linked task or source once in
-// its provider and reason group, and exclude the candidate's own evidence.
-// shortcut: the earlier shown time is a proxy for prior evidence, use a rating timestamp before historical replay.
+// Count the newest rating before publication for each linked task or source in its
+// provider and reason group. The current candidate never trains its own rank.
 func personalizeObservationPriorities(contextual []observationPriority, ratings []observationRating) []observationPriority {
 	personalized := slices.Clone(contextual)
 	for i, item := range personalized {
@@ -187,7 +186,7 @@ func personalizeObservationPriorities(contextual []observationPriority, ratings 
 		seen := map[string]bool{c.subject: true}
 		useful, irrelevant := 0, 0
 		for _, rating := range ratings {
-			if rating.provider != c.provider || rating.reason != c.reason || !rating.shownAt.Before(c.shownAt) || seen[rating.subject] {
+			if rating.provider != c.provider || rating.reason != c.reason || !rating.ratedAt.Before(c.shownAt) || seen[rating.subject] {
 				continue
 			}
 			seen[rating.subject] = true
