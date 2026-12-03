@@ -49,7 +49,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  coalesce(m.fact_at,CASE
  WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
  ELSE s.occurred_at END) AS occurred_at,
- m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement
+ m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,m.invalidated_at
  FROM linked s LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
@@ -58,10 +58,17 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  UNION ALL
  SELECT * FROM (SELECT DISTINCT ON (source) * FROM timeline WHERE $4='sources'
  ORDER BY source,occurred_at DESC NULLS LAST,memory) one_per_source
+ ), project_status AS (
+ SELECT statement,source FROM timeline WHERE statement ~* '^status:' AND occurred_at IS NOT NULL
+ AND invalidated_at IS NULL ORDER BY occurred_at DESC,source,memory LIMIT 1
  )
  SELECT jsonb_build_object('id',p.id,'name',p.name,
  'first_discussed',(SELECT min(occurred_at) FROM timeline),
- 'known_status',(SELECT statement FROM timeline WHERE statement ~* '^(status|blocker):' AND occurred_at IS NOT NULL ORDER BY occurred_at DESC LIMIT 1),
+ 'known_status',(SELECT statement FROM project_status),
+ 'status_source',(SELECT source FROM project_status),
+ 'blockers',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.occurred_at DESC,item.source,item.memory) FROM (
+ SELECT statement,source,occurred_at,memory FROM timeline WHERE statement ~* '^blocker:' AND occurred_at IS NOT NULL
+ AND invalidated_at IS NULL ORDER BY occurred_at DESC,source,memory LIMIT 8) item),'[]'),
  'objectives',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.source,item.statement) FROM (
  SELECT DISTINCT s.id AS source,left(objective,500) AS statement FROM linked s
  CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,objective}','[]')) goal(objective)

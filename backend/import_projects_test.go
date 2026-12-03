@@ -30,10 +30,18 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_type,fact_key,fact_at,invalidated_at)
+ SELECT $1,$2,'semantic',statement,'user',1,'manual','event',statement,now(),
+ CASE WHEN statement='Blocker: obsolete' THEN now() END
+ FROM (VALUES ('Status: cutover scheduled'),('Blocker: approval outstanding'),('Blocker: obsolete')) notes(statement)`, owner.owner, source); err != nil {
+		t.Fatal(err)
+	}
 	path := "projects/" + project
 	type result struct {
-		Events, Objectives []struct{ Source, Statement string }
-		Related            []struct{ Source, Name, Kind, Relationship string }
+		KnownStatus                  string `json:"known_status"`
+		StatusSource                 string `json:"status_source"`
+		Events, Objectives, Blockers []struct{ Source, Statement string }
+		Related                      []struct{ Source, Name, Kind, Relationship string }
 	}
 	var timeline result
 	owner.call("GET", path, nil, 200, &timeline)
@@ -43,6 +51,10 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	if len(timeline.Objectives) != 1 || timeline.Objectives[0].Source != source ||
 		len(timeline.Related) != 1 || timeline.Related[0].Source != source || timeline.Related[0].Relationship != "references" {
 		t.Fatalf("project overview lost supporting references: %+v", timeline)
+	}
+	if timeline.KnownStatus != "Status: cutover scheduled" || timeline.StatusSource != source || len(timeline.Blockers) != 1 ||
+		timeline.Blockers[0].Statement != "Blocker: approval outstanding" || timeline.Blockers[0].Source != source {
+		t.Fatalf("project overview lost current status or blocker provenance: %+v", timeline)
 	}
 	owner.call("GET", path+"?view=decisions", nil, 200, &timeline)
 	if len(timeline.Events) != 1 || timeline.Events[0].Source != source || timeline.Events[0].Statement != "Adopt the revised plan" {

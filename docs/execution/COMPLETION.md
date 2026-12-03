@@ -16,6 +16,10 @@ The original mission and the supplemental requirements are acceptance criteria f
 
 Local checks use synthetic repositories, files and accounts. Live acceptance depends on scoped authorization and measured outcomes. In particular, a real Calendar write requires a named test destination and approval of the exact change. Provider inference requires authorized credentials and an approved test repository.
 
+While the live trial runs, build independent changes against disposable databases and browser accounts. Keep the installed trial configuration, eligibility rules, and briefing order at their accepted baseline. Resume from the latest verified Git revision and open acceptance rows, then record each test and implementation result here before moving to the next gap.
+
+Project memory now displays reported blockers separately from current status and links both to their evidence. The PostgreSQL fixture checks evidence identity and the exclusion of invalidated blockers. This change has not been rolled out to the trial stack.
+
 ## December 3 verification and rollout
 
 - The integrated Go race suite with PostgreSQL and pgvector passed in 148.7 seconds. Go vet, both TypeScript checks, 12 adapter and gateway tests, and the Docker runner smoke passed. Chromium passed 14 journeys in the integrated run. The remaining graph scenario timed out on a label locator and passed on rerun using the accessible combobox locator.

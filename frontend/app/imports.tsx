@@ -27,7 +27,8 @@ type Message = {
 type Conversation = {title: string; provider: string; current_node: string; created_at?: string; messages: Message[]};
 type Project = {id: string; name: string; evidence_count: number; first_discussed?: string};
 type Timeline = {
-  name: string; first_discussed?: string; known_status?: string;
+  name: string; first_discussed?: string; known_status?: string; status_source?: string;
+  blockers?:{memory:string;source:string;statement:string}[];
   objectives:{source:string;statement:string}[];
   related:{id:string;name:string;kind:string;relationship:string;source:string;source_title:string}[];
   events: {
@@ -291,7 +292,8 @@ export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;proje
       {p&&<>
         <h2>{p.name}</h2>
         {p.first_discussed&&<small>First dated evidence · {date(p.first_discussed,true)}</small>}
-        {p.known_status&&<p>{p.known_status}</p>}
+        {p.known_status&&<p>{p.known_status} {p.status_source&&<a href={"/?view=memory&source="+p.status_source}>View status evidence</a>}</p>}
+        {!!p.blockers?.length&&<div><h3>Reported blockers</h3><ul>{p.blockers.map(item=><li key={item.memory}>{item.statement} <a href={"/?view=memory&source="+item.source}>View blocker evidence</a></li>)}</ul></div>}
         <details><summary>Export project memory</summary><div className="inline">
           <a href={"/api/projects/"+selected+"/export?format=json"}>Download JSON</a>
           <a href={"/api/projects/"+selected+"/export?format=markdown"}>Download Markdown</a>
