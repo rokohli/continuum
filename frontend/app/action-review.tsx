@@ -15,6 +15,7 @@ type ReviewedStep = Run & {workflow_step?:number; started_at?:string; finished_a
 const fieldLabels:Record<string,string> = {
   to:"Recipient",subject:"Subject",start:"Starts",end:"Ends",timezone:"Time zone",repository:"Repository",
   calendar:"Calendar",thread:"Gmail thread",replyTo:"Reply reference",number:"Issue or pull request",
+  base:"Approved base commit",agent:"Provider",model:"Provider model",
 };
 function calendarTime(value:string,timezone?:string) {
   try {

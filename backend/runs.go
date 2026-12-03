@@ -35,6 +35,7 @@ type action struct {
 	Timezone   string      `json:"timezone,omitempty"`
 	Attendees  []string    `json:"attendees,omitempty"`
 	Agent      string      `json:"agent,omitempty"`
+	Model      string      `json:"model,omitempty"`
 	Intent     string      `json:"intent,omitempty"`
 	Prompt     string      `json:"prompt,omitempty"`
 	Base       string      `json:"base,omitempty"`
@@ -308,13 +309,22 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "Authorize write access on the Connections page first")
 		return
 	}
-	if tool == "coding.run" && c.Provider != "demo" && (codingSpool() == "" || len(codingRepos()) == 0) {
-		fail(w, 409, "Enable the isolated runner before requesting a live run")
-		return
-	}
-	if tool == "coding.run" && c.Provider != "demo" && (!codingOwner(owner) || !allowedCodingRepo(p.Repository)) {
-		fail(w, 403, "Repository is outside the configured coding allowlist")
-		return
+	if tool == "coding.run" {
+		p.Model = ""
+		if c.Provider != "demo" {
+			if codingSpool() == "" || len(codingRepos()) == 0 {
+				fail(w, 409, "Enable the isolated runner before requesting a live run")
+				return
+			}
+			if !codingOwner(owner) || !allowedCodingRepo(p.Repository) {
+				fail(w, 403, "Repository is outside the configured coding allowlist")
+				return
+			}
+			if err := bindCodingSnapshot(&p, loadCodingRegistry()); err != nil {
+				fail(w, 409, err.Error())
+				return
+			}
+		}
 	}
 	if tool == "calendar.create" && p.Calendar == "" {
 		p.Calendar = "primary"
@@ -632,9 +642,12 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	var state, hash, tool string
+	var state, hash, tool, base string
+	var demo bool
 	var until time.Time
-	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool)
+	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,coalesce(payload->>'base',''),
+ EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo')
+ FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &base, &demo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Run not found")
 		return
@@ -648,6 +661,10 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	case "approve":
 		if state != "approval" || hash != input.Hash || !until.After(time.Now()) {
 			fail(w, 409, "Approval changed, expired, or was already decided")
+			return
+		}
+		if tool == "coding.run" && !demo && !shaRE.MatchString(base) {
+			fail(w, 409, "Prepare a fresh coding proposal with an exact base commit")
 			return
 		}
 		stage = "queued"

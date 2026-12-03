@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -27,15 +28,72 @@ func codingRepos() []string {
 	return repos
 }
 func allowedCodingRepo(repo string) bool { return containsFold(codingRepos(), repo) }
+
+type codingRunnerProvider struct {
+	Agent   string   `json:"agent"`
+	Model   string   `json:"model"`
+	Intents []string `json:"intents"`
+}
+
+type codingRegistry struct {
+	UpdatedAt    time.Time              `json:"updatedAt"`
+	Repositories map[string]string      `json:"repositories"`
+	Providers    []codingRunnerProvider `json:"providers"`
+}
+
+var codingModelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$`)
+
+func loadCodingRegistry() codingRegistry {
+	path := env("CODING_REGISTRY", filepath.Join(codingSpool(), "registry", "status.json"))
+	f, err := os.Open(path)
+	if err != nil {
+		return codingRegistry{}
+	}
+	defer f.Close()
+	b, err := readBounded(f, 32<<10)
+	var registry codingRegistry
+	now := time.Now()
+	if err != nil || json.Unmarshal(b, &registry) != nil || registry.UpdatedAt.After(now.Add(5*time.Second)) ||
+		now.Sub(registry.UpdatedAt) > 2*time.Minute {
+		return codingRegistry{}
+	}
+	return registry
+}
+
+func bindCodingSnapshot(p *action, registry codingRegistry) error {
+	if registry.UpdatedAt.IsZero() {
+		return errors.New("Start the isolated coding runner to prepare a live run")
+	}
+	current := registry.Repositories[p.Repository]
+	if !shaRE.MatchString(current) {
+		return errors.New("The runner has no commit for this repository")
+	}
+	if p.Base == "" {
+		p.Base = current
+	}
+	for _, provider := range registry.Providers {
+		if provider.Agent == p.Agent && codingModelName.MatchString(provider.Model) && containsFold(provider.Intents, p.Intent) {
+			p.Model = provider.Model
+			return nil
+		}
+	}
+	return errors.New("The selected provider is not configured for this work type")
+}
+
 func (a *app) codingInfo(w http.ResponseWriter, r *http.Request) {
 	_, codex := exec.LookPath("codex")
 	_, claude := exec.LookPath("claude")
 	repos := []string{}
+	providers := []codingRunnerProvider{}
+	available := false
 	enabled := codingOwner(uid(r)) && codingSpool() != ""
 	if enabled {
 		repos = codingRepos()
+		registry := loadCodingRegistry()
+		available = !registry.UpdatedAt.IsZero()
+		providers = append(providers, registry.Providers...)
 	}
-	encode(w, 200, map[string]any{"enabled": enabled, "repositories": repos, "codexCli": codex == nil, "claudeCli": claude == nil})
+	encode(w, 200, map[string]any{"enabled": enabled, "available": available, "repositories": repos, "providers": providers, "codexCli": codex == nil, "claudeCli": claude == nil})
 }
 
 func atomicFile(path string, payload []byte) error {
@@ -63,6 +121,19 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		return effect{result: map[string]any{"error": "Coding runner or repository unavailable"}}, "failed", nil
 	}
 	dir := filepath.Join(spool, r.ID)
+	if !shaRE.MatchString(r.Payload.Base) {
+		if r.State == "executing" || r.State == "cancelled" {
+			if _, err := os.Stat(dir); err == nil {
+				if err = atomicFile(filepath.Join(dir, "cancel"), nil); err != nil {
+					return effect{}, "", err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return effect{}, "", err
+			}
+		}
+		return effect{result: map[string]any{"error": "Prepare a fresh coding proposal with an exact base commit"}},
+			stageFor(r.State == "executing"), nil
+	}
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return effect{}, "", err
 	}

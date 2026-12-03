@@ -17,6 +17,9 @@ services:
     env_file: .env
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
+      CODING_REGISTRY: /coding-registry/status.json
+    volumes:
+      - ./.continuum/coding/registry:/coding-registry:ro
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:

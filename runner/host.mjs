@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { access, appendFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -12,6 +12,12 @@ const uid = process.getuid?.() || 1000;
 const gid = process.getgid?.() || 1000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+const commitID = /^[0-9a-f]{40}$/;
+const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
+const providers = {
+  codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",intents:["coding","review","triage"]},
+  claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",intents:["coding","review","triage"]},
+};
 let stopping = false;
 process.on("SIGINT", () => { stopping = true; });
 process.on("SIGTERM", () => { stopping = true; });
@@ -46,6 +52,30 @@ async function publish(dir, result) {
   await rename(tmp, join(dir, "result.json"));
 }
 
+const registry = join(spool,"registry");
+async function publishRegistry() {
+  const repositories = {};
+  for (const [name, local] of Object.entries(allowlist).slice(0,64)) {
+    if (!repoName.test(name) || typeof local !== "string" || !isAbsolute(local)) continue;
+    try {
+      const repo = await realpath(local);
+      if (git(["-C",repo,"rev-parse","--show-toplevel"]).trim() !== repo) continue;
+      const base = git(["-C",repo,"rev-parse","--verify","HEAD^{commit}"]).trim();
+      if (commitID.test(base)) repositories[name] = base;
+    } catch { /* Omit unavailable checkouts. */ }
+  }
+  let configured = [];
+  try {
+    docker(["image","inspect","--format","{{.Id}}",image]);
+    configured = Object.entries(providers).flatMap(([agent,{key,model,intents}]) =>
+      process.env[key] && modelName.test(process.env[model] ?? "") ? [{agent,model:process.env[model],intents}] : []);
+  } catch { /* The image is not ready. */ }
+  const tmp = join(registry,".pending");
+  await writeFile(tmp,JSON.stringify({updatedAt:new Date().toISOString(),repositories,providers:configured}),{mode:0o644});
+  await chmod(tmp,0o644);
+  await rename(tmp,join(registry,"status.json"));
+}
+
 async function run(dir, id) {
   const names = Object.fromEntries(["agent","gateway","network","verify"].map(kind => [kind,"continuum-"+kind+"-"+id]));
   if (await exists(join(dir, "started"))) {
@@ -67,20 +97,21 @@ async function run(dir, id) {
     const p = request.action;
     const deadline = Date.parse(request.deadline);
     if (request.id !== id || !Number.isFinite(deadline) || !repoName.test(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
-        !["codex","claude"].includes(p.agent) || !["coding","review","triage"].includes(p.intent) ||
-        typeof p.prompt !== "string" || p.prompt.length > 12000 || (p.base && !/^[0-9a-f]{40}$/.test(p.base))) throw new Error("Invalid or unauthorized request");
+        !Object.hasOwn(providers,p.agent) || !providers[p.agent].intents.includes(p.intent) ||
+        typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base)) throw new Error("Invalid or unauthorized request");
     if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
       output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
       return;
     }
-    const key = p.agent === "codex" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
-    const model = p.agent === "codex" ? "CONTINUUM_CODEX_MODEL" : "CONTINUUM_CLAUDE_MODEL";
+    const {key,model} = providers[p.agent];
     if (!process.env[key] || !process.env[model]) throw new Error("Provider requires a dedicated API key and configured model");
+    if (p.model && p.model !== process.env[model]) throw new Error("The provider model changed since approval");
     if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
     repository = await realpath(allowlist[p.repository]);
     const top = git(["-C",repository,"rev-parse","--show-toplevel"]).trim();
     if (top !== repository) throw new Error("Allowlist must point to the repository root");
-    const base = git(["-C",repository,"rev-parse","--verify",(p.base || "HEAD")+"^{commit}"]).trim();
+    const base = git(["-C",repository,"rev-parse","--verify",p.base+"^{commit}"]).trim();
+    if (base !== p.base) throw new Error("The approved base was not a commit");
     root = await mkdtemp(join(tmpdir(),"continuum-coding-"));
     checkout = join(root,"base");
     const workspace = join(root,"workspace");
@@ -158,7 +189,14 @@ async function run(dir, id) {
 await mkdir(spool,{recursive:true,mode:0o700});
 const lock = join(spool,".runner-lock");
 try { await mkdir(lock); } catch { throw new Error("Another runner is active, or .runner-lock remains from a crash. Confirm it stopped before removing the lock."); }
+let refreshing = Promise.resolve();
+let refreshTimer;
 try {
+  await mkdir(registry,{recursive:true,mode:0o755});
+  await publishRegistry();
+  refreshTimer = setInterval(() => {
+    refreshing = refreshing.then(publishRegistry).catch(() => console.error("Could not refresh coding runner availability"));
+  },15000);
   while (!stopping) {
     for (const id of await readdir(spool)) {
       if (stopping) break;
@@ -167,4 +205,9 @@ try {
     }
     if (!stopping) await pause(900);
   }
-} finally { await rm(lock,{recursive:true}); }
+} finally {
+  clearInterval(refreshTimer);
+  await refreshing;
+  try { await rm(join(registry,"status.json"),{force:true}); }
+  finally { await rm(lock,{recursive:true}); }
+}

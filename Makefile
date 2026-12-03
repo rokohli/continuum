@@ -1,7 +1,8 @@
 .PHONY: init dev stop test coding-image
 init:
-	@mkdir -p .continuum/coding
+	@mkdir -p .continuum/coding/registry
 	@chmod 700 .continuum .continuum/coding
+	@chmod 755 .continuum/coding/registry
 	@./init-env.sh
 
 dev: init

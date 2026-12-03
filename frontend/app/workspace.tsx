@@ -355,7 +355,7 @@ const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
   "calendar.create":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
   "github.issue":[["repository","Repository (owner/name)"],["title","Issue title"],["body","Description",true]],
   "github.comment":[["repository","Repository (owner/name)"],["number","Issue or PR number"],["body","Comment",true]],
-  "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (optional)"],["prompt","Task instructions",true]],
+  "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (defaults to the runner’s registered commit)"],["prompt","Task instructions",true]],
 };
 function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:string;tool?:string;parentRun?:string;openConnections:()=>void;close:()=>void;created:(id:string)=>void}){
   const [selected,setSelected]=useState(tool??"email.draft"),[error,setError]=useState(""),[busy,setBusy]=useState(false);
@@ -397,10 +397,15 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
 }
 function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
   const q=useQuery({queryKey:["runs"],queryFn:()=>api<Run[]>("runs"),refetchInterval:3000});
-  const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;repositories:string[]}>("coding"),enabled:coding});
+  const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;available:boolean;repositories:string[];providers:{agent:string;model:string;intents:string[]}[]}>("coding"),enabled:coding,refetchInterval:15000});
   const list=(q.data??[]).filter(r=>(r.tool==="coding.run")===coding);
   return <>
     {coding&&<section className="panel coding-info"><span className="tile purple"><Code2 size={20}/></span><div><h2>Repository access</h2><p>{info.data?.enabled?(info.data.repositories.join(", ")||"No repositories on the allowlist."):"Live runner disabled. Sample GitHub tasks can run in the demo workspace."}</p></div></section>}
+    {coding&&info.data?.enabled&&<section className="panel settings-form"><h2>Runner providers</h2>
+      {!info.data.available?<p>Start the isolated runner to check its configuration.</p>:
+        info.data.providers?.length?<ul>{info.data.providers.map(item=><li key={item.agent}>{pretty(item.agent)} · {item.model} · {item.intents.join(", ")}</li>)}</ul>:
+          <p>The runner has no configured providers.</p>}
+    </section>}
     <section className="panel"><div className="panel-head"><div><h2>{coding?"Coding sessions":"Execution history"}</h2><p>{coding?"Provider activity and review artifacts":"Approval state and provider receipts"}</p></div></div>
     <ErrorLine error={q.error}/>
     {list.length?<ul className="task-list">{list.map(r=><li key={r.id}><button className="task-row" onClick={()=>open(r.id)}>

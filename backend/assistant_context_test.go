@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -107,9 +108,25 @@ func TestAssistantNextItemFromSelectedGitHubRepository(t *testing.T) {
 	t.Setenv("CODING_OWNER_ID", user.owner)
 	t.Setenv("CODING_REPOSITORIES", repo)
 	t.Setenv("CODING_SPOOL", spool)
+	path := filepath.Join(spool, "status.json")
+	t.Setenv("CODING_REGISTRY", path)
+	const base = "1111111111111111111111111111111111111111"
+	announce := func(commit string) {
+		t.Helper()
+		raw, err := json.Marshal(codingRegistry{UpdatedAt: time.Now(), Repositories: map[string]string{repo: commit},
+			Providers: []codingRunnerProvider{{Agent: "codex", Model: "fixture-codex", Intents: []string{"coding"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicFile(path, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	announce(base)
 	var run struct{ ID, Hash string }
 	user.call("POST", "runs", map[string]any{"tool": "coding.run", "startWork": true,
 		"payload": action{Repository: repo, Intent: "coding", Prompt: "Work on " + issue}}, 201, &run)
+	announce("2222222222222222222222222222222222222222")
 	dir := filepath.Join(spool, run.ID)
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("runner started before approval: %v", err)
@@ -126,11 +143,18 @@ func TestAssistantNextItemFromSelectedGitHubRepository(t *testing.T) {
 	}
 	var result struct {
 		State   string
+		Payload action
 		Outcome map[string]any
 	}
 	user.call("GET", "runs/"+run.ID, nil, 200, &result)
-	if result.State != "observed" || result.Outcome["summary"] != "Fixture coding report" {
+	if result.State != "observed" || result.Outcome["summary"] != "Fixture coding report" ||
+		result.Payload.Base != base || result.Payload.Model != "fixture-codex" {
 		t.Fatalf("approved run did not produce a reviewable result: %+v", result)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "request.json"))
+	var request struct{ Action action }
+	if err != nil || json.Unmarshal(raw, &request) != nil || request.Action.Base != base || request.Action.Model != "fixture-codex" {
+		t.Fatalf("runner request lost the approved snapshot: %+v (%v)", request, err)
 	}
 }
 
