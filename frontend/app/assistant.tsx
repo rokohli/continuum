@@ -273,11 +273,6 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
       void stage("workflows",{task:picked.id,goal});
       return;
     }
-    if (/^(?:review|check|look at|go through)\b/.test(q) && /\bchecklist\b/.test(q) && /\b(?:schedule|reserve|block|book)\b/.test(q)) {
-      add({});
-      void stage("workflows",{goal:prompt,projectReview:true},prompt);
-      return;
-    }
     const offer = (text:string,label:string,run:()=>void) => {
       let used = false;
       const accept = () => {
@@ -395,6 +390,15 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         const goal = file[1]+" file "+file[2];
         add({});
         void stage("workflows",{goal,steps:[{tool,payload:{file:{path:file[2]},body:file[3]}}]});
+        return;
+      }
+      const projectReview = /^(?:(?:can|could|would|will) you )?(?:please )?(?:review|check|look at|go through|update|edit|revise)\b/.test(q)
+        && /\b(?:update|edit|revise)\b[^.!?;]*\bchecklist\b/.test(q)
+        && /\b(?:schedule|reserve|block|book)\b[^.!?;]*\b(?:time|session|slot|calendar|event|minutes?|hours?)\b/.test(q)
+        && !/\b(?:do not|don't|never|without)\s+(?:update|edit|revise|schedule|reserve|block|book)\b/.test(q);
+      if (projectReview) {
+        add({});
+        void stage("workflows",{goal:prompt,projectReview:true},prompt);
         return;
       }
       let coordinated: {action:string; note?:string} = {action:explicitCoding?"coding":"fallback"};

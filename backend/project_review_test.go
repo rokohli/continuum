@@ -114,17 +114,23 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 			ids = append(ids, "The target speed grade is confirmed")
 		}
 		content, _ := json.Marshal(map[string]any{"evidence": ids, "calendar": map[string]string{
-			"title": "Review Atlas", "calendar": "wrong calendar", "start": "invalid", "end": "invalid", "timezone": "invalid",
+			"title": "Review Atlas", "calendar": "wrong calendar", "start": "2099-10-07T10:00:00Z", "end": "2099-10-07T10:30:00Z", "timezone": "UTC",
 		}})
 		reply, _ := json.Marshal(map[string]any{"message": map[string]string{"content": string(content)}, "prompt_eval_count": 250, "eval_count": 80})
 		return respond(200, string(reply)), nil
 	})
-	input := workflowInput{Goal: "Review unfinished work on my project and update the checklist. Schedule a 60-minute session on the default selected calendar at the next available business-hour time.", ProjectReview: true}
+	input := workflowInput{Goal: "Review unfinished work on my project and update the checklist. Reserve a 60-minute session at the next available business-hour time on the default selected calendar.", ProjectReview: true}
 	staleChoice := input
 	staleChoice.Checklist = "checklist.md"
 	f.user.call("POST", "workflows", staleChoice, 422, nil)
 	f.user.call("POST", "workflows", input, 409, nil)
 	badSelection = false
+	explicit := input
+	explicit.Goal = "Review unfinished work on my project and update the checklist. Schedule a session for October 7, 2099 at 10:00 UTC on the default calendar, not at the next available time."
+	exact := f.load(f.request(explicit), "awaiting_approval", "approval", "approval").Steps[1].Payload
+	if exact.Calendar != "primary" || exact.Start != "2099-10-07T10:00:00Z" || exact.End != "2099-10-07T10:30:00Z" {
+		t.Fatalf("expected the explicit time when the next available time was declined: %+v", exact)
+	}
 	plan := f.request(input)
 	recap := func(question string) assistantReply {
 		t.Helper()
@@ -163,6 +169,11 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		t.Fatal("checklist changed before approval")
 	}
 	f.user.call("POST", "workflows/"+plan.ID+"/approve", map[string]any{"hash": "stale", "version": plan.Version}, 409, nil)
+	_, err = f.a.db.Exec(ctx, `UPDATE sources SET content_hash='changed-support' WHERE owner=$1 AND title='Atlas discussion'`, f.user.owner)
+	f.check(err)
+	f.decide(plan, "approve", 409)
+	f.load(plan, "awaiting_approval", "approval", "approval")
+	plan = f.request(input)
 	f.decide(plan, "approve", 200)
 	f.work()
 	f.load(plan, "running", "verified", "queued")

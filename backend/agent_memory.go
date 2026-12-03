@@ -150,43 +150,43 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var tasks, memories, handoffs, decisions, matches json.RawMessage
-			err = tx.QueryRow(ctx, `SELECT
+			err = tx.QueryRow(ctx, `WITH project AS (
+ SELECT id,identifier FROM entities WHERE owner=$1 AND id=$2::uuid AND kind IN('project','repository')
+ ), visible_sources AS NOT MATERIALIZED (
+ SELECT s.* FROM sources s WHERE s.owner=$1 AND NOT s.suppressed
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND EXISTS(SELECT 1 FROM source_entities x JOIN project p ON p.id=x.entity WHERE (x.owner,x.source)=(s.owner,s.id)
+ AND x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
+ WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))
+ ) SELECT
  (SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
  SELECT t.id,t.title,t.status,t.due_at FROM tasks t
  WHERE t.owner=$1 AND t.origin NOT IN('demo','gmail','calendar')
  AND t.status IN('open','in_progress','waiting','awaiting_review','blocked')
- AND (lower(t.project)=(SELECT lower(identifier) FROM entities WHERE owner=$1 AND id=$2::uuid)
- OR EXISTS(SELECT 1 FROM task_evidence te JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
- JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=$2::uuid AND x.relationship<>'excluded'
- AND NOT s.suppressed AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
- AND NOT EXISTS(SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
- AND excluded.relationship='excluded')))
+ AND ((t.origin='manual' AND lower(t.project)=(SELECT lower(identifier) FROM project))
+ OR EXISTS(SELECT 1 FROM task_evidence te JOIN visible_sources s ON (s.owner,s.id)=(te.owner,te.source)
+ WHERE (te.owner,te.task)=(t.owner,t.id)))
  ORDER BY t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(m)),'[]') FROM (
  SELECT m.statement,m.decision_state,m.fact_type,s.id AS source FROM memories m
- JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
- WHERE m.owner=$1 AND m.invalidated_at IS NULL AND NOT s.suppressed AND s.kind NOT IN('mail','event')
- AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=$2::uuid AND x.relationship<>'excluded')
+ JOIN visible_sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE m.owner=$1 AND m.invalidated_at IS NULL
  ORDER BY m.created_at DESC,m.id LIMIT 8)m),
  (SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY occurred_at DESC,id),'[]') FROM (
  SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,s.metadata->'State' AS state,s.metadata->'Handoff' AS handoff
- FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship='agent_reported'
- WHERE s.owner=$1 AND s.kind='agent_handoff' AND NOT s.suppressed AND x.entity=$2::uuid
+ WHERE s.kind='agent_handoff' AND x.entity=$2::uuid
  ORDER BY s.occurred_at DESC,s.id LIMIT 5)h),
  (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY occurred_at DESC,id),'[]') FROM (
  SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'State' AS state,left(s.body,500) AS summary
- FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship='agent_reported'
- WHERE s.owner=$1 AND s.kind='agent_decision' AND NOT s.suppressed AND x.entity=$2::uuid
+ WHERE s.kind='agent_decision' AND x.entity=$2::uuid
  ORDER BY s.occurred_at DESC,s.id LIMIT 8)d),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.id,s.kind,s.title,left(s.body,500) AS excerpt,coalesce(s.metadata->>'State','') AS state
- FROM sources s JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship<>'excluded'
- WHERE s.owner=$1 AND x.entity=$2::uuid AND NOT s.suppressed
- AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
- AND ($3='' OR s.search @@ websearch_to_tsquery('english',$3))
+ FROM visible_sources s WHERE ($3='' OR s.search @@ websearch_to_tsquery('english',$3))
  ORDER BY s.occurred_at DESC,s.id LIMIT 15)s)`, owner, filter, query).Scan(&tasks, &memories, &handoffs, &decisions, &matches)
 			if err == nil {
 				switch view {
@@ -220,6 +220,8 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship='agent_reported'
  JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity) AND e.kind IN('project','repository')
  WHERE s.owner=$1 AND s.kind='agent_handoff' AND NOT s.suppressed
+ AND NOT EXISTS(SELECT 1 FROM source_entities excluded
+ WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')
  AND ($2='' OR e.id=nullif($2,'')::uuid)
  AND ($3='' OR s.search @@ websearch_to_tsquery('english',$3)) ORDER BY s.occurred_at DESC,s.id LIMIT 15)h`, owner, filter, query).Scan(&handoffs)
 		result["handoffs"] = handoffs

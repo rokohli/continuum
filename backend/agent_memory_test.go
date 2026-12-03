@@ -129,6 +129,26 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "9999") || strings.Contains(searched, "Private mail") {
 		t.Fatalf("project search leaked or missed evidence: %s", searched)
 	}
+	if _, err = a.db.Exec(t.Context(), `WITH t AS (
+ INSERT INTO tasks(owner,title,project,status,origin) VALUES($1,'Run the file-backed regression','atlas','open','files') RETURNING id
+ ) INSERT INTO task_evidence(owner,task,source) SELECT $1,id,$2 FROM t`, user.owner, fileID); err != nil {
+		t.Fatal(err)
+	}
+	const fileTask = "Run the file-backed regression"
+	if result := call("GET", "?view=tasks", keyA, "", 200); !strings.Contains(result, fileTask) {
+		t.Fatalf("task with eligible project evidence missing: %s", result)
+	}
+	user.call("PATCH", "sources/"+fileID+"/project", map[string]string{"project": "Beta"}, 200, nil)
+	if result := call("GET", "?view=context", keyA, "", 200); strings.Contains(result, fileTask) || strings.Contains(result, "Keep checklist state") || !strings.Contains(result, "Finish pagination") {
+		t.Fatalf("source reassignment did not update Atlas context: %s", result)
+	}
+	if result := call("GET", "?view=context", keyB, "", 200); !strings.Contains(result, fileTask) || !strings.Contains(result, "Keep checklist state") {
+		t.Fatalf("source reassignment did not update Beta context: %s", result)
+	}
+	user.call("PATCH", "sources/"+fileID+"/project", map[string]string{"project": "Atlas"}, 200, nil)
+	if result := call("GET", "?view=tasks", keyA, "", 200); !strings.Contains(result, fileTask) {
+		t.Fatalf("explicit project confirmation did not restore the task: %s", result)
+	}
 	call("GET", "?view=search", keyA, "", 400)
 	call("GET", "?view=context", keyB, "", 200)
 	if beta := call("GET", "?view=tasks", keyB, "", 200); strings.Contains(beta, "Finish pagination") || strings.Contains(beta, "Quartz") {
@@ -199,6 +219,15 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	}
 	var universal struct{ Token string }
 	user.call("POST", "agent-grants/codex", nil, 201, &universal)
+	var person string
+	if err = a.db.QueryRow(t.Context(), `WITH person AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'person','private-contact','Private contact') RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,$2,id,'references' FROM person RETURNING entity`, user.owner, fileID).Scan(&person); err != nil {
+		t.Fatal(err)
+	}
+	if result := call("GET", "?view=search&q=pagination&project="+person, universal.Token, "", 200); strings.Contains(result, "Atlas status") {
+		t.Fatalf("workspace grant exposed a non-project entity: %s", result)
+	}
 	future := createProject(user.owner, "Future project")
 	foreign := createProject(other.owner, "Foreign project")
 	result = call("GET", "", universal.Token, "", 200)
@@ -225,6 +254,11 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	user.call("DELETE", "agent-grants/codex", nil, 200, nil)
 	call("GET", "", universal.Token, "", 401)
 	call("GET", "", pairToken, "", 200)
+	user.call("POST", "agent-grants/codex", nil, 201, &universal)
+	call("GET", "?binding=true", universal.Token, "", 200)
+	user.call("DELETE", "me", map[string]string{"confirmation": "DELETE"}, 200, nil)
+	call("GET", "?binding=true", universal.Token, "", 401)
+	call("GET", "?binding=true", pairToken, "", 401)
 }
 
 func TestPlanningEvidenceOmitsPersonalMail(t *testing.T) {

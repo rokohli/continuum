@@ -335,8 +335,13 @@ test("Home asks which checklist to update and continues the same review",async (
   await page.getByLabel("Email address").fill("checklist-choice-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("Synthetic checklist choice passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const prompt="Review unfinished work on Atlas, update the checklist, and schedule time to finish it.";
+  const prompt="Could you review unfinished work on Atlas, update the checklist, and schedule time to finish it?";
   const id="b1111111-2222-4444-8888-999999999999";
+  let classifierCalls=0;
+  await page.route("**/api/assistant/route",route=>{
+    classifierCalls++;
+    return route.fulfill({status:503,json:{error:"Classifier unavailable"}});
+  });
   await page.route("**/api/workflows",route=>{
     if(route.request().method()==="GET")return route.fulfill({json:[]});
     const request=route.request().postDataJSON();
@@ -359,6 +364,7 @@ test("Home asks which checklist to update and continues the same review",async (
   await input.fill("2");
   await input.press("Enter");
   await expect(page.getByRole("article",{name:"Action review"}).getByText("+Selected checklist",{exact:true})).toBeVisible();
+  expect(classifierCalls).toBe(0);
 });
 
 test("Home keeps the exact Sift issue through a start follow-up and routes the Calendar question",async ({page})=>{

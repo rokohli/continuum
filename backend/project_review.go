@@ -15,7 +15,8 @@ import (
 )
 
 var projectDefaultCalendar = regexp.MustCompile(`(?i)\bdefault (?:selected )?calendar\b`)
-var projectAvailableSlot = regexp.MustCompile(`(?i)(?:^|[.!?]\s+)(?:(?:use|pick|find) |schedule [^.!?]*\bat )(?:the )?next available (?:business[- ]hours? )?(?:time|slot)[.!?]?$`)
+var projectAvailableSlot = regexp.MustCompile(`(?i)\bnext available (?:business[- ]hours? )?(?:time|slot)\b`)
+var projectDeclinedSlot = regexp.MustCompile(`(?i)\b(?:not|never|avoid|instead of|rather than|without)(?: (?:use|using|choose|choosing|pick|picking))?(?: at)? (?:the )?next available\b`)
 var projectSlotDuration = regexp.MustCompile(`(?i)\b(?:schedule|reserve|block|book)\b[^.!?]*?\b([0-9]{1,4})[- ]+(minute|hour)s?\b`)
 var reviewLimitationHeading = regexp.MustCompile(`(?i)\b(?:limitations?|unmeasured|unverified|not verified)\b`)
 var reviewNamedExperiment = regexp.MustCompile(`(?i)\b(?:current|latest) ([^.,;!?]{3,100}?) experiment\b`)
@@ -39,6 +40,7 @@ func projectReviewDuration(goal string) (time.Duration, error) {
 type reviewSource struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
+	Hash  string `json:"-"`
 }
 
 type reviewEntry struct {
@@ -60,6 +62,7 @@ type reviewDocument struct {
 type reviewRecord struct {
 	reviewSource
 	Kind, State, Body string
+	ContentHash       string `json:"hash"`
 }
 
 type reviewTask struct{ Title, Status string }
@@ -328,7 +331,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed))
  ORDER BY (status='completed'),priority,due_at NULLS LAST,updated_at DESC,id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
- SELECT s.id,s.kind,s.title,left(s.body,1500) body,s.metadata->>'State' state
+ SELECT s.id,s.kind,s.title,left(s.body,1500) body,s.metadata->>'State' state,s.content_hash AS hash
  FROM sources s WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
@@ -356,11 +359,13 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		return false
 	}
 	for _, s := range sources {
+		s.reviewSource.Hash = s.ContentHash
 		evidence.projectSources = append(evidence.projectSources, s.reviewSource)
 	}
 	evidence.projectReview = &reviewDocument{Body: snapshot.body, Entries: entries}
 	evidence.checklistVersion = snapshot.version
 	evidence.task.Project = project.Name
+	evidence.projectID = project.ID
 	evidence.evidence = source{ID: file.id, Title: file.title, URL: file.url, Meta: metadata{FilePath: file.path}}
 	evidence.reason = "Prepared from the current checklist and linked project evidence. Review the changes before approval."
 	return true
