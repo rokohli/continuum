@@ -1,12 +1,12 @@
-# Execution status on December 2, 2026
+# Execution status through December 3, 2026
 
-The implementation is local on `codex/phase-6a-observation`. The starting commit was `85fa738`. The installed stack remains on migration `016.sql`. The final read-only check found one monitor in Prepare mode, zero active observation trials, and a successful file sync twenty minutes earlier for the four-provider account. The scan had one skipped-file warning and no other file sync error.
+The implementation is local on `codex/phase-6a-observation`. The starting commit was `85fa738`. The installed stack is on migration `018.sql` after the authorized December 3 rollout. The first post-rollout check found one monitor in Prepare mode, zero active observation trials, and zero queued or executing actions.
 
 | Milestone | Commit | Status |
 | --- | --- | --- |
 | Home reliability | `1d62317` | **Verified synthetic.** Exact selection, duration, approval and outcome checks. Real Calendar writes from this revision await a named test destination and approval. [Home](HOME.md) |
 | Codex memory | `b55f067` | **Verified live with synthetic data.** Two independent authenticated Codex sessions exchanged a persisted handoff. Claude-scoped client isolation passed. An actual Claude Code model-session handoff remains unevaluated. [Codex memory](AGENT_MEMORY.md) |
-| 6A File health and trial | `3a25169` | **Verified live, read-only** for sync health. The trial and the warning migration passed with synthetic data. Active trial operation awaits rollout and opt-in. [Phase 6A](PHASE_6A.md) |
+| 6A File health and trial | `3a25169` | **Verified live, read-only** for sync health and migration 018 after the local rollout. Active trial operation awaits opt-in. [Phase 6A](PHASE_6A.md) |
 | 6B Contextual ranking | `ff278fd` | **Verified synthetic, shadow only.** Owner-rated usefulness, discovery recall and live ordering remain unevaluated. [Phase 6B](PHASE_6B.md) |
 | 6C Preparation | `fefd57a` | **Verified synthetic** for obsolete-evidence replacement, duplicate protection, approval and recovery. Live tests for autonomous preparation and exact approval remain open. [Phase 6C](PHASE_6C.md) |
 | 6D Feedback | `26872fc` | **Verified synthetic** for owner correction and clearing. Learned recommendations are evaluated separately in shadow. [Phase 6D](PHASE_6D.md) |
@@ -18,4 +18,4 @@ The implementation is local on `codex/phase-6a-observation`. The starting commit
 
 Home, file indexing and feedback changes are available with the new build. Vault metadata is incremental. Shadow experiments are invoked explicitly. No hosted deployment or provider mutations were part of this run. [Evaluation](EVALUATION.md) · [Reproduction](HANDOFF.md)
 
-The Phase 9 read-only recheck found the installed stack still on migration `016.sql`, with zero active observation trials and zero queued or executing coding runs.
+The December 3 re-audit tracks remaining implementation and live acceptance separately for every phase and records the authorized local rollout. [Completion audit](COMPLETION.md)
