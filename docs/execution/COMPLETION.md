@@ -1,5 +1,7 @@
 # Phases 6–9 completion audit
 
+The [Phases 1–9 acceptance matrix](ACCEPTANCE.md) builds on this historical audit and records the subsequent Home and shared-memory fixes and verification.
+
 The original mission and the supplemental requirements are acceptance criteria for this audit. [STATUS](STATUS.md) records the prior milestone commits. Each row below identifies work still needed for full acceptance.
 
 | Phase | Working slice | Remaining acceptance |

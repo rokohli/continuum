@@ -48,7 +48,7 @@ Continuum supports up to 32 non-overlapping folder trees inside the operator-sel
 
 External apps in Testing that request these scopes typically receive refresh tokens that expire after seven days. Reconnect after expiry. Gmail read and compose access are restricted and Gmail send is sensitive. Public distribution can require Google verification and, for restricted data stored or transmitted on servers, a security assessment. [Google OAuth web-server guide](https://developers.google.com/identity/protocols/oauth2/web-server) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) · [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth)
 
-After authorizing Gmail writes, open a communication task and choose **Prepare action**, or select **Create Gmail draft** from a new Agent proposal. Review the recipient, subject and body before approval. Continuum confirms the saved draft by reading it back and keeps its receipt in the run history. Gmail synchronization excludes draft content from Memory. Open Gmail Drafts to continue the conversation when you are ready. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
+After authorizing Gmail writes, open a communication task and choose **Prepare action**, or choose **Activity → Prepare a single action** and select **Create Gmail draft**. Review the recipient, subject and body before approval. Continuum confirms the saved draft by reading it back and keeps its receipt in the run history. Gmail synchronization excludes draft content from Memory. Open Gmail Drafts to continue the conversation when you are ready. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
 
 ## GitHub
 
@@ -74,19 +74,19 @@ Demo tasks exercise the same approval and progress UI with synthetic results for
    - `OPENAI_API_KEY` and `CONTINUUM_CODEX_MODEL` for Codex.
    - `ANTHROPIC_API_KEY`, `CONTINUUM_CLAUDE_MODEL`, and optional `CONTINUUM_CLAUDE_BUDGET` for Claude Code. Claude defaults to $2 per session.
 4. Start `node runner/host.mjs` from this directory. The host runner needs Docker access and a daemon that supports isolated IPv4 bridge gateway mode. Keep coding keys in that terminal’s environment, outside the app’s `.env`.
-5. Prepare a technical task or choose **Coding Agent → New coding run**. Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff and review the command evidence. Review and triage use read-only snapshots. Use `git apply --check -p2 patch-file` for a live runner patch from the recorded base. [Routing and experimental providers](docs/execution/PHASE_9.md)
+5. Prepare a technical task or choose **Activity → Coding sessions → New coding run**. Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff and review the command evidence. Review and triage use read-only snapshots. Use `git apply --check -p2 patch-file` for a live runner patch from the recorded base. [Routing and experimental providers](docs/execution/PHASE_9.md)
 
 The inference gateway limits requests and allowed endpoints. Use provider-side project spending limits, especially for Codex. The runner attempts to stop interrupted sessions and records an uncertain outcome when shutdown cannot be confirmed. If a crash leaves `.continuum/coding/.runner-lock`, verify the old runner has stopped, remove the lock, and restart the runner to reconcile. [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) · [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/typescript)
 
 ## Import AI history
 
-Open **Settings → Data & Memory → Import** to bring in ChatGPT or Claude conversations and memory summaries. Review cited memories, explore project timelines, or promote a historical suggestion from Open Loops. [Supported files, processing options, and privacy](docs/imports.md)
+Open **Settings → Imports** to bring in ChatGPT or Claude conversations and memory summaries. Review cited memories, explore project timelines, or promote a historical suggestion from Commitments. [Supported files, processing options, and privacy](docs/imports.md)
 
 Run a private, reviewed evaluation on selected conversations or a project. [Phase 3C results and local evaluation workflow](docs/phase-3c-evaluation.md)
 
 ## Personal Actions
 
-Open **Agent → Personal Actions** to review and approve a workflow that can coordinate local documents, Gmail drafts, Calendar events, and GitHub issues. Confirmed Open Loops can also start workflows. The writable file overlay is opt-in. [Setup, recovery, and Phase 4 evaluation](docs/phase-4-personal-actions.md)
+Open **Activity → Plan a workflow** to prepare a workflow that can coordinate local documents, Gmail drafts, Calendar events, and GitHub issues. Review and approve it in Activity or Home. Confirmed commitments can also start workflows. The writable file overlay is opt-in. [Setup, recovery, and Phase 4 evaluation](docs/phase-4-personal-actions.md)
 
 
 ## Daily briefing
