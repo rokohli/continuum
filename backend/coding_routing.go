@@ -12,6 +12,7 @@ type codingProviderStatus struct {
 	Intents        []string `json:"intents"`
 	Reliability    *float64 `json:"reliability"`
 	CostCents      *float64 `json:"costCents"`
+	TotalTokens    *int64   `json:"totalTokens"`
 	LatencyMS      *int64   `json:"latencyMs"`
 	QuotaRemaining *int64   `json:"quotaRemaining"`
 }
@@ -49,6 +50,12 @@ func chooseCodingProvider(intent, override string, candidates []codingProviderSt
 			return 0, false
 		}
 		return *p.CostCents, true
+	})
+	eligible = narrowCodingProviders(eligible, func(p codingProviderStatus) (float64, bool) {
+		if p.TotalTokens == nil || *p.TotalTokens < 0 {
+			return 0, false
+		}
+		return float64(*p.TotalTokens), true
 	})
 	eligible = narrowCodingProviders(eligible, func(p codingProviderStatus) (float64, bool) {
 		if p.LatencyMS == nil || *p.LatencyMS < 0 {

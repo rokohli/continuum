@@ -152,3 +152,27 @@ func TestCodingLegacyApprovalAndUncertainCancellation(t *testing.T) {
 		t.Fatalf("outcome state=%q timeline stage=%q error=%v", state, stage, err)
 	}
 }
+
+func TestCodingTokenHistoryRequiresCompleteOwnerScopedReceipts(t *testing.T) {
+	a := fixtureApp(t)
+	user, other := register(t, a), register(t, a)
+	ctx := t.Context()
+	_, err := a.db.Exec(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
+ SELECT $1::uuid,'coding.run','{"intent":"review"}'::jsonb,'fixture','observed',
+ jsonb_build_object('provider',p.agent,'model','fixture','elapsedMs',75,
+ 'usage',jsonb_build_object('totalTokens',CASE WHEN p.agent='codex' AND i=1 THEN NULL ELSE i*100 END))
+ FROM (VALUES ('codex'),('claude')) p(agent) CROSS JOIN generate_series(1,3) i
+ UNION ALL SELECT $2::uuid,'coding.run','{"intent":"review"}'::jsonb,'fixture','observed',
+ '{"provider":"claude","model":"fixture","elapsedMs":75,"usage":{"totalTokens":1}}'::jsonb`, user.owner, other.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := a.codingHistory(ctx, user.owner, "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex, claude := history[[2]string{"codex", "fixture"}], history[[2]string{"claude", "fixture"}]
+	if codex.Reliability == nil || codex.TotalTokens != nil || claude.TotalTokens == nil || *claude.TotalTokens != 200 {
+		t.Fatalf("unexpected complete or owner-scoped token history: %+v", history)
+	}
+}

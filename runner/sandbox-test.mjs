@@ -42,7 +42,10 @@ try{
     }
     if(p.intent==="coding") await writeFile("/work/sample.txt","after\\n");
     else await assert.rejects(writeFile("/work/sample.txt","should fail"));
-    console.log(JSON.stringify({stage:"usage",data:{input_tokens:45,output_tokens:12}}));
+    const usage = p.agent === "claude" ?
+      {usage:{input_tokens:45,cache_read_input_tokens:8,cache_creation_input_tokens:6,output_tokens:12}} :
+      {input_tokens:45,cached_input_tokens:26,output_tokens:12};
+    console.log(JSON.stringify({stage:"usage",data:usage}));
     console.log(JSON.stringify({stage:"result",data:{summary:p.agent+" synthetic report",commands:[{command:"offline check",exitCode:0}]}}));
   `);
   await writeFile(join(dir,"Dockerfile"),'FROM continuum-coding:local\nCOPY mock.mjs /opt/continuum/mock.mjs\nCMD ["node","/opt/continuum/mock.mjs"]\n');
@@ -82,6 +85,7 @@ try{
     assert.equal(outcome?.status,"observed",JSON.stringify(outcome));
     assert.equal(outcome.result.base,base);
     assert.equal(outcome.result.usage.inputTokens,45);
+    assert.equal(outcome.result.usage.totalTokens,agent==="claude"?71:57);
     assert.equal(outcome.result.usage.costUSD,null);
     assert.equal(outcome.result.summary,agent+" synthetic report");
     if(intent==="coding")assert.match(outcome.result.diff,/\+after/);
@@ -102,6 +106,7 @@ try{
   assert.equal(failed.status,"failed");
   assert.equal(failed.result.provider,"codex");
   assert.equal(failed.result.usage.inputTokens,3);
+  assert.equal(failed.result.usage.totalTokens,null);
   const holding=await enqueue({agent:"codex",intent:"review",base,model:"fixture",prompt:"fixture hold",fallbackAgent:"claude",fallbackModel:"fixture"});
   for(let i=0;i<30;i++){
     if ((await readFile(join(holding,"events.ndjson"),"utf8").catch(()=> "")).includes("fixtureWaiting")) break;

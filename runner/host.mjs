@@ -31,13 +31,18 @@ function providerAvailable(agent,model,intent,wireModel) {
     (!provider.wireModel || modelName.test(wireModel ?? "") && wireModel === process.env[provider.wireModel]);
 }
 
-function reportedUsage(data) {
+function reportedUsage(data, provider) {
   const usage = data?.usage ?? data;
   const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const inputTokens = tokens(usage?.input_tokens ?? usage?.inputTokens);
+  const cachedInputTokens = tokens(usage?.cached_input_tokens ?? usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? usage?.cachedInputTokens);
+  const outputTokens = tokens(usage?.output_tokens ?? usage?.outputTokens);
+  // Claude reports cache reads and writes separately from its input token count.
+  const additive = provider === "claude" ? [inputTokens,cachedInputTokens,tokens(usage?.cache_creation_input_tokens),outputTokens] :
+    provider === "codex" ? [inputTokens,outputTokens] : [tokens(usage?.total_tokens)];
+  const totalTokens = additive.includes(null) ? null : tokens(additive.reduce((sum,value)=>sum+value,0));
   return {
-    inputTokens:tokens(usage?.input_tokens ?? usage?.inputTokens),
-    cachedInputTokens:tokens(usage?.cached_input_tokens ?? usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? usage?.cachedInputTokens),
-    outputTokens:tokens(usage?.output_tokens ?? usage?.outputTokens),
+    inputTokens,cachedInputTokens,outputTokens,totalTokens,
     costUSD:Number.isFinite(data?.usd ?? data?.reportedUsd) && (data.usd ?? data.reportedUsd) >= 0 ? data.usd ?? data.reportedUsd : null,
     contextTokens:tokens(data?.contextTokens),
     quotaRemaining:null,
@@ -205,7 +210,7 @@ async function run(dir, id) {
           const e = JSON.parse(line);
           if (e.stage === "result") result=e.data;
           else {
-            if (e.stage === "usage") usage=reportedUsage(e.data);
+            if (e.stage === "usage") usage=reportedUsage(e.data,selected);
             await log(e.stage,e.data);
           }
         } catch {

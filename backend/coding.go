@@ -109,14 +109,16 @@ func (a *app) codingHistory(ctx context.Context, owner, intent string) (map[[2]s
 	rows, err := a.db.Query(ctx, `WITH recent AS (
  SELECT outcome->>'provider' provider,outcome->>'model' model,state,
  (outcome->>'elapsedMs')::numeric latency,
- CASE WHEN jsonb_typeof(outcome#>'{usage,costUSD}')='number' THEN (outcome#>>'{usage,costUSD}')::numeric*100 END cost
+ CASE WHEN jsonb_typeof(outcome#>'{usage,costUSD}')='number' THEN (outcome#>>'{usage,costUSD}')::numeric*100 END cost,
+ CASE WHEN jsonb_typeof(outcome#>'{usage,totalTokens}')='number' THEN (outcome#>>'{usage,totalTokens}')::numeric END tokens
  FROM runs WHERE owner=$1 AND tool='coding.run' AND connection IS NULL
  AND payload->>'intent'=$2 AND state IN('observed','failed')
  AND created_at>=now()-interval '90 days'
  AND jsonb_typeof(outcome->'elapsedMs')='number'
  ORDER BY created_at DESC,id LIMIT 100
  ) SELECT provider,model,avg((state='observed')::int)::double precision,round(avg(latency))::bigint,
- CASE WHEN count(cost)=count(*) THEN avg(cost)::double precision END
+ CASE WHEN count(cost)=count(*) THEN avg(cost)::double precision END,
+ CASE WHEN count(tokens)=count(*) AND min(tokens)>=0 AND max(tokens)<=9007199254740991 THEN round(avg(tokens))::bigint END
  FROM recent WHERE provider IS NOT NULL AND model IS NOT NULL
  GROUP BY provider,model HAVING count(*)>=3`, owner, intent)
 	if err != nil {
@@ -127,7 +129,7 @@ func (a *app) codingHistory(ctx context.Context, owner, intent string) (map[[2]s
 	for rows.Next() {
 		var key [2]string
 		var status codingProviderStatus
-		if err := rows.Scan(&key[0], &key[1], &status.Reliability, &status.LatencyMS, &status.CostCents); err != nil {
+		if err := rows.Scan(&key[0], &key[1], &status.Reliability, &status.LatencyMS, &status.CostCents, &status.TotalTokens); err != nil {
 			return nil, err
 		}
 		history[key] = status

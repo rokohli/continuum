@@ -82,3 +82,18 @@ func TestCodingRoutingRejectsUnavailableAndUnapprovedProviders(t *testing.T) {
 		t.Fatalf("unapproved fallback returned %q: %v", got, err)
 	}
 }
+
+func TestCodingRoutingUsesComparableTokenTotals(t *testing.T) {
+	lower, higher := int64(20_000), int64(30_000)
+	candidates := []codingProviderStatus{
+		{Agent: "codex", Ready: true, Intents: []string{"review"}, TotalTokens: &higher},
+		{Agent: "claude", Ready: true, Intents: []string{"review"}, TotalTokens: &lower},
+	}
+	if got, err := chooseCodingProvider("review", "auto", candidates); err != nil || got != "claude" {
+		t.Fatalf("automatic choice = %q, %v; want lower observed token use", got, err)
+	}
+	candidates[0].TotalTokens = nil
+	if got, err := chooseCodingProvider("review", "auto", candidates); err != nil || got != "codex" {
+		t.Fatalf("incomplete measurements changed the fixed preference to %q, %v", got, err)
+	}
+}
