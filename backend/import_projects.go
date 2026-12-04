@@ -43,9 +43,10 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
  WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
  ), timeline AS(
- SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind='agent_handoff' THEN c.provider END AS agent,
- CASE WHEN s.kind='agent_handoff' THEN s.metadata->'Handoff' END AS handoff,
- CASE WHEN s.kind='agent_handoff' THEN s.metadata->>'Session' END AS agent_session,
+ SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN c.provider END AS agent,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->'Handoff' END AS handoff,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'Session' END AS agent_session,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'State' END AS agent_state,
  coalesce(m.fact_at,CASE
  WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
  ELSE s.occurred_at END) AS occurred_at,
@@ -84,7 +85,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  AND excluded.relationship='excluded')
  ORDER BY e.id,s.occurred_at DESC,s.id,x.relationship LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
- SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
+ SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,agent_state,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status,'origin',t.origin)
  ORDER BY t.group_order,t.updated_at DESC,t.id) FROM (

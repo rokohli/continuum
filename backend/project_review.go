@@ -365,7 +365,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  ORDER BY (status='completed'),priority,due_at NULLS LAST,updated_at DESC,id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.id,s.kind,s.title,left(s.body,1500) body,s.metadata->>'State' state,s.content_hash AS hash
- FROM sources s WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff')
+ FROM sources s WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3

@@ -144,7 +144,7 @@ func (a *app) codingHandoffs(ctx context.Context, owner, repository string) (str
  (SELECT s.id,'source' origin,left(s.title,160) title,left(s.metadata#>>'{Handoff,summary}',360) summary,s.occurred_at
  FROM sources s WHERE s.owner=$1 AND s.kind='agent_handoff' AND NOT s.suppressed
  AND EXISTS(SELECT 1 FROM source_entities x JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
- WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship='agent_reported'
+ WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
  AND e.kind IN('project','repository') AND e.identifier=$2
  AND NOT EXISTS(SELECT 1 FROM source_entities excluded
  WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))
