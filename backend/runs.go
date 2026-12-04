@@ -140,15 +140,20 @@ func codingProvider(name string) bool {
 	return name == "codex" || name == "claude" || name == "grok" || name == "antigravity"
 }
 
+type runInput struct {
+	Task, Tool, Connection, ParentRun, SourceHash string
+	Payload                                       action
+	Preview, StartWork                            bool
+}
+
 func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Task, Tool, Connection, ParentRun, SourceHash string
-		Payload                                       action
-		Preview, StartWork                            bool
+	var req runInput
+	if decode(w, r, &req) {
+		a.planRunInput(w, r, req)
 	}
-	if !decode(w, r, &req) {
-		return
-	}
+}
+
+func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput) {
 	ctx, owner := r.Context(), uid(r)
 	if fileActionKind(req.Tool) || req.Payload.File != nil {
 		fail(w, 400, "Propose file actions in Personal Actions")

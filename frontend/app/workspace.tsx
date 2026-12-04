@@ -635,15 +635,15 @@ function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string
   return <>
     <section className="settings-section stack" id={advanced?undefined:"models-privacy"}>
       <h2>{advanced?"Models and execution":"Privacy and working hours"}</h2>
-      {advanced?<p className="muted">Cloud answers send retrieved source excerpts to the configured provider when you allow it.</p>:
+      {advanced?<p className="muted">Cloud inference sends request context to the configured provider only when you allow it. Home uses local Ollama by default.</p>:
         <p className="muted">{settings?.inference==="cloud"?"Cloud answers are enabled.":"Answers use local processing."} <a href="#advanced">Manage models</a></p>}
       <ErrorLine error={q.error||error}/>
       {settings&&<form className="stack" onSubmit={save}>
-        {advanced?<><fieldset className="stack"><legend>Answer generation</legend>
-          {[{value:"off",label:"Local source excerpts"},{value:"ollama",label:"Local Ollama"},{value:"cloud",label:"Opt in to cloud inference"}].map(option=>
+        {advanced?<><fieldset className="stack"><legend>Inference policy</legend>
+          {[{value:"off",label:"Reasoning off"},{value:"ollama",label:"Local Ollama"},{value:"cloud",label:"Cloud available with per-request consent"}].map(option=>
             <label className="check" key={option.value}><input type="radio" name="inference" value={option.value} defaultChecked={settings.inference===option.value}/>{option.label}</label>)}
         </fieldset><div className="form-grid">
-          <Field label="Reasoning model"><Input name="model" defaultValue={settings.model}/></Field>
+          <Field label="Reasoning model"><Input name="model" defaultValue={settings.model} placeholder="Auto-select an installed Ollama model"/></Field>
           <Field label="Ollama embedding model"><Input name="embeddingModel" defaultValue={settings.embeddingModel}/></Field>
           <Field label="Daily cloud budget (cents)"><Input type="number" name="dailyCents" min={0} max={100000} defaultValue={settings.dailyCents}/></Field>
           <Field label="Sync interval (minutes)"><Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={settings.syncMinutes}/></Field>

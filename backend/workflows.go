@@ -14,8 +14,9 @@ import (
 )
 
 type workflowStepInput struct {
-	Tool    string `json:"tool"`
-	Payload action `json:"payload"`
+	Tool            string `json:"tool"`
+	Payload         action `json:"payload"`
+	DurationMinutes int    `json:"durationMinutes,omitempty"`
 }
 
 type workflowInput struct {
@@ -53,6 +54,7 @@ type workflowContext struct {
 	projectSources     []reviewSource
 	projectID          string
 	checklistVersion   string
+	readVersions       map[string]string
 }
 
 func workflowAllowed(tool string) bool {
@@ -114,11 +116,23 @@ type preparedWorkflowStep struct {
 }
 
 func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
 	var req workflowInput
 	if !decode(w, r, &req) {
 		return
 	}
+	a.prepareWorkflowInput(w, r, req, workflowPreparation{started: time.Now()})
+}
+
+type workflowPreparation struct {
+	started      time.Time
+	readVersions map[string]string
+	project      string
+	calls        int
+	tokens       *int
+}
+
+func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {
+	calls, tokens := origin.calls, origin.tokens
 	req.Goal = strings.TrimSpace(req.Goal)
 	if len(req.Goal) > 3000 || len(req.Steps) > 6 || req.Task != "" && !uuidRE.MatchString(req.Task) ||
 		req.Source != "" && !uuidRE.MatchString(req.Source) || req.Suggestion != "" && !uuidRE.MatchString(req.Suggestion) || req.Replaces != "" && !uuidRE.MatchString(req.Replaces) ||
@@ -157,8 +171,10 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	var calls int
-	var tokens *int
+	evidence.readVersions = origin.readVersions
+	if evidence.task.Project == "" {
+		evidence.task.Project = origin.project
+	}
 	completion := ""
 	if len(req.Steps) == 0 {
 		req.Steps, calls, tokens, err = a.suggestWorkflow(ctx, owner, cfg, req.Goal, evidence)
@@ -197,7 +213,9 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	steps := make([]preparedWorkflowStep, 0, len(req.Steps))
 	for _, step := range req.Steps {
-		if !workflowAllowed(step.Tool) || (step.Tool == "file.restore") != (req.Restore != "") {
+		if step.DurationMinutes < 0 || step.DurationMinutes > 480 || step.DurationMinutes > 0 &&
+			(step.Tool != "calendar.create" || step.Payload.Start != "" || step.Payload.End != "") ||
+			!workflowAllowed(step.Tool) || (step.Tool == "file.restore") != (req.Restore != "") {
 			fail(w, 400, "Choose supported Personal Actions tools")
 			return
 		}
@@ -267,7 +285,7 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "The source or Open Loop changed. Prepare a new plan.")
 		return
 	}
-	hash, err := storeWorkflow(ctx, tx, owner, &plan, evidence, steps, time.Since(start), calls, tokens)
+	hash, err := storeWorkflow(ctx, tx, owner, &plan, evidence, steps, time.Since(origin.started), calls, tokens)
 	if err == nil && (req.Suggestion != "" || req.Replaces != "") {
 		var inherited string
 		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT id::text FROM proactive_suggestions WHERE owner=$1 AND workflow=nullif($2,'')::uuid),'')`, owner, req.Replaces).Scan(&inherited)
@@ -317,6 +335,9 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 // storeWorkflow persists a private approval record. Only the approval handler can queue its steps.
 func storeWorkflow(ctx context.Context, tx pgx.Tx, owner string, plan *workflowPlan, evidence workflowContext, steps []preparedWorkflowStep, elapsed time.Duration, calls int, tokens *int) (string, error) {
 	details := map[string]any{"outcome": plan.Goal, "reason": evidence.reason}
+	if evidence.task.Project != "" {
+		details["project"] = evidence.task.Project
+	}
 	if evidence.task.Title != "" {
 		details["taskTitle"], details["project"], details["reason"] = evidence.task.Title, evidence.task.Project, evidence.reason
 	}
@@ -367,13 +388,17 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 			return action{}, errors.New("Choose an authorized file path")
 		}
 		p.File = &fileAction{Path: p.File.Path, Destination: p.File.Destination}
-		return prepareFileAction(c, step.Tool, p)
+		prepared, err := prepareFileAction(c, step.Tool, p)
+		if err == nil && evidence.readVersions[p.File.Path] != "" && evidence.readVersions[p.File.Path] != prepared.File.Expected {
+			return action{}, errors.New("The document changed after it was read. Read the current version before proposing an edit.")
+		}
+		return prepared, err
 	}
 	if p.File != nil {
 		return action{}, errors.New("Only file actions accept a file payload")
 	}
 	t, s := evidence.task, evidence.evidence
-	var calendarDuration time.Duration
+	calendarDuration := time.Duration(step.DurationMinutes) * time.Minute
 	if t.Title == "" {
 		t.Title = truncate(goal, 160)
 	}

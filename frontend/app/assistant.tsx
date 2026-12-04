@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction, type F
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, ChevronRight, Inbox, MessageSquareText, Sparkles } from "lucide-react";
 import { Button, Textarea } from "../components/ui";
-import { actionStatus, api, ApiError, date, pretty, runState, safeLink, tools, type Action, type ActivityGroup, type Run, type Source, type Task, type View } from "./api";
+import { actionStatus, api, date, pretty, runState, safeLink, tools, type ActivityGroup, type Run, type Settings, type Source, type Task, type View } from "./api";
 import { BriefingGroups, type Briefing, type BriefingPlan } from "./proactive";
 import { PersonalActions } from "./personal-actions";
 
@@ -15,30 +15,12 @@ type Work = {title:string; task?:string; repository?:string; intent?:string; url
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
   items?:{title:string; detail?:string; url?:string; task?:string}[];
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
-const repositoryFrom = (text:string) => text.replace(/https?:\/\/(?:www\.)?github\.com\//gi,"")
-  .match(/(?:^|\s)([a-z0-9_.-]+\/[a-z0-9_.-]+)(?=$|[\s/#?,!])/i)?.[1]?.replace(/\.(?:git)?$/i,"");
-const preparationFields:Record<string,{field:keyof Action;question:string}[]> = {
-  "coding.run":[{field:"repository",question:"Which repository? Reply with owner/repo."}],
-  "email.send":[{field:"to",question:"What email address should receive the message?"},{field:"subject",question:"What’s the subject?"},{field:"body",question:"What should the message say? Reply with the full text."}],
-  "email.draft":[{field:"to",question:"What email address should this draft go to?"},{field:"subject",question:"What’s the subject?"},{field:"body",question:"What should the draft say? Reply with the full text."}],
-  "github.comment":[{field:"repository",question:"Which repository? Reply with owner/repo."},{field:"number",question:"What’s the issue or pull request number?"},{field:"body",question:"What should the comment say? Reply with the full text."}],
-  "github.issue":[{field:"repository",question:"Which repository? Reply with owner/repo."},{field:"title",question:"What’s the issue title?"},{field:"body",question:"What should the issue description say?"}],
-  "calendar.create":[{field:"title",question:"What’s the event title?"},{field:"start",question:"When should it start? Include the date and offset, for example 2026-12-03T10:00:00-08:00."},{field:"end",question:"When should it end? Use the same date and time format."},{field:"timezone",question:"Which time zone should I use? For example America/Los_Angeles."}],
+type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string};
+const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
+  approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
+  connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
 };
-const checklistPaths = (message:string) => message.split("\n").slice(1).map(line=>line.match(/^\d+\. (.+)$/)?.[1]??"").filter(Boolean);
-function chosenChecklist(prompt:string, paths:string[]) {
-  const text = prompt.trim().replace(/[.!?]+$/,"");
-  const numbered = text.match(/^([1-8])(?:\s*[.):-]\s*|\s+)?(.*)$/);
-  if (numbered) {
-    const item = paths[Number(numbered[1])-1];
-    const rest = numbered[2].trim();
-    if (item && (rest==="" || rest===item || item.endsWith("/"+rest))) return item;
-    const named = paths.find(path=>path===rest || path.endsWith("/"+rest));
-    if (named) return named;
-  }
-  return paths.find(path=>path===text) ?? (paths.filter(path=>path.endsWith("/"+text)).length===1 ? paths.find(path=>path.endsWith("/"+text)) : undefined);
-}
-export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; run?:string; action?:{label:string; run:()=>void; confirm?:boolean}};
+export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
 
 function useWork() {
   const workflows = useQuery({queryKey:["workflows"],queryFn:()=>api<Workflow[]>("workflows"),
@@ -143,9 +125,8 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
 
   const [busy,setBusy] = useState(false);
   const [problem,setProblem] = useState("");
-  const [pending,setPending] = useState<{tool:string; payload:Action; field:keyof Action}>();
-  const [reviewFollowup,setReviewFollowup] = useState<{goal:string; project?:string; checklists?:string[]}>();
-  const [taskChoice,setTaskChoice] = useState<{goal:string; tasks:{id:string; title:string}[]}>();
+  const [cloudConsent,setCloudConsent] = useState(false);
+  const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const preparing = useRef(false);
   const messageArea = useRef<HTMLDivElement>(null);
   const latestTurn = useRef<HTMLLIElement>(null);
@@ -163,7 +144,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
     return [...previous,{question:"",...result}].slice(-10);
   });
 
-  async function stage(path:"runs"|"tasks"|"workflows", payload:unknown, projectReviewGoal="") {
+  async function stage(path:"runs"|"tasks", payload:unknown) {
     if (preparing.current) return;
     preparing.current = true;
     setBusy(true);
@@ -172,34 +153,14 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
       const result = await api<{id:string}>(path,"POST",payload);
       void client.invalidateQueries({queryKey:[path]});
       void client.invalidateQueries({queryKey:["overview"]});
-      say({text:path==="tasks"?"I created the task.":undefined,
-        workflow:path==="workflows"?result.id:undefined,
-        run:path==="runs"?result.id:undefined,
-        action:path==="tasks"?{label:"Open task",run:()=>openTask(result.id)}:undefined});
-      if(path==="tasks")openTask(result.id);
-    } catch (e) {
-      const message = e instanceof Error?e.message:"Preparation failed. Try again.";
-      // TODO: Consume structured project resolution, evidence and slot choices when preparation can stream intermediate steps.
-      const review = typeof payload==="object" && payload ? payload as {project?:string} : {};
-      const checklists = checklistPaths(message);
-      if (projectReviewGoal && e instanceof ApiError && e.status===422 && message.startsWith("Which project")) {
-        setReviewFollowup({goal:projectReviewGoal});
-        say({text:message});
-      } else if (projectReviewGoal && e instanceof ApiError && e.status===422 && message.startsWith("Which checklist") && checklists.length) {
-        setReviewFollowup({goal:projectReviewGoal,project:review.project,checklists});
-        say({text:message});
-      } else if (message==="Calendar authorization unavailable") {
-        say({text:"Google Calendar couldn’t renew its authorization. Reconnect the same account, then retry your request.",
-          action:{label:"Reconnect Google Calendar",run:()=>navigate("connections")}});
-      } else if (/^(?:Connect |Connection unavailable|Authorize |Select the (?:calendar|repository))/.test(message)) {
-        say({text:message,action:{label:"Open Connections",run:()=>navigate("connections")}});
-      } else if (message==="Enable the isolated runner before requesting a live run" || message==="Repository is outside the configured coding allowlist") {
-        say({text:message,action:{label:"Open coding sessions",run:()=>navigate("coding")}});
-      } else if (!projectReviewGoal && path==="workflows" && /(?:Ollama|explicit steps|supported plan)/i.test(message)) {
-        say({text:"I need a more specific action to prepare this. For a file, send `Create file folder/notes.md:` followed by the full contents on the next line. For a Calendar event, email, or GitHub issue, tell me which action to prepare and I’ll ask for the details. You can also enable local Ollama in Settings for free-form plans."});
+      if(path==="tasks") {
+        say({text:"I created the task.",action:{label:"Open task",run:()=>openTask(result.id)}});
+        openTask(result.id);
       } else {
-        setProblem(message);
+        say({run:result.id});
       }
+    } catch (e) {
+      setProblem(e instanceof Error?e.message:"Preparation failed. Check Activity before trying again.");
     } finally {
       preparing.current = false;
       setBusy(false);
@@ -209,279 +170,68 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
   function prepareWork(work:Work) {
     const tool = work.repository?"coding.run":"task.update";
     const payload = work.repository?{repository:work.repository,intent:work.intent,
-      prompt:"Work on "+work.title+"."+(work.url?"\nGitHub issue: "+work.url:"\nContinuum task: "+work.task)+
-      "\nCheck the current state and scope before editing. Report what you changed and verified."}:
+      prompt:"Work on "+work.title+"."+(work.url?"\nGitHub issue: "+work.url:"\nContinuum task: "+work.task)}:
       {status:"in_progress",body:"Start working on "+work.title+"."};
-    return stage("runs",{tool,payload,task:work.task,startWork:true});
+    void stage("runs",{tool,payload,task:work.task,startWork:true});
   }
-
-  function collect(tool:string, payload:Action) {
-    const missing = preparationFields[tool].find(({field})=>!payload[field]);
-    if (missing) {
-      setPending({tool,payload,field:missing.field});
-      say({text:missing.question+" Reply “cancel” to stop preparing."});
-      return;
-    }
-    setPending(undefined);
-    if (tool==="calendar.create"||tool==="github.issue") {
-      void stage("workflows",{goal:payload.title,steps:[{tool,payload}]});
-    } else {
-      void stage("runs",{tool,payload});
-    }
-  }
-
 
   async function ask(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = question.trim();
-    if (!prompt||busy||preparing.current) return;
-    const q = prompt.toLowerCase().replaceAll("’","'").replace(/^please\s+/,"");
-    const add = (result:Omit<Turn,"question">) => {append({question:prompt,...result});setQuestion("");};
-    const show = (id:string) => {
-      const target=document.getElementById(id);
-      if(target?.checkVisibility())target.focus();
-      else navigate("agent");
-    };
+    if (!prompt || preparing.current) return;
+    preparing.current = true;
+    setBusy(true);
     setProblem("");
-    if (reviewFollowup) {
-      if (/^cancel[.!]?$/.test(q)) {
-        setReviewFollowup(undefined);
-        add({text:"Preparation canceled."});
-        return;
+    setQuestion("");
+    setCloudConsent(false);
+    append({question:prompt});
+    const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
+    const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
+    const workflow = turns.findLast(turn=>turn.workflow)?.workflow;
+    const bounded = (value:string) => new TextDecoder().decode(new TextEncoder().encode(value).slice(0,2996));
+    const history = turns.slice(-8).map(turn=>({
+      question:bounded(turn.question),answer:bounded(turn.text||turn.answer?.answer||""),
+    }));
+    try {
+      const reply = await api<HomeReply>("assistant/turn","POST",{
+        message:prompt,history,recentEntity,workflow,cloudConsent:settings?.inference==="cloud"&&cloudConsent,
+      });
+      if (reply.workflow || reply.run) {
+        void client.invalidateQueries({queryKey:[reply.workflow?"workflows":"runs"]});
+        void client.invalidateQueries({queryKey:["overview"]});
       }
-      if (reviewFollowup.checklists?.length) {
-        const picked=chosenChecklist(prompt, reviewFollowup.checklists);
-        if (!picked) {
-          add({text:"Reply with the checklist number or its exact path. Reply “cancel” to stop."});
-          return;
-        }
-        const next=reviewFollowup;
-        setReviewFollowup(undefined);
-        add({});
-        void stage("workflows",{goal:next.goal,projectReview:true,...(next.project?{project:next.project}:{}),checklist:picked},next.goal);
-        return;
+      if (reply.replaces) {
+        setTurns(previous=>previous.map(turn=>turn.workflow===reply.replaces?{...turn,workflow:undefined,text:"This proposal was replaced."}:turn));
       }
-      const goal=reviewFollowup.goal;
-      setReviewFollowup(undefined);
-      add({});
-      void stage("workflows",{goal,projectReview:true,project:prompt},goal);
-      return;
-    }
-    if (taskChoice) {
-      if (/^cancel[.!]?$/.test(q)) {
-        setTaskChoice(undefined);
-        add({text:"Preparation canceled."});
-        return;
+      const view = reply.view || (reply.connectCalendar || reply.connectGitHub ? "connections" : undefined);
+      let action:Turn["action"];
+      if (view) {
+        action = {label:homeDestinations[view],run:()=>{
+          if (view==="approvals") {
+            const inbox = document.getElementById("review-inbox");
+            if (inbox?.checkVisibility()) inbox.focus();
+            else navigate("agent");
+          } else navigate(view);
+        }};
+      } else if (reply.taskTitle) {
+        const title = reply.taskTitle;
+        action = {label:"Create task",run:()=>{
+          if (preparing.current) return;
+          setTurns(previous=>previous.map(turn=>turn.action===action?{...turn,action:undefined}:turn));
+          void stage("tasks",{title});
+        }};
+      } else if (reply.work) {
+        const work = reply.work;
+        action = {label:"Prepare this work",run:()=>prepareWork(work)};
       }
-      const index=/^[1-8]$/.test(prompt)?Number(prompt)-1:-1;
-      const picked=index>=0?taskChoice.tasks[index]:taskChoice.tasks.find(item=>item.title.toLowerCase()===q);
-      if (!picked) {
-        add({text:"Reply with the task number or its exact name. Reply “cancel” to stop."});
-        return;
-      }
-      const goal=taskChoice.goal;
-      setTaskChoice(undefined);
-      add({text:"I found "+picked.title+"."});
-      void stage("workflows",{task:picked.id,goal});
-      return;
-    }
-    const offer = (text:string,label:string,run:()=>void) => {
-      let used = false;
-      const accept = () => {
-        if (used || preparing.current) return;
-        used = true;
-        setTurns(previous=>previous.map(turn=>turn.action?.run===accept?{...turn,action:undefined}:turn));
-        run();
-      };
-      add({text,action:{label,run:accept,confirm:true}});
-    };
-    if (pending) {
-      if (/^cancel[.!]?$/.test(q)) {
-        setPending(undefined);
-        add({text:"Preparation canceled."});
-        return;
-      }
-      const value = pending.field==="repository"?repositoryFrom(prompt):pending.field==="number"?prompt.replace(/^#/,""):prompt;
-      const valid = value && (pending.field!=="to"||/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(value))
-        && (pending.field!=="number"||/^[1-9]\d*$/.test(value))
-        && (!["start","end"].includes(pending.field)||(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(value)&&Number.isFinite(Date.parse(value))));
-      add({text:valid?"Got it.":"I couldn’t use that value."});
-      collect(pending.tool,valid?{...pending.payload,[pending.field]:value}:pending.payload);
-      return;
-    }
-    const lastAction = turns.at(-1)?.action;
-    if (lastAction?.confirm && /^(?:yes(?:,? please)?|go ahead|do it|prepare it|sounds good)[.!]?$/.test(q)) {
-      add({text:"I’ll use the details from your request."});
-      lastAction.run();
-      return;
-    }
-    if (/^(?:(?:can|could) (?:we|you) )?start (?:that|this|the) (?:work|task|item|issue)(?: now)?[.!?]*$/.test(q)) {
-      const last = turns.at(-1)?.answer;
-      if (last?.work) {
-        add({});
-        void prepareWork(last.work);
-      } else if (last?.connectGitHub) {
-        add({text:last.answer,action:{label:"Open GitHub Connections",run:()=>navigate("connections")}});
-      } else {
-        add({text:"Which task or GitHub issue should I prepare? You can ask for the next open item in a project."});
-      }
-      return;
-    }
-    if (/^(?:help|what can you (?:do|help me with))[?.!]*$/.test(q)) {
-      add({text:"Ask about something you remember, create a task, prepare a personal workflow or coding run, check activity, or ask to open a workspace setting."});
-    } else if (/^(?:approve|accept|run (?:it|that))\b|^sounds good[.!]?$/.test(q)) {
-      add({text:"Open the action to review its exact steps and approve it.",action:{label:"Go to review inbox",run:()=>show("review-inbox")}});
-    } else if (/\b(prepared|awaiting approval|ready for review|recommend this|why did you recommend|for my review)\b/.test(q)&&!/^prepare\b/.test(q)) {
-      add({text:"Open a review to see what’s prepared, the supporting evidence, and the proposed changes.",action:{label:"Go to review inbox",run:()=>show("review-inbox")}});
-    } else if (/\b(today|daily briefing|needs my attention)\b/.test(q)&&/\b(important|briefing|attention|due)\b/.test(q)) {
-      const titles = data?.suggestions.slice(0,3).map(item=>item.title);
-      add(titles?.length?{text:"Your briefing highlights "+titles.join(", ")+".",action:{label:"Go to daily briefing",run:()=>show("daily-briefing")}}:
-        {text:"There are no new priorities in your briefing."});
-    } else if (/\b(finished|completed|did you do|execution history)\b/.test(q)&&/\b(you|history)\b/.test(q)&&
-      !/^(?:what (?:did you (?:do|finish|complete)|have you (?:done|finished|completed))|(?:show (?:me )?)?(?:the )?execution history) (?:for|on|in)\s+\S/.test(q)) {
-      const yesterday = new Date();
-      yesterday.setDate(yesterday.getDate()-1);
-      const dated = /\byesterday\b/.test(q);
-      const records = [...(client.getQueryData<Workflow[]>(["workflows"])??[]).filter(item=>item.state==="completed").map(item=>({title:item.title||item.goal,at:item.completed_at})),
-        ...(client.getQueryData<Run[]>(["runs"])??[]).filter(item=>item.state==="verified").map(item=>({title:item.title||item.payload.subject||item.payload.title||tools[item.tool],at:item.completed_at}))];
-      const finished = records.filter(item=>item.at&&(!dated||new Date(item.at).toDateString()===yesterday.toDateString()))
-        .sort((a,b)=>b.at!.localeCompare(a.at!)).slice(0,3).map(item=>item.title);
-      add({text:finished.length?finished.join(" · "):dated?"I didn’t find any completed actions from yesterday.":"Your activity history shows completed actions and receipts.",
-        action:{label:"Open Activity",run:()=>navigate("agent")}});
-    } else {
-      const task = prompt.match(/^(?:please\s+)?(?:(?:create|add|make) (?:a )?task(?: (?:to|for))?|remind me to)(?:[: ]+)\s*(.+)$/i);
-      if (task) {
-        const title = task[1].slice(0,240);
-        offer("Create the task “"+title+"”?", "Create task",()=>void stage("tasks",{title}));
-        return;
-      }
-      if (/^(?:show|open|view|check)\b.*\b(?:coding (?:runs?|sessions?|agent)|code review history)\b/.test(q)) {
-        add({text:"Coding sessions contains previous reviews, patches, and runner results.",action:{label:"Open coding sessions",run:()=>navigate("coding")}});
-        return;
-      }
-      const repository = repositoryFrom(prompt);
-      const explicitCoding = /^(?:use|ask|have|run|start|prepare|delegate)\b.*\b(?:codex|claude code|grok build|antigravity|coding agent|coding run)\b/.test(q);
-      const destination: [RegExp,View,string][] = [
-        [/^(?:open|show|browse|manage)\b.*\b(?:memory|indexed (?:sources|documents)|project history)\b|\b(?:cloud|advanced) memory search\b/,"memory","Open Memory"],
-        [/^(?:open|show|manage|view)\b.*\b(?:open loops|commitments|my tasks|task list)\b/,"loops","Open tasks"],
-        [/^(?:open|show|view|inspect)\b.*\b(?:activity|receipts?|run history|failed (?:runs?|actions?))\b/,"agent","Open Activity"],
-        [/^(?:connect|disconnect|reconnect|authorize|revoke|manage)\b.*\b(?:accounts?|connections|gmail|(?:google )?calendar|github|folders?)\b|^(?:open|show)\b.*\b(?:connections|connected accounts|folder access)\b/,"connections","Open Connections"],
-        [/^(?:import|pause|resume|enable|disable|change|open|show)\b.*\b(?:imports?|chatgpt|claude|monitoring|preparation|settings|privacy|models?|permissions)\b|^import\b/,"settings","Open Settings"],
-      ];
-      const scheduleQuestion = /^show (?:me )?(?:what(?:'s| is) (?:on my calendar|scheduled)|my (?:calendar|schedule))\b.*\b(?:today|tomorrow|week|days)\b/.test(q);
-      const handoff = scheduleQuestion ? undefined : destination.find(([pattern])=>pattern.test(q));
-      if (handoff) {
-        const [,view,label] = handoff;
-        add({text:"You can choose what to use or change there.",action:{label,run:()=>navigate(view)}});
-        return;
-      }
-      const field = (name:string) => prompt.match(new RegExp("^"+name+":[ \t]*(.+)$","im"))?.[1].trim();
-      const body = prompt.match(/^Body:[ \t]*([\s\S]+)$/im)?.[1].trim();
-      const email = /^(?:send|draft|write|prepare) (?:an? )?(?:email|gmail message)\b/.test(q);
-      const comment = /^(?:post|create|write) (?:a )?(?:github )?comment\b/.test(q);
-      if (email||comment) {
-        const tool = comment?"github.comment":q.startsWith("send")?"email.send":"email.draft";
-        const to = prompt.match(/\bto\s+([^\s@,]+@[^\s@,]+\.[^\s@,]+)\b/i)?.[1];
-        const number = prompt.match(/#([1-9]\d*)\b/)?.[1];
-        const payload = comment?{repository,number,body}:{to:field("To")??to,subject:field("Subject"),body};
-        add({});
-        collect(tool,payload);
-        return;
-      }
-      const issue = /^(?:create|open|file|prepare) (?:an? )?(?:github )?issue\b/.test(q);
-      const calendar = /^(?:create|schedule|prepare) (?:an? )?(?:calendar event|event)\b/.test(q);
-      if (issue||calendar) {
-        const tool = issue?"github.issue":"calendar.create";
-        const title = field("Title")??prompt.match(/["“]([^"”]+)["”]/)?.[1];
-        add({});
-        collect(tool,issue?{title,repository,body}:{title,start:field("Starts"),end:field("Ends"),timezone:field("Time zone"),attendees:[]});
-        return;
-      }
-      const file = prompt.match(/^(?:please\s+)?(create|update|edit) file (.+):\r?\n([\s\S]+)$/i);
-      if (file) {
-        const tool = file[1].toLowerCase()==="create"?"file.create":"file.edit";
-        const goal = file[1]+" file "+file[2];
-        add({});
-        void stage("workflows",{goal,steps:[{tool,payload:{file:{path:file[2]},body:file[3]}}]});
-        return;
-      }
-      const projectReview = /^(?:(?:can|could|would|will) you )?(?:please )?(?:review|check|look at|go through|update|edit|revise)\b/.test(q)
-        && /\b(?:update|edit|revise)\b[^.!?;]*\bchecklist\b/.test(q)
-        && /\b(?:schedule|reserve|block|book)\b[^.!?;]*\b(?:time|session|slot|calendar|event|minutes?|hours?)\b/.test(q)
-        && !/\b(?:do not|don't|never|without)\s+(?:update|edit|revise|schedule|reserve|block|book)\b/.test(q);
-      if (projectReview) {
-        add({});
-        void stage("workflows",{goal:prompt,projectReview:true},prompt);
-        return;
-      }
-      let coordinated: {action:string; note?:string} = {action:explicitCoding?"coding":"fallback"};
-      if (!explicitCoding) {
-        setBusy(true);
-        try { coordinated = await api("assistant/route","POST",{message:prompt}); }
-        catch { coordinated = {action:"fallback"}; }
-        setBusy(false);
-      }
-      const fallback = coordinated.action==="fallback";
-      const outcome = fallback && /^(?:review|check|look at|go through|finish|handle)\b/.test(q)
-        && /\b(?:update|edit|revise|create|write|schedule|reserve|block|book|draft|file|open)\b/.test(q)
-        && /\b(?:checklist|calendar|event|email|issue|document|\.md|\.txt)\b/.test(q);
-      if (outcome || coordinated.action==="workflow" || coordinated.action==="project_review") {
-        add({});
-        void stage("workflows", coordinated.action==="project_review"?{goal:prompt,projectReview:true}:{goal:prompt}, coordinated.action==="project_review"?prompt:"");
-        return;
-      }
-      if (coordinated.action==="coding" || fallback && /^(?:fix|debug|refactor|implement|review|triage|audit)\b/.test(q)
-        && (!!repository || /\b(?:code|repository|repo|pull request|pr|tests?)\b/.test(q))) {
-        const intent = /\b(?:review|audit)\b/.test(q) ? "review" : /\btriage\b/.test(q) ? "triage" : "coding";
-        const agent = /\bclaude code\b/.test(q) ? "claude" : /\bcodex\b/.test(q) ? "codex" :
-          /\bgrok build\b/.test(q) ? "grok" : /\bantigravity\b/.test(q) ? "antigravity" : undefined;
-        add({});
-        collect("coding.run",{repository,prompt,intent,agent});
-        return;
-      }
-      if (coordinated.action==="clarify" && coordinated.note) {
-        add({text:coordinated.note});
-        return;
-      }
-      setBusy(true);
-      try {
-        if (coordinated.action!=="memory" && /^(?:prepare|draft|schedule|plan|create|update|edit|write|move|send|take care of|follow up)\b/.test(q)) {
-          if (/\b(follow-ups|everything|unfinished)\b/.test(q)) {
-            const focus = await api<Pick<Task,"id"|"title">[]>("workflows/focus");
-            if (focus.length!==1) {
-              if (focus.length>1) {
-                setTaskChoice({goal:prompt,tasks:focus.map(item=>({id:item.id,title:item.title}))});
-                add({text:"Several tasks match. Reply with a number or the exact name.\n"+focus.map((item,index)=>`${index+1}. ${item.title}`).join("\n")});
-              } else add({text:"No confirmed tasks are available to plan from.",action:{label:"Open Commitments",run:()=>navigate("loops")}});
-              return;
-            }
-            const item = focus[0];
-            add({text:"I found "+item.title+"."});
-            await stage("workflows",{task:item.id,goal:prompt});
-            return;
-          }
-          add({});
-          await stage("workflows",{goal:prompt});
-        } else {
-          const previous = turns.findLast(turn=>turn.answer)?.answer?.context;
-          const answer = await api<Answer>("memory/search","POST",{question:prompt,cloudConsent:false,assistant:true,
-            recentEntity:!previous?.ambiguous&&previous?.projects?.length===1?previous.projects[0].id:undefined});
-          const work = answer.work;
-          if (work && /^(?:(?:can we|could you) )?start (?:work on )?(?:the )?next\b/.test(q)) {
-            add({answer});
-            await prepareWork(work);
-          } else {
-            add({answer,workflow:answer.workflow,action:answer.connectCalendar?{label:"Open Connections",run:()=>navigate("connections")}:
-              answer.connectGitHub?{label:"Open GitHub Connections",run:()=>navigate("connections")}:
-              work?{label:"Prepare this work",run:()=>void prepareWork(work)}:undefined});
-          }
-        }
-      } catch (e) {
-        setProblem(e instanceof Error?e.message:"The request could not be completed.");
-      } finally { setBusy(false); }
+      say({answer:reply,workflow:reply.workflow,run:reply.run,clarification:reply.question,action});
+    } catch (e) {
+      setProblem(e instanceof Error?e.message:"The request could not be completed.");
+    } finally {
+      preparing.current = false;
+      setBusy(false);
     }
   }
-
 
   return <section className="assistant-conversation" aria-label="Conversation">
     <header className="conversation-header">
@@ -561,10 +311,14 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
     <div className="conversation-footer">
       <form onSubmit={ask} className="assistant-composer">
         <label className="sr-only" htmlFor="assistant-question">Ask Continuum</label>
-        <div className="assistant-input"><Textarea id="assistant-question" value={question} maxLength={1000}
-          onChange={event=>setQuestion(event.target.value)} placeholder={pending||reviewFollowup?"Reply with the requested detail…":"Message Continuum…"} rows={1}
+        <div className="assistant-input"><Textarea id="assistant-question" value={question} maxLength={3000}
+          onChange={event=>setQuestion(event.target.value)} placeholder={turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…"} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
           <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
+        {settings?.inference==="cloud"&&<label className="check">
+          <input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
+          Allow cloud processing of this message, recent conversation, and retrieved context
+        </label>}
       </form>
 
     </div>
