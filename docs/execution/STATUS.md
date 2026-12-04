@@ -2,6 +2,10 @@
 
 The integration worktree is `/private/tmp/continuum-phase-7-9` on `codex/phase-7-9-follow-through`, based on `5d2e3b60ee15134b85a7916503b0292c8ec934e1`. The candidate combines the preserved Phase 7B work, Phase 7A and 8 changes, Phase 9 sequences, and the fixes from this review. The original candidate worktrees and recovery archive are available from the [handoff](HANDOFF.md).
 
+## Combined local release
+
+The local release branch combines the Phase 7–9 candidate and the deployed UI simplification at `330f8a1`. The candidate checks below describe its original checkout. The combined tree retains the deployed Activity migration `020.sql`, carries forward coding workflows and decision resolution as `021.sql` and `022.sql`, and adds the trial feedback timestamp as `023.sql`.
+
 ## Implementation and remaining acceptance
 
 | Phase | Current candidate | Open work or evidence |

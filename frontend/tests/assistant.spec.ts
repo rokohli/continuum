@@ -13,21 +13,15 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   const nav = page.getByRole("navigation",{name:"Main navigation"});
   await expect(nav.getByRole("button")).toHaveText(["Home","Activity","Memory","Settings"]);
-  const setup = page.getByRole("region",{name:"Set up your workspace"});
-  await setup.getByRole("button",{name:"Set up sources"}).click();
-  await expect(page).toHaveURL(/view=settings#connections$/);
-  await expect(page.getByRole("heading",{name:"Connections",exact:true})).toBeVisible();
-  await expect(page.getByRole("heading",{name:"Gmail",exact:true})).toBeVisible();
-  await page.goBack();
-  await page.getByText("Try sample data",{exact:true}).click();
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
-  await expect(setup).toHaveCount(0);
   await page.getByRole("button",{name:"Dismiss notification"}).click();
+  await page.getByRole("button",{name:"Home",exact:true}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
   const input = conversation.getByLabel("Ask Continuum");
-  await conversation.getByRole("button",{name:"Find a project decision"}).click();
-  await expect(input).toHaveValue("What did I decide about my project architecture?");
+  await input.fill("What did I decide about my project architecture?");
   await expect(input).toBeFocused();
   await input.press("Enter");
   await expect(conversation.getByText(/Go modular monolith/).first()).toBeVisible();
@@ -47,7 +41,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.fill("do i have anything on my calendar for this coming week");
   await input.press("Enter");
   await expect(conversation.getByText(/Connect Google Calendar in Settings/)).toBeVisible();
-  await expect(conversation.getByRole("button",{name:"Open Settings"})).toBeVisible();
+  await expect(conversation.getByRole("button",{name:"Open Connections"})).toBeVisible();
   await page.route("**/api/memory/search", route=>route.fulfill({json:{
     answer:"Here’s what’s on your selected calendars for Nov 30–Dec 6, 2026.",
     items:[{title:"Weekly sync",detail:"Mon, Nov 30, 10:00 AM PST",url:"https://calendar.google.com/calendar/event?eid=fixture"}],
@@ -75,6 +69,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.keyboard.press("Escape");
   const workflow="11111111-2222-4444-8888-999999999999";
   await page.route("**/api/workflows",route=>route.fulfill({json:[{id:workflow,goal:"Review mobile fixture",state:"awaiting_approval"}]}));
+  await page.route("**/api/overview",route=>route.fulfill({json:{demo:true,approval:1}}));
   await page.route("**/api/workflows/"+workflow,route=>route.fulfill({json:{
     id:workflow,goal:"Review mobile fixture",state:"awaiting_approval",version:1,expires_at:"2030-01-01T00:00:00Z",evidence:{},
     steps:[{id:"step",tool:"file.create",payload:{file:{displayPath:"work/mobile.md",diff:"+Fixture"}}}],
@@ -117,7 +112,11 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
     {id:"gmail-step",workflow_step:2,workflow_retries:0,tool:"email.draft",account:"workspace@example.test",state:"approval",
       payload:{to:"teammate@example.test",subject:"Re: Atlas review",body:"Hi,\n\nThanks for your message.\n"}},
   ];
-  await context.route("**/api/workflows", route=>route.fulfill({json:[{id,goal:"Reserve time and prepare a reply for Atlas",state,task:"atlas-task",automatic:true,created_at:new Date().toISOString()}]}));
+  await context.route("**/api/workflows", route=>route.fulfill({json:[
+    {id,goal:"Reserve time and prepare a reply for Atlas",state,task:"atlas-task",automatic:true,created_at:new Date().toISOString()},
+    {id:"expired-ack",title:"Draft a reply for Atlas",goal:"Prepare an acknowledgment whose authorization window has elapsed.",state:"expired",activity_group:"history"},
+    {id:"running-work",title:"Review Atlas docs",goal:"Internal fixture instructions for checking the project documents.",state:"running",activity_group:"running"},
+  ]}));
   await page.route("**/api/workflows/"+id, route=>route.fulfill({json:{
     id,state,plan_hash:hash,version:1,goal:"Reserve time and prepare a reply for Atlas",expires_at:new Date(Date.now()+86400000).toISOString(),
     evidence:{reason:"A confirmed review request is due soon.",sourceTitle:"Atlas review request"},steps,
@@ -145,7 +144,6 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await page.reload();
   const inbox = page.getByRole("region",{name:"Needs your approval"});
   const review = inbox.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"});
-  await expect(page.getByText("Also surfaced by monitoring")).toBeVisible();
   await expect(page.getByText("Send the Atlas review by Monday")).toHaveCount(0);
   await expect(review).toHaveCount(1);
   if (process.env.CONTINUUM_SCREENSHOTS) {
@@ -177,16 +175,22 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await expect(dialog.getByRole("status")).toHaveText("Awaiting check");
   await page.getByRole("button",{name:"Activity",exact:true}).click();
   const attention=page.getByRole("region",{name:"Needs your attention"});
+  await expect(attention.getByText("Draft a reply for Atlas")).toHaveCount(0);
+  await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Draft a reply for Atlas")).toBeVisible();
+  await expect(page.getByRole("region",{name:"In progress"}).getByText("Review Atlas docs")).toBeVisible();
+  await expect(page.getByText("Internal fixture instructions for checking the project documents.",{exact:true})).toHaveCount(0);
   await attention.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"}).click();
   await dialog.getByRole("button",{name:"Check calendar outcome"}).click();
   await expect(dialog.getByRole("status")).toHaveText("Complete");
-  await expect(page.getByRole("region",{name:"What happened"}).getByText("Reserve time and prepare a reply for Atlas").first()).toBeVisible();
+  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
+  await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Reserve time and prepare a reply for Atlas").first()).toBeVisible();
   expect(recoveries).toBe(1);
   if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"activity.png"),fullPage:true,animations:"disabled"});
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByText("Diagnostics and audit log",{exact:true}).click();
+  await page.getByRole("link",{name:"Advanced",exact:true}).click();
+  await page.getByRole("button",{name:"Diagnostics and audit log",exact:true}).click();
   await expect(page.getByText("Diagnostics",{exact:true})).toBeVisible();
-  await page.getByText("Diagnostics and audit log",{exact:true}).click();
+  await page.getByRole("button",{name:"Hide diagnostics and audit log",exact:true}).click();
   if (process.env.CONTINUUM_SCREENSHOTS) {
     await page.evaluate(()=>window.scrollTo(0,0));
     await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"settings.png"),animations:"disabled"});
@@ -491,6 +495,7 @@ test("Settings can restore the default project work hours", async ({page}) => {
   await page.getByLabel("Password").fill("Synthetic hours workspace passphrase");
   await page.getByRole("button", {name:"Create account", exact:true}).click();
   await page.getByRole("button", {name:"Settings", exact:true}).click();
+  await page.getByRole("link",{name:"Privacy and account",exact:true}).click();
   const custom = page.getByRole("checkbox", {name:"Use custom weekday hours"});
   await expect(custom).not.toBeChecked();
   await custom.check();

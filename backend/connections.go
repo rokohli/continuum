@@ -614,6 +614,12 @@ func (a *app) disconnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE proactive_monitor
+ SET config=config||jsonb_build_object('sources',(config->'sources')-$2::text,
+   'enabled',config->>'enabled'='true' AND jsonb_array_length(config->'sources')>1)
+ WHERE owner=$1 AND config->'sources' ? $2::text`, owner, provider)
+	}
+	if err == nil {
 		_, err = tx.Exec(ctx, `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND (target=$2 OR (kind='run' AND NOT EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND id=jobs.target AND state IN('queued','executing'))))`, owner, id)
 	}
 	if err == nil {

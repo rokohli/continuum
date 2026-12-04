@@ -53,7 +53,7 @@ func projectCalendarTiming(goal, clarification, defaultZone string, p *action) e
 	if projectAvailableSlot.MatchString(goal) && !projectDeclinedSlot.MatchString(goal) {
 		p.Start, p.End, p.Timezone = "", "", ""
 	} else if projectCalendarDate.MatchString(goal) && !calendarTimesUsable(*p) {
-		return errors.New("I couldn’t confirm the requested Calendar time. Provide the start, end, and time zone")
+		return errors.New("I couldn’t confirm the requested Calendar time. Provide the start, end, and time zone, or ask for the next available slot")
 	}
 	return nil
 }

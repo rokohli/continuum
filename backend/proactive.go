@@ -322,20 +322,15 @@ func baseProactiveSignals(ctx context.Context, tx pgx.Tx, owner string, s proact
 		p.confidence = int(c.confidence*100 + .5)
 		key := c.key
 		if s.provider == "gmail" {
-			body := s.Body
-			if quote := quotedMail.FindStringIndex(body); quote != nil {
-				body = body[:quote[0]]
-			}
+			p.due = c.due
 			switch {
 			case c.status == "waiting":
 				p.reason = "mail_followup"
 				p.confidence = 78
 			case s.Meta.Outbound:
 				p.reason = "mail_commitment"
-				p.due = dueDate(mailPromise.FindString(body), s.At, now.Location().String())
 			default:
 				p.reason = "mail_reply"
-				p.due = dueDate(mailRequest.FindString(body), s.At, now.Location().String())
 				p.confidence = max(p.confidence, 80)
 			}
 			if p.due != nil && p.due.Before(now.AddDate(0, 0, -2)) {

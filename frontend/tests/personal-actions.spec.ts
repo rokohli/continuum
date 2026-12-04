@@ -11,12 +11,14 @@ test("reviews an exact file workflow, applies it, and reads back the result", as
   await page.getByLabel("Password").fill(password!);
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Choose folders",exact:true}).click();
   await page.getByRole("checkbox",{name:"work",exact:true}).check();
   await page.getByRole("checkbox",{name:"Allow Continuum to edit these folders",exact:true}).check();
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
 
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Plan a workflow",exact:true}).click();
   const actions=page.getByRole("dialog");
   await actions.getByLabel("Goal",{exact:true}).fill("Write my project review");
@@ -34,6 +36,7 @@ test("reviews an exact file workflow, applies it, and reads back the result", as
   await expect(review.getByText("Changes since version 1")).toBeVisible();
   await review.getByRole("button",{name:"Approve version 2"}).click();
   await expect(review.getByRole("status")).toHaveText("Complete",{timeout:18_000});
+  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Plan a workflow",exact:true}).click();
   await actions.getByText("Read a local document",{exact:true}).click();
   await actions.getByLabel("Document path",{exact:true}).fill("work/browser-review.md");

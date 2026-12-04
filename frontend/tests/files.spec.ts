@@ -11,9 +11,11 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByLabel("Password").fill(password!);
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Choose folders",exact:true}).click();
   await page.getByRole("checkbox",{name:"approved",exact:true}).check();
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Change folders",exact:true}).click();
   await page.getByRole("dialog",{name:"Local folders"}).getByText("Indexing",{exact:true}).click();
   await expect(page.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
@@ -25,7 +27,8 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await expect(page.getByRole("button",{name:"Resume indexing"})).toBeVisible();
   await page.getByRole("button",{name:"Resume indexing"}).click();
   await page.getByRole("button",{name:"Reindex files"}).click();
-  await page.getByRole("button",{name:"Close",exact:true}).click();
+  await page.getByRole("dialog",{name:"Local folders"}).getByRole("button",{name:"Close",exact:true}).click();
+  await expect(page.getByRole("button",{name:"Change folders",exact:true})).toBeFocused();
   await page.getByRole("button",{name:"Memory",exact:true}).click();
   await page.getByLabel("Ask your memory").fill("sapphire calibration reference");
   await page.getByRole("button",{name:"Search",exact:true}).click();
@@ -39,6 +42,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByText("Note properties and relationships",{exact:true}).click();
   await expect(page.getByText("calibration, fixture",{exact:true})).toBeVisible();
   await expect(page.getByText("attachments/reference.png",{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Timeline",exact:true}).click();
   await expect(page.getByRole("region",{name:"Project memory"}).getByText("Verify the calibration before instrument review.")).toBeVisible();
   await page.screenshot({path:test.info().outputPath("vault-evidence.png")});
   await page.getByRole("link",{name:"approved/vault-context.md",exact:true}).first().click();
@@ -47,6 +51,8 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await expect(page.getByRole("link",{name:"approved/notes.md",exact:true}).last()).toBeVisible();
 
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Revoke access"}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();
   await expect(page.getByRole("button",{name:"Choose folders"})).toBeVisible();

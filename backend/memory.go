@@ -64,7 +64,32 @@ var mailRequest = regexp.MustCompile(`(?im)(?:^|[.!?]\s+|[:,]\s+)[ \t]*(?:(?:cou
 var mailPromise = regexp.MustCompile(`(?im)(?:^|[.!?]\s+|[:,]\s+)[ \t]*i(?:['’]ll| will| can commit to) (` + mailAction + `)`)
 var optionalMailAction = regexp.MustCompile(`(?i)\b(?:no (?:reply|response|action) (?:is )?(?:needed|required|necessary)|no need to (?:reply|respond|take action)|(?:reply|response|attendance|participation) (?:is )?optional|if (?:you(?:['’]re| are) interested|you (?:want|feel like it)|(?:it['’]s|it is) (?:helpful|useful)))\b`)
 var quotedMail = regexp.MustCompile(`(?mi)^(?:\s*>|On [^\n]+ wrote:\s*$|-{2,}\s*(?:forwarded|original) message\s*-{2,}\s*$)`)
+var mailFooter = regexp.MustCompile(`(?mi)^[ \t]*(?:confidentiality (?:notice|statement|disclaimer)\b|(?:this (?:e-mail|email|message)(?: and (?:any|its) attachments)? is intended (?:solely |only )?for)\b|if you (?:have )?received this (?:e-mail|email|message) in error\b)`)
+var routineMailAdvice = regexp.MustCompile(`(?i)^(?:(?:verify|check|confirm) (?:the )?sender\b|(?:check|review|see) (?:our|the updated|the latest) (?:privacy (?:policy|statement|notice)|terms of (?:use|service))\b|(?:report|send|forward) (?:any |this )?(?:suspicious|phishing) (?:mail|email|message)\b)`)
+var emailNoticeSubject = regexp.MustCompile(`(?i)^\s*(?:security (?:alert|notice|notification)|(?:updated? (?:to )?(?:our )?)?privacy (?:policy|notice|statement)(?: update)?)\b`)
+var emailNoticeAdvice = regexp.MustCompile(`(?i)^(?:(?:review|check) (?:your )?(?:(?:recent |account |sign-in )?activity|(?:security|privacy) settings)|(?:confirm|verify) your (?:account|identity))\b`)
 var meeting = regexp.MustCompile(`(?i)\b(?:schedule|set up|find time for|meet to|meet on|book)\b.{0,60}\b(?:meeting|call|discussion|chat|sync|monday|tuesday|wednesday|thursday|friday)\b`)
+
+func actionMailBody(body string) string {
+	for _, end := range []*regexp.Regexp{quotedMail, mailFooter} {
+		if index := end.FindStringIndex(body); index != nil {
+			body = body[:index[0]]
+		}
+	}
+	return body
+}
+
+func firstMailRequest(body, subject string) string {
+	for _, match := range mailRequest.FindAllStringSubmatch(body, -1) {
+		request := strings.TrimSpace(match[1])
+		if routineMailAdvice.MatchString(request) ||
+			(emailNoticeSubject.MatchString(subject) && emailNoticeAdvice.MatchString(request)) {
+			continue
+		}
+		return request
+	}
+	return ""
+}
 
 var workTypeRules = []struct {
 	kind    string
@@ -139,29 +164,26 @@ func discover(s source, zone string) *candidate {
 		if m.Thread != "" {
 			c.key = "mail:" + m.Thread
 		}
-		body := s.Body
-		if quote := quotedMail.FindStringIndex(body); quote != nil {
-			body = body[:quote[0]]
-		}
+		body := actionMailBody(s.Body)
 		if optionalMailAction.MatchString(body) {
 			return nil
 		}
 		commitment := mailPromise.FindStringSubmatch(body)
-		ask := mailRequest.FindStringSubmatch(body)
+		ask := firstMailRequest(body, s.Title)
 		switch {
 		case m.Outbound && commitment != nil:
 			c.title = commitment[1]
 			c.kind = "communication"
 			c.confidence = .85
-		case !m.Outbound && ask != nil:
-			c.title = ask[1]
+		case !m.Outbound && ask != "":
+			c.title = ask
 			c.kind = "communication"
 			if meeting.MatchString(c.title) {
 				c.title = "Schedule: " + s.Title
 				c.kind = "scheduling"
 				c.confidence = .84
 			}
-		case m.Outbound && ask != nil && !m.Answered:
+		case m.Outbound && ask != "" && !m.Answered:
 			c.title = "Await reply: " + s.Title
 			c.kind = "communication"
 			c.status = "waiting"
@@ -172,7 +194,12 @@ func discover(s source, zone string) *candidate {
 			c.key = "github:" + strings.ToLower(ref[1]) + "#" + ref[3]
 			c.project = ref[1]
 		}
-		c.due = dueDate(body, s.At, zone)
+		switch {
+		case m.Outbound && commitment != nil:
+			c.due = dueDate(commitment[1], s.At, zone)
+		default:
+			c.due = dueDate(ask, s.At, zone)
+		}
 	default:
 		return nil
 	}
@@ -327,6 +354,7 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
   SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$7='gmail' WHERE $9<>'completed' OR EXISTS(SELECT 1 FROM tasks WHERE owner=$1 AND dedup_key=$3)
   ON CONFLICT(owner,dedup_key) DO UPDATE SET
   status=CASE WHEN tasks.status='dismissed' THEN tasks.status WHEN excluded.status='completed' THEN 'completed'
+ WHEN tasks.origin='gmail' AND tasks.status='historical_candidate' AND excluded.origin='gmail' THEN excluded.status
  WHEN $12::boolean AND tasks.status='completed' THEN 'suggested' ELSE tasks.status END,
   updated_at=now() RETURNING id,status),
   event AS(INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,'Provider evidence' FROM t
@@ -336,9 +364,10 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
 			return err
 		}
 	}
-	if provider == "gmail" && c != nil && c.status == "suggested" {
+	if provider == "gmail" && c != nil && (c.status == "suggested" || c.status == "waiting") {
 		if _, err = tx.Exec(ctx, `UPDATE tasks SET title=$3,description=$4,kind=$5,project=$6,due_at=$7,confidence=$8,mail_actionable=true
- WHERE owner=$1 AND dedup_key=$2 AND `+unqualifiedMailSuggestion, owner, c.key, c.title, s.Title, c.kind, c.project, c.due, c.confidence); err != nil {
+ WHERE owner=$1 AND dedup_key=$2 AND origin='gmail' AND status=$9 AND NOT mail_actionable`,
+			owner, c.key, c.title, s.Title, c.kind, c.project, c.due, c.confidence, c.status); err != nil {
 			return err
 		}
 	}

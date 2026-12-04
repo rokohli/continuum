@@ -620,12 +620,16 @@ func event(ctx context.Context, tx pgx.Tx, owner, id, stage string, data any) er
 }
 func (a *app) runs(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
- FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,
+ FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
+ CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
+ WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool='coding.run' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
+ WHEN r.state='uncertain' THEN 'attention'
+ ELSE 'history' END AS activity_group,
  CASE WHEN r.state IN('observed','verified') THEN (SELECT max(e.created_at) FROM run_events e
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
  WHERE r.owner=$1 AND r.workflow IS NULL
- ORDER BY (r.state IN('approval','queued','executing','failed','uncertain')) DESC,r.created_at DESC LIMIT 100)x`, uid(r))
+ ORDER BY (r.state IN('queued','executing','uncertain') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, uid(r))
 }
 func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,

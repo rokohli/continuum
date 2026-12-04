@@ -44,16 +44,23 @@ func TestGmailReplyDiscovery(t *testing.T) {
 	const account = "owner@example.test"
 	const ask = "Could you share the final proposal by Thursday?"
 	for _, tt := range []struct {
-		name, body, from, to, kind string
-		labels                     []string
-		headers                    []gmailHeader
-		answered                   bool
+		name, body, from, to, kind, subject string
+		labels                              []string
+		headers                             []gmailHeader
+		answered                            bool
 	}{
 		{name: "direct request", body: ask, kind: "communication"},
 		{name: "direct confirmation", body: "Please confirm your availability.", kind: "communication"},
 		{name: "direct meeting request", body: "Could you schedule a call for Monday?", kind: "scheduling"},
 		{name: "FYI marked important", body: "The package arrived.", labels: []string{"IMPORTANT", "STARRED"}},
 		{name: "meeting announcement", body: "You can schedule a call from our portal."},
+		{name: "external email banner", body: "CAUTION: Please verify the sender before opening any links.\nThe report was published."},
+		{name: "security alert without explicit obligation", subject: "Security alert", body: "A browser signed in. Please review your recent activity."},
+		{name: "routine privacy advice", subject: "We updated our terms", body: "Please review our privacy policy for details."},
+		{name: "recipient disclaimer", body: "For your information.\nConfidentiality Notice\nPlease reply and delete this message if received in error."},
+		{name: "real instruction above the footer", body: ask + "\nConfidentiality Notice\nNo reply is required if received in error.", kind: "communication"},
+		{name: "real instruction beneath the banner", body: "CAUTION: Please check the sender before opening links.\n" + ask, kind: "communication"},
+		{name: "real work involving privacy", subject: "Privacy policy", body: "Please review the proposed privacy policy and send me edits by Thursday.", kind: "communication"},
 		{name: "rhetorical question", body: "Can you believe the quarter is already over?"},
 		{name: "optional invitation", body: "Would you join our webinar if you're interested?"},
 		{name: "optional request", body: "Could you share this with the team if you want?"},
@@ -81,7 +88,7 @@ func TestGmailReplyDiscovery(t *testing.T) {
 				to = "Owner <OWNER@example.test>"
 			}
 			m := gmailMessage{Id: "message", ThreadId: "thread", InternalDate: "1794951000000", Snippet: tt.body, LabelIds: tt.labels}
-			m.Payload.Headers = append([]gmailHeader{{"From", from}, {"To", to}}, tt.headers...)
+			m.Payload.Headers = append([]gmailHeader{{"From", from}, {"To", to}, {"Subject", tt.subject}}, tt.headers...)
 			s, err := normalizeMail(m, connection{Account: account})
 			if err != nil || s.Deleted || s.Body != tt.body {
 				t.Fatalf("mail should remain available as a source: %+v, %v", s, err)

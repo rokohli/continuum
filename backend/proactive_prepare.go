@@ -64,7 +64,9 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
  p.reason='mail_reply' AS mail,
  concat_ws(':',p.source_hash,p.related_hash,t.updated_at,p.due_at,p.reason) AS evidence_key,
  prep.preparation_key,prep.preparation_attempts,p.confidence,p.observed_at,
- row_number() OVER(PARTITION BY coalesce(p.task,p.id) ORDER BY (p.reason='mail_reply') DESC,p.due_at NULLS LAST,p.confidence DESC,p.id) AS rank
+ row_number() OVER(PARTITION BY CASE WHEN p.reason='mail_reply' AND nullif(s.metadata->>'Thread','') IS NOT NULL
+ THEN s.connection::text||':'||(s.metadata->>'Thread') ELSE coalesce(p.task,p.id)::text END
+ ORDER BY (p.reason='mail_reply') DESC,p.due_at NULLS LAST,p.confidence DESC,p.id) AS rank
  FROM proactive_current p JOIN proactive_suggestions prep USING(owner,id) LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source)
  LEFT JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN proactive_confirmed_tasks t ON (t.owner,t.id)=(p.owner,p.task) AND t.status IN('open','in_progress')
@@ -83,7 +85,11 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
  AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))
  AND NOT EXISTS(SELECT 1 FROM workflows w WHERE w.owner=p.owner AND (w.source=p.source OR w.task=p.task
-   OR EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.workflow=w.id))
+   OR EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task AND prior.workflow=w.id)
+   OR p.reason='mail_reply' AND w.automatic AND w.approved_at IS NULL AND w.cancelled_at IS NULL AND w.expires_at>now()
+      AND EXISTS(SELECT 1 FROM proactive_current prior JOIN runs ack ON (ack.owner,ack.workflow)=(prior.owner,prior.workflow)
+      WHERE (prior.owner,prior.workflow)=(w.owner,w.id) AND w.source=prior.source AND w.source_hash=prior.source_hash
+      AND ack.tool='email.draft' AND ack.connection=s.connection AND ack.payload->>'thread'=nullif(s.metadata->>'Thread','')))
    AND (NOT w.automatic OR w.approved_at IS NOT NULL OR w.cancelled_at IS NOT NULL OR w.expires_at>now()
    OR w.source IS NULL OR p.source IS NULL OR (w.source,w.source_hash) IS NOT DISTINCT FROM (p.source,p.source_hash)))
  )

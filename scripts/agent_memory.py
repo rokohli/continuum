@@ -89,8 +89,8 @@ def connect(agent):
     port = local_port("CONTINUUM_WEB_PORT", "3000")
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    query = urlencode({"view": "memory", "connectAgent": agent, "connectHash": token_hash, "connectScope": "all"})
-    url = f"http://localhost:{port}/?{query}"
+    query = urlencode({"view": "settings", "connectAgent": agent, "connectHash": token_hash, "connectScope": "all"})
+    url = f"http://localhost:{port}/?{query}#advanced"
     print(f"Confirm code {token_hash[-8:]} in Continuum to connect all projects.\n{url}", flush=True)
     webbrowser.open(url)
     deadline = time.monotonic() + 300
