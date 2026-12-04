@@ -143,22 +143,28 @@ func (a *app) filePermissions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) fileRead(w http.ResponseWriter, r *http.Request) {
-	name, owner := r.URL.Query().Get("path"), uid(r)
-	if !validActionPath(name, false) {
-		fail(w, 400, "Choose a supported document path")
-		return
-	}
-	c, err := a.workflowConnection(r.Context(), owner, "files")
-	if err != nil || !fileReadable(c, name) {
-		fail(w, 403, "Document is outside the selected read folders")
-		return
-	}
-	snapshot, err := inspectActionFile(name)
-	if err != nil || snapshot.version == "" {
-		fail(w, 409, "Document is unavailable or cannot be safely read")
+	name := r.URL.Query().Get("path")
+	snapshot, status, err := a.readApprovedDocument(r.Context(), uid(r), name)
+	if err != nil {
+		fail(w, status, err.Error())
 		return
 	}
 	encode(w, 200, map[string]string{"path": name, "body": snapshot.body, "version": snapshot.version})
+}
+
+func (a *app) readApprovedDocument(ctx context.Context, owner, name string) (fileSnapshot, int, error) {
+	if !validActionPath(name, false) {
+		return fileSnapshot{}, 400, errors.New("Choose a supported document path")
+	}
+	c, err := a.workflowConnection(ctx, owner, "files")
+	if err != nil || !fileReadable(c, name) {
+		return fileSnapshot{}, 403, errors.New("Document is outside the selected read folders")
+	}
+	snapshot, err := inspectActionFile(name)
+	if err != nil || snapshot.version == "" {
+		return fileSnapshot{}, 409, errors.New("Document is unavailable or cannot be safely read")
+	}
+	return snapshot, 200, nil
 }
 
 func fileActionKind(tool string) bool {

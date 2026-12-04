@@ -408,7 +408,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  SELECT s.id,s.kind,s.title,CASE WHEN length(s.body)>1500 THEN regexp_replace(left(s.body,1500),E'[^\\n]*$','') ELSE s.body END AS body,
  s.state,s.content_hash AS hash,decisions.statements AS superseded,`+projectReviewDecisionHash+` AS decision_hash
  FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
- WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff')
+ WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3

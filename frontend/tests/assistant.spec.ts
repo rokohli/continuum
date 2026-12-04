@@ -21,6 +21,31 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.getByRole("button",{name:"Home",exact:true}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
   const input = conversation.getByLabel("Ask Continuum");
+  await page.route("**/api/assistant/turn",route=>{
+    const {message}=route.request().postDataJSON();
+    if(message==="What did I decide about my project architecture?")return route.fulfill({json:{
+      answer:"We chose a Go modular monolith.",citations:[{id:"source",title:"Architecture",body:"Go modular monolith.",kind:"decision"}],
+    }});
+    if(message==="I need to work on sift")return route.fulfill({json:{
+      answer:"Here is your tracked work.",items:[{title:"Review matching rules",task:taskID}],
+    }});
+    if(message==="do i have anything on my calendar for this coming week")return route.fulfill({json:{
+      answer:"Connect Google Calendar in Settings so I can check your schedule.",connectCalendar:true,
+    }});
+    if(message==="Show me what's on my calendar next week")return route.fulfill({json:{
+      answer:"Here’s what’s on your selected calendars.",
+      items:[{title:"Weekly sync",detail:"Mon, Nov 30, 10:00 AM PST",url:"https://calendar.google.com/calendar/event?eid=fixture"}],
+    }});
+    if(message==="What did we approve for the missing project?")return route.fulfill({json:{
+      answer:"I couldn’t find enough evidence to answer that.",status:"unsupported",
+    }});
+    if(message==="Remind me to check the fixture launch notes")return route.fulfill({json:{
+      answer:"Create the task “check the fixture launch notes”?",taskTitle:"check the fixture launch notes",
+    }});
+    expect(message).toBe("What have you prepared for me?");
+    return route.fulfill({json:{answer:"Open your pending reviews.",view:"approvals"}});
+  });
+  let taskID:string;
   await input.fill("What did I decide about my project architecture?");
   await expect(input).toBeFocused();
   await input.press("Enter");
@@ -32,6 +57,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
     data:{title:"Review matching rules",project:"Sift"},
   });
   expect(taskFixture.ok()).toBeTruthy();
+  taskID=(await taskFixture.json()).id;
   await input.fill("I need to work on sift");
   await input.press("Enter");
   await expect(conversation.getByText("Review matching rules",{exact:true})).toBeVisible();
@@ -42,26 +68,16 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.press("Enter");
   await expect(conversation.getByText(/Connect Google Calendar in Settings/)).toBeVisible();
   await expect(conversation.getByRole("button",{name:"Open Connections"})).toBeVisible();
-  await page.route("**/api/memory/search", route=>route.fulfill({json:{
-    answer:"Here’s what’s on your selected calendars for Nov 30–Dec 6, 2026.",
-    items:[{title:"Weekly sync",detail:"Mon, Nov 30, 10:00 AM PST",url:"https://calendar.google.com/calendar/event?eid=fixture"}],
-  }}));
   await input.fill("Show me what's on my calendar next week");
   await input.press("Enter");
   await expect(conversation.getByRole("link",{name:"Weekly sync"})).toHaveAttribute("href","https://calendar.google.com/calendar/event?eid=fixture");
   await expect(conversation.getByText("Mon, Nov 30, 10:00 AM PST")).toBeVisible();
   await expect(input).toBeInViewport();
   if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"chat-mobile.png"),animations:"disabled"});
-  await page.unroute("**/api/memory/search");
-  await page.route("**/api/memory/search", route=>route.fulfill({json:{
-    answer:"I couldn’t find enough evidence to answer that.",status:"unsupported",
-    results:[{id:"fixture",title:" ",body:"",kind:"issue"}],
-  }}));
   await input.fill("What did we approve for the missing project?");
   await input.press("Enter");
   await expect(conversation.getByText("I couldn’t find enough evidence to answer that.")).toBeVisible();
   await expect(conversation.locator("details")).toHaveCount(1);
-  await page.unroute("**/api/memory/search");
   await input.fill("Remind me to check the fixture launch notes");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Create task",exact:true}).click();
@@ -196,320 +212,87 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
     await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"settings.png"),animations:"disabled"});
   }
   await page.getByRole("button",{name:"Home",exact:true}).click();
-  await page.route("**/api/memory/search", route=>route.fulfill({status:503,json:{error:"Memory service unavailable"}}));
+  await page.route("**/api/assistant/turn", route=>route.fulfill({status:503,json:{error:"Memory service unavailable"}}));
   await page.getByLabel("Ask Continuum").fill("Where was the launch decision recorded?");
   await page.getByLabel("Ask Continuum").press("Enter");
   await expect(page.getByRole("region",{name:"Conversation"}).getByRole("alert")).toContainText("Memory service unavailable");
 });
 
-test("Home stages exact proposals without an intermediate form",async ({page})=>{
+test("Home sends natural follow-ups and replaces a pending review without approving it",async ({page})=>{
   await page.goto("/");
-  await page.getByLabel("Email address").fill("routing-"+Date.now()+"@example.test");
-  await page.getByLabel("Password").fill("Synthetic workspace routing passphrase");
+  await page.getByLabel("Email address").fill("home-revision-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic plan revision passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const ask = page.getByLabel("Ask Continuum");
-  const submit = async (text:string) => {await ask.fill(text);await ask.press("Enter");};
-  const writes:string[]=[];
-  let classifierCalls=0;
-  page.on("request",request=>{
-    if(request.method()!=="POST")return;
-    const path=new URL(request.url()).pathname;
-    if(path==="/api/assistant/route")classifierCalls++;
-    if(path==="/api/workflows"||path.startsWith("/api/runs"))writes.push(path);
-  });
-
-  const workflow="11111111-2222-4444-8888-999999999999";
-  await page.route("**/api/workflows",route=>{
-    if(route.request().method()!=="POST")return route.fallback();
-    expect(route.request().postDataJSON()).toEqual({goal:"Create file work/launch.md",
-      steps:[{tool:"file.create",payload:{file:{path:"work/launch.md"},body:"# Launch notes"}}]});
-    return route.fulfill({json:{id:workflow}});
-  });
-  await page.route("**/api/workflows/"+workflow,route=>route.fulfill({json:{
-    id:workflow,state:"awaiting_approval",plan_hash:"workflow-approval-hash",version:1,
-    goal:"Create file work/launch.md",expires_at:"2030-01-01T00:00:00Z",evidence:{},
-    steps:[{id:"file-step",workflow_step:1,tool:"file.create",payload:{file:{path:"work/launch.md",displayPath:"work/launch.md",diff:"+# Launch notes"}}}],
-  }}));
-  await submit("Create file work/launch.md:\n# Launch notes");
-  const file=page.getByRole("article",{name:"Action review"}).filter({hasText:"Create file work/launch.md"});
-  await expect(file.getByText("+# Launch notes",{exact:true})).toBeVisible();
-  await expect(file.getByRole("button",{name:"Approve version 1"})).toBeVisible();
-  expect(writes).toEqual(["/api/workflows"]);
-  await page.keyboard.press("Escape");
-
-  const run="22222222-3333-4444-8888-999999999999";
-  const prompt="Ask Codex to review the repository for test coverage";
-  const payload={repository:"example/atlas",prompt,intent:"review",agent:"codex"};
-  await page.route("**/api/runs",route=>{
-    if(route.request().method()!=="POST"||route.request().postDataJSON().tool!=="coding.run")return route.fallback();
-    expect(route.request().postDataJSON()).toEqual({tool:"coding.run",payload});
-    return route.fulfill({json:{id:run}});
-  });
-  await page.route("**/api/runs/"+run,route=>route.fulfill({json:{
-    id:run,tool:"coding.run",state:"approval",payload_hash:"coding-approval-hash",payload,
-    execute_until:"2030-01-01T00:00:00Z",created_at:"2026-11-27T00:00:00Z",
-  }}));
-  await submit(prompt);
-  await expect(page.getByText(/Which repository/)).toBeVisible();
-  expect(writes).toEqual(["/api/workflows"]);
-  await submit("https://github.com/example/atlas");
-  const coding=page.getByRole("region",{name:"Conversation"}).getByRole("article",{name:"Action review"}).last();
-  await expect(coding.getByText("example/atlas",{exact:true})).toBeVisible();
-  await expect(coding.getByText("review",{exact:true})).toBeVisible();
-  await expect(coding.getByRole("button",{name:"Approve version 1"})).toBeVisible();
-  expect(writes).toEqual(["/api/workflows","/api/runs"]);
-  await page.keyboard.press("Escape");
-
-  await submit("Show coding sessions");
-  await page.getByRole("button",{name:"Open coding sessions"}).click();
-  await expect(page.getByRole("heading",{name:"Coding sessions"})).toBeVisible();
-  await page.getByRole("navigation").getByRole("button",{name:"Home"}).click();
-  await submit("Send an email to launch@example.test");
-  await expect(page.getByText("What’s the subject?",{exact:false})).toBeVisible();
-  await submit("Launch review");
-  await expect(page.getByText(/What should the message say/)).toBeVisible();
-  await submit("Could you review the launch notes?");
-  await expect(page.getByText("Connect the required account",{exact:true})).toBeVisible();
-  await page.getByRole("button",{name:"Open Connections",exact:true}).click();
-  await expect(page.getByRole("heading",{name:"Connections",exact:true})).toBeVisible();
-  expect(classifierCalls).toBe(0);
-  const explicitWrites=[...writes];
-
-  await page.route("**/api/assistant/route",route=>route.fulfill({json:{action:"memory"}}));
-  await page.route("**/api/memory/search",route=>route.fulfill({json:{answer:"The repository uses a Go worker."}}));
-  await page.getByRole("navigation").getByRole("button",{name:"Home"}).click();
-  await submit("Review the repository history");
-  await expect(page.getByText("The repository uses a Go worker.",{exact:true})).toBeVisible();
-  expect(classifierCalls).toBe(1);
-  expect(writes).toEqual(explicitWrites);
-});
-
-test("Home routes a project checklist and scheduling request directly to review",async ({page})=>{
-  await page.goto("/");
-  await page.getByLabel("Email address").fill("project-review-"+Date.now()+"@example.test");
-  await page.getByLabel("Password").fill("Synthetic project planning passphrase");
-  await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const prompt="Review unfinished work on Atlas, use previous conversations and local documents, update the checklist, and schedule time to finish it.";
-  const id="a1111111-2222-4444-8888-999999999999";
-  let approved=false;
-  await page.route("**/api/workflows",route=>{
-    if(route.request().method()==="GET")return route.fulfill({json:approved?[{id,goal:prompt,state:"completed"}]:[]});
-    const request=route.request().postDataJSON();
-    if(!request.project){
-      expect(request).toEqual({goal:prompt,projectReview:true});
-      return route.fulfill({status:422,json:{error:"Which project should I review? Reply with its name."}});
+  const initial="Put the reed count in the field log and hold 25 minutes for a second survey.";
+  const correction="Actually there were fourteen reeds. Leave the timing where it is.";
+  const first="11111111-2222-4444-8888-999999999999";
+  const revised="22222222-3333-4444-8888-999999999999";
+  let approved=0;
+  await page.route("**/api/assistant/turn",route=>{
+    const body=route.request().postDataJSON();
+    if(body.message===initial) {
+      expect(body.history).toEqual([]);
+      return route.fulfill({json:{workflow:first,answer:"I prepared this for your review."}});
     }
-    expect(request).toEqual({goal:prompt,projectReview:true,project:"Atlas"});
-    return route.fulfill({json:{id}});
+    expect(body.message).toBe(correction);
+    expect(body.workflow).toBe(first);
+    expect(body.history).toEqual([{question:initial,answer:"I prepared this for your review."}]);
+    return route.fulfill({json:{workflow:revised,replaces:first,answer:"I prepared this for your review."}});
   });
-  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
-    id,goal:prompt,state:approved?"completed":"awaiting_approval",plan_hash:"exact-plan",version:1,
-    expires_at:"2030-01-01T00:00:00Z",evidence:{project:"Atlas",projectSources:[{id:"fixture-source",title:"Atlas research notes"}]},
-    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:approved?"verified":"approval",payload:{file:{displayPath:"Atlas/checklist.md",diff:"+Review indexing"}}},
-      {id:"calendar",workflow_step:2,tool:"calendar.create",state:approved?"verified":"approval",payload:{title:"Finish Atlas",attendees:[]}}],
-  }}));
-  await page.route("**/api/workflows/"+id+"/approve",route=>{
-    expect(route.request().postDataJSON()).toEqual({hash:"exact-plan",version:1});
-    approved=true;
-    return route.fulfill({json:true});
-  });
-  const input=page.getByLabel("Ask Continuum");
-  await input.fill(prompt);
-  await input.press("Enter");
-  await expect(page.getByText("Which project should I review? Reply with its name.")).toBeVisible();
-  await input.fill("Atlas");
-  await input.press("Enter");
-  const dialog=page.getByRole("article",{name:"Action review"});
-  await expect(dialog.getByText("+Review indexing",{exact:true})).toBeVisible();
-  await expect(dialog.getByRole("link",{name:"Atlas research notes"})).toBeVisible();
-  await expect(dialog.getByText("Finish Atlas",{exact:true})).toBeVisible();
-  expect(approved).toBe(false);
-  await dialog.getByRole("button",{name:"Approve version 1"}).click();
-  await expect(dialog.getByRole("status")).toHaveText("Complete");
-  const conversation=page.getByRole("region",{name:"Conversation"});
-  await expect(conversation.getByText("Every required change was verified.")).toBeVisible();
-  await page.route("**/api/memory/search",route=>{
-    expect(route.request().postDataJSON()).toMatchObject({question:"What did you do for Atlas?",assistant:true});
-    return route.fulfill({json:{answer:"Here’s what I verified in the latest workflow for Atlas.",workflow:id,
-      items:[{title:"Updated Atlas/checklist.md"},{title:"Finish Atlas",detail:"Nov 30, 2:00–2:30 PM PST"}]}});
-  });
-  await page.reload();
-  await input.fill("What did you do for Atlas?");
-  await input.press("Enter");
-  await expect(conversation.getByText("Updated Atlas/checklist.md",{exact:true})).toBeVisible();
-  await expect(conversation.getByText("Finish Atlas",{exact:true}).first()).toBeVisible();
-  await expect(dialog.getByRole("status")).toHaveText("Complete");
-});
-
-test("Home asks for the checklist and exact time in the same review",async ({page})=>{
-  await page.goto("/");
-  await page.getByLabel("Email address").fill("checklist-choice-"+Date.now()+"@example.test");
-  await page.getByLabel("Password").fill("Synthetic checklist choice passphrase");
-  await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const prompt="Could you review unfinished work on Atlas, update the checklist, and schedule time tomorrow to finish it?";
-  const calendarTiming="Start 2099-10-09T15:00:00-05:00. End 2099-10-09T15:30:00-05:00. Time zone America/Chicago.";
-  const id="b1111111-2222-4444-8888-999999999999";
-  let classifierCalls=0;
-  await page.route("**/api/assistant/route",route=>{
-    classifierCalls++;
-    return route.fulfill({status:503,json:{error:"Classifier unavailable"}});
-  });
-  await page.route("**/api/workflows",route=>{
-    if(route.request().method()==="GET")return route.fulfill({json:[]});
-    const request=route.request().postDataJSON();
-    if(!request.checklist){
-      expect(request).toEqual({goal:prompt,projectReview:true});
-      return route.fulfill({status:422,json:{error:"Which checklist should I update for Atlas? Reply with the number or path.\n1. docs/checklist.md\n2. work/checklist.txt"}});
-    }
-    if(!request.calendarTiming){
-      expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt"});
-      return route.fulfill({status:422,json:{code:"project_calendar_time",error:"I couldn’t confirm the requested Calendar time"}});
-    }
-    expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt",calendarTiming});
-    return route.fulfill({json:{id}});
-  });
-  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
-    id,goal:prompt,state:"awaiting_approval",plan_hash:"checklist-plan",version:1,
-    expires_at:"2030-01-01T00:00:00Z",evidence:{project:"Atlas"},
-    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:"approval",payload:{file:{displayPath:"work/checklist.txt",diff:"+Selected checklist"}}},
-      {id:"calendar",workflow_step:2,tool:"calendar.create",state:"approval",payload:{title:"Finish Atlas",start:"2099-10-09T15:00:00-05:00",end:"2099-10-09T15:30:00-05:00",timezone:"America/Chicago",attendees:[]}}],
-  }}));
-  const input=page.getByLabel("Ask Continuum");
-  await input.fill(prompt);
-  await input.press("Enter");
-  await expect(page.getByText("Which checklist should I update for Atlas? Reply with the number or path.")).toBeVisible();
-  await input.fill("2");
-  await input.press("Enter");
-  await expect(page.getByText(/I couldn’t confirm the requested Calendar time/)).toBeVisible();
-  await input.fill(calendarTiming);
-  await input.press("Enter");
-  const review=page.getByRole("article",{name:"Action review"});
-  await expect(review.getByText("+Selected checklist",{exact:true})).toBeVisible();
-  await expect(review.locator('time[datetime="2099-10-09T15:00:00-05:00"]')).toBeVisible();
-  expect(classifierCalls).toBe(0);
-});
-
-test("Home keeps the exact Sift issue through a start follow-up and routes the Calendar question",async ({page})=>{
-  await page.goto("/");
-  await page.getByLabel("Email address").fill("assistant-next-"+Date.now()+"@example.test");
-  await page.getByLabel("Password").fill("Synthetic work resumption passphrase");
-  await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const repo="sift-jobs/job-application-agent", issue="https://github.com/"+repo+"/issues/42";
-  const title="#42 Fix project matching";
-  const run="d1111111-2222-4444-8888-999999999999";
-  const next="i want to work on the next open item for sift";
-  const calendar="is there anything on my calendar for this coming week";
-  const searched:string[]=[];
-  await page.route("**/api/memory/search",route=>{
-    const question=route.request().postDataJSON().question;
-    searched.push(question);
-    if(question===calendar)return route.fulfill({json:{answer:"Here’s what’s on your selected calendars for Nov 30–Dec 6, 2026.",
-      items:[{title:"Weekly sync",detail:"Mon, Nov 30, 10:00 AM PST"}]}});
-    expect([next,repo,"Start the next open item for Sift"]).toContain(question);
-    return route.fulfill({json:{answer:"Here’s an open issue from GitHub for "+repo+".",
-      items:[{title,url:issue,detail:"Open issue"}],work:{title,repository:repo,intent:"coding",url:issue}}});
-  });
-  let staged=0, approved=0;
-  const payload={repository:repo,intent:"coding",agent:"codex",minutes:10,
-    prompt:"Work on "+title+".\nGitHub issue: "+issue+"\nCheck the current state and scope before editing. Report what you changed and verified."};
-  await page.route("**/api/runs",route=>{
-    if(route.request().method()!=="POST")return route.fulfill({json:staged?[{id:run,state:approved?"observed":"approval",tool:"coding.run",payload}]:[]});
-    expect(route.request().postDataJSON()).toEqual({tool:"coding.run",startWork:true,
-      payload:{repository:repo,intent:"coding",prompt:payload.prompt}});
-    staged++;
-    return route.fulfill({json:{id:run}});
-  });
-  await page.route("**/api/runs/"+run,route=>route.fulfill({json:{
-    id:run,tool:"coding.run",state:approved?"observed":"approval",payload_hash:"exact-issue",payload,
-    execute_until:"2030-01-01T00:00:00Z",created_at:"2026-11-27T00:00:00Z",
-    outcome:approved?{summary:"Fixture coding report"}:undefined,
-  }}));
-  await page.route("**/api/runs/"+run+"/approve",route=>{
-    expect(route.request().postDataJSON()).toEqual({hash:"exact-issue"});
+  for (const [id,version,count] of [[first,1,12],[revised,2,14]] as const) {
+    await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
+      id,state:approved?"completed":"awaiting_approval",goal:initial,version,plan_hash:"fixture-"+version,
+      expires_at:"2030-01-01T00:00:00Z",evidence:{},
+      steps:[
+        {id:"file",workflow_step:1,tool:"file.edit",state:approved?"verified":"approval",
+          payload:{body:"Reeds: "+count,file:{displayPath:"work/field-log.md",diff:"+Reeds: "+count}}},
+        {id:"event",workflow_step:2,tool:"calendar.create",state:approved?"verified":"approval",
+          payload:{title:"Second survey",calendar:"primary",start:"2030-04-01T16:00:00Z",end:"2030-04-01T16:25:00Z",timezone:"UTC"}},
+      ],
+    }}));
+  }
+  await page.route("**/api/workflows/*/approve",route=>{
+    expect(route.request().url()).toContain(revised);
+    expect(route.request().postDataJSON()).toEqual({hash:"fixture-2",version:2});
     approved++;
     return route.fulfill({json:true});
   });
-  const input=page.getByLabel("Ask Continuum");
-  const submit=async(text:string)=>{await input.fill(text);await input.press("Enter");};
-  const conversation=page.getByRole("region",{name:"Conversation"});
-  await submit(next);
-  await expect(conversation.getByRole("link",{name:title,exact:true})).toHaveAttribute("href",issue);
-  await submit(repo);
-  await expect(conversation.getByRole("link",{name:title,exact:true})).toHaveCount(2);
-  await submit("can we start that work now");
-  const dialog=page.getByRole("region",{name:"Conversation"}).getByRole("article",{name:"Action review"}).last();
-  await expect(dialog.getByText(repo,{exact:true})).toBeVisible();
-  expect(staged).toBe(1);
+  const ask=page.getByLabel("Ask Continuum");
+  const submit=async(message:string)=>{await ask.fill(message);await ask.press("Enter");};
+  await submit(initial);
+  await expect(page.getByRole("button",{name:"Approve version 1"})).toBeVisible();
+  await submit(correction);
+  await expect(page.getByText("This proposal was replaced.")).toBeVisible();
+  await expect(page.getByRole("button",{name:"Approve version 1"})).toHaveCount(0);
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.getByText("Second survey",{exact:true})).toBeVisible();
+  await expect(review.getByText(/Reeds: 14/).first()).toBeVisible();
   expect(approved).toBe(0);
-  await dialog.getByRole("button",{name:"Approve version 1"}).click();
-  await expect(dialog.getByText("Fixture coding report")).toBeVisible();
-  await expect(dialog.getByRole("status")).toHaveText("Awaiting review");
-  await submit(calendar);
-  await expect(conversation.getByText("Weekly sync",{exact:true})).toBeVisible();
-  expect(searched).toEqual([next,repo,calendar]);
-  await submit("Start the next open item for Sift");
-  await expect.poll(()=>staged).toBe(2);
-  await expect(dialog).toBeVisible();
+  await review.getByRole("button",{name:"Approve version 2"}).click();
+  await expect(review.getByRole("status").first()).toHaveText("Complete");
   expect(approved).toBe(1);
 });
 
-test("Home prepares a mixed outcome and lets the user choose among tasks", async ({page})=>{
+test("Cloud authorization is explicit and resets after each Home message",async ({page})=>{
   await page.goto("/");
-  await page.getByLabel("Email address").fill("assistant-outcome-"+Date.now()+"@example.test");
-  await page.getByLabel("Password").fill("Synthetic outcome planning passphrase");
+  await page.getByLabel("Email address").fill("home-policy-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic inference policy passphrase");
+  await page.route("**/api/settings",route=>route.fulfill({json:{inference:"cloud"}}));
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const prompt="Review unfinished work on Atlas and update docs/status.md with what is still open.";
-  const id="b1111111-2222-4444-8888-999999999999";
-  const goal="Prepare follow-ups for everything unfinished";
-  let workflow:unknown;
-  await page.route("**/api/workflows",route=>{
-    const url=route.request().url();
-    if(url.endsWith("/focus"))return route.fallback();
-    if(route.request().method()==="GET")return route.fulfill({json:[]});
-    workflow=route.request().postDataJSON();
-    return route.fulfill({json:{id}});
+  const consent=page.getByRole("checkbox",{name:/Allow cloud processing/});
+  const ask=page.getByLabel("Ask Continuum");
+  const requests:boolean[]=[];
+  await page.route("**/api/assistant/turn",route=>{
+    requests.push(route.request().postDataJSON().cloudConsent);
+    return route.fulfill({json:{answer:"Which survey location should I use?",question:true}});
   });
-  await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
-    id,goal:prompt,state:"awaiting_approval",version:1,expires_at:"2030-01-01T00:00:00Z",evidence:{},
-    steps:[{id:"step",tool:"file.edit",state:"approval",payload:{file:{displayPath:"docs/status.md",diff:"+open"}}}],
-  }}));
-  await page.route("**/api/workflows/focus",route=>route.fulfill({json:[
-    {id:"11111111-2222-4444-8888-aaaaaaaaaaaa",title:"Write the recap"},
-    {id:"11111111-2222-4444-8888-bbbbbbbbbbbb",title:"File the issue"},
-  ]}));
-  const input=page.getByLabel("Ask Continuum");
-  const submit=async(text:string)=>{await input.fill(text);await input.press("Enter");};
-  await submit(prompt);
-  await expect(page.getByRole("article",{name:"Action review"}).getByText("Edit document · docs/status.md")).toBeVisible();
-  expect(workflow).toEqual({goal:prompt});
-  await submit(goal);
-  await expect(page.getByText("1. Write the recap")).toBeVisible();
-  await expect(page.getByText("2. File the issue")).toBeVisible();
-  await submit("2");
-  await expect.poll(()=>workflow).toEqual({task:"11111111-2222-4444-8888-bbbbbbbbbbbb",goal});
-});
-
-test("Settings can restore the default project work hours", async ({page}) => {
-  await page.goto("/");
-  await page.getByLabel("Email address").fill("hours-" + Date.now() + "@example.test");
-  await page.getByLabel("Password").fill("Synthetic hours workspace passphrase");
-  await page.getByRole("button", {name:"Create account", exact:true}).click();
-  await page.getByRole("button", {name:"Settings", exact:true}).click();
-  await page.getByRole("link",{name:"Privacy and account",exact:true}).click();
-  const custom = page.getByRole("checkbox", {name:"Use custom weekday hours"});
-  await expect(custom).not.toBeChecked();
-  await custom.check();
-  await page.getByLabel("Weekday start").fill("13:15");
-  await page.getByLabel("Weekday end").fill("16:45");
-  await page.getByRole("button", {name:"Save settings", exact:true}).click();
-  await expect(page.getByText("Settings saved", {exact:true})).toBeVisible();
-  await page.reload();
-  await expect(custom).toBeChecked();
-  await expect(page.getByLabel("Weekday start")).toHaveValue("13:15");
-  await custom.uncheck();
-  await page.getByRole("button", {name:"Save settings", exact:true}).click();
-  await expect(page.getByText("Settings saved", {exact:true})).toBeVisible();
-  await page.reload();
-  await expect(custom).not.toBeChecked();
-  await expect(page.getByText("Default weekday hours are 09:00–17:00.")).toBeVisible();
+  await expect(consent).not.toBeChecked();
+  await consent.check();
+  await ask.fill("Make a survey plan");
+  await ask.press("Enter");
+  await expect(page.getByText("Which survey location should I use?")).toBeVisible();
+  await expect(consent).not.toBeChecked();
+  await ask.fill("Use the east bank.");
+  await ask.press("Enter");
+  await expect.poll(()=>requests).toEqual([true,false]);
 });

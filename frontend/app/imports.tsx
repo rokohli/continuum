@@ -31,9 +31,13 @@ type Timeline = {
   blockers?:{memory:string;source:string;statement:string}[];
   objectives:{source:string;statement:string}[];
   events: {
-    source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string;
-    handoff?:{summary:string; artifacts?:string[]; tests?:string[]; remaining?:string};
-    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string;owner_confirmed?:boolean;
+    source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string; agent_state?:string;
+    handoff?:{
+      summary:string; goal?:string; observations?:string[]; decisions?:string[];
+      artifacts?:string[]; tests?:string[]; refs?:string[]; blockers?:string[];
+      remaining?:string; next_action?:string;
+    };
+    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string; owner_confirmed?:boolean;
   }[];
   tasks: Pick<Task,"id"|"title"|"status">[];
 };
@@ -374,11 +378,13 @@ function DecisionResolution({id,chosen,onChanged}:{id:string;chosen:boolean;onCh
   </>;
 }
 
-export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(id:string)=>void;project:string;onProject:(id:string)=>void;onChanged:()=>void;view:"Graph"|"Timeline"}) {
+export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(id:string)=>void;project:string;onProject:(id:string)=>void;onChanged?:()=>void;view:"Graph"|"Timeline"}) {
+  const client=useQueryClient();
   const [page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [timelineView,setTimelineView]=useState("");
   const [choose,setChoose]=useState(false),[showExport,setShowExport]=useState(false);
   const [entry,setEntry]=useState("");
+  const [reviewBusy,setReviewBusy]=useState(false),[reviewError,setReviewError]=useState<unknown>();
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
   const selected=project||projects.data?.[0]?.id||"";
   const timeline=useQuery({
@@ -393,8 +399,16 @@ export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(
     setChoose(false);
     setEntry("");
   }
+  async function reviewContribution(source:string, decision:"approve"|"verify"|"reject") {
+    setReviewBusy(true);setReviewError(undefined);
+    try {
+      await api(`agent-contributions/${source}/${decision}`,"POST");
+      if(decision==="reject") setEntry("");
+      await client.invalidateQueries();
+    } catch(e) { setReviewError(e); } finally { setReviewBusy(false); }
+  }
   return <section id="project-memory" className="stack memory-project" aria-label="Project memory">
-    <Problem error={projects.error||timeline.error}/>
+    <Problem error={projects.error||timeline.error||reviewError}/>
     {(projects.isPending||selected&&timeline.isPending)&&<p role="status">Loading project…</p>}
     {!selected&&projects.data?.length===0&&<p className="muted">No projects have linked evidence yet.</p>}
     {selected&&<div className="memory-project-heading">
@@ -429,19 +443,35 @@ export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(
       {!p.events.length&&<p className="muted">No {timelineView||"entries"} on this page.</p>}
       <ul className="memory-items">{p.events.map(ev=>{
         const key=ev.source+(ev.memory??"");
+        const agentName=memoryAgents[ev.agent??""]??"connected agent";
+        const agentTag=ev.kind==="agent_handoff"?(ev.agent_state==="verified"?"Verified agent report":"Agent report")+" from "+agentName+" · "
+          :ev.kind==="agent_decision"?(ev.agent_state==="approved"?"Approved decision":"Proposed decision")+" from "+agentName+" · ":"";
+        const canReview=(ev.kind==="agent_decision"&&ev.agent_state==="proposed")||(ev.kind==="agent_handoff"&&ev.agent_state==="agent_reported");
         return <li key={key}>
           <button type="button" className="memory-item" aria-expanded={entry===key} onClick={()=>setEntry(entry===key?"":key)}>
             <span>{timelineView==="sources"?ev.title:ev.statement||ev.title}</span>
-            <small>{ev.kind==="agent_handoff"&&"Agent report from "+(memoryAgents[ev.agent??""]??"connected agent")+" · "}{date(ev.occurred_at,true)}
+            <small>{agentTag}{date(ev.occurred_at,true)}
               {ev.fact_type&&" · "+pretty(ev.fact_type)}{ev.resolution&&" · "+(decisionStatus[ev.resolution]??pretty(ev.resolution))}</small>
           </button>
           {entry===key&&<div className="memory-detail stack">
-            <p className="preline">{ev.handoff?.summary??(ev.kind==="agent_handoff"?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
+            {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
+            <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
             {timelineView==="decisions"&&ev.memory&&(ev.resolution==="needs_review"||ev.owner_confirmed)&&
-              <DecisionResolution id={ev.memory} chosen={!!ev.owner_confirmed} onChanged={onChanged}/>}
+              <DecisionResolution id={ev.memory} chosen={!!ev.owner_confirmed} onChanged={()=>onChanged?.()}/>}
+            {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+            {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+            {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
             {!!ev.handoff?.artifacts?.length&&<div><h3>Artifacts</h3><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>}
             {!!ev.handoff?.tests?.length&&<div><h3>Reported checks</h3><ul>{ev.handoff.tests.map((check,i)=><li key={i}>{check}</li>)}</ul></div>}
+            {!!ev.handoff?.refs?.length&&<div><h3>References</h3><ul>{ev.handoff.refs.map((ref,i)=><li key={i}>{ref}</li>)}</ul></div>}
             {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
+            {ev.handoff?.next_action&&<p className="preline"><strong>Next action</strong><br/>{ev.handoff.next_action}</p>}
+            {canReview&&<div className="inline">
+              <Button variant="outline" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,ev.kind==="agent_decision"?"approve":"verify")}>
+                {ev.kind==="agent_decision"?"Approve decision":"Verify handoff"}
+              </Button>
+              <Button variant="ghost" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,"reject")}>Reject</Button>
+            </div>}
             <div className="inline">
               <a href={"/?view=memory&source="+ev.source}>View evidence</a>
               {safeLink(ev.url)&&!ev.url.startsWith("/")&&<a href={safeLink(ev.url)} target="_blank" rel="noreferrer">Open original</a>}
@@ -454,18 +484,24 @@ export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(
   </section>;
 }
 
+function formatRetrievalEvent(event:string):string {
+  if(event.includes(" (project)")) return "Project-only read";
+  if(event.includes(" (all-projects)")) return "Workspace read";
+  return event;
+}
+
 export function RetrievalLog() {
   const [open,setOpen]=useState(false);
   const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
-  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read "));
+  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read ")||row.event.startsWith("Claude Code read "));
   return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Codex retrieval log</summary>
-    <p className="muted">See when Codex read project memory and which records it received.</p>
+    <p className="muted">Recent workspace audit records show when connected agents read project context, searches, or handoffs.</p>
     <Problem error={audit.error}/>
     {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
-    {reads?.length===0&&<p>No recent Codex retrievals.</p>}
+    {reads?.length===0&&<p>No recent agent retrievals.</p>}
     {!!reads?.length&&<ul className="history">{reads.map(row=><li key={row.id}>
-      <div><span>{row.event.includes(" (project)")?"Project-only read":"Workspace read"}</span>
+      <div><span>{formatRetrievalEvent(row.event)}</span>
         <details><summary>Retrieval details</summary><small>{row.event}</small></details></div><small>{date(row.created_at,true)}</small>
     </li>)}</ul>}
   </details>;
@@ -545,14 +581,15 @@ export function AgentConnections() {
     } catch(e) {setProblem(e);} finally {setBusy(false);}
   }
   return <section className="panel below" tabIndex={-1} ref={section}>
-    <div className="panel-head"><h2>Codex access</h2></div>
+    <div className="panel-head"><h2>Connect coding agents</h2></div>
     <div className="settings-form stack">
-      <p>Connect an agent across all current and future projects for 30 days. A new connection replaces its previous workspace connection.</p>
+      <p>Let Codex or Claude Code read project memory and contribute handoffs across sessions.</p>
       {pair&&<p>Check that your terminal shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
       <div className="inline">
         {(pair?[pair.agent]:Object.keys(memoryAgents)).map(agent=><Button key={agent} disabled={busy} onClick={()=>void connect(agent)}>Connect {memoryAgents[agent]}</Button>)}
         {pair&&<Button variant="outline" disabled={busy} onClick={clearPair}>Cancel</Button>}
       </div>
+      {!pair&&<p className="muted">One-click connect opens macOS Terminal when the launcher is installed, or issue a manual token for CLI or MCP below.</p>}
       {notice&&<p role="status">{notice}</p>}
       <Problem error={problem}/>
       {!pair&&<>
@@ -578,9 +615,15 @@ function AgentMemoryGrant({project}:{project?:string}) {
   const [agent,setAgent]=useState("codex");
   const [token,setToken]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
   const [error,setError]=useState<unknown>();
+  const port=typeof window!=="undefined"&&window.location.port?window.location.port:"3000";
   const command="python3 scripts/agent_memory.py connect "+agent;
+  const mcpCommand=`python3 scripts/agent_memory.py mcp-install ${agent} --api-port ${port}${agent==="codex"?" --apply":""}`;
   const grant=grants.data?.find(item=>item.agent===agent&&(item.project??undefined)===project);
   const active=!!grant&&Date.parse(grant.expires_at)>Date.now();
+  async function copy(text:string, label:string) {
+    try { await navigator.clipboard.writeText(text); setError(undefined); setNotice(label+" copied."); }
+    catch { setError(new Error("Copy the text shown above.")); }
+  }
   async function change(revoke:boolean) {
     setBusy(true);setError(undefined);setNotice("");
     try {
@@ -599,15 +642,23 @@ function AgentMemoryGrant({project}:{project?:string}) {
     <Problem error={grants.error}/>
     {grant?<p role="status">{active?"Expires":"Expired"} {date(grant.expires_at,true)}</p>:grants.data&&<p>No grant issued.</p>}
     {!project&&<details><summary>Setup details</summary><p>Run this command from the Continuum checkout.</p><code>{command}</code>
-      <div className="inline"><Button variant="outline" onClick={async()=>{
-        try {await navigator.clipboard.writeText(command);setError(undefined);setNotice("Connect command copied.");}
-        catch {setError(new Error("Copy the command shown above."));}
-      }}>Copy connect command</Button></div></details>}
+      <p>Or configure {memoryAgents[agent]} via stdio MCP:</p><code>{mcpCommand}</code>
+      <div className="inline">
+        <Button variant="outline" onClick={()=>void copy(command,"Connect command")}>Copy connect command</Button>
+        <Button variant="outline" onClick={()=>void copy(mcpCommand,"MCP command")}>Copy MCP command</Button>
+      </div></details>}
     <div className="inline">
       <Button variant="outline" disabled={busy} onClick={()=>void change(false)}>{active?"Replace":"Issue"} {memoryAgents[agent]} token</Button>
       <Button variant="outline" disabled={busy||!grant} onClick={()=>void change(true)}>Revoke {memoryAgents[agent]} token</Button>
     </div>
-    {token&&<label className="field"><span>{memoryAgents[agent]} token</span><Input value={token} readOnly autoComplete="off" onFocus={event=>event.target.select()}/></label>}
+    {token&&<div className="stack">
+      <label className="field"><span>{memoryAgents[agent]} token</span><Input value={token} readOnly autoComplete="off" onFocus={event=>event.target.select()}/></label>
+      <div className="inline">
+        <Button variant="outline" onClick={()=>void copy(token,"Token")}>Copy token</Button>
+        <Button variant="outline" onClick={()=>void copy(mcpCommand,"MCP command")}>Copy MCP setup</Button>
+      </div>
+      <small className="muted">Export <code>CONTINUUM_AGENT_TOKEN</code> in your shell and run <code>{mcpCommand}</code>.</small>
+    </div>}
     {notice&&<p role="status">{notice}</p>}
     <Problem error={error}/>
   </section>;

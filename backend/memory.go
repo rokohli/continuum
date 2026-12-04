@@ -464,7 +464,7 @@ var sourceComparison = regexp.MustCompile(`\b(?:across|both|disagree\w*|contradi
 var sixMonthPeriod = regexp.MustCompile(`\b(?:last|past) (?:six|6) months\b`)
 
 type retrievalMode struct {
-	noVector, noLexical, noResolution bool
+	noVector, noLexical, noResolution, noSynthesis bool
 }
 
 func (a *app) search(w http.ResponseWriter, r *http.Request) {
@@ -480,18 +480,23 @@ type searchMetrics struct {
 	Model        *modelAnswerMetrics `json:"model,omitempty"`
 }
 
+type memorySearchInput struct {
+	Question, Kind, Provider, Entity, RecentEntity string
+	From, To                                       *time.Time
+	CloudConsent, Diagnostics, Assistant           bool
+	Conversations                                  []string
+}
+
 func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
+	var p memorySearchInput
+	if decode(w, r, &p) {
+		a.searchMemoryInput(w, r, mode, p)
+	}
+}
+
+func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode retrievalMode, p memorySearchInput) {
 	start := time.Now()
 	metrics := searchMetrics{}
-	var p struct {
-		Question, Kind, Provider, Entity, RecentEntity string
-		From, To                                       *time.Time
-		CloudConsent, Diagnostics, Assistant           bool
-		Conversations                                  []string
-	}
-	if !decode(w, r, &p) {
-		return
-	}
 	p.Question = strings.TrimSpace(p.Question)
 	if p.Question == "" || len(p.Question) > 1000 {
 		fail(w, 400, "Enter a question of up to 1,000 bytes")
@@ -686,7 +691,7 @@ func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrieva
 		assessment.Citations[i].Body = truncate(assessment.Citations[i].Body, 2200)
 	}
 	var fallbackReason string
-	if cfg.Inference != "off" && (assessment.Status == "supported" || assessment.Status == "partial") && len(scope.Projects) <= 1 {
+	if !mode.noSynthesis && cfg.Inference != "off" && cfg.Model != "" && (assessment.Status == "supported" || assessment.Status == "partial") && len(scope.Projects) <= 1 {
 		registry := answerRegistry(p.Question, assessment.Citations)
 		if len(registry) > 0 {
 			if slices.ContainsFunc(registry[1:], func(e answerEvidence) bool {

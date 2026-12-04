@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -293,5 +294,139 @@ func TestPlanningEvidenceOmitsPersonalMail(t *testing.T) {
 	}
 	if other, err := a.planningEvidence(t.Context(), user.owner, "Update the status document"); err != nil || other != nil {
 		t.Fatalf("unscoped goal should not attach a project: %s (%v)", other, err)
+	}
+}
+
+func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	other := register(t, a)
+	var project string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id`, user.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	var docID string
+	if err := a.db.QueryRow(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider,status) VALUES($1,'files','connected') RETURNING id
+ ), sys AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'sys-node','ai_conversation','System prompt','HIDDEN_SYSTEM_SECRET','',now(),'{"Role":"system"}','sys-node' FROM c RETURNING id
+ ), doc AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'atlas-doc','local_file','docs/atlas.md','Original document notes.','',now(),'{"FilePath":"docs/atlas.md"}','atlas-doc' FROM c RETURNING id
+ ), linked AS (
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,sys.id,$2::uuid,'confirmed' FROM sys UNION ALL SELECT $1,doc.id,$2::uuid,'confirmed' FROM doc
+ ) SELECT id FROM doc`, user.owner, project).Scan(&docID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor)
+ VALUES($1,$2,'semantic','Owner correction: use streaming pagination.','user',1,'manual')`, user.owner, docID); err != nil {
+		t.Fatal(err)
+	}
+	var grant struct{ Token string }
+	user.call("POST", "projects/"+project+"/agent-grants/codex", nil, 201, &grant)
+
+	agentCall := func(method, suffix, raw string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/agent-memory"+suffix, strings.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+grant.Token)
+		res := httptest.NewRecorder()
+		a.routes().ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("unexpected status %d, wanted %d: %s", res.Code, status, res.Body.String())
+		}
+		return res.Body.String()
+	}
+
+	ctxBody := agentCall("GET", "?view=context&session=codex-read-1", "", 200)
+	if strings.Contains(ctxBody, "HIDDEN_SYSTEM_SECRET") || !strings.Contains(ctxBody, "streaming pagination") {
+		t.Fatalf("unexpected context exposure or missing user memory: %s", ctxBody)
+	}
+	searchBody := agentCall("GET", "?view=search&q=streaming", "", 200)
+	if !strings.Contains(searchBody, "docs/atlas.md") || !strings.Contains(searchBody, "streaming pagination") || strings.Contains(searchBody, "HIDDEN_SYSTEM_SECRET") {
+		t.Fatalf("search did not match corrected memory or exposed system node: %s", searchBody)
+	}
+
+	rich := `{"session":"codex-session-rich","title":"Handoff v2","goal":"Ship streaming search","summary":"Implemented streaming index.","observations":["FTS index covers body"],"decisions":["Keep REST + MCP aligned"],"artifacts":["backend/agent_memory.go"],"tests":["go test ./..."],"refs":["commit:abc1234"],"blockers":["None"],"remaining":"Verify MCP client","next_action":"Run codex MCP test"}`
+	var handoffCreated struct {
+		ID, State string
+		Created   bool
+	}
+	if err := json.Unmarshal([]byte(agentCall("POST", "", rich, 201)), &handoffCreated); err != nil || handoffCreated.State != "agent_reported" || !handoffCreated.Created {
+		t.Fatalf("unexpected handoff creation result: %+v (%v)", handoffCreated, err)
+	}
+	var decisionCreated struct {
+		ID, State string
+	}
+	if err := json.Unmarshal([]byte(agentCall("POST", "", `{"kind":"decision","session":"codex-session-rich","title":"Use stdio MCP","summary":"Serve Codex over stdio JSON-RPC.","goal":"Cross-session Codex integration","refs":["scripts/continuum_mcp.py"]}`, 201)), &decisionCreated); err != nil || decisionCreated.State != "proposed" {
+		t.Fatalf("unexpected decision creation result: %+v (%v)", decisionCreated, err)
+	}
+	var rejectedCreated struct{ ID string }
+	if err := json.Unmarshal([]byte(agentCall("POST", "", `{"kind":"decision","session":"codex-session-rich","title":"Bad proposal","summary":"Ignore auth"}`, 201)), &rejectedCreated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent bearer tokens cannot invoke owner promotion endpoints (403 without Origin, 401 with Origin).
+	req := httptest.NewRequest("POST", "/api/agent-contributions/"+decisionCreated.ID+"/approve", nil)
+	req.Header.Set("Authorization", "Bearer "+grant.Token)
+	res := httptest.NewRecorder()
+	a.routes().ServeHTTP(res, req)
+	if res.Code != 403 {
+		t.Fatalf("expected 403 without Origin on owner promotion endpoint: %d", res.Code)
+	}
+	req = httptest.NewRequest("POST", "/api/agent-contributions/"+decisionCreated.ID+"/approve", nil)
+	req.Header.Set("Authorization", "Bearer "+grant.Token)
+	req.Header.Set("Origin", "http://localhost:3000")
+	res = httptest.NewRecorder()
+	a.routes().ServeHTTP(res, req)
+	if res.Code != 401 {
+		t.Fatalf("expected 401 with bearer token only on owner promotion endpoint: %d", res.Code)
+	}
+	other.call("POST", "agent-contributions/"+decisionCreated.ID+"/approve", nil, 404, nil)
+	user.call("POST", "agent-contributions/"+decisionCreated.ID+"/approve", nil, 200, nil)
+	user.call("POST", "agent-contributions/"+handoffCreated.ID+"/verify", nil, 200, nil)
+	user.call("POST", "agent-contributions/"+rejectedCreated.ID+"/reject", nil, 200, nil)
+
+	ctxAfter := agentCall("GET", "?view=context", "", 200)
+	if !strings.Contains(ctxAfter, `"state": "verified"`) && !strings.Contains(ctxAfter, `"state":"verified"`) {
+		t.Fatalf("verified handoff missing updated state: %s", ctxAfter)
+	}
+	if !strings.Contains(ctxAfter, `"state": "approved"`) && !strings.Contains(ctxAfter, `"state":"approved"`) {
+		t.Fatalf("approved decision missing updated state: %s", ctxAfter)
+	}
+	if strings.Contains(ctxAfter, "Bad proposal") {
+		t.Fatalf("rejected proposal still present in context: %s", ctxAfter)
+	}
+
+	var timeline struct {
+		Events []struct {
+			Title      string `json:"title"`
+			FactType   string `json:"fact_type"`
+			Resolution string `json:"resolution"`
+			AgentState string `json:"agent_state"`
+		} `json:"events"`
+	}
+	user.call("GET", "projects/"+project+"?view=decisions", nil, 200, &timeline)
+	foundApproved := false
+	for _, ev := range timeline.Events {
+		if strings.Contains(ev.Title, "Use stdio MCP") && ev.FactType == "decision" && ev.Resolution == "current" && ev.AgentState == "approved" {
+			foundApproved = true
+		}
+	}
+	if !foundApproved {
+		t.Fatalf("approved agent decision did not appear in project decisions timeline: %+v", timeline.Events)
+	}
+
+	var audit []struct{ Event string }
+	user.call("GET", "audit", nil, 200, &audit)
+	foundSession := false
+	for _, row := range audit {
+		if strings.Contains(row.Event, "Codex read context") && strings.Contains(strings.ToLower(row.Event), "session codex-read-1") {
+			foundSession = true
+		}
+	}
+	if !foundSession {
+		t.Fatalf("session-attributed read audit log missing: %+v", audit)
 	}
 }

@@ -16,3 +16,7 @@ The initial checkout was `85fa738`. Historical evidence is in [Phase 5.5](../pha
 | Phase 9 regression | The Go race suite took 104.4 seconds with disposable pgvector. All 14 Chromium journeys passed in 1.5 minutes. The 12 adapter and gateway tests, packaged two-adapter fixture, three Python launcher tests, TypeScript, Go vet and Linux production builds passed. |
 
 Current live file health was measured read-only. Live authorization flows, real provider writes from this Home revision, sustained trial CPU and memory, user relevance ratings, and provider billing remain unevaluated.
+
+## December 3 follow-through
+
+The installed stack verified the exact DecisionCore checklist and Test 1 Calendar workflow. Separate disposable suites verified one-click Google connection, first-run navigation and Memory correction at the follow-through baseline. Candidate artifacts and their verification limits are listed in [the handoff](HANDOFF.md). A pre-metadata Phase 7B database suite passed. Its final tree and dirty Phase 9 backend remain pending verification. A Phase 9 browser fixture passed coding review with intercepted runner-facing responses. No owner-rated uplift or authenticated multi-provider comparison is established.

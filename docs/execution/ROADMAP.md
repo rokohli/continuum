@@ -1,6 +1,6 @@
 # Continuum execution roadmap
 
-Start at `85fa738` on `codex/phase-6a-observation`. The product vision and AGENTS.md set Home execution and Codex shared project memory as the current implementation cycle. The later milestones below depend on that baseline and the existing observation trial.
+The first cycle started at `85fa738` with Home execution and Codex shared memory. The owner later authorized Phases 7–9. For the next session, start with [the exact worktree and ordered verification plan](HANDOFF.md). The milestones below describe dependency and acceptance criteria. The installed stack remains on migration 019.
 
 | Milestone | Depends on | Acceptance |
 | --- | --- | --- |
@@ -19,10 +19,12 @@ The lead owns schema changes, integration and acceptance. The first three indepe
 
 Run integration against disposable data first. Record live verification separately and keep the installed observation trial and its feedback intact. Run the relevant backend, browser, permission and recovery gates before committing an accepted milestone.
 
-## December 2 supplemental scope
+## December 2 supplemental scope and subsequent implementation
 
-- The file connector already chunks Markdown, extracts explicit project labels and preserves source paths, versions and citations. Frontmatter, wikilinks, backlinks and attachment references are missing. Add bounded extraction during existing file scans and resolve references only within current indexed sources on the same authorized connection. Preserve original text and receipts. Prefer changed files or an explicit reindex to an automatic corpus-wide backfill.
+- The file connector already chunks Markdown, extracts explicit project labels and preserves source paths, versions and citations. `c274eed` added bounded frontmatter, wikilinks, backlinks and attachment references during existing scans. Resolution stays within indexed sources on the same authorized connection. Preserve original text and receipts. Prefer changed files or an explicit reindex to an automatic corpus-wide backfill.
 - The database already has owner-scoped entities, source-to-entity relationships with exclusion overrides, historical decisions, source provenance and editable preferences. The project timeline already includes linked evidence, status statements, decisions, handoffs and commitments. Build outward from this projection and the existing Memory surface. Apply decision and source filters before pagination. Add a relationship schema only where an evidence-backed relation cannot be represented by what exists.
 - A portable export is a local account download with versioned IDs and relation references. It needs consistency, privacy and integrity checks. Markdown can remain independently readable. Restoring credentials, live provider bindings or workflow approval state is outside memory reimport unless explicitly implemented and validated.
 - The trial collects explicit ratings, and the initial ranker can be compared in shadow. Build inspection and correction before using those labels for learning. Compare learned ranking to the same candidate baseline and keep personal preferences distinct from source facts by provenance.
 - The new work extends the plan after the Home and Codex deliverables. Independent work can advance against disposable fixtures while live trial activation and live provider approvals remain owner-controlled. Phase 9 still requires verified provider isolation, cancellation, accounting and a fixed-provider comparison.
+
+The next integration order is Phase 7B dirty verification, committed Phase 7A and Phase 8 integration, then completing and integrating the dirty Phase 9 linear workflow branch. Verify fresh and upgraded databases through migrations 021 and 022 and full product fixtures before any rollout review.

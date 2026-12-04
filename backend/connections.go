@@ -350,7 +350,11 @@ func isHTTP(err error, status int) bool {
 	return errors.As(err, &e) && e.status == status
 }
 func (a *app) do(req *http.Request, out any) error {
-	res, err := a.client.Do(req)
+	return requestJSON(a.client, req, out)
+}
+
+func requestJSON(client *http.Client, req *http.Request, out any) error {
+	res, err := client.Do(req)
 	if err != nil {
 		return errors.New("provider request unavailable")
 	}

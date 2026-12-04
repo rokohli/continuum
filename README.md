@@ -59,9 +59,9 @@ After authorizing Gmail writes, open a communication task and choose **Prepare a
 
 ## Models
 
-- **Default mode.** PostgreSQL full-text search supports connected and demo data. Demo records also exercise pgvector with deterministic hash vectors. Answers quote cited excerpts.
-- **Ollama.** Run Ollama, pull a reasoning model and an embedding model, and configure them separately in **Settings**. Set `OLLAMA_URL` to your trusted local instance. Docker Desktop can use `http://host.docker.internal:11434`. On Linux, add a host-gateway mapping or run Go on the host. Embeddings are rebuilt in batches after a model identifier change. [Ollama API](https://docs.ollama.com/api/introduction)
-- **Cloud answers.** Set `CLOUD_MODEL_KEY`, `CLOUD_MODEL_NAME`, `CLOUD_MODEL_URL` for an OpenAI-compatible endpoint, and a conservative per-call cost ceiling in `CLOUD_MODEL_CENTS_PER_CALL`. Select that model in Settings and explicitly allow it on each search. Continuum reserves the configured amount against its daily cap and records usage and latency. Set a provider project limit for actual charges. [OpenAI API data controls](https://platform.openai.com/docs/guides/your-data)
+- **Memory retrieval.** PostgreSQL full-text search supports connected and demo data. Demo records also exercise pgvector with deterministic hash vectors. Answers quote cited excerpts.
+- **Ollama.** Run Ollama with a chat model installed. Home automatically selects an installed local chat model when **Reasoning model** is blank. Configure an embedding model separately for semantic memory search. Set `OLLAMA_URL` to your trusted local instance. Docker Desktop can use `http://host.docker.internal:11434`. On Linux, add a host-gateway mapping or run Go on the host. Embeddings are rebuilt in batches after a model identifier change. [Ollama API](https://docs.ollama.com/api/introduction)
+- **Cloud inference.** Set `CLOUD_MODEL_KEY`, `CLOUD_MODEL_NAME`, `CLOUD_MODEL_URL` for an OpenAI-compatible endpoint, and a conservative per-call cost ceiling in `CLOUD_MODEL_CENTS_PER_CALL`. Select that model in Settings and explicitly allow it on each Home message or Memory search. Continuum reserves the configured amount against its daily cap and records usage and latency. Set a provider project limit for actual charges. [OpenAI API data controls](https://platform.openai.com/docs/guides/your-data)
 
 ## Coding agents
 
@@ -91,7 +91,7 @@ Open **Activity → Plan a workflow** to prepare a workflow that can coordinate 
 
 ## Daily briefing
 
-**Home** brings together conversation, the daily briefing, and the review inbox. Ask about your memory, ask to create a task, or describe work to prepare. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
+**Home** brings together conversation, the daily briefing, and the review inbox. Describe the result you want. Home can gather context and combine supported file, Calendar, Gmail draft, and GitHub issue changes in one ordered review. Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home, and verified outcomes appear in Activity. If cloud inference is configured in **Settings**, the Home composer offers permission for the current message, recent conversation, and retrieved context. Each turn starts with that permission cleared. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
 
 ## Tests and documentation
 

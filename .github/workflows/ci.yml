@@ -40,5 +40,21 @@ jobs:
         run: |
           curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000
           curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health/ready
-      - run: npm run e2e
+      - run: >
+          npm run e2e --
+          tests/assistant.spec.ts
+          tests/coding-workflow.spec.ts
+          tests/connections-and-agent-memory.spec.ts
+          tests/files.spec.ts
+          tests/import.spec.ts
+          tests/personal-actions.spec.ts
+        working-directory: frontend
+      - name: Reset auth rate-limit window before remaining E2E specs
+        run: |
+          docker compose restart api
+          curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health/ready
+      - run: >
+          npm run e2e --
+          tests/demo.spec.ts
+          tests/proactive.spec.ts
         working-directory: frontend
