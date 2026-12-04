@@ -99,12 +99,21 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
 
   await page.getByRole("button",{name:"Home",exact:true}).click();
   const question="What did I decide about the database for org/atlas?";
+  await page.route("**/api/assistant/turn",async route=>{
+    const {message,recentEntity}=route.request().postDataJSON();
+    const res=await page.request.post("/api/memory/search",{
+      headers:{Origin:new URL(baseURL!).origin},
+      data:{question:message,cloudConsent:false,assistant:true,recentEntity},
+    });
+    await route.fulfill({response:res});
+  });
   await page.getByLabel("Ask Continuum").fill(question);
   await page.getByLabel("Ask Continuum").press("Enter");
   await page.getByRole("link",{name:atlas.name,exact:true}).click();
   await expect(timeline.getByRole("heading",{name:atlas.name,exact:true})).toBeVisible();
   await page.goBack();
   await expect(page.getByRole("region",{name:"Conversation"}).locator(".assistant-question")).toContainText(question);
+  await page.unroute("**/api/assistant/turn");
 
   await page.getByRole("button",{name:"Activity",exact:true}).click();
   await page.getByRole("button",{name:"Activity tools",exact:true}).click();
