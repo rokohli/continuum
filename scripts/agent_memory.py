@@ -74,6 +74,13 @@ def request(port, method, path, headers, body=None):
         connection.close()
 
 
+def project_for_read(port, headers, project=None):
+    if project:
+        return project
+    status, result = request(port, "GET", "/api/agent-memory?binding=true", headers)
+    return result.get("project_id") if status == 200 else None
+
+
 def connect(agent):
     command = "claude" if agent == "claude-code" else "codex"
     executable = shutil.which(command)
@@ -143,15 +150,9 @@ def main():
 
     method, path, body = "GET", "/api/agent-memory", None
     headers = {"Authorization": "Bearer " + token}
-    if args.command == "search":
-        params = {"q": args.query, "project": args.project or ""}
-        if args.project:
-            params["view"] = "search"
-        path += "?" + urlencode(params)
-    if args.command == "context" and args.project:
-        path += "?" + urlencode({"view": "context", "project": args.project})
-    elif args.command == "context" and args.offset:
-        path += "?" + urlencode({"offset": args.offset})
+    session = os.environ.get("CONTINUUM_AGENT_SESSION") or os.environ.get("CODEX_THREAD_ID")
+    if session:
+        headers["X-Continuum-Agent-Session"] = session
     if args.command == "contribute":
         try:
             handoff = json.load(sys.stdin)
@@ -159,12 +160,21 @@ def main():
                 raise ValueError
         except ValueError:
             parser.error("Pass one JSON object on stdin")
-        if "session" not in handoff and os.environ.get("CODEX_THREAD_ID"):
-            handoff["session"] = os.environ["CODEX_THREAD_ID"]
+        if "session" not in handoff and session:
+            handoff["session"] = session
         method, body = "POST", json.dumps(handoff)
         headers["Content-Type"] = "application/json"
 
     try:
+        if args.command in ("context", "search"):
+            project = project_for_read(port, headers, args.project)
+            params = {"view": args.command, "project": project} if project else {}
+            if args.command == "search":
+                params["q"] = args.query
+            elif args.offset:
+                params["offset"] = args.offset
+            if params:
+                path += "?" + urlencode(params)
         status, result = request(port, method, path, headers, body)
     except (OSError, ValueError, http.client.HTTPException):
         sys.exit("The local Continuum memory API is unavailable")

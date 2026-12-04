@@ -337,12 +337,13 @@ test("Home routes a project checklist and scheduling request directly to review"
   await expect(dialog.getByRole("status")).toHaveText("Complete");
 });
 
-test("Home asks which checklist to update and continues the same review",async ({page})=>{
+test("Home asks for the checklist and exact time in the same review",async ({page})=>{
   await page.goto("/");
   await page.getByLabel("Email address").fill("checklist-choice-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("Synthetic checklist choice passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const prompt="Could you review unfinished work on Atlas, update the checklist, and schedule time to finish it?";
+  const prompt="Could you review unfinished work on Atlas, update the checklist, and schedule time tomorrow to finish it?";
+  const calendarTiming="Start 2099-10-09T15:00:00-05:00. End 2099-10-09T15:30:00-05:00. Time zone America/Chicago.";
   const id="b1111111-2222-4444-8888-999999999999";
   let classifierCalls=0;
   await page.route("**/api/assistant/route",route=>{
@@ -356,13 +357,18 @@ test("Home asks which checklist to update and continues the same review",async (
       expect(request).toEqual({goal:prompt,projectReview:true});
       return route.fulfill({status:422,json:{error:"Which checklist should I update for Atlas? Reply with the number or path.\n1. docs/checklist.md\n2. work/checklist.txt"}});
     }
-    expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt"});
+    if(!request.calendarTiming){
+      expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt"});
+      return route.fulfill({status:422,json:{code:"project_calendar_time",error:"I couldn’t confirm the requested Calendar time"}});
+    }
+    expect(request).toEqual({goal:prompt,projectReview:true,checklist:"work/checklist.txt",calendarTiming});
     return route.fulfill({json:{id}});
   });
   await page.route("**/api/workflows/"+id,route=>route.fulfill({json:{
     id,goal:prompt,state:"awaiting_approval",plan_hash:"checklist-plan",version:1,
     expires_at:"2030-01-01T00:00:00Z",evidence:{project:"Atlas"},
-    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:"approval",payload:{file:{displayPath:"work/checklist.txt",diff:"+Selected checklist"}}}],
+    steps:[{id:"file",workflow_step:1,tool:"file.edit",state:"approval",payload:{file:{displayPath:"work/checklist.txt",diff:"+Selected checklist"}}},
+      {id:"calendar",workflow_step:2,tool:"calendar.create",state:"approval",payload:{title:"Finish Atlas",start:"2099-10-09T15:00:00-05:00",end:"2099-10-09T15:30:00-05:00",timezone:"America/Chicago",attendees:[]}}],
   }}));
   const input=page.getByLabel("Ask Continuum");
   await input.fill(prompt);
@@ -370,7 +376,12 @@ test("Home asks which checklist to update and continues the same review",async (
   await expect(page.getByText("Which checklist should I update for Atlas? Reply with the number or path.")).toBeVisible();
   await input.fill("2");
   await input.press("Enter");
-  await expect(page.getByRole("article",{name:"Action review"}).getByText("+Selected checklist",{exact:true})).toBeVisible();
+  await expect(page.getByText(/I couldn’t confirm the requested Calendar time/)).toBeVisible();
+  await input.fill(calendarTiming);
+  await input.press("Enter");
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.getByText("+Selected checklist",{exact:true})).toBeVisible();
+  await expect(review.locator('time[datetime="2099-10-09T15:00:00-05:00"]')).toBeVisible();
   expect(classifierCalls).toBe(0);
 });
 

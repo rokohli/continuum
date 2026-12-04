@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -321,10 +323,10 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account
+	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account,tool='coding.run' AND workflow_retries>0
  FROM runs WHERE owner=$1 AND id=$2 AND EXISTS (
  SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()
- ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount)
+ ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount, &r.CheckCodingReceipt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -387,6 +389,19 @@ func (a *app) execute(ctx context.Context, j job) error {
 	}
 
 	if r.Tool == "coding.run" {
+		if r.CheckCodingReceipt {
+			if codingSpool() == "" || !codingOwner(r.Owner) || !allowedCodingRepo(r.Payload.Repository) {
+				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "The configured runner or repository is unavailable"}})
+			}
+			result, state, err := readCodingReceipt(filepath.Join(codingSpool(), r.ID), r)
+			if errors.Is(err, os.ErrNotExist) {
+				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "No final runner receipt is available"}})
+			}
+			if err != nil {
+				return err
+			}
+			return a.finishRun(ctx, j, r, state, result)
+		}
 		if c.Provider == "demo" {
 			result := effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Synthetic agent fixture ran locally", "files": []string{"retry.go"}, "tests": []string{"fixture unit suite: passed"}, "diff": "diff --git a/retry.go b/retry.go\n--- a/retry.go\n+++ b/retry.go\n@@ -1 +1 @@\n-const retrySeconds = 60\n+const retrySeconds = 5\n", "summary": "Synthetic retry-delay proposal. Review is required."}}
 			if r.Payload.Intent != "coding" {
@@ -397,7 +412,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 			return a.finishRun(ctx, j, r, "observed", result)
 		}
 		result, state, err := a.executeCoding(ctx, j, r)
-		if err != nil {
+		if err != nil || state == "" {
 			return err
 		}
 		return a.finishRun(ctx, j, r, state, result)
@@ -491,7 +506,7 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
 		return err
 	}
-	if state == "verified" && r.Workflow != "" {
+	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
 		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
 			return err
 		}

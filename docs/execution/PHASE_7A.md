@@ -11,3 +11,9 @@ The connector keeps file scope, versioning and write-back approvals. It records 
 ## Google connection permissions
 
 Connect requests read and write permissions together for new Gmail and Calendar connections. Existing read-only accounts can use Authorize writes. Reconnect keeps the existing scope. Chromium verified both requests with fixture OAuth responses. A fresh live OAuth grant and upstream revocation remain open.
+
+## Indexing and recovery
+
+Connections shows queued work, an active sync lease, scheduled retries and the next sync when idle. Gmail's initial indexing is shown until the initial history pages are processed. The account's selected folders, repositories and calendars remain managed from their existing controls. Connections identifies expired or revoked credentials and offers reconnect. GitHub's Disconnect dialog links to the provider's settings instructions for revoking the GitHub App grant. [GitHub revocation instructions](https://docs.github.com/en/apps/using-github-apps/reviewing-and-revoking-authorization-of-github-apps)
+
+Local Folders shows why a mount is unavailable and points to the local account ID needed for operator provisioning. The operator still selects the read-only host mount. Live credential expiry and upstream revocation await an authorized test account.

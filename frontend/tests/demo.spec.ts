@@ -74,15 +74,42 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
     const response=await route.fetch();
     await route.fulfill({response,json:[...await response.json(),{
       id:"fixture-gmail",provider:"gmail",account:"fixture@example.test",status:"connected",
-      scopes:"https://www.googleapis.com/auth/gmail.readonly",error:"Provider authorization failed",config:{},
+      scopes:"https://www.googleapis.com/auth/gmail.readonly",error:"reconnect required",config:{},
+      sync_state:"retrying",sync_at:"2026-12-04T20:00:00Z",initial_indexing:true,needs_reconnect:true,
     }]});
   });
   await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await expect(page.getByText("Waiting for the first successful sync")).toBeVisible();
+  const card=page.locator("section.connection").filter({has:page.getByRole("heading",{name:"Gmail",exact:true})});
+  await expect(card.getByText("Waiting for the first successful sync")).toBeVisible();
+  await expect(card.getByText("Retry scheduled")).toBeVisible();
+  await expect(card.getByText("Initial indexing")).toBeVisible();
+  await expect(card.getByText("Reconnect Gmail to restore indexing.")).toBeVisible();
   const reconnect=page.waitForRequest("**/api/connections/gmail/start");
   await page.getByRole("button",{name:"Reconnect Gmail",exact:true}).click();
   expect((await reconnect).postDataJSON()).toEqual({write:false});
+});
+
+test("GitHub connection explains retry and provider-side revocation", async ({page})=>{
+  await page.route("**/api/connections", async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:[...await response.json(),{
+      id:"fixture-github",provider:"github",account:"fixture",status:"connected",
+      scopes:"",error:"provider returned HTTP 401",config:{},sync_state:"retrying",
+      sync_at:"2026-12-04T20:00:00Z",needs_reconnect:true,
+    }]});
+  });
+  await page.route("**/api/connections/github/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  const github=page.locator("section.connection").filter({has:page.getByRole("heading",{name:"GitHub",exact:true})});
+  await expect(github.getByText("Reconnect GitHub to restore indexing.")).toBeVisible();
+  await expect(github.getByRole("button",{name:"Cancel sync",exact:true})).toBeVisible();
+  const reconnect=page.waitForRequest("**/api/connections/github/start");
+  await github.getByRole("button",{name:"Reconnect GitHub",exact:true}).click();
+  expect((await reconnect).postDataJSON()).toEqual({write:false});
+  await github.getByRole("button",{name:"Disconnect",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Disconnect GitHub"});
+  await expect(dialog.getByRole("link",{name:"GitHub revocation guide"})).toHaveAttribute("href",/^https:\/\/docs.github.com\//);
 });
 
 test("local account, source evidence, and simulated agent approvals", async ({page})=>{
@@ -100,10 +127,17 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await expect(person.getByRole("heading",{name:/devon@example.test/})).toBeFocused();
   await expect(person.getByRole("button",{name:"Explore studio/relay",exact:true})).toBeVisible();
   await expect(person.getByRole("link",{name:"Architecture decision for Studio Relay"}).first()).toBeVisible();
+  const desktop = page.viewportSize()!;
+  await page.setViewportSize({width:390,height:844});
   await project.getByRole("combobox",{name:"Zoom",exact:true}).selectOption("150");
   await expect(person).toHaveCSS("font-size","24px");
+  await project.getByRole("button",{name:"Pan right",exact:true}).click();
+  await expect.poll(()=>person.evaluate(element=>element.scrollLeft)).toBeGreaterThan(0);
+  await project.getByRole("button",{name:"Pan left",exact:true}).click();
+  await expect.poll(()=>person.evaluate(element=>element.scrollLeft)).toBe(0);
   await project.getByRole("button",{name:"Back to studio/relay",exact:true}).click();
   await expect(related).toBeVisible();
+  await page.setViewportSize(desktop);
   await page.getByRole("textbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Answer",exact:true})).toBeVisible();

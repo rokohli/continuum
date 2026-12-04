@@ -69,8 +69,14 @@ func (a *app) entityRelated(w http.ResponseWriter, r *http.Request) {
  SELECT jsonb_build_object('id',p.id,'name',p.name,'kind',p.kind,'related',page.items-12,
  'has_more',jsonb_array_length(page.items)>12)
  FROM entities p CROSS JOIN LATERAL (
- SELECT coalesce(jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id),'[]') items
+ SELECT coalesce(jsonb_agg(to_jsonb(item)||to_jsonb(evidence) ORDER BY item.kind,item.name,item.id),'[]') items
  FROM (SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 13 OFFSET $6)item
+ CROSS JOIN LATERAL (
+  SELECT (array_agg(m.confidence ORDER BY m.created_at DESC,m.id))[1] AS evidence_confidence,
+   coalesce(bool_or(d.resolution='needs_review'),false) AS evidence_conflict
+  FROM memories m LEFT JOIN memory_decisions d USING(owner,id)
+  WHERE m.owner=$1 AND m.source=item.source AND m.invalidated_at IS NULL
+ ) evidence
  )page WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('person','project','repository')`,
 		uid(r), sqlID(r), kind, relationship, name, queryOffset(r))
 }
@@ -94,7 +100,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  coalesce(m.fact_at,CASE
  WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
  ELSE s.occurred_at END) AS occurred_at,
- m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,m.invalidated_at
+ m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
  FROM linked s LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
@@ -121,7 +127,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
  SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
- SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement
+ SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement,owner_confirmed
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status,'origin',t.origin)
  ORDER BY t.group_order,t.updated_at DESC,t.id) FROM (

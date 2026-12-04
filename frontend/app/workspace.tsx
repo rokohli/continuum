@@ -110,7 +110,10 @@ function Shell(){
         {view!=="home"&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
           <h1>{labels[view].title}</h1>{labels[view].description&&<p>{labels[view].description}</p>}</div>
           {view==="loops"&&<Button onClick={()=>setNewTask("")}><Plus size={17}/> New task</Button>}
-          {view==="coding"&&<Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>}
+          {view==="coding"&&<div className="inline">
+            <Button variant="outline" onClick={()=>prepare()}>Plan coding workflow</Button>
+            <Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>
+          </div>}
         </div>}
         {view==="home"&&<>
           <Assistant data={briefing.data} error={briefing.error} settings={()=>navigate("settings")}
@@ -140,7 +143,7 @@ function Shell(){
             <Button variant="outline" onClick={()=>navigate("coding")}>Coding sessions</Button>
           </div></section>
         </>}
-        {view==="coding"&&<Runs coding open={setRun}/>}
+        {view==="coding"&&<Runs coding open={setRun} openWorkflow={reviewWorkflow}/>}
         {view==="settings"&&<div className="settings-layout">
           <nav className="settings-nav" aria-label="Settings sections">
             {["Connections","Folders","Imports","Monitoring","Models and privacy","Account"].map((label,i)=>
@@ -154,14 +157,15 @@ function Shell(){
             <SettingsView accountId={me.data.id} logout={logout} notify={setNotice}/>
           </div>
         </div>}
-        {view!=="home"&&view!=="agent"&&selection&&<div className="stack below">
+        {view==="coding"&&selection?.kind==="workflow"&&<Modal title="Coding workflow review" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
+        {view!=="home"&&view!=="agent"&&view!=="coding"&&selection&&<div className="stack below">
           <div><Button variant="ghost" onClick={()=>select(undefined)}>Close review</Button></div>{renderReview(selection)}
         </div>}
       </main>
     </div>
     {task&&<TaskSheet id={task} close={()=>setTask("")} notify={setNotice} workflow={()=>prepare(undefined,task)} openWorkflow={reviewWorkflow} plan={(tool)=>{setDraft({task,tool});setTask("");}}/>}
-    {planner&&<Modal title="Plan a workflow" close={()=>setPlanner(false)}><PersonalActions key={workflowTask||briefingPlan?.suggestion}
-      initialTask={workflowTask} briefingPlan={briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setPlanner(false);setTask(id);}}
+    {planner&&<Modal title={view==="coding"?"Plan coding workflow":"Plan a workflow"} close={()=>setPlanner(false)}><PersonalActions key={workflowTask||briefingPlan?.suggestion}
+      codingOnly={view==="coding"} initialTask={workflowTask} briefingPlan={briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setPlanner(false);setTask(id);}}
       onPrepared={id=>{setPlanner(false);reviewWorkflow(id);}}/></Modal>}
     {newTask!==null&&<TaskEditor initialTitle={newTask} close={()=>setNewTask(null)} notify={setNotice}/>}
     {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(view!=="home")navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
@@ -338,7 +342,7 @@ function MemoryView({notify,open}:{notify:Notify;open:(id:string)=>void}){
       <ErrorLine error={error}/>
       {answer&&<div className="answer"><h3>Answer</h3><p className="preline">{answer.answer}</p>{answer.warning&&<p className="muted">{answer.warning}</p>}{answer.citations.length>0&&<><h3>Cited evidence</h3><Sources sources={answer.citations} numbered/></>}{!!answer.context.projects?.length&&<p className="muted">Project context · {answer.context.projects.map(project=>project.name).filter(Boolean).join(", ")}</p>}{answer.results.length>0&&<details open={answer.status==="sources"}><summary>Retrieved sources ({answer.results.length})</summary><Sources sources={answer.results}/></details>}</div>}
     </section>
-    <ProjectTimelines open={open} project={location.project}/>
+    <ProjectTimelines open={open} project={location.project} onChanged={()=>setAnswer(undefined)}/>
     <details className="assistant-extra"><summary>All memory records</summary>
     <section className="panel below"><div className="panel-head"><div className="tabs" aria-label="Memory view"><Button variant={tab==="timeline"?"outline":"ghost"} onClick={()=>setTab("timeline")}>Timeline</Button><Button variant={tab==="entities"?"outline":"ghost"} onClick={()=>setTab("entities")}>Entities</Button></div><Button variant="outline" onClick={()=>setEdit("new")}><Plus size={16}/> Add preference</Button></div>
     {tab==="timeline"?<>
@@ -405,7 +409,9 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
     </div>
   </Modal>;
 }
-function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
+function Runs({coding,open,openWorkflow}:{coding:boolean;open:(id:string)=>void;openWorkflow:(id:string)=>void}){
+  const workflows=useQuery({queryKey:["workflows"],queryFn:()=>api<{id:string;goal:string;completion?:string;state:string}[]>("workflows"),enabled:coding,refetchInterval:3000});
+  const plans=workflows.data?.filter(workflow=>workflow.completion==="coding_reports")??[];
   const q=useQuery({queryKey:["runs"],queryFn:()=>api<Run[]>("runs"),refetchInterval:3000});
   const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;available:boolean;repositories:string[];providers:{agent:keyof typeof codingProviders;model:string;intents:string[];experimental?:boolean}[]}>("coding"),enabled:coding,refetchInterval:15000});
   const list=(q.data??[]).filter(r=>(r.tool==="coding.run")===coding);
@@ -416,6 +422,13 @@ function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
         info.data.providers?.length?<ul>{info.data.providers.map(item=><li key={item.agent}>{codingProviders[item.agent]} · {item.model} · {item.intents.join(", ")}{item.experimental&&" · Experimental"}</li>)}</ul>:
           <p>The runner has no configured providers.</p>}
     </section>}
+    {(!!plans.length||workflows.error)&&<section className="panel">
+      <div className="panel-head"><h2>Coding workflows</h2></div>
+      <ErrorLine error={workflows.error}/>
+      <ul className="task-list">{plans.map(plan=><li key={plan.id}><button className="task-row" onClick={()=>openWorkflow(plan.id)}>
+        <strong>{plan.goal}</strong><Badge state={plan.state}/><ChevronRight size={16} className="row-chevron"/>
+      </button></li>)}</ul>
+    </section>}
     <section className="panel"><div className="panel-head"><div><h2>{coding?"Run history":"Execution history"}</h2></div></div>
     <ErrorLine error={q.error}/>
     {list.length?<ul className="task-list">{list.map(r=><li key={r.id}><button className="task-row" onClick={()=>open(r.id)}>
@@ -425,21 +438,20 @@ function Runs({coding,open}:{coding:boolean;open:(id:string)=>void}){
 function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group:"providers"|"files"}){
   const q=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),refetchInterval:5000});
   const client=useQueryClient();
-  const activity=useQuery({queryKey:["diagnostics","sync"],queryFn:()=>api<{jobs:{provider?:string;active:boolean;kind:string}[]}>("diagnostics"),refetchInterval:4000});
   const [editing,setEditing]=useState<Connection>(),[disconnect,setDisconnect]=useState<Connection>(),[busy,setBusy]=useState(false);
   const [folders,setFolders]=useState(false);
   async function connect(provider:string,write=false){
     setBusy(true);try{const result=await api<{url:string}>("connections/"+provider+"/start","POST",{write});window.location.assign(result.url);}catch(e){notify(errorText(e));setBusy(false);}
   }
   async function refresh(id:string, cancel=false){
-    try{await api("connections/"+id+(cancel?"/cancel-sync":"/sync"),"POST",{});await client.invalidateQueries();notify(cancel?"Sync cancelled. The next poll is in 20 minutes.":"Synchronization scheduled");}catch(e){notify(errorText(e));}
+    try{await api("connections/"+id+(cancel?"/cancel-sync":"/sync"),"POST",{});await client.invalidateQueries();notify(cancel?"Sync cancelled":"Synchronization scheduled");}catch(e){notify(errorText(e));}
   }
   async function remove(deleteData:boolean){
     if(!disconnect)return;
     setBusy(true);try{
       const res=await api<{revoked:boolean}>("connections/"+disconnect.id,"DELETE",{deleteData});
       const google=["gmail","calendar"].includes(disconnect.provider);
-      setDisconnect(undefined);await client.invalidateQueries();notify(google&&!res.revoked?"Disconnected locally. Provider grant revocation was not confirmed.":"Provider disconnected");
+      setDisconnect(undefined);await client.invalidateQueries();notify(disconnect.provider==="github"?"Disconnected from Continuum. Use GitHub’s application settings to revoke the grant.":google&&!res.revoked?"Disconnected locally. Provider grant revocation was not confirmed.":"Provider disconnected");
     }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   return <><ErrorLine error={q.error}/><div className="connection-grid">
@@ -448,35 +460,41 @@ function Connections({demo,notify,group}:{demo:()=>void;notify:Notify;group:"pro
       const google=provider==="gmail"||provider==="calendar";
       const active=c?.status==="connected";
       const paused=provider==="files"&&c?.status==="paused";
+      const syncState=c?.sync_state;
+      const pendingSync=syncState==="syncing"||syncState==="queued"||syncState==="retrying";
+      const syncLabel=syncState==="scheduled"?"Next sync":syncState==="retrying"?"Retry scheduled":"Indexing";
       const chosen=c?.config.selected?.filter(Boolean)??[];
       const folderName=(folder:string)=>folder==="."?"This folder":folder;
       const summary=provider==="files"?(chosen.length?chosen.map(folderName).join(", "):"Pick the folders Continuum can use")
         :provider==="github"?(active&&chosen.length?chosen.join(", "):c?.account||"Repositories, issues, and pull requests")
         :c?.account||({gmail:"Messages and conversation threads",calendar:"Events and availability",demo:"Synthetic sources and simulated writes"} as Record<string,string>)[provider];
       return <section className="panel connection" key={provider}><div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={20}/></span><div><h2>{providerNames[provider]}</h2><p>{summary}</p></div><Badge state={paused?"paused":active?"connected":"disconnected"}/></div>
-        {active&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{c.last_sync?date(c.last_sync,true):"Waiting for the first successful sync"}</dd></div>{provider!=="files"&&provider!=="github"&&c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
-        {c?.error&&<p className="form-error">{c.error}</p>}
+        {active&&<dl className="connection-meta"><div><dt>Last synced</dt><dd>{c.last_sync?date(c.last_sync,true):"Waiting for the first successful sync"}</dd></div>
+          {syncState&&<div><dt>{syncLabel}</dt><dd>{syncState==="syncing"?"Syncing":syncState==="queued"?"Queued":date(c.sync_at,true)}</dd></div>}
+          {c.initial_indexing&&provider!=="demo"&&<div><dt>History</dt><dd>Initial indexing</dd></div>}{provider!=="files"&&provider!=="github"&&c.scopes&&<div><dt>Permissions</dt><dd>{c.scopes.replaceAll("https://www.googleapis.com/auth/","")}</dd></div>}</dl>}
+        {c?.needs_reconnect?<p className="form-error">Reconnect {providerNames[provider]} to restore indexing.</p>:c?.error&&<p className="form-error">{c.error}</p>}
         {active&&c.sync_warning&&<p className="muted">{c.sync_warning}</p>}
         <div className="inline">
           {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,google)}>{provider==="demo"?"Load demo":"Connect"}</Button>}
           {provider==="files"&&<Button onClick={()=>setFolders(true)}>{active||paused?"Change folders":"Choose folders"}</Button>}
           {active&&provider==="github"&&<Button variant={chosen.length?"outline":"default"} onClick={()=>setEditing(c)}>{chosen.length?"Change repositories":"Choose repositories"}</Button>}
-          {active&&provider!=="demo"&&provider!=="files"&&provider!=="github"&&<>{activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
-            <Button variant="outline" onClick={()=>refresh(c.id,true)}>Cancel sync</Button>:
-            <Button variant="outline" onClick={()=>refresh(c.id)}>Sync now</Button>}<Button variant="outline" onClick={()=>setEditing(c)}>Manage sources</Button></>}
-          {active&&provider==="github"&&(activity.data?.jobs.some(job=>job.kind==="sync"&&job.active&&job.provider===provider)?
-            <Button variant="outline" onClick={()=>refresh(c.id,true)}>Cancel sync</Button>:
-            <Button variant="outline" onClick={()=>refresh(c.id)}>Sync now</Button>)}
+          {active&&provider!=="demo"&&provider!=="files"&&<>
+            <Button variant="outline" onClick={()=>refresh(c.id,pendingSync)}>{pendingSync?"Cancel sync":"Sync now"}</Button>
+            {google&&<Button variant="outline" onClick={()=>setEditing(c)}>Manage sources</Button>}
+          </>}
           {active&&(provider==="gmail"||provider==="calendar")&&!(provider==="gmail"?c.scopes.includes("gmail.compose"):c.scopes.includes("calendar.events"))&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,true)}>Authorize writes</Button>}
           {active&&provider==="calendar"&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,c.scopes.includes("calendar.events"))}>Reconnect Google Calendar</Button>}
           {active&&provider==="gmail"&&c.error&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider,c.scopes.includes("gmail.compose"))}>Reconnect Gmail</Button>}
+          {active&&provider==="github"&&c.error&&<Button variant="outline" disabled={busy} onClick={()=>connect(provider)}>Reconnect GitHub</Button>}
           {c&&<Button variant="ghost" onClick={()=>setDisconnect(c)}>{provider==="files"?"Revoke access":active?"Disconnect":"Manage data"}</Button>}
         </div></section>;
     })}
     </div>
     {folders&&<LocalFolders connection={q.data?.find(row=>row.provider==="files")} notify={notify} close={()=>setFolders(false)}/>}
     {editing&&<ConnectionEditor connection={editing} notify={notify} close={()=>setEditing(undefined)}/>}
-    {disconnect&&<Modal title={disconnect.provider==="files"?"Revoke local folder access":"Disconnect "+providerNames[disconnect.provider]} close={()=>setDisconnect(undefined)}><div className="stack"><p>{disconnect.provider==="files"?"This stops indexing and removes the files’ indexed content, memories, and embeddings from Continuum.":"Choose whether Continuum should keep your imported data or remove it with its derived memories, embeddings, and linked activity."}</p><div className="inline">{disconnect.provider!=="files"&&<Button variant="outline" disabled={busy} onClick={()=>remove(false)}>Keep imported data</Button>}<Button variant="danger" disabled={busy} onClick={()=>remove(true)}>Remove imported data</Button></div></div></Modal>}
+    {disconnect&&<Modal title={disconnect.provider==="files"?"Revoke local folder access":"Disconnect "+providerNames[disconnect.provider]} close={()=>setDisconnect(undefined)}><div className="stack"><p>{disconnect.provider==="files"?"This stops indexing and removes the files’ indexed content, memories, and embeddings from Continuum.":"Choose whether Continuum should keep your imported data or remove it with its derived memories, embeddings, and linked activity."}</p>
+      {disconnect.provider==="github"&&<p>To revoke the GitHub grant, open GitHub Settings → Applications → Authorized GitHub Apps and revoke your app. <a href="https://docs.github.com/en/apps/using-github-apps/reviewing-and-revoking-authorization-of-github-apps" target="_blank" rel="noreferrer">GitHub revocation guide</a></p>}
+      <div className="inline">{disconnect.provider!=="files"&&<Button variant="outline" disabled={busy} onClick={()=>remove(false)}>Keep imported data</Button>}<Button variant="danger" disabled={busy} onClick={()=>remove(true)}>Remove imported data</Button></div></div></Modal>}
   </>;
 }
 
@@ -509,13 +527,14 @@ function LocalFolders({connection,notify,close}:{connection?:Connection;notify:N
   }
   return <Modal title="Local folders" close={close}><form onSubmit={save} className="stack">
     <ErrorLine error={error}/>
-    {available.error&&!folders.length&&<p className="form-error">Folder access is not available for this account yet.</p>}
+    <ErrorLine error={available.error}/>
+    {available.error instanceof ApiError&&available.error.status===403&&<p>Copy your local account ID from Settings → Account and follow the local folder setup in the installation guide.</p>}
     {available.isPending?<p>Looking for folders…</p>:folders.length?<div className="stack">{folders.map(folder=>
       <label className="check" key={folder}><input type="checkbox" checked={picked.includes(folder)} onChange={event=>toggle(folder,event.target.checked)}/>{folder==="."?"This folder":folder}</label>)}</div>
       :!available.error&&<p>No folders are available yet.</p>}
     {available.data?.writes&&<label className="check"><input type="checkbox" checked={edit} onChange={event=>setEdit(event.target.checked)}/>Allow Continuum to edit these folders</label>}
     <p>Continuum indexes the folders you select. Removing one also removes what it indexed from that folder.</p>
-    <Button type="submit" disabled={busy||available.isPending}>Save folders</Button>
+    <Button type="submit" disabled={busy||available.isPending||!!available.error}>Save folders</Button>
     {connection&&<FileIndexing connection={connection}/>}
   </form></Modal>;
 }
@@ -552,8 +571,8 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
     try{await api("connections/"+c.id,"PATCH",{selected,exclude:String(form.get("exclude")).split("\n").map(s=>s.trim()).filter(Boolean),historyDays:Number(form.get("days"))});
       await client.invalidateQueries();notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
-  const github=c.provider==="github";
-  return <Modal title={github?"Repositories":"Calendars"} close={close}><form onSubmit={submit} className="stack">
+  const github=c.provider==="github",gmail=c.provider==="gmail";
+  return <Modal title={github?"Repositories":gmail?"Gmail sources":"Calendars"} close={close}><form onSubmit={submit} className="stack">
     <ErrorLine error={q.error||error}/>
     {q.isFetching&&<p>Loading…</p>}
     {q.data&&<div className="stack">{q.data.length?q.data.map(o=><label className="check" key={o.id}><input type="checkbox" checked={selected.includes(o.id)} onChange={e=>setSelected(e.target.checked?[...selected,o.id]:selected.filter(s=>s!==o.id))}/>{o.name||o.id}</label>):<p className="muted">{github?"No repositories are available for this GitHub account.":"No calendars are available."}</p>}</div>}
@@ -561,7 +580,7 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
       <Field label="Initial history (days)"><Input type="number" name="days" min={1} max={365} defaultValue={c.config.historyDays??60} required/></Field>
       <Field label="Exclude phrases, one per line"><Textarea name="exclude" defaultValue={c.config.exclude?.join("\n")}/></Field>
     </div></details>
-    <Button type="submit" disabled={busy||q.isFetching}>{github?"Save repositories":"Save calendars"}</Button>
+    <Button type="submit" disabled={busy||q.isFetching}>{github?"Save repositories":gmail?"Save source settings":"Save calendars"}</Button>
   </form></Modal>;
 }
 function SettingsView({accountId,logout,notify}:{accountId:string;logout:()=>void;notify:Notify}){

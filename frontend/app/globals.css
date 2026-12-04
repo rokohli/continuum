@@ -320,12 +320,14 @@ summary { cursor:pointer; padding-block:8px; }
 .project-nav .button { justify-content:flex-start; white-space:normal; text-align:left; }
 .project-timeline { padding:16px; min-width:0; overflow-wrap:anywhere; }
 .project-entries > li { padding-inline:0; }
-.project-graph { overflow:auto; max-height:24rem; padding:.3rem; }
-.project-graph > h3 { display:inline-block; font-size:1em; margin:0; padding:.35rem .6rem; border:1px solid var(--line); border-radius:.5rem; }
-.project-graph > ul { margin:0 0 0 .8rem; padding-left:.9rem; border-left:1px solid var(--line); }
-.project-graph li { position:relative; min-width:0; flex-wrap:wrap; font-size:.89em; }
-.project-graph .inline, .project-graph .button { font-size:inherit; }
-.project-graph li::before { content:""; position:absolute; left:-.9rem; top:50%; width:.7rem; border-top:1px solid var(--line); }
+.project-graph { overflow:auto; max-height:24rem; padding:.6rem; }
+.graph-nodes { display:grid; grid-template-columns:minmax(8em,1fr) minmax(0,2fr); min-width:30em; align-items:center; gap:1em; }
+.graph-nodes > h3 { position:relative; font-size:1em; margin:0; padding:.45em .6em; border:1px solid var(--line); border-radius:.5rem; overflow-wrap:anywhere; }
+.graph-nodes:has(>ul) > h3::after { content:""; position:absolute; width:1em; top:50%; left:100%; border-top:1px solid var(--line); }
+.graph-nodes > ul { margin:0; padding-left:.9em; border-left:1px solid var(--line); }
+.graph-nodes li { position:relative; min-width:0; flex-wrap:wrap; font-size:.89em; }
+.graph-nodes .inline, .graph-nodes .button { font-size:inherit; }
+.graph-nodes li::before { content:""; position:absolute; left:-1em; top:50%; width:.8em; border-top:1px solid var(--line); }
 .agent-report .pill { justify-self:start; }
 .agent-report ul { list-style:disc; padding-left:18px; }
 .agent-report ul li { display:list-item; padding:0; border:0; }

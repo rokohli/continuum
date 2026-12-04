@@ -21,7 +21,7 @@ type workflowStepInput struct {
 type workflowInput struct {
 	Goal, Task, Source, Restore, Replaces, Suggestion string
 	ProjectReview                                     bool
-	Project, Checklist                                string
+	Project, Checklist, CalendarTiming                string
 	Steps                                             []workflowStepInput
 }
 
@@ -34,8 +34,10 @@ type workflowPlan struct {
 }
 
 type workflowProjectEvidence struct {
-	Project string
-	Sources map[string]string
+	Project   string
+	Sources   map[string]string
+	Tasks     map[string]string `json:",omitempty"`
+	Decisions map[string]string `json:",omitempty"`
 }
 
 type workflowSeal struct {
@@ -58,7 +60,7 @@ type workflowContext struct {
 func workflowAllowed(tool string) bool {
 	switch tool {
 	case "file.create", "file.edit", "file.replace", "file.move", "file.rename", "file.mkdir", "file.restore",
-		"email.draft", "calendar.create", "github.issue":
+		"email.draft", "calendar.create", "github.issue", "coding.run":
 		return true
 	}
 	return false
@@ -120,6 +122,7 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Goal = strings.TrimSpace(req.Goal)
+	req.CalendarTiming = strings.TrimSpace(req.CalendarTiming)
 	if len(req.Goal) > 3000 || len(req.Steps) > 6 || req.Task != "" && !uuidRE.MatchString(req.Task) ||
 		req.Source != "" && !uuidRE.MatchString(req.Source) || req.Suggestion != "" && !uuidRE.MatchString(req.Suggestion) || req.Replaces != "" && !uuidRE.MatchString(req.Replaces) ||
 		req.Restore != "" && (!uuidRE.MatchString(req.Restore) || len(req.Steps) > 0 || req.Task != "" || req.Source != "" || req.Replaces != "" || req.Suggestion != "") {
@@ -127,8 +130,15 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, owner := r.Context(), uid(r)
-	if req.ProjectReview && (req.Task != "" || req.Source != "" || req.Restore != "" || req.Replaces != "" || req.Suggestion != "" || len(req.Steps) != 0 || len(req.Project) > 160 || len(req.Checklist) > 512) {
+	if req.ProjectReview && (req.Task != "" || req.Source != "" || req.Restore != "" || req.Replaces != "" || req.Suggestion != "" || len(req.Steps) != 0 || len(req.Project) > 160 || len(req.Checklist) > 512) ||
+		req.CalendarTiming != "" && (!req.ProjectReview || len(req.CalendarTiming) > 512) {
 		fail(w, 400, "Use a project name and a goal for a project review")
+		return
+	}
+	coding := slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool == "coding.run" })
+	if coding && (len(req.Steps) < 2 || req.Task != "" || req.Source != "" || req.Suggestion != "" ||
+		slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool != "coding.run" })) {
+		fail(w, 400, "A coding workflow needs two to six explicit coding steps")
 		return
 	}
 	evidence, err := a.workflowEvidence(ctx, owner, req)
@@ -157,6 +167,10 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
+	if coding && cfg.CodingMinutes*len(req.Steps) > 30 {
+		fail(w, 409, "Use fewer runs or lower the per-run time limit in Settings. A coding workflow has a 30-minute total limit.")
+		return
+	}
 	var calls int
 	var tokens *int
 	completion := ""
@@ -177,8 +191,8 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 			if projectDefaultCalendar.MatchString(req.Goal) {
 				p.Calendar = ""
 			}
-			if err := projectCalendarTiming(req.Goal, cfg.Timezone, p); err != nil {
-				fail(w, 409, err.Error())
+			if err := projectCalendarTiming(req.Goal, req.CalendarTiming, cfg.Timezone, p); err != nil {
+				encode(w, 422, map[string]string{"error": err.Error(), "code": "project_calendar_time"})
 				return
 			}
 		}
@@ -196,7 +210,41 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 		tokens = &zero
 	}
 	steps := make([]preparedWorkflowStep, 0, len(req.Steps))
+	if coding {
+		completion = "coding_reports"
+		evidence.reason = "Each step uses its own reviewed repository snapshot. A runner report releases the next step."
+	}
 	for _, step := range req.Steps {
+		if step.Tool == "coding.run" {
+			if !coding {
+				fail(w, 400, "Coding steps must be explicitly requested")
+				return
+			}
+			input := step.Payload
+			p := action{Repository: strings.ToLower(strings.TrimSpace(input.Repository)), Prompt: strings.TrimSpace(input.Prompt),
+				Intent: input.Intent, Agent: input.Agent, Minutes: cfg.CodingMinutes}
+			if p.Agent == "" {
+				p.Agent = cfg.CodingProvider
+			}
+			if !validateAction(step.Tool, p) {
+				fail(w, 400, "Review each coding step’s repository, intent, provider, and prompt")
+				return
+			}
+			if status, err := a.sealCodingAction(ctx, owner, &p, false); err != nil {
+				codingPlanError(w, status, err)
+				return
+			}
+			if slices.ContainsFunc(steps, func(previous preparedWorkflowStep) bool {
+				prior := previous.spec.Payload
+				return prior.Repository == p.Repository && prior.Intent == p.Intent && prior.Prompt == p.Prompt && prior.Agent == p.Agent
+			}) {
+				fail(w, 409, "Remove the duplicate coding step")
+				return
+			}
+			step.Payload = p
+			steps = append(steps, preparedWorkflowStep{spec: step})
+			continue
+		}
 		if !workflowAllowed(step.Tool) || (step.Tool == "file.restore") != (req.Restore != "") {
 			fail(w, 400, "Choose supported Personal Actions tools")
 			return
@@ -239,13 +287,20 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 	if req.ProjectReview {
 		// The file step seals the current checklist version. Its own write may refresh the index before Calendar runs.
 		plan.Source, plan.SourceHash = "", ""
-		plan.ProjectEvidence = &workflowProjectEvidence{Project: evidence.projectID, Sources: make(map[string]string, len(evidence.projectSources))}
+		plan.ProjectEvidence = &workflowProjectEvidence{
+			Project:   evidence.projectID,
+			Sources:   make(map[string]string, len(evidence.projectSources)),
+			Tasks:     evidence.projectReview.Tasks,
+			Decisions: make(map[string]string, len(evidence.projectSources)),
+		}
 		for _, source := range evidence.projectSources {
 			plan.ProjectEvidence.Sources[source.ID] = source.Hash
+			plan.ProjectEvidence.Decisions[source.ID] = source.DecisionHash
 		}
 	}
 	if req.Replaces != "" {
-		err = tx.QueryRow(ctx, `UPDATE workflows SET cancelled_at=now() WHERE owner=$1 AND id=$2 AND approved_at IS NULL AND cancelled_at IS NULL RETURNING version+1`, owner, req.Replaces).Scan(&plan.Version)
+		err = tx.QueryRow(ctx, `UPDATE workflows SET cancelled_at=now() WHERE owner=$1 AND id=$2 AND approved_at IS NULL AND cancelled_at IS NULL
+ AND (completion='coding_reports')=$3 RETURNING version+1`, owner, req.Replaces, coding).Scan(&plan.Version)
 		if errors.Is(err, pgx.ErrNoRows) {
 			fail(w, 409, "Only an unapproved workflow can be revised")
 			return
@@ -343,7 +398,7 @@ func storeWorkflow(ctx context.Context, tx pgx.Tx, owner string, plan *workflowP
 		raw, _ := json.Marshal(step.spec.Payload)
 		seal := workflowSeal{Tool: step.spec.Tool, Connection: step.connection, Hash: digest(raw), Position: i + 1, Account: step.account}
 		err = tx.QueryRow(ctx, `INSERT INTO runs(owner,connection,tool,payload,payload_hash,state,workflow,workflow_step,source,reviewed_account)
- VALUES($1,$2,$3,$4,$5,'approval',$6,$7,nullif($8,'')::uuid,$9) RETURNING id`, owner, seal.Connection, seal.Tool, raw, seal.Hash, plan.ID, seal.Position, plan.Source, seal.Account).Scan(&seal.ID)
+ VALUES($1,nullif($2,'')::uuid,$3,$4,$5,'approval',$6,$7,nullif($8,'')::uuid,$9) RETURNING id`, owner, seal.Connection, seal.Tool, raw, seal.Hash, plan.ID, seal.Position, plan.Source, seal.Account).Scan(&seal.ID)
 		if err == nil {
 			err = event(ctx, tx, owner, seal.ID, "approval", map[string]string{"workflow": plan.ID})
 		}
@@ -464,6 +519,11 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 		if seal.Position != len(p.Steps)+1 || !workflowAllowed(seal.Tool) || json.Unmarshal(raw, &payload) != nil {
 			return p, errors.New("Workflow steps changed")
 		}
+		if (seal.Tool == "coding.run") != (p.Completion == "coding_reports") ||
+			seal.Tool == "coding.run" && (!validateAction(seal.Tool, payload) || seal.Connection != "" ||
+				!sealedCodingSnapshot(payload.Base, payload.Agent, payload.Model, payload.WireModel)) {
+			return p, errors.New("Workflow coding snapshot changed")
+		}
 		var canonical string
 		canonical, err = actionHash(raw, payload)
 		if err != nil || seal.Hash != canonical {
@@ -494,6 +554,15 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,(($7::jsonb)->>'Project')::uuid)
  AND x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
  WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))))
+ AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Tasks') evidence(id,hash)
+ WHERE NOT EXISTS(SELECT 1 FROM tasks t JOIN entities e ON e.owner=t.owner
+ WHERE e.owner=$1 AND e.id=(($7::jsonb)->>'Project')::uuid AND t.id=evidence.id::uuid
+ AND `+projectReviewTaskScope+` AND `+projectReviewTaskHash+`=evidence.hash))
+ AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Decisions') evidence(id,hash)
+ WHERE NOT EXISTS(SELECT 1 FROM sources s JOIN entities e ON e.owner=s.owner
+ CROSS JOIN LATERAL (`+projectReviewSupersessions+`) decisions
+ WHERE e.owner=$1 AND e.id=(($7::jsonb)->>'Project')::uuid AND s.id=evidence.id::uuid
+ AND `+projectReviewDecisionHash+`=evidence.hash))
  AND ($4='' OR EXISTS(SELECT 1 FROM tasks t WHERE owner=$1 AND id=nullif($4,'')::uuid AND updated_at=$5
  AND status IN('open','in_progress','waiting','awaiting_review') AND NOT EXISTS(
  SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)

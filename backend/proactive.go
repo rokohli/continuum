@@ -29,6 +29,7 @@ type proactiveConfig struct {
 	Notifications    bool     `json:"notifications"`
 	ObservationTrial bool     `json:"observationTrial"`
 	ObservationBatch int      `json:"observationBatch"`
+	PersonalizeHome  bool     `json:"personalizeHome,omitempty"`
 }
 
 var proactiveProviders = []string{"gmail", "github", "calendar", "files", "tasks"}

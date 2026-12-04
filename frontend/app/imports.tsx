@@ -33,7 +33,7 @@ type Timeline = {
   events: {
     source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string;
     handoff?:{summary:string; artifacts?:string[]; tests?:string[]; remaining?:string};
-    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string;
+    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string;owner_confirmed?:boolean;
   }[];
   tasks: Pick<Task,"id"|"title"|"status">[];
 };
@@ -261,13 +261,14 @@ const relatedSourceLinks:Record<string,string> = {
 };
 
 type GraphNode = {id:string;name:string;kind?:string};
-type RelatedPage = {related:(GraphNode&{relationship:string;source:string;source_title:string;occurred_at?:string})[];has_more:boolean};
+type RelatedPage = {related:(GraphNode&{relationship:string;source:string;source_title:string;occurred_at?:string;evidence_confidence?:number;evidence_conflict?:boolean})[];has_more:boolean};
 
 function RelatedEntities({project}:{project:GraphNode}) {
   const [open,setOpen]=useState(false),[page,setPage]=useState(0),[zoom,setZoom]=useState(100);
   const [kind,setKind]=useState(""),[relationship,setRelationship]=useState(""),[name,setName]=useState("");
   const [trail,setTrail]=useState([project]);
   const heading=useRef<HTMLHeadingElement>(null);
+  const graph=useRef<HTMLDivElement>(null);
   const node=trail[trail.length-1];
   const root=node.id===project.id;
   const relations=useQuery({
@@ -281,7 +282,8 @@ function RelatedEntities({project}:{project:GraphNode}) {
     const existing=trail.findIndex(item=>item.id===next.id);
     setTrail(existing<0?[...trail,next]:trail.slice(0,existing+1));
     setKind("");setRelationship("");setName("");setPage(0);
-    heading.current?.focus();
+    heading.current?.focus({preventScroll:true});
+    graph.current?.scrollTo({left:0,top:0});
   }
   return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Related entities</summary>
     {open&&<div className="stack">
@@ -305,11 +307,16 @@ function RelatedEntities({project}:{project:GraphNode}) {
         <label className="field">Zoom<select value={zoom} onChange={event=>setZoom(Number(event.target.value))}>
           {[80,100,125,150].map(level=><option key={level} value={level}>{level}%</option>)}
         </select></label>
+        <div className="inline" aria-label="Graph view">
+          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:-220})}>Pan left</Button>
+          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:220})}>Pan right</Button>
+        </div>
       </div>
-      <div className="project-graph" role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}
+      <div className="project-graph" ref={graph} role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}
         tabIndex={0} style={{fontSize:zoom+"%"}}>
-        <h3 ref={heading} tabIndex={-1}>{node.name}{node.kind&&<> <small>{pretty(node.kind)}</small></>}</h3>
-        <Problem error={relations.error}/>
+        <div className="graph-nodes">
+          <h3 ref={heading} tabIndex={-1}>{node.name}{node.kind&&<> <small>{pretty(node.kind)}</small></>}</h3>
+          <Problem error={relations.error}/>
         {relations.isPending?<p role="status">Loading related entities…</p>:!!relations.data&&
           (relations.data.related.length?<ul className="history">{relations.data.related.map(item=><li key={item.id}>
             <div className="inline">
@@ -318,15 +325,52 @@ function RelatedEntities({project}:{project:GraphNode}) {
               {item.kind!=="person"&&<a href={"/?view=memory&project="+item.id+"#project-memory"}>Open project</a>}
             </div>
             <span>{relatedSourceLinks[item.relationship]??pretty(item.relationship)} · <a href={"/?view=memory&source="+item.source}>{item.source_title}</a>
-              {item.occurred_at&&<> · {date(item.occurred_at,true)}</>}</span>
+              {item.occurred_at&&<> · {date(item.occurred_at,true)}</>}
+              {typeof item.evidence_confidence==="number"&&<> · Evidence memory confidence {Math.round(item.evidence_confidence*100)}%</>}
+              {item.evidence_conflict&&<> · Decision conflict in source</>}</span>
           </li>)}</ul>:<p className="muted">No related entities match these filters.</p>)}
+        </div>
       </div>
       {(page>0||relations.data?.has_more)&&<Pages page={page} size={1} count={relations.data?.has_more?1:0} setPage={setPage}/>}
     </div>}
   </details>;
 }
 
-export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;project?:string}) {
+function DecisionResolution({id,chosen,onChanged}:{id:string;chosen:boolean;onChanged:()=>void}) {
+  const client=useQueryClient();
+  const [review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
+  const path="memory/"+id+"/resolution";
+  const query=useQuery({queryKey:["decision-resolution",id],queryFn:()=>api<{id:string;statement:string;source:string;title:string}[]>(path),enabled:review&&!chosen,staleTime:0});
+  async function save() {
+    setBusy(true);setError(undefined);
+    try {
+      await api(path,chosen?"DELETE":"POST",chosen?undefined:{supersede:query.data?.filter(item=>item.id!==id).map(item=>item.id)});
+      onChanged();
+      setReview(false);
+      await client.invalidateQueries();
+    } catch(e) {
+      setError(e);
+      if(!chosen)void query.refetch();
+    } finally {setBusy(false);}
+  }
+  return <>
+    <div><Button variant="outline" onClick={()=>setReview(!review)} aria-expanded={review}>{chosen?"Restore conflicting decisions":"Review conflicting decisions"}</Button></div>
+    {review&&<div className="stack">
+      <Problem error={error??query.error}/>
+      {chosen?<p>Make the previously displaced decisions eligible for review again.</p>:
+        query.isPending?<p role="status">Loading competing decisions…</p>:<ul className="history">{query.data?.map(item=><li key={item.id}>
+          <span>{item.id===id?"Keep current: ":"Move to history: "}{item.statement}</span>
+          <a href={"/?view=memory&source="+item.source}>{item.title}</a>
+        </li>)}</ul>}
+      <div className="inline">
+        <Button disabled={busy||(!chosen&&(query.isFetching||(query.data?.length??0)<2))} onClick={()=>void save()}>{chosen?"Restore conflict":"Confirm current decision"}</Button>
+        <Button variant="ghost" disabled={busy} onClick={()=>{setReview(false);setError(undefined);}}>Cancel</Button>
+      </div>
+    </div>}
+  </>;
+}
+
+export function ProjectTimelines({open,project="",onChanged}:{open:(id:string)=>void;project?:string;onChanged:()=>void}) {
   const [id,setId]=useState(""),[page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [tab,setTab]=useState("Timeline");
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
@@ -380,6 +424,10 @@ export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;proje
               {ev.agent_session&&<details><summary>Technical details</summary><p>Agent session · {ev.agent_session}</p></details>}
             </div>}
             <a href={safeLink(ev.url)??"/?view=memory&source="+ev.source}>View evidence</a>
+            {tab==="Decisions"&&ev.memory&&ev.resolution==="needs_review"&&
+              <DecisionResolution id={ev.memory} chosen={false} onChanged={onChanged}/>}
+            {tab==="Decisions"&&ev.memory&&ev.owner_confirmed&&
+              <DecisionResolution id={ev.memory} chosen onChanged={onChanged}/>}
           </div>
         </li>)}</ul>
         {(page>0||p.events.length>=50)&&<Pages page={page} size={50} count={p.events.length} setPage={setPage}/>}
@@ -392,16 +440,16 @@ export function ProjectTimelines({open,project=""}:{open:(id:string)=>void;proje
 function RetrievalLog() {
   const [open,setOpen]=useState(false);
   const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
-  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read handoffs ("));
-  // TODO: Show per-session project and evidence IDs when agent reads record that metadata.
+  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read "));
   return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Codex retrieval log</summary>
-    <p className="muted">Recent workspace audit records show when Codex read handoffs and the scope of its grant.</p>
+    <p className="muted">See when Codex read project memory and which records it received.</p>
     <Problem error={audit.error}/>
     {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
     {reads?.length===0&&<p>No recent Codex retrievals.</p>}
     {!!reads?.length&&<ul className="history">{reads.map(row=><li key={row.id}>
-      <span>{row.event.endsWith("(project)")?"Project-only read":"Workspace read"}</span><small>{date(row.created_at,true)}</small>
+      <div><span>{row.event.includes(" (project)")?"Project-only read":"Workspace read"}</span>
+        <details><summary>Retrieval details</summary><small>{row.event}</small></details></div><small>{date(row.created_at,true)}</small>
     </li>)}</ul>}
   </details>;
 }

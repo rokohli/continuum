@@ -55,14 +55,20 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.check(err)
 	f.check(linkImportProject(ctx, tx, f.user.owner, sourceID, "Atlas", "confirmed"))
 	for _, item := range []struct{ kind, title, body string }{
-		{"ai_conversation", "Atlas discussion", "Pagination remains a concern."},
-		{"local_file", "Atlas implementation notes", "The parser is ready for regression coverage.\n\n## Limitations\n\nThe target speed grade is unverified."},
+		{"ai_conversation", "Atlas discussion", "We decided to use MySQL for the database.\nPagination remains a concern."},
+		{"local_file", "Atlas implementation notes", "The parser is ready for regression coverage.\n\nWe decided to use PostgreSQL for the database.\n\n## Limitations\n\nThe target speed grade is unverified."},
 	} {
 		var id string
 		f.check(tx.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
  VALUES($1,$2,$3,$4,$3,$5,'',now(),'{}','fixture-evidence') RETURNING id`, f.user.owner, f.files, item.title, item.kind, item.body).Scan(&id))
 		f.check(linkImportProject(ctx, tx, f.user.owner, id, "Atlas", "confirmed"))
 	}
+	_, err = tx.Exec(ctx, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
+ SELECT s.owner,s.id,'semantic',v.statement,'observed_statement',.75,'fixture',v.statement,'decision','database','atlas','approved',v.fact_at::date
+ FROM sources s JOIN (VALUES ('Atlas discussion','We decided to use MySQL for the database.','2026-10-01'),
+ ('Atlas implementation notes','We decided to use PostgreSQL for the database.','2026-10-02')) v(title,statement,fact_at) ON s.title=v.title
+ WHERE s.owner=$1`, f.user.owner)
+	f.check(err)
 	f.check(tx.Commit(ctx))
 	_, err = f.a.db.Exec(ctx, `INSERT INTO tasks(owner,title,project,status) VALUES
  ($1,'Test the quartz importer','Atlas','open'),($1,'Token migration','Atlas','completed'),($1,'Unrelated private task','Other','open')`, f.user.owner)
@@ -97,7 +103,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.deferProviderSync()
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other"}, 422, nil)
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other", Steps: []workflowStepInput{eventStep()}}, 400, nil)
-	badSelection := true
+	badSelection, superseded := true, false
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "localhost:11434" {
 			return f.provider(req)
@@ -115,13 +121,16 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		if strings.Contains(string(raw), "Unrelated private task") {
 			t.Fatal("unrelated project reached the planner")
 		}
+		if strings.Contains(string(raw), "We decided to use MySQL for the database.") == superseded {
+			t.Fatal("decision resolution was not reflected in the planner evidence")
+		}
 		var request struct{ Messages []struct{ Content string } }
 		f.check(json.Unmarshal(raw, &request))
 		var data struct{ ProjectEvidence []reviewEntry }
 		f.check(json.Unmarshal([]byte(request.Messages[1].Content), &data))
 		var ids []string
 		for _, entry := range data.ProjectEvidence {
-			if entry.State == "open" || entry.Passage == "Pagination remains a concern." || entry.Passage == "The parser is ready for regression coverage." {
+			if entry.State == "open" || strings.Contains(entry.Passage, "Pagination remains a concern.") || entry.Passage == "The parser is ready for regression coverage." {
 				ids = append(ids, entry.ID)
 			}
 		}
@@ -140,6 +149,11 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.user.call("POST", "workflows", staleChoice, 422, nil)
 	f.user.call("POST", "workflows", input, 409, nil)
 	badSelection = false
+	unresolved := f.request(input)
+	_, err = f.a.db.Exec(ctx, `UPDATE memories SET decision_state='replacement' WHERE owner=$1 AND statement='We decided to use PostgreSQL for the database.'`, f.user.owner)
+	f.check(err)
+	superseded = true
+	f.decide(unresolved, "approve", 409)
 	explicit := input
 	explicit.Goal = "Review unfinished work on my project and update the checklist. Schedule a session for October 7, 2099 at 10:00 UTC on the default calendar, not at the next available time."
 	exact := f.load(f.request(explicit), "awaiting_approval", "approval", "approval").Steps[1].Payload
@@ -152,7 +166,16 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		t.Fatalf("expected the supplied timestamps and zone over the model values: %+v", exact)
 	}
 	explicit.Goal = strings.Replace(explicit.Goal, "America/Chicago", "UTC", 1)
-	f.user.call("POST", "workflows", explicit, 409, nil)
+	var timingProblem struct{ Code string }
+	f.user.call("POST", "workflows", explicit, 422, &timingProblem)
+	if timingProblem.Code != "project_calendar_time" {
+		t.Fatalf("expected a timing clarification, got %+v", timingProblem)
+	}
+	explicit.CalendarTiming = "Start 2099-10-09T15:00:00-05:00. End 2099-10-09T15:30:00-05:00. Time zone America/Chicago."
+	exact = f.load(f.request(explicit), "awaiting_approval", "approval", "approval").Steps[1].Payload
+	if exact.Start != "2099-10-09T15:00:00-05:00" || exact.End != "2099-10-09T15:30:00-05:00" || exact.Timezone != "America/Chicago" || exact.Calendar != "primary" || f.writes != 0 {
+		t.Fatalf("expected the follow-up to replace only the invalid approved time proposal: %+v", exact)
+	}
 	plan := f.request(input)
 	recap := func(question string) assistantReply {
 		t.Helper()
@@ -182,7 +205,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	revised := view.Steps[0].Payload.Body
 	if !strings.HasPrefix(revised, original) || !strings.Contains(revised, "- [ ] Test the quartz importer (Tracked task · open)") ||
 		!strings.Contains(revised, "Atlas discussion") || !strings.Contains(revised, "Pagination remains a concern.") ||
-		!strings.Contains(revised, "The target speed grade is unverified.") || strings.Contains(revised, "speed grade is confirmed") {
+		!strings.Contains(revised, "The target speed grade is unverified.") || strings.Contains(revised, "speed grade is confirmed") || strings.Contains(revised, "MySQL") {
 		t.Fatalf("wrong evidence-bound checklist: %s", revised)
 	}
 	before, err := os.ReadFile(filepath.Join(f.root, file))
@@ -191,11 +214,18 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		t.Fatal("checklist changed before approval")
 	}
 	f.user.call("POST", "workflows/"+plan.ID+"/approve", map[string]any{"hash": "stale", "version": plan.Version}, 409, nil)
+	_, err = f.a.db.Exec(ctx, `UPDATE tasks SET status='completed' WHERE owner=$1 AND title='Test the quartz importer'`, f.user.owner)
+	f.check(err)
+	f.decide(plan, "approve", 409)
+	_, err = f.a.db.Exec(ctx, `UPDATE tasks SET status='open' WHERE owner=$1 AND title='Test the quartz importer'`, f.user.owner)
+	f.check(err)
 	_, err = f.a.db.Exec(ctx, `UPDATE sources SET content_hash='changed-support' WHERE owner=$1 AND title='Atlas discussion'`, f.user.owner)
 	f.check(err)
 	f.decide(plan, "approve", 409)
 	f.load(plan, "awaiting_approval", "approval", "approval")
 	plan = f.request(input)
+	_, err = f.a.db.Exec(ctx, `UPDATE tasks SET updated_at=now() WHERE owner=$1 AND title='Token migration'`, f.user.owner)
+	f.check(err)
 	f.decide(plan, "approve", 200)
 	f.work()
 	f.load(plan, "running", "verified", "queued")
@@ -226,7 +256,19 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		!strings.Contains(reply.Items[1].Detail, " – ") || strings.Contains(reply.Answer, "unverified steps") {
 		t.Fatalf("expected project-only, verified outcomes with the event time: %+v", reply)
 	}
-	t.Logf("planning_ms=%d model_calls=%d fixture_model_tokens=%d verified_file_edits=1 calendar_writes=%d calendar_readbacks=%d", view.Planning, view.Calls, *view.Tokens, f.writes, f.reads)
+	f.check(os.WriteFile(filepath.Join(f.root, file), []byte(original), 0600))
+	next := f.request(input)
+	f.decide(next, "approve", 200)
+	f.work()
+	f.load(next, "running", "verified", "queued")
+	_, err = f.a.db.Exec(ctx, `UPDATE tasks SET project='Other' WHERE owner=$1 AND title='Test the quartz importer'`, f.user.owner)
+	f.check(err)
+	f.work()
+	f.load(next, "partially_completed", "verified", "failed")
+	if f.writes != 1 || f.reads != 1 {
+		t.Fatalf("changed project membership must prevent the queued Calendar write: writes=%d reads=%d", f.writes, f.reads)
+	}
+	t.Logf("planning_ms=%d model_calls=%d fixture_model_tokens=%d verified_file_edits=2 calendar_writes=%d calendar_readbacks=%d", view.Planning, view.Calls, *view.Tokens, f.writes, f.reads)
 }
 
 func TestProjectReviewSlotSkipsWeekendAndBusyTime(t *testing.T) {

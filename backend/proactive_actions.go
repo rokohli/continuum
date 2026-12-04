@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,9 +47,20 @@ func promoteProactive(ctx context.Context, tx pgx.Tx, owner string, midnight tim
 }
 
 func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `WITH listed AS (
+	var response, ratings json.RawMessage
+	err := a.db.QueryRow(r.Context(), `WITH ranking AS (
+ SELECT config->>'enabled'='true' AND config->>'personalizeHome'='true'
+ AND coalesce(config->>'observationTrial','false')<>'true' AS active
+ FROM proactive_monitor WHERE owner=$1
+ ), listed AS (
  SELECT DISTINCT ON (coalesce(p.task,p.id)) p.id,p.title,p.reason,p.provider,p.classification,p.confidence,p.due_at,p.source,p.related,
- p.task,p.task_status,p.accepted_at,p.project,p.observation_trial,p.trial_feedback,p.prior_schedule,
+ p.task,p.task_status,p.accepted_at,p.project,p.observation_trial,p.trial_feedback,p.prior_schedule,p.shown_at,
+ CASE WHEN (SELECT active FROM ranking) THEN (p.due_at IS NULL AND p.workflow IS NULL AND p.accepted_at IS NULL AND NOT p.observation_trial
+ AND p.reason IN('mail_reply','mail_followup','github_attention','file_note','task_stalled','task_priority')
+ AND NOT EXISTS(SELECT 1 FROM tasks t WHERE (t.owner,t.id)=(p.owner,p.task)
+ AND (t.due_at IS NOT NULL OR t.status='blocked' OR EXISTS(
+ SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
+ WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed')))) ELSE false END AS ranking_eligible,
  (SELECT s.metadata->>'FilePath' FROM sources s WHERE (s.owner,s.id)=(p.owner,p.source)) AS file_path,
  CASE WHEN wf.expires_at>now() AND wf.approved_at IS NULL AND wf.cancelled_at IS NULL AND (p.source IS NULL OR wf.source_hash=p.source_hash)
  AND (wf.task IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE (t.owner,t.id)=(wf.owner,wf.task)
@@ -82,7 +96,82 @@ func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
  'workflows',coalesce((SELECT jsonb_agg(to_jsonb(q) ORDER BY q.created_at DESC) FROM (
  SELECT w.id,w.goal,w.task,w.source,w.created_at FROM workflows w WHERE w.owner=$1 AND w.approved_at IS NULL AND w.cancelled_at IS NULL
  AND w.expires_at>now() AND NOT EXISTS(SELECT 1 FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))
- ORDER BY w.created_at DESC LIMIT 10) q),'[]'))`, uid(r))
+ ORDER BY w.created_at DESC LIMIT 10) q),'[]')),
+ CASE WHEN (SELECT active FROM ranking) THEN (SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rated_at DESC,id),'[]') FROM (`+observationRatingRows+`) rating)
+ ELSE '[]'::jsonb END`, uid(r)).Scan(&response, &ratings)
+	if err == nil && string(ratings) != "[]" {
+		response, err = personalizeBriefing(response, ratings)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, response)
+}
+
+func personalizeBriefing(response, history json.RawMessage) (json.RawMessage, error) {
+	var ratings []observationRating
+	if err := json.Unmarshal(history, &ratings); err != nil || len(ratings) < 3 {
+		return response, err
+	}
+	var briefing map[string]json.RawMessage
+	if err := json.Unmarshal(response, &briefing); err != nil {
+		return nil, err
+	}
+	var suggestions []json.RawMessage
+	if err := json.Unmarshal(briefing["suggestions"], &suggestions); err != nil {
+		return nil, err
+	}
+	type lane struct {
+		classification string
+		confidence     int
+	}
+	type slot struct {
+		index, points int
+	}
+	lanes := map[lane][]slot{}
+	for i, raw := range suggestions {
+		var suggestion struct {
+			Provider, Reason, Task, Source, Classification string
+			Confidence                                     int
+			ShownAt                                        time.Time `json:"shown_at"`
+			Eligible                                       bool      `json:"ranking_eligible"`
+		}
+		if err := json.Unmarshal(raw, &suggestion); err != nil {
+			return nil, err
+		}
+		if !suggestion.Eligible || suggestion.ShownAt.IsZero() {
+			continue
+		}
+		subject := suggestion.Task
+		if subject == "" {
+			subject = suggestion.Source
+		}
+		points, reason := observationFeedbackAdjustment(observationPriorityCandidate{
+			provider: suggestion.Provider, reason: suggestion.Reason, subject: subject, shownAt: suggestion.ShownAt,
+		}, ratings)
+		key := lane{suggestion.Classification, suggestion.Confidence}
+		lanes[key] = append(lanes[key], slot{i, points})
+		if points != 0 {
+			var annotated map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &annotated); err != nil {
+				return nil, err
+			}
+			annotated["ranking_reason"], _ = json.Marshal(reason)
+			annotated["baseline_rank"], _ = json.Marshal(i + 1)
+			suggestions[i], _ = json.Marshal(annotated)
+		}
+	}
+	ordered := slices.Clone(suggestions)
+	for _, baseline := range lanes {
+		changed := slices.Clone(baseline)
+		slices.SortStableFunc(changed, func(a, b slot) int { return cmp.Compare(b.points, a.points) })
+		for i, from := range changed {
+			ordered[baseline[i].index] = suggestions[from.index]
+		}
+	}
+	briefing["suggestions"], _ = json.Marshal(ordered)
+	return json.Marshal(briefing)
 }
 
 func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {

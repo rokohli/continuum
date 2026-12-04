@@ -125,7 +125,7 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
   const [busy,setBusy] = useState(false);
   const [problem,setProblem] = useState("");
   const [pending,setPending] = useState<{tool:string; payload:Action; field:keyof Action}>();
-  const [reviewFollowup,setReviewFollowup] = useState<{goal:string; project?:string; checklists?:string[]}>();
+  const [reviewFollowup,setReviewFollowup] = useState<{goal:string; project?:string; checklist?:string; calendarTiming?:string; checklists?:string[]; needsTiming?:boolean}>();
   const [taskChoice,setTaskChoice] = useState<{goal:string; tasks:{id:string; title:string}[]}>();
   const preparing = useRef(false);
   const messageArea = useRef<HTMLDivElement>(null);
@@ -172,14 +172,17 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
     } catch (e) {
       const message = e instanceof Error?e.message:"Preparation failed. Try again.";
       // TODO: Consume structured project resolution, evidence and slot choices when preparation can stream intermediate steps.
-      const review = typeof payload==="object" && payload ? payload as {project?:string} : {};
+      const review = typeof payload==="object" && payload ? payload as {project?:string; checklist?:string; calendarTiming?:string} : {};
       const checklists = checklistPaths(message);
       if (projectReviewGoal && e instanceof ApiError && e.status===422 && message.startsWith("Which project")) {
-        setReviewFollowup({goal:projectReviewGoal});
+        setReviewFollowup({goal:projectReviewGoal,calendarTiming:review.calendarTiming});
         say({text:message});
       } else if (projectReviewGoal && e instanceof ApiError && e.status===422 && message.startsWith("Which checklist") && checklists.length) {
-        setReviewFollowup({goal:projectReviewGoal,project:review.project,checklists});
+        setReviewFollowup({goal:projectReviewGoal,project:review.project,calendarTiming:review.calendarTiming,checklists});
         say({text:message});
+      } else if (projectReviewGoal && e instanceof ApiError && e.code==="project_calendar_time") {
+        setReviewFollowup({goal:projectReviewGoal,project:review.project,checklist:review.checklist,needsTiming:true});
+        say({text:message+". Reply with Start and End timestamps and a Time zone, or “cancel”."});
       } else if (message==="Calendar authorization unavailable") {
         say({text:"Google Calendar couldn’t renew its authorization. Reconnect the same account, then retry your request.",
           action:{label:"Reconnect Google Calendar",run:()=>navigate("connections")}});
@@ -237,22 +240,22 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         add({text:"Preparation canceled."});
         return;
       }
-      if (reviewFollowup.checklists?.length) {
-        const picked=chosenChecklist(prompt, reviewFollowup.checklists);
+      const {goal,project,checklist,calendarTiming,checklists,needsTiming}=reviewFollowup;
+      const review = {goal,projectReview:true,project,checklist,calendarTiming};
+      if (checklists?.length) {
+        const picked=chosenChecklist(prompt, checklists);
         if (!picked) {
           add({text:"Reply with the checklist number or its exact path. Reply “cancel” to stop."});
           return;
         }
-        const next=reviewFollowup;
         setReviewFollowup(undefined);
         add({});
-        void stage("workflows",{goal:next.goal,projectReview:true,...(next.project?{project:next.project}:{}),checklist:picked},next.goal);
+        void stage("workflows",{...review,checklist:picked},goal);
         return;
       }
-      const goal=reviewFollowup.goal;
       setReviewFollowup(undefined);
       add({});
-      void stage("workflows",{goal,projectReview:true,project:prompt},goal);
+      void stage("workflows",needsTiming?{...review,calendarTiming:prompt}:{...review,project:prompt},goal);
       return;
     }
     if (taskChoice) {

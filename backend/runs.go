@@ -51,6 +51,7 @@ type runRecord struct {
 	Payload                                             action
 	Expires                                             time.Time
 	Workflow, ReviewedAccount                           string
+	CheckCodingReceipt                                  bool
 }
 type toolSpec struct{ provider, scope, description string }
 
@@ -316,37 +317,9 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tool == "coding.run" {
-		p.Model, p.WireModel, p.FallbackAgent, p.FallbackModel, p.ProjectContext = "", "", "", "", ""
-		if c.Provider == "demo" {
-			if p.Agent == "auto" {
-				p.Agent = "codex"
-			}
-		} else {
-			if codingSpool() == "" || len(codingRepos()) == 0 {
-				fail(w, 409, "Enable the isolated runner before requesting a live run")
-				return
-			}
-			if !codingOwner(owner) || !allowedCodingRepo(p.Repository) {
-				fail(w, 403, "Repository is outside the configured coding allowlist")
-				return
-			}
-			var history map[[2]string]codingProviderStatus
-			if p.Agent == "auto" {
-				history, err = a.codingHistory(ctx, owner, p.Intent)
-				if err != nil {
-					internal(w, err)
-					return
-				}
-			}
-			if err := bindCodingSnapshot(&p, loadCodingRegistry(), history); err != nil {
-				fail(w, 409, err.Error())
-				return
-			}
-			p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
-			if err != nil {
-				internal(w, err)
-				return
-			}
+		if status, err := a.sealCodingAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
+			codingPlanError(w, status, err)
+			return
 		}
 	}
 	if tool == "calendar.create" && p.Calendar == "" {
@@ -588,6 +561,10 @@ func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]c
 }
 
 func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action, now time.Time, duration time.Duration, hours *weekdayHours) (action, error) {
+	return a.nextWeekdayCalendarSlot(ctx, c, p, now, time.Time{}, duration, hours)
+}
+
+func (a *app) nextWeekdayCalendarSlot(ctx context.Context, c connection, p action, now, deadline time.Time, duration time.Duration, hours *weekdayHours) (action, error) {
 	if !selectedCalendar(c, p.Calendar) {
 		return p, errors.New("Select the calendar in Connections first")
 	}
@@ -596,7 +573,11 @@ func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action,
 		return p, errors.New("Choose a duration that fits your weekday hours or pick a time manually")
 	}
 	day := time.Date(now.Year(), now.Month(), now.Day(), opening.Hour(), opening.Minute(), 0, 0, now.Location())
-	p.Start, p.End = now.Format(time.RFC3339), day.AddDate(0, 0, 7).Format(time.RFC3339)
+	until := day.AddDate(0, 0, 7)
+	if !deadline.IsZero() && deadline.Before(until) {
+		until = deadline
+	}
+	p.Start, p.End = now.Format(time.RFC3339), until.Format(time.RFC3339)
 	busy, err := a.calendarFreeBusy(ctx, c, p)
 	if err != nil {
 		return p, err
@@ -621,7 +602,7 @@ func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action,
 			}
 		}
 		close := time.Date(open.Year(), open.Month(), open.Day(), closing.Hour(), closing.Minute(), 0, 0, now.Location())
-		if end := start.Add(duration); !end.After(close) {
+		if end := start.Add(duration); !end.After(close) && (deadline.IsZero() || end.Before(deadline)) {
 			p.Start, p.End = start.Format(time.RFC3339Nano), end.Format(time.RFC3339Nano)
 			return p, nil
 		}
@@ -690,9 +671,20 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "Approval changed, expired, or was already decided")
 			return
 		}
-		if tool == "coding.run" && !demo && !sealedCodingSnapshot(base, agent, model, wireModel) {
-			fail(w, 409, "Prepare a fresh coding proposal with an exact commit and model")
-			return
+		if tool == "coding.run" && !demo {
+			if !sealedCodingSnapshot(base, agent, model, wireModel) {
+				fail(w, 409, "Prepare a fresh coding proposal with an exact commit and model")
+				return
+			}
+			overlaps, err := codingApprovalOverlaps(ctx, tx, owner, id, false)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if overlaps {
+				fail(w, 409, "An identical coding run is already active or approved in a workflow")
+				return
+			}
 		}
 		stage = "queued"
 	case "reject":

@@ -30,7 +30,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/connections/files/connect | Approve relative folder paths with `selected` inside the read-only mount. Omit `selected` to resume the saved selection |
 | POST /api/connections/files/pause, /reindex | Pause scheduled indexing or force a new reconciliation of the selected folders |
 | GET /api/connections/files/indexed | List indexed files by path with their type, modification time, section count and first citation. Supports `offset` in pages of 100 |
-| GET /api/connections, POST /api/connections/{provider}/start | Inspect connection health or start OAuth with optional write authorization |
+| GET /api/connections, POST /api/connections/{provider}/start | Inspect connection health or start OAuth with optional write authorization. Health includes lease-backed `sync_state`, `sync_at`, `initial_indexing` and `needs_reconnect`. Cursor and credential contents stay on the backend |
 | GET /api/oauth/{provider}/callback | Validate state, exchange tokens and redirect back to Connections |
 | GET /api/connections/{id}/options, PATCH /api/connections/{id} | List authorized sources or save exclusions, history and preferences |
 | POST /api/connections/{id}/sync, /cancel-sync, DELETE /api/connections/{id} | Schedule or cancel a sync, or disconnect with optional deleteData. Revoking a file connection requires `deleteData: true` |

@@ -12,13 +12,14 @@ type Provider = keyof typeof providers;
 export type MonitoringConfig = {
   enabled: boolean; sources: Provider[]; minutes: number; quietStart: string; quietEnd: string;
   dailyLimit: number; confidence: number; mode: "observe" | "prepare"; proposalLimit: number; perScanLimit:number; attemptLimit:number; prepare: boolean; notifications: boolean;
-  observationTrial?: boolean; observationBatch?: number;
+  observationTrial?: boolean; observationBatch?: number; personalizeHome?: boolean;
 };
 type Suggestion = {
   id: string; title: string; provider: Provider; reason: keyof typeof reasons; classification: "confirmed" | "likely" | "informational";
   confidence: number; due_at?: string; task?: string; task_status?: string; accepted_at?: string;
   source?: string; related?: string; workflow?: string; project: string; file_path?: string;
   observation_trial?: boolean; trial_feedback?: string; prior_schedule?: string;
+  ranking_reason?: string; baseline_rank?: number;
 };
 export type Briefing = {
   mode?: "observe" | "prepare"; unhealthy?: boolean;
@@ -112,6 +113,7 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
           <summary><strong>{item.title}</strong>{item.due_at && <small> · {item.reason === "calendar_conflict" ? "Overlap " : "Due "}{date(item.due_at, true)}</small>}</summary>
           <div className="stack">
             <p>{reasons[item.reason]}</p>
+            {item.ranking_reason && <p>{item.ranking_reason}. Usual briefing position {item.baseline_rank}.</p>}
             {item.observation_trial && item.project && <p>Project · {item.project}</p>}
             {item.prior_schedule && <p>Previous start · {date(item.prior_schedule, true)}</p>}
             <div className="inline">
@@ -271,6 +273,9 @@ export function ProactiveSettings() {
         <option value="observe">Observe</option><option value="trial">Observation trial</option><option value="prepare">Prepare</option>
       </select></label>
       <p className="muted">Choose Observation trial and enable monitoring to see source-backed observations on Home and leave optional feedback.</p>
+      <label className="check"><input type="checkbox" checked={!!p.personalizeHome} disabled={busy||!!p.observationTrial}
+        onChange={event=>void update({...p,personalizeHome:event.target.checked})}/>Use my ratings to rank routine Home suggestions</label>
+      <p className="muted">{p.observationTrial?"The trial uses its original order.":"Uses earlier Useful and Irrelevant observation ratings to break ties. Deadlines and approvals keep their existing order."}</p>
       {p.prepare&&<p className="muted">Your earlier Gmail acknowledgment setting stays active until you change mode or pause preparation.</p>}
       <fieldset className="stack"><legend>Sources to monitor</legend>
         {Object.entries(providers).map(([id,label])=><label className="check" key={id}>

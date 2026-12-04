@@ -13,9 +13,15 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   const form=page.getByRole("form",{name:"Preview an AI import"});
+  const conversations=JSON.parse(await readFile(resolve(process.cwd(),"../backend/testdata/import/chatgpt.json"),"utf8"));
+  conversations.push({id:"atlas-alternative",title:"Atlas database alternative",current_node:"decision",mapping:{
+    decision:{parent:null,message:{id:"decision",author:{role:"user"},content:{content_type:"text",parts:[
+      "Project: org/atlas\nWe decided to use PostgreSQL for the database.",
+    ]}}},
+  }});
   await form.getByLabel("Export ZIP or JSON").setInputFiles({
     name:"conversations.json",mimeType:"application/json",
-    buffer:await readFile(resolve(process.cwd(),"../backend/testdata/import/chatgpt.json")),
+    buffer:Buffer.from(JSON.stringify(conversations)),
   });
   await form.getByRole("button",{name:"Preview import"}).click();
   await page.getByRole("checkbox",{name:"Excluded fixture"}).uncheck();
@@ -41,7 +47,17 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   const timeline=page.getByRole("region",{name:"Project memory"});
   await expect(timeline.getByRole("heading",{name:atlas.name,exact:true})).toBeVisible();
   await timeline.getByRole("button",{name:"Decisions",exact:true}).click();
-  await expect(timeline.getByText(/We decided to use MySQL/)).toBeVisible();
+  const earlier=timeline.getByRole("listitem").filter({has:page.getByText("We decided to use MySQL for the database.",{exact:true})});
+  const chosen=timeline.getByRole("listitem").filter({has:page.getByText("We decided to use PostgreSQL for the database.",{exact:true})});
+  await expect(earlier).toContainText("Uncertain");
+  await chosen.getByRole("button",{name:"Review conflicting decisions"}).click();
+  await expect(chosen.getByText("Move to history: We decided to use MySQL for the database.",{exact:true})).toBeVisible();
+  await chosen.getByRole("button",{name:"Confirm current decision"}).click();
+  await expect(earlier).toContainText("Superseded");
+  await expect(earlier.getByRole("link",{name:"View evidence"})).toBeVisible();
+  await chosen.getByRole("button",{name:"Restore conflicting decisions"}).click();
+  await chosen.getByRole("button",{name:"Restore conflict",exact:true}).click();
+  await expect(earlier).toContainText("Uncertain");
   await page.screenshot({path:test.info().outputPath("project-decisions.png")});
   await timeline.getByText("Export project memory",{exact:true}).click();
   const downloaded=page.waitForEvent("download");
@@ -56,11 +72,13 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   const token=await scope.getByLabel("Codex token").inputValue();
   const agent=await playwright.request.newContext({baseURL,extraHTTPHeaders:{Authorization:"Bearer "+token}});
   try {
-    expect((await agent.post("/api/agent-memory",{data:{
+    const contribution=await agent.post("/api/agent-memory",{data:{
       session:"fixture-codex-session",title:"GPU profiling handoff",summary:"The timing fixture is ready.",
       artifacts:["benchmarks/gpu.json"],tests:["Fixture timing check passed."],remaining:"Review the changed baseline.",
-    }})).status()).toBe(201);
-    const read=await agent.get("/api/agent-memory");
+    }});
+    expect(contribution.status()).toBe(201);
+    const persisted=await contribution.json() as {id:string};
+    const read=await agent.get("/api/agent-memory",{headers:{"X-Continuum-Agent-Session":"fixture-codex-reader"}});
     expect(read.ok()).toBeTruthy();
     expect(await read.text()).toContain("GPU profiling handoff");
     await page.reload();
@@ -70,6 +88,8 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
     await expect(timeline.getByText("Fixture timing check passed.",{exact:true})).toBeVisible();
     await page.getByText("Codex retrieval log",{exact:true}).click();
     await expect(page.getByText("Project-only read",{exact:true})).toBeVisible();
+    await page.getByText("Retrieval details",{exact:true}).click();
+    await expect(page.getByText(/Session fixture-codex-reader/)).toContainText(persisted.id);
     await page.getByText("Agent access",{exact:true}).click();
     await scope.getByRole("button",{name:"Revoke Codex token"}).click();
     await expect(scope.getByText("No grant issued.")).toBeVisible();

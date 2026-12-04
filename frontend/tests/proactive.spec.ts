@@ -69,7 +69,15 @@ test("the observation trial records feedback without completing the commitment",
     expect(task.ok()).toBeTruthy();
     const {id} = await task.json();
     await page.getByRole("button", {name: "Monitoring settings"}).click();
+    const personalization = controls.getByLabel("Use my ratings to rank routine Home suggestions");
+    await expect(personalization).not.toBeChecked();
+    await personalization.check();
+    await expect(controls.getByRole("status")).toHaveText("Monitoring settings updated.");
+    await page.reload();
+    await expect(personalization).toBeChecked();
     await controls.getByLabel("Mode").selectOption("trial");
+    await expect(personalization).toBeDisabled();
+    await expect(controls.getByText("The trial uses its original order.", {exact:true})).toBeVisible();
     await controls.getByLabel("Confirmed commitments", {exact: true}).check();
     await controls.getByText("Schedule and limits", {exact: true}).click();
     await controls.getByLabel("Quiet hours start").fill("");
