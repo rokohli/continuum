@@ -1,6 +1,6 @@
 # Phase 7B project memory and portability
 
-The existing Memory surface now exposes a compact project overview from indexed evidence. Explicit vault objectives link to their source. The related-entity view shows one hop through shared evidence with the referenced person or project type. The existing timeline shows decisions, status, activity and commitments. The Decisions and Sources views filter before pagination.
+The existing Memory surface now exposes a compact project overview from indexed evidence. Explicit vault objectives link to their source. The related-entity view shows shared evidence, relationship type and recorded source time for people, projects and repositories. The existing timeline shows decisions, status, activity and commitments. The Decisions and Sources views filter before pagination.
 
 **Verified synthetic.** An older decision became visible on the first Decisions page behind 52 unrelated entries. Sources yielded 53 distinct evidence records across pages despite one source carrying two memories. The database checks verified objective and relationship provenance, including account boundaries. Chromium opened the imported project and decision, then downloaded and decoded its JSON export.
 
@@ -8,8 +8,8 @@ JSON and Markdown exports include active project memory, typed source and entity
 
 Exports are reference snapshots. Original source bodies, raw metadata, attachments, off-project note links, sessions, credentials, approvals and execution history are outside the snapshot. Authored titles and statements are included. Reimport and workspace restoration remain unimplemented.
 
-The graph is a bounded one-hop view. Multi-hop exploration, relationship correction beyond existing project reassignment, and graph usability at larger scales remain unevaluated.
+Each related entity can become the root for another hop, including people. The view preserves the relationship path, supports keyboard traversal, zoom and pan, and pages 12 results at a time after filtering. A connection shows the linked source, its date when known, the confidence of a stored memory from that source, and whether that source contains an unresolved decision. Database fixtures verified stable pagination, evidence relationships, confirmed associations and account isolation.
 
-## Follow-through candidate
+An owner can review competing decisions, confirm one and restore the conflict later. Migration 022 records owner adjudication independently of source revision history. The review checks current membership before saving. Superseded evidence remains available in the timeline and carries its resolution in project-scoped agent context and search. Home excludes those exact decision statements from newly planned checklists and checks the decision state before approval and execution. The database fixture verifies retrieval, undo, malformed and foreign choices, and preservation of revision lineage.
 
-`d9ffbf6` adds paginated, multi-hop related entity navigation with filters and stale-answer clearing. Uncommitted migration 022 and UI work add explicit pan, evidence confidence and conflict indicators, and reversible decision conflict review. A focused DB suite passed before the final evidence metadata was added. The combined browser stack failed to reserve its port, so final browser and database evidence for this candidate remain pending. [Preserved worktree and recovery copy](HANDOFF.md)
+Performance on large owner collections and workspace restoration remain open.

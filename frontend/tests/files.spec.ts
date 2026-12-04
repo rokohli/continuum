@@ -17,7 +17,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
   await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Change folders",exact:true}).click();
-  await page.getByText("Indexing",{exact:true}).click();
+  await page.getByRole("dialog",{name:"Local folders"}).getByText("Indexing",{exact:true}).click();
   await expect(page.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
   const note=page.getByRole("link",{name:"approved/notes.md"});
   await expect(note).toBeVisible();

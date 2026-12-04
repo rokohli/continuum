@@ -429,6 +429,8 @@ func assessSourceSpan(question string, terms []string, hit searchResult, history
 				category = "conflicting"
 			case state == "superseded" || historicalMarker.MatchString(sentence):
 				category = "historical"
+			case state == "owner_confirmed":
+				category = "direct"
 			case hit.role == "assistant":
 				category = "proposal"
 			case rejection.MatchString(sentence):

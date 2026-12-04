@@ -35,11 +35,11 @@ export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id
   },[]);
   return <div className="memory-explorer stack">
     <MemorySearch key={memoryRevision} project={project}/>
-    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation}/>}
+    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
     <div className="tabs memory-views" role="group" aria-label="Memory views">{views.map(name=><Button key={name}
       aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>setView(name)}>{name}</Button>)}</div>
     {view==="Browse"?<MemoryRecords notify={notify} onMutation={()=>setMemoryRevision(revision=>revision+1)}/>:
-      <ProjectTimelines open={open} project={project} onProject={setProject} view={view}/>}
+      <ProjectTimelines open={open} project={project} onProject={setProject} view={view} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
   </div>;
 }
 
@@ -215,7 +215,7 @@ function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMuta
             <Button variant="ghost" onClick={()=>setMode("delete")}>Delete memory</Button>
             {memory.source&&<Button variant="ghost" onClick={()=>setMode("deleteSource")}>Delete source</Button>}
           </div>}
-          {memory.source&&evidence&&<ImportedConversation key={memory.source} source={memory.source} conversation=""/>}
+          {memory.source&&evidence&&<ImportedConversation key={memory.source} source={memory.source} conversation="" onChanged={onMutation}/>}
         </div>}
       </li>)}</ul>
     </>}

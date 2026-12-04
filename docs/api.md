@@ -19,6 +19,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
 | GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association. Use `entity_kind`, `relationship`, and `entity_query` on the project detail endpoint to filter related entities by type, source link, and name |
 | GET /api/projects/{id}?view=decisions or view=sources | Filter decisions or distinct sources before paginating |
+| GET /api/entities/{id}/related | Browse up to 12 evidence-linked people, projects, or repositories. Supports the project relationship filters and `offset`, with `has_more` for the next page |
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
 | GET /api/proactive/feedback | Inspect the latest ratings on previously surfaced trial observations |
@@ -29,7 +30,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/connections/files/connect | Approve relative folder paths with `selected` inside the read-only mount. Omit `selected` to resume the saved selection |
 | POST /api/connections/files/pause, /reindex | Pause scheduled indexing or force a new reconciliation of the selected folders |
 | GET /api/connections/files/indexed | List indexed files by path with their type, modification time, section count and first citation. Supports `offset` in pages of 100 |
-| GET /api/connections, POST /api/connections/{provider}/start | Inspect connection health or start OAuth with optional write authorization |
+| GET /api/connections, POST /api/connections/{provider}/start | Inspect connection health or start OAuth with optional write authorization. Health includes lease-backed `sync_state`, `sync_at`, `initial_indexing` and `needs_reconnect`. Cursor and credential contents stay on the backend |
 | GET /api/oauth/{provider}/callback | Validate state, exchange tokens and redirect back to Connections |
 | GET /api/connections/{id}/options, PATCH /api/connections/{id} | List authorized sources or save exclusions, history and preferences |
 | POST /api/connections/{id}/sync, /cancel-sync, DELETE /api/connections/{id} | Schedule or cancel a sync, or disconnect with optional deleteData. Revoking a file connection requires `deleteData: true` |

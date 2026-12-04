@@ -56,10 +56,12 @@ func (a *app) routes() http.Handler {
 		"GET /api/tasks/{id}": a.taskDetail, "PUT /api/tasks/{id}/dependencies": a.setDependencies,
 		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/route": a.assistantRoute, "POST /api/assistant/turn": a.homeTurn,
 		"POST /api/memory": a.createPreference, "PATCH /api/memory/{id}": a.correctMemory,
-		"DELETE /api/memory/{id}": a.deleteMemory, "DELETE /api/sources/{id}": a.deleteSource, "GET /api/sources/{id}": a.sourceDetail,
+		"GET /api/memory/{id}/resolution": a.decisionResolution, "POST /api/memory/{id}/resolution": a.decisionResolution,
+		"DELETE /api/memory/{id}/resolution": a.decisionResolution,
+		"DELETE /api/memory/{id}":            a.deleteMemory, "DELETE /api/sources/{id}": a.deleteSource, "GET /api/sources/{id}": a.sourceDetail,
 		"GET /api/sources/{id}/note": a.sourceNote,
-		"GET /api/entities":          a.entities,
-		"GET /api/imports":           a.importList, "POST /api/imports": a.importPreview,
+		"GET /api/entities":          a.entities, "GET /api/entities/{id}/related": a.entityRelated,
+		"GET /api/imports": a.importList, "POST /api/imports": a.importPreview,
 		"GET /api/imports/{id}": a.importDetail, "POST /api/imports/{id}/{action}": a.importControl,
 		"GET /api/imports/{id}/memories":     a.importMemories,
 		"GET /api/import-conversations/{id}": a.importedConversation,
@@ -256,7 +258,9 @@ func (a *app) overview(w http.ResponseWriter, r *http.Request) {
  'approval',(SELECT count(*) FROM runs WHERE owner=$1 AND workflow IS NULL AND state='approval' AND execute_until>now())+
  (SELECT count(*) FROM workflows WHERE owner=$1 AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()),
  'done',(SELECT count(*) FROM tasks WHERE owner=$1 AND status='completed'),
- 'demo',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider='demo' AND status='connected'))`, uid(r))
+ 'demo',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider='demo' AND status='connected'),
+ 'hasSources',EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND provider IN('gmail','calendar','github','files','chatgpt','claude')
+ AND status IN('connected','paused','import')))`, uid(r))
 }
 
 const tasksJSON = `SELECT coalesce(jsonb_agg(to_jsonb(t)-'owner'-'dedup_key'-'mail_actionable'),'[]') FROM (

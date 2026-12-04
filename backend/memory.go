@@ -629,10 +629,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id) AND se.relationship<>'excluded') linked ON true
  LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user' ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
  LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,max(m.fact_at) fact_at,
- jsonb_object_agg(m.statement,d.resolution ORDER BY m.fact_at NULLS FIRST,m.id)
+ jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
  FILTER(WHERE d.resolution IS NOT NULL) decisions
  FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
- AND m.invalidated_at IS NULL AND (m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+ AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
  AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
  AND ($10='' OR $10=ANY(linked.ids))

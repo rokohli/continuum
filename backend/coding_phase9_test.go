@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -62,7 +63,16 @@ func TestCodingRoutingSealsProviderFallbackAndHandoffs(t *testing.T) {
  SELECT $1,note.id,$2,'agent_reported' FROM note`, user.owner, project); err != nil {
 		t.Fatal(err)
 	}
-	input := action{Repository: repo, Intent: "review", Prompt: "Review the fixture", Agent: "auto", FallbackAgent: "grok", ProjectContext: "unsealed"}
+	if _, err := a.db.Exec(t.Context(), `WITH inserted AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT s.owner,s.connection,'recent-'||i,'agent_handoff','Invoice layout '||i,'','',now()+i*interval '1 second',
+ '{"Handoff":{"summary":"Changed invoice margins."}}','recent-'||i
+ FROM sources s CROSS JOIN generate_series(1,3) i WHERE s.owner=$1 AND s.remote_id='fixture-handoff'
+ RETURNING id
+ ) INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,id,$2,'agent_reported' FROM inserted`, user.owner, project); err != nil {
+		t.Fatal(err)
+	}
+	input := action{Repository: repo, Intent: "review", Prompt: "Check branch coverage in this fixture", Agent: "auto", FallbackAgent: "grok", ProjectContext: "unsealed"}
 	var run struct{ ID, Hash string }
 	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": input}, 201, &run)
 	var reviewed struct{ Payload action }
@@ -70,7 +80,7 @@ func TestCodingRoutingSealsProviderFallbackAndHandoffs(t *testing.T) {
 	p := reviewed.Payload
 	if p.Base != base || p.Agent != "claude" || p.Model != "fixture-claude" ||
 		p.FallbackAgent != "codex" || p.FallbackModel != "fixture-codex" ||
-		!strings.Contains(p.ProjectContext, "Prior review") || !strings.Contains(p.ProjectContext, "Reviewed branch coverage.") ||
+		!strings.HasPrefix(p.ProjectContext, "Prior review") || !strings.Contains(p.ProjectContext, "Reviewed branch coverage.") ||
 		strings.Contains(p.ProjectContext, "unsealed") || strings.Contains(p.ProjectContext, "private fixture body") {
 		t.Fatalf("unexpected review payload: %+v", p)
 	}
@@ -150,6 +160,81 @@ func TestCodingLegacyApprovalAndUncertainCancellation(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT state,(SELECT stage FROM run_events e WHERE e.run=r.id ORDER BY e.id DESC LIMIT 1)
  FROM runs r WHERE r.owner=$1 AND r.id=$2`, user.owner, run.ID).Scan(&state, &stage); err != nil || state != "uncertain" || stage != "uncertain" {
 		t.Fatalf("outcome state=%q timeline stage=%q error=%v", state, stage, err)
+	}
+}
+
+func TestCodingCancellationReceiptAfterWorkerFailure(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	makeRun := func(state string, started bool) string {
+		t.Helper()
+		var id string
+		if err := a.db.QueryRow(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'coding.run','{}','fixture',$2,CASE WHEN $3 THEN now() END) RETURNING id`, user.owner, state, started).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	pending, confirmed, unstarted := makeRun("executing", true), makeRun("cancelled", true), makeRun("queued", false)
+	if _, err := a.db.Exec(ctx, `UPDATE runs SET outcome='{"summary":"Sandbox stop confirmed","diff":"private patch"}'
+ WHERE owner=$1 AND id=$2`, user.owner, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	var response struct{ State string }
+	user.call("POST", "runs/"+pending+"/cancel", map[string]string{"hash": "fixture"}, 200, &response)
+	if response.State != "cancelling" {
+		t.Fatalf("cancel request reported completion: %q", response.State)
+	}
+	user.call("POST", "runs/"+unstarted+"/cancel", map[string]string{"hash": "fixture"}, 200, &response)
+	if response.State != "cancelled" {
+		t.Fatalf("unstarted cancellation did not finish immediately: %q", response.State)
+	}
+	var list []struct {
+		ID, State  string
+		HasOutcome *bool `json:"has_outcome"`
+		Outcome    map[string]any
+	}
+	user.call("GET", "runs", nil, 200, &list)
+	if len(list) != 3 {
+		t.Fatalf("unexpected run list: %+v", list)
+	}
+	for _, row := range list {
+		if row.State != "cancelled" || row.HasOutcome == nil || *row.HasOutcome != (row.ID == confirmed) || row.Outcome != nil {
+			t.Fatalf("run summary status or receipt redaction is wrong: %+v", row)
+		}
+	}
+
+	for _, id := range []string{pending, confirmed, unstarted} {
+		j := job{owner: user.owner, kind: "run", target: id, attempt: 5}
+		if err := a.db.QueryRow(ctx, `INSERT INTO jobs(owner,kind,target,lease_token,lease_until,attempts)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '1 minute',5) RETURNING id,lease_token`, user.owner, id).Scan(&j.id, &j.lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishJob(ctx, j, errors.New("synthetic spool I/O failure")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var state, reason string
+	var active bool
+	if err := a.db.QueryRow(ctx, `SELECT r.state,coalesce(r.outcome->>'error',''),j.active
+ FROM runs r JOIN jobs j ON (r.owner,r.id)=(j.owner,j.target)
+ WHERE r.owner=$1 AND r.id=$2`, user.owner, pending).Scan(&state, &reason, &active); err != nil {
+		t.Fatal(err)
+	}
+	if state != "uncertain" || !strings.Contains(reason, "did not confirm") || active {
+		t.Fatalf("worker did not record terminal uncertainty: state=%q reason=%q active=%v", state, reason, active)
+	}
+	var stages []string
+	if err := a.db.QueryRow(ctx, `SELECT array_agg(stage ORDER BY id) FROM run_events WHERE owner=$1 AND run=$2`,
+		user.owner, pending).Scan(&stages); err != nil || strings.Join(stages, ",") != "cancelling,uncertain" {
+		t.Fatalf("wrong cancellation events: %v, %v", stages, err)
+	}
+	var preserved int
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM runs WHERE owner=$1 AND state='cancelled'
+ AND ((id=$2 AND outcome->>'summary'='Sandbox stop confirmed') OR (id=$3 AND outcome='{}'::jsonb))`,
+		user.owner, confirmed, unstarted).Scan(&preserved); err != nil || preserved != 2 {
+		t.Fatalf("terminal worker failure overwrote a finished cancellation: count=%d error=%v", preserved, err)
 	}
 }
 

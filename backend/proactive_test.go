@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -445,7 +446,15 @@ func TestProactivePrepareUnavailableCalendar(t *testing.T) {
 	f := newPersonalFixture(t)
 	f.deferProviderSync()
 	ctx, c := t.Context(), f.user
-	f.conflict = true
+	busy := true
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/freeBusy") || !busy {
+			return f.provider(req)
+		}
+		var window struct{ TimeMin, TimeMax string }
+		f.check(json.NewDecoder(req.Body).Decode(&window))
+		return respond(200, `{"calendars":{"owner@example.test":{"busy":[{"start":"`+window.TimeMin+`","end":"`+window.TimeMax+`"}]}}}`), nil
+	})
 	p := defaultProactive()
 	p.Enabled, p.Mode = true, "prepare"
 	p.Sources, p.QuietStart, p.QuietEnd = []string{"calendar", "tasks"}, "", ""
@@ -459,10 +468,49 @@ func TestProactivePrepareUnavailableCalendar(t *testing.T) {
 	if attempts != 2 || f.writes != 0 {
 		t.Fatalf("busy time should be left for manual review after two attempts: attempts=%d writes=%d", attempts, f.writes)
 	}
-	f.conflict = false
+	busy = false
 	f.proactiveScan()
 	if b := proactiveRead(c); len(b.Suggestions) != 1 || b.Suggestions[0].Workflow != "" {
 		t.Fatalf("unchanged exhausted candidate was unexpectedly reprocessed: %+v", b)
+	}
+}
+
+func TestProactivePrepareCalendarUsesNextFreeSlotBeforeDeadline(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+	c, err := f.a.workflowConnection(ctx, f.user.owner, "calendar")
+	f.check(err)
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	now := time.Date(2030, time.April, 1, 8, 0, 0, 0, time.UTC)
+	due := now.Add(6 * time.Hour)
+	checks := 0
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/freeBusy") {
+			return f.provider(req)
+		}
+		checks++
+		var window struct{ TimeMin, TimeMax string }
+		f.check(json.NewDecoder(req.Body).Decode(&window))
+		if window.TimeMin != "2030-04-01T09:59:00Z" || window.TimeMax != due.Format(time.RFC3339) {
+			t.Fatalf("availability check exceeded its bounds: %+v", window)
+		}
+		return respond(200, `{"calendars":{"owner@example.test":{"busy":[
+ {"start":"2030-04-01T10:00:00Z","end":"2030-04-01T11:00:00Z"}]}}}`), nil
+	})
+	item := preparationCandidate{title: "Check the draft", due: &due}
+	step, ready, err := f.a.prepareProactiveCalendar(ctx, tx, c, item, now)
+	f.check(err)
+	if !ready || step.Payload.Start != "2030-04-01T11:00:00Z" || step.Payload.End != "2030-04-01T11:30:00Z" ||
+		len(step.Payload.Attendees) != 0 || checks != 1 || f.writes != 0 {
+		t.Fatalf("expected one bounded availability read and an attendee-free proposal: ready=%v checks=%d writes=%d step=%+v", ready, checks, f.writes, step)
+	}
+	due = now.Add(3*time.Hour + 30*time.Minute)
+	_, ready, err = f.a.prepareProactiveCalendar(ctx, tx, c, item, now)
+	f.check(err)
+	if ready || checks != 2 || f.writes != 0 {
+		t.Fatalf("slot ending at the deadline must not be staged: ready=%v checks=%d writes=%d", ready, checks, f.writes)
 	}
 }
 

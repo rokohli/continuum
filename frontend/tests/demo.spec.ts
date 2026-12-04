@@ -15,12 +15,68 @@ test.afterEach(async ({page,baseURL})=>{
   await page.request.delete("/api/me",{headers:{Origin:new URL(baseURL!).origin},data:{confirmation:"DELETE"}});
 });
 
+test("Google Connect requests write scopes on the first authorization", async ({page})=>{
+  let connected=false;
+  const providers=[["gmail","Gmail","gmail.readonly"],["calendar","Google Calendar","calendar.readonly"]];
+  await page.route("**/api/connections", async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:[...await response.json(),...connected?providers.map(([provider,,scope])=>({
+      id:"fixture-"+provider,provider,account:"fixture@example.test",status:"connected",
+      scopes:"https://www.googleapis.com/auth/"+scope,config:{},
+    })):[]]});
+  });
+  await page.route("**/api/connections/*/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  for(const [provider,name] of providers){
+    const request=page.waitForRequest("**/api/connections/"+provider+"/start");
+    await page.getByRole("button",{name:"Connect "+name,exact:true}).click();
+    expect((await request).postDataJSON()).toEqual({write:true});
+  }
+  connected=true;
+  await page.reload();
+  for(const [provider,name] of providers){
+    await page.getByRole("button",{name:"Manage "+name,exact:true}).click();
+    const card=page.getByRole("region",{name:name+" details"});
+    const request=page.waitForRequest("**/api/connections/"+provider+"/start");
+    await card.getByRole("button",{name:"Authorize writes",exact:true}).click();
+    expect((await request).postDataJSON()).toEqual({write:true});
+  }
+});
+
+test("correcting a preference clears the previous Memory answer", async ({page})=>{
+  await page.getByRole("button",{name:"Memory",exact:true}).click();
+  await page.getByRole("button",{name:"Add preference",exact:true}).click();
+  const original="I prefer amethyst as my document scanner color.";
+  const corrected="I prefer tangerine as my document scanner color.";
+  await page.getByLabel("Statement",{exact:true}).fill(original);
+  await page.getByRole("button",{name:"Save memory",exact:true}).click();
+  await expect(page.getByText("Memory saved",{exact:true})).toBeVisible();
+  const question=page.getByRole("searchbox",{name:"Ask your memory",exact:true});
+  await question.fill("What is my document scanner color preference?");
+  await expect(question).toHaveValue("What is my document scanner color preference?");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await expect(page.locator(".answer")).toContainText("amethyst");
+  const editor=page.getByRole("region",{name:"Selected memory",exact:true});
+  await editor.getByRole("button",{name:"Correct",exact:true}).click();
+  const statement=editor.getByRole("textbox",{name:"Statement",exact:true});
+  await expect(statement).toHaveValue(original);
+  await statement.fill(corrected);
+  await editor.getByRole("button",{name:"Save memory",exact:true}).click();
+  await expect(page.locator(".answer")).toHaveCount(0);
+  await question.fill("What is my document scanner color preference?");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await expect(page.locator(".answer")).toContainText("tangerine");
+  await expect(page.locator(".answer")).not.toContainText("amethyst");
+});
+
 test("Gmail recovery keeps the requested scope and explains initial sync", async ({page})=>{
   await page.route("**/api/connections", async route=>{
     const response=await route.fetch();
     await route.fulfill({response,json:[...await response.json(),{
       id:"fixture-gmail",provider:"gmail",account:"fixture@example.test",status:"connected",
-      scopes:"https://www.googleapis.com/auth/gmail.readonly",error:"Provider authorization failed",config:{},
+      scopes:"https://www.googleapis.com/auth/gmail.readonly",error:"reconnect required",config:{},
+      sync_state:"retrying",sync_at:"2026-12-04T20:00:00Z",initial_indexing:true,needs_reconnect:true,
     }]});
   });
   await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
@@ -28,9 +84,35 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
   await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Manage Gmail",exact:true}).click();
   await expect(page.getByText("Waiting for the first successful sync")).toBeVisible();
+  await expect(page.getByText(/Retry scheduled/)).toBeVisible();
+  await expect(page.getByText("Initial indexing",{exact:true})).toBeVisible();
   const reconnect=page.waitForRequest("**/api/connections/gmail/start");
   await page.getByRole("button",{name:"Reconnect Gmail",exact:true}).click();
   expect((await reconnect).postDataJSON()).toEqual({write:false});
+});
+
+test("GitHub connection explains retry and provider-side revocation", async ({page})=>{
+  await page.route("**/api/connections", async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:[...await response.json(),{
+      id:"fixture-github",provider:"github",account:"fixture",status:"connected",
+      scopes:"",error:"provider returned HTTP 401",config:{},sync_state:"retrying",
+      sync_at:"2026-12-04T20:00:00Z",needs_reconnect:true,
+    }]});
+  });
+  await page.route("**/api/connections/github/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("button",{name:"Manage GitHub",exact:true}).click();
+  const github=page.getByRole("region",{name:"GitHub details"});
+  await expect(github.getByText("Reconnect GitHub to restore indexing.")).toBeVisible();
+  await expect(github.getByRole("button",{name:"Cancel sync",exact:true})).toBeVisible();
+  const reconnect=page.waitForRequest("**/api/connections/github/start");
+  await github.getByRole("button",{name:"Reconnect GitHub",exact:true}).click();
+  expect((await reconnect).postDataJSON()).toEqual({write:false});
+  await github.getByRole("button",{name:"Disconnect",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Disconnect GitHub"});
+  await expect(dialog.getByRole("link",{name:"GitHub revocation guide"})).toHaveAttribute("href",/^https:\/\/docs.github.com\//);
 });
 
 test("local account, source evidence, and simulated agent approvals", async ({page})=>{
@@ -42,7 +124,7 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await project.getByLabel("Entity name",{exact:true}).fill("Devon");
   await project.getByRole("button",{name:"Search entities",exact:true}).click();
   const related=project.getByRole("group",{name:"Project entities that share evidence"});
-  await related.getByRole("button",{name:/devon@example.test/}).click();
+  await expect(related.getByRole("button",{name:"Explore devon@example.test",exact:true})).toBeVisible();
   await expect(related.getByRole("link",{name:"Architecture decision for Studio Relay"})).toHaveCount(1);
   await page.getByRole("searchbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();

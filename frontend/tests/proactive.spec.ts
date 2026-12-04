@@ -18,6 +18,12 @@ test("opt in, review evidence, and dismiss a confirmed task suggestion", async (
     await page.getByRole("button", {name: "Settings",exact:true}).click();
     const controls = page.getByRole("region", {name: "Proactive assistance"});
     const power=controls.getByRole("switch",{name:"Proactive assistance"});
+    const personalization=controls.getByLabel("Use my ratings to rank routine Home suggestions");
+    await expect(personalization).not.toBeChecked();
+    await personalization.check();
+    await expect(personalization).toBeChecked();
+    await personalization.uncheck();
+    await expect(personalization).not.toBeChecked();
     await expect(power).toBeDisabled();
     await controls.getByRole("link",{name:"Manage sources"}).click();
     await page.getByRole("checkbox",{name:"Allow proactive assistance for confirmed commitments"}).check();

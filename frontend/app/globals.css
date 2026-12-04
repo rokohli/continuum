@@ -369,6 +369,9 @@ summary { cursor:pointer; padding-block:8px; }
   .settings-row .connection-title { flex-wrap:nowrap; }
   .connection-detail { padding-inline:12px; }
 }
-.assistant-home:not(:has(.home-companion [data-has-items="true"], .home-companion .demo-pill)) { grid-template-columns:minmax(0,1fr); }
-.home-companion:not(:has([data-has-items="true"],.demo-pill)) { display:none; }
+.assistant-home:not(:has(.home-companion [data-has-items="true"], .home-companion .demo-pill, .home-companion [aria-label="Set up your workspace"])) { grid-template-columns:minmax(0,1fr); }
+.home-companion:not(:has([data-has-items="true"],.demo-pill,[aria-label="Set up your workspace"])) { display:none; }
 #task-filters[hidden] { display:none; }
+
+.project-graph { overflow:auto; }
+.project-graph .graph-nodes { min-width:27em; }

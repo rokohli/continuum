@@ -64,6 +64,7 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 		// A fresh handler and no browser session simulate a separate client session.
 		request := httptest.NewRequest(method, "/api/agent-memory"+suffix, strings.NewReader(raw))
 		request.Header.Set("Authorization", "Bearer "+key)
+		request.Header.Set("X-Continuum-Agent-Session", "fixture-reader")
 		request.AddCookie(&http.Cookie{Name: "continuum_session", Value: other.cookie})
 		response := httptest.NewRecorder()
 		a.routes().ServeHTTP(response, request)
@@ -129,6 +130,12 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	}
 	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "9999") || strings.Contains(searched, "Private mail") {
 		t.Fatalf("project search leaked or missed evidence: %s", searched)
+	}
+	var logged bool
+	if err := a.db.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM audit WHERE owner=$1
+ AND event LIKE 'Codex read search (project)%' AND strpos(event,$2)>0 AND strpos(event,$3)>0
+ AND strpos(event,'Session fixture-reader')>0 AND strpos(event,'pagination')=0)`, user.owner, alpha, fileID).Scan(&logged); err != nil || !logged {
+		t.Fatalf("missing scoped retrieval audit: logged=%v, err=%v", logged, err)
 	}
 	if _, err = a.db.Exec(t.Context(), `WITH t AS (
  INSERT INTO tasks(owner,title,project,status,origin) VALUES($1,'Run the file-backed regression','atlas','open','files') RETURNING id
@@ -415,7 +422,7 @@ func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
 	user.call("GET", "audit", nil, 200, &audit)
 	foundSession := false
 	for _, row := range audit {
-		if strings.Contains(row.Event, "Codex read context") && strings.Contains(row.Event, "session codex-read-1") {
+		if strings.Contains(row.Event, "Codex read context") && strings.Contains(strings.ToLower(row.Event), "session codex-read-1") {
 			foundSession = true
 		}
 	}

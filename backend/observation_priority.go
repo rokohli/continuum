@@ -123,16 +123,13 @@ func observationPrioritySnapshot(ctx context.Context, conn interface {
 	if len(candidates) == 0 {
 		return comparison, nil
 	}
-	rows, err = tx.Query(ctx, `SELECT provider,reason,coalesce(task,source)::text,trial_feedback,shown_at FROM proactive_suggestions
- WHERE owner=$1 AND observation_trial AND shown_at>=now()-interval '60 days'
- AND (task IS NOT NULL OR source IS NOT NULL) AND trial_feedback IN('useful','irrelevant')
- ORDER BY shown_at DESC,id LIMIT 500`, owner)
+	rows, err = tx.Query(ctx, "SELECT provider,reason,subject,decision,rated_at FROM ("+observationRatingRows+") ratings ORDER BY rated_at DESC,id", owner)
 	if err != nil {
 		return observationPriorityComparison{}, err
 	}
 	ratings, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (observationRating, error) {
 		var rating observationRating
-		err := row.Scan(&rating.provider, &rating.reason, &rating.subject, &rating.decision, &rating.shownAt)
+		err := row.Scan(&rating.Provider, &rating.Reason, &rating.Subject, &rating.Decision, &rating.RatedAt)
 		return rating, err
 	})
 	if err != nil {
@@ -143,9 +140,21 @@ func observationPrioritySnapshot(ctx context.Context, conn interface {
 }
 
 type observationRating struct {
-	provider, reason, subject, decision string
-	shownAt                             time.Time
+	Provider, Reason, Subject, Decision string
+	RatedAt                             time.Time `json:"rated_at"`
 }
+
+const observationRatingRows = `SELECT p.id,p.provider,p.reason,coalesce(p.task,p.source)::text AS subject,p.trial_feedback AS decision,p.trial_feedback_at AS rated_at
+ FROM proactive_suggestions p JOIN proactive_monitor m ON m.owner=p.owner
+ LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
+ LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source)
+ LEFT JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL AND p.trial_feedback_at>=now()-interval '60 days'
+ AND p.trial_feedback IN('useful','irrelevant') AND m.config->'sources' ? p.provider
+ AND (p.source IS NULL AND p.source_hash='' AND p.provider='tasks'
+      AND (t.origin='manual' OR m.config->'sources' ? t.origin)
+      OR c.status='connected' AND NOT s.suppressed)
+ ORDER BY p.trial_feedback_at DESC,p.id LIMIT 500`
 
 type observationPriorityComparison struct {
 	contextual, personalized []observationPriority
@@ -177,34 +186,38 @@ func (a *app) observationPriorityPreview(w http.ResponseWriter, r *http.Request)
 	encode(w, 200, result)
 }
 
-// Ratings are ordered newest first. Count each linked task or source once in
-// its provider and reason group, and exclude the candidate's own evidence.
-// shortcut: the earlier shown time is a proxy for prior evidence, use a rating timestamp before historical replay.
+// Count the newest rating before publication for each linked task or source in its
+// provider and reason group. The current candidate never trains its own rank.
 func personalizeObservationPriorities(contextual []observationPriority, ratings []observationRating) []observationPriority {
 	personalized := slices.Clone(contextual)
 	for i, item := range personalized {
-		c := item.candidate
-		seen := map[string]bool{c.subject: true}
-		useful, irrelevant := 0, 0
-		for _, rating := range ratings {
-			if rating.provider != c.provider || rating.reason != c.reason || !rating.shownAt.Before(c.shownAt) || seen[rating.subject] {
-				continue
-			}
-			seen[rating.subject] = true
-			if rating.decision == "useful" {
-				useful++
-			} else {
-				irrelevant++
-			}
-		}
-		if total := useful + irrelevant; total >= 3 {
-			if adjustment := 5 * (useful - irrelevant) / total; adjustment != 0 {
-				personalized[i].points += adjustment
-				personalized[i].explanations = append(slices.Clone(item.explanations),
-					fmt.Sprintf("Prior %s ratings for this reason: %d useful, %d irrelevant (%+d)", c.provider, useful, irrelevant, adjustment))
-			}
+		if adjustment, explanation := observationFeedbackAdjustment(item.candidate, ratings); adjustment != 0 {
+			personalized[i].points += adjustment
+			personalized[i].explanations = append(slices.Clone(item.explanations), explanation)
 		}
 	}
 	slices.SortStableFunc(personalized, func(a, b observationPriority) int { return cmp.Compare(b.points, a.points) })
 	return personalized
+}
+
+func observationFeedbackAdjustment(c observationPriorityCandidate, ratings []observationRating) (int, string) {
+	seen := map[string]bool{c.subject: true}
+	useful, irrelevant := 0, 0
+	for _, rating := range ratings {
+		if rating.Provider != c.provider || rating.Reason != c.reason || !rating.RatedAt.Before(c.shownAt) || seen[rating.Subject] {
+			continue
+		}
+		seen[rating.Subject] = true
+		if rating.Decision == "useful" {
+			useful++
+		} else {
+			irrelevant++
+		}
+	}
+	if total := useful + irrelevant; total >= 3 {
+		if adjustment := 5 * (useful - irrelevant) / total; adjustment != 0 {
+			return adjustment, fmt.Sprintf("Prior %s ratings for this reason: %d useful, %d irrelevant (%+d)", c.provider, useful, irrelevant, adjustment)
+		}
+	}
+	return 0, ""
 }

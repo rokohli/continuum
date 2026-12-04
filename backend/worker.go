@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -199,11 +201,15 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	if j.kind == "run" && !retry && cause != nil {
-		var state string
-		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE state WHEN 'executing' THEN 'uncertain' ELSE 'failed' END,
-  outcome=jsonb_build_object('error','Worker could not finalize the execution') WHERE owner=$1 AND id=$2 AND state IN('executing','queued') RETURNING state`, j.owner, j.target).Scan(&state)
+		var state, reason string
+		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'uncertain' END,
+ outcome=jsonb_build_object('error',CASE WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
+ ELSE 'Worker could not finalize the execution' END)
+ WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
+ OR state='cancelled' AND tool='coding.run' AND started_at IS NOT NULL AND outcome='{}'::jsonb)
+ RETURNING state,outcome->>'error'`, j.owner, j.target).Scan(&state, &reason)
 		if err == nil {
-			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": "Worker could not finalize execution"})
+			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -326,10 +332,10 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account
+	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account,tool='coding.run' AND workflow_retries>0
  FROM runs WHERE owner=$1 AND id=$2 AND EXISTS (
  SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()
- ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount)
+ ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount, &r.CheckCodingReceipt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -392,6 +398,19 @@ func (a *app) execute(ctx context.Context, j job) error {
 	}
 
 	if r.Tool == "coding.run" {
+		if r.CheckCodingReceipt {
+			if codingSpool() == "" || !codingOwner(r.Owner) || !allowedCodingRepo(r.Payload.Repository) {
+				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "The configured runner or repository is unavailable"}})
+			}
+			result, state, err := readCodingReceipt(filepath.Join(codingSpool(), r.ID), r)
+			if errors.Is(err, os.ErrNotExist) {
+				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "No final runner receipt is available"}})
+			}
+			if err != nil {
+				return err
+			}
+			return a.finishRun(ctx, j, r, state, result)
+		}
 		if c.Provider == "demo" {
 			result := effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Synthetic agent fixture ran locally", "files": []string{"retry.go"}, "tests": []string{"fixture unit suite: passed"}, "diff": "diff --git a/retry.go b/retry.go\n--- a/retry.go\n+++ b/retry.go\n@@ -1 +1 @@\n-const retrySeconds = 60\n+const retrySeconds = 5\n", "summary": "Synthetic retry-delay proposal. Review is required."}}
 			if r.Payload.Intent != "coding" {
@@ -402,7 +421,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 			return a.finishRun(ctx, j, r, "observed", result)
 		}
 		result, state, err := a.executeCoding(ctx, j, r)
-		if err != nil {
+		if err != nil || state == "" {
 			return err
 		}
 		return a.finishRun(ctx, j, r, state, result)
@@ -496,7 +515,7 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
 		return err
 	}
-	if state == "verified" && r.Workflow != "" {
+	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
 		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
 			return err
 		}

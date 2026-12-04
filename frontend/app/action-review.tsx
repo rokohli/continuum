@@ -37,6 +37,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,te
   controls?:ReactNode;technical?:ReactNode;unavailable?:boolean;
 }) {
   const approval = state==="approval"||state==="awaiting_approval";
+  const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
   const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state);
   return <article className="panel stack workflow-review" aria-label="Action review">
     <div className="review-heading"><div><h3>{title}</h3><small>Version {version}{approval&&expires&&" · Expires "+date(expires,true)}</small></div>
@@ -44,7 +45,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,te
     </div>
     {body}
     <div className="review-order">
-      <h4>{steps.length===1?"1 change":steps.length+" changes, in this order"}</h4>
+      <h4>{coding?(steps.length===1?"1 coding run":steps.length+" coding runs, in this order"):(steps.length===1?"1 change":steps.length+" changes, in this order")}</h4>
       <ol>{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{stepStatus(step)}</strong></>}</li>)}</ol>
     </div>
     <div className="stack">{steps.map((step,index)=><details key={step.id} open={approval||steps.length===1||["uncertain","failed"].includes(step.state)||undefined} className="review-step">
@@ -73,6 +74,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,te
         {step.started_at&&<p>Started {date(step.started_at,true)}{step.finished_at&&" · Updated "+date(step.finished_at,true)}</p>}
         {!!step.outcome&&Object.keys(step.outcome).length>0&&<div><h4>Outcome</h4><dl className="payload">{Object.entries(step.outcome).map(([key,value])=><div key={key}>
           <dt>{fieldName(key)}</dt><dd className="preline">{key==="url"&&safeLink(String(value))?<a href={safeLink(String(value))}>Open provider receipt</a>:valueText(value)}</dd></div>)}</dl></div>}
+        {step.tool==="coding.run"&&<CodingPatch run={step}/>}
         {(step.provider_ref||!!step.events?.length||step.tool==="calendar.create"||"requestId" in step.payload)&&<details><summary>Technical receipt details</summary>
           {step.provider_ref&&<p>Receipt ID · {step.provider_ref}</p>}
           {step.tool==="calendar.create"&&<p className="preline">Calendar ID · {step.payload.calendar??"primary"}<br/>Starts · {step.payload.start}<br/>Ends · {step.payload.end}</p>}
@@ -93,6 +95,17 @@ function destination(step:ReviewedStep) {
   if(p.repository)return actionLabel(step.tool)+" · "+p.repository+(p.number?" #"+p.number:"");
   if(p.to)return actionLabel(step.tool)+" · "+p.to;
   return actionLabel(step.tool);
+}
+
+function CodingPatch({run}:{run:Run}) {
+  const diff=typeof run.outcome?.diff==="string"?run.outcome.diff:"";
+  // Older runners cut the string at 500,000 characters without recording completeness.
+  if(diff.length>=500000)return <p className="muted">The stored result may contain an incomplete patch. Prepare a smaller coding run for a downloadable patch.</p>;
+  if(!diff)return null;
+  return <Button variant="outline" onClick={()=>{
+    const href=URL.createObjectURL(new Blob([diff],{type:"text/x-diff"}));
+    const link=document.createElement("a");link.href=href;link.download="continuum-"+run.id+".patch";link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
+  }}>Download patch</Button>;
 }
 
 export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
@@ -120,10 +133,6 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
         {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
-        {run.tool==="coding.run"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&<Button variant="outline" onClick={()=>{
-          const href=URL.createObjectURL(new Blob([String(run.outcome?.diff)],{type:"text/x-diff"}));
-          const link=document.createElement("a");link.href=href;link.download="continuum-"+run.id+".patch";link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
-        }}>Download patch</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&publish&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}
       </>}
       technical={<p className="preline">Action ID {id}<br/>Payload hash {run.payload_hash}</p>}

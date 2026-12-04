@@ -75,16 +75,16 @@ func TestObservationPersonalizationOrder(t *testing.T) {
 	}
 	baseline := rankObservationPriorities(candidates, now)
 	ratings := []observationRating{
-		{provider: "github", reason: "github_review", subject: "not prior", decision: "irrelevant", shownAt: now},
-		{provider: "github", reason: "github_review", subject: "current", decision: "irrelevant", shownAt: now.Add(-time.Hour)},
-		{provider: "github", reason: "github_review", subject: "a", decision: "useful", shownAt: now.Add(-2 * time.Hour)},
-		{provider: "github", reason: "github_review", subject: "a", decision: "useful", shownAt: now.Add(-3 * time.Hour)},
-		{provider: "github", reason: "github_review", subject: "b", decision: "useful", shownAt: now.Add(-4 * time.Hour)},
+		{Provider: "github", Reason: "github_review", Subject: "not prior", Decision: "irrelevant", RatedAt: now},
+		{Provider: "github", Reason: "github_review", Subject: "current", Decision: "irrelevant", RatedAt: now.Add(-time.Hour)},
+		{Provider: "github", Reason: "github_review", Subject: "a", Decision: "useful", RatedAt: now.Add(-2 * time.Hour)},
+		{Provider: "github", Reason: "github_review", Subject: "a", Decision: "useful", RatedAt: now.Add(-3 * time.Hour)},
+		{Provider: "github", Reason: "github_review", Subject: "b", Decision: "useful", RatedAt: now.Add(-4 * time.Hour)},
 	}
 	if ranked := personalizeObservationPriorities(baseline, ratings); ranked[2].candidate.id != "routine review" || ranked[2].points != baseline[2].points {
 		t.Fatalf("duplicate, same-subject, or contemporaneous labels created a preference: %+v", ranked)
 	}
-	ratings = append(ratings, observationRating{provider: "github", reason: "github_review", subject: "c", decision: "useful", shownAt: now.Add(-5 * time.Hour)})
+	ratings = append(ratings, observationRating{Provider: "github", Reason: "github_review", Subject: "c", Decision: "useful", RatedAt: now.Add(-5 * time.Hour)})
 	ranked := personalizeObservationPriorities(baseline, ratings)
 	if ranked[0].candidate.id != "upcoming deadline" || ranked[1].candidate.id != "routine review" || ranked[2].candidate.id != "routine file" ||
 		ranked[1].points-baseline[2].points != 5 ||
@@ -92,7 +92,7 @@ func TestObservationPersonalizationOrder(t *testing.T) {
 		t.Fatalf("strong evidence should break the routine tie without overtaking the deadline: %+v", ranked)
 	}
 	for i := range ratings {
-		ratings[i].decision = "irrelevant"
+		ratings[i].Decision = "irrelevant"
 	}
 	ranked = personalizeObservationPriorities(baseline, ratings)
 	if ranked[2].candidate.id != "routine review" || ranked[2].points-baseline[2].points != -5 {
@@ -155,11 +155,12 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 	}
 
 	exec(`INSERT INTO tasks(owner,title,status) SELECT $1,title,'open' FROM unnest($2::text[]) title`, owner,
-		[]string{"Rated one", "Rated two", "Rated three", "Resolved rating", "Ignored rating"})
-	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,expires_at,trial_feedback)
+		[]string{"Rated one", "Rated two", "Rated three", "Resolved rating", "Ignored rating", "Legacy rating", "Later rating"})
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,expires_at,trial_feedback,trial_feedback_at)
  SELECT owner,title,'tasks',id,'task_due',100,now()-interval '7 days',now()-interval '7 days',true,now()-interval '1 day',
- CASE WHEN title='Resolved rating' THEN 'resolved' WHEN title='Ignored rating' THEN '' ELSE 'useful' END
- FROM tasks WHERE owner=$1 AND (title LIKE 'Rated %' OR title IN('Resolved rating','Ignored rating'))`, owner)
+ CASE WHEN title='Resolved rating' THEN 'resolved' WHEN title='Ignored rating' THEN '' WHEN title='Later rating' THEN 'irrelevant' ELSE 'useful' END,
+ CASE WHEN title='Later rating' THEN now() WHEN title NOT IN('Ignored rating','Legacy rating') THEN now()-interval '6 days' END
+ FROM tasks WHERE owner=$1 AND (title LIKE 'Rated %' OR title IN('Resolved rating','Ignored rating','Legacy rating','Later rating'))`, owner)
 	var ratingID string
 	if err := a.db.QueryRow(ctx, `SELECT id FROM proactive_suggestions WHERE owner=$1 AND key='Rated one'`, owner).Scan(&ratingID); err != nil {
 		t.Fatal(err)
@@ -179,7 +180,153 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 	}
 	checkAdjustment(5)
 	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "irrelevant"}, 200, nil)
+	checkAdjustment(0)
+	// Advance the fixture's publication cutoff to compare the same candidates with later information.
+	exec(`UPDATE proactive_suggestions SET shown_at=clock_timestamp() WHERE owner=$1 AND id=$2`, owner, ranked[1].candidate.id)
+	checkAdjustment(0)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "useful"}, 200, nil)
 	checkAdjustment(1)
 	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear"}, 200, nil)
-	checkAdjustment(0)
+	checkAdjustment(1)
+}
+
+func TestHomeFeedbackRankingIsOptInAndPreservesTrial(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	other := register(t, a)
+	ctx := t.Context()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := defaultProactive()
+	p.Enabled, p.Sources = true, []string{"tasks"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	exec(`INSERT INTO tasks(owner,title,status,priority,updated_at,due_at) VALUES
+ ($1,'Deadline','open',1,now(),now()+interval '1 hour'),
+ ($1,'Usual first','open',1,now(),NULL),
+ ($1,'Supported by feedback','open',3,now()-interval '9 days',NULL),
+ ($1,'Rated one','open',1,now(),NULL),
+ ($1,'Rated two','open',1,now(),NULL),
+ ($1,'Rated three','open',1,now(),NULL),
+ ($2,'Other owner rating','open',1,now(),NULL)`, user.owner, other.owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,shown_at)
+ SELECT owner,title,'tasks',id,CASE WHEN title='Deadline' THEN 'task_due' WHEN title='Usual first' THEN 'task_priority' ELSE 'task_stalled' END,
+        100,due_at,now()-interval '1 day',now()-interval '1 day'
+ FROM tasks WHERE owner=$1 AND title IN('Deadline','Usual first','Supported by feedback')`, user.owner)
+	// Set deterministic baseline order for the undated, equally confident pair.
+	exec(`UPDATE proactive_suggestions SET id=CASE key
+ WHEN 'Usual first' THEN '00000000-0000-4000-8000-000000000001'::uuid
+ ELSE '00000000-0000-4000-8000-000000000002'::uuid END
+ WHERE owner=$1 AND key IN('Usual first','Supported by feedback')`, user.owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,trial_feedback,trial_feedback_at)
+ SELECT owner,title,'tasks',id,'task_stalled',100,now()-interval '9 days',now()-interval '9 days',true,'useful',now()-interval '8 days'
+ FROM tasks WHERE (owner=$1 AND title LIKE 'Rated %') OR (owner=$2 AND title='Other owner rating')`, user.owner, other.owner)
+	read := func(want []string, rank int) {
+		t.Helper()
+		var briefing struct {
+			Suggestions []struct {
+				Title    string
+				Baseline int    `json:"baseline_rank"`
+				Reason   string `json:"ranking_reason"`
+			}
+		}
+		user.call("GET", "proactive/briefing", nil, 200, &briefing)
+		var titles []string
+		for i, item := range briefing.Suggestions {
+			titles = append(titles, item.Title)
+			if rank != 0 && i == rank-1 {
+				if item.Baseline != 3 || !strings.Contains(item.Reason, "3 useful, 0 irrelevant") {
+					t.Fatalf("expected baseline comparison and supporting ratings: %+v", item)
+				}
+			} else if item.Baseline != 0 || item.Reason != "" {
+				t.Fatalf("unexpected personalization evidence: %+v", item)
+			}
+		}
+		if !slices.Equal(titles, want) {
+			t.Fatalf("order = %v, want %v", titles, want)
+		}
+	}
+	baseline := []string{"Deadline", "Usual first", "Supported by feedback"}
+	read(baseline, 0)
+	p.PersonalizeHome = true
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	read([]string{"Deadline", "Supported by feedback", "Usual first"}, 2)
+
+	var ratingID string
+	if err := a.db.QueryRow(ctx, `SELECT id FROM proactive_suggestions WHERE owner=$1 AND key='Rated one'`, user.owner).Scan(&ratingID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear"}, 200, nil)
+	read(baseline, 0) // Two ratings plus the other owner's rating do not qualify.
+	exec(`UPDATE proactive_suggestions SET trial_feedback='useful',trial_feedback_at=now() WHERE id=$1`, ratingID)
+	read(baseline, 0) // A later rating does not influence an earlier suggestion.
+	exec(`UPDATE proactive_suggestions SET trial_feedback_at=now()-interval '8 days' WHERE id=$1`, ratingID)
+	p.PersonalizeHome = false
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	read(baseline, 0)
+
+	exec(`UPDATE proactive_suggestions SET observation_trial=true WHERE owner=$1 AND key IN ('Deadline','Usual first','Supported by feedback')`, user.owner)
+	p.ObservationTrial = true
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	read(baseline, 0)
+	p.PersonalizeHome = true
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	read(baseline, 0)
+}
+
+func TestObservationFeedbackExcludesRevokedEvidence(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	p := defaultProactive()
+	p.Enabled, p.Sources = true, []string{"files"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	var source, connection string
+	err := a.db.QueryRow(ctx, `WITH c AS (
+ INSERT INTO connections(owner,provider,account) VALUES($1,'files','fixture') RETURNING owner,id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT owner,id,'note.md','local_file','Note','','',now(),'{}','revision' FROM c RETURNING owner,id,connection
+ ), rating AS (
+ INSERT INTO proactive_suggestions(owner,key,provider,source,source_hash,reason,confidence,observed_at,shown_at,observation_trial,trial_feedback,trial_feedback_at)
+ SELECT owner,'previous note','files',id,'revision','file_note',100,now()-interval '2 days',now()-interval '2 days',true,'useful',now()-interval '1 day' FROM s
+ ) SELECT id,connection FROM s`, user.owner).Scan(&source, &connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLearnable := func(want int) {
+		t.Helper()
+		var count int
+		err := a.db.QueryRow(ctx, "SELECT count(*) FROM ("+observationRatingRows+") ratings", user.owner).Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("learnable ratings = %d, want %d: %v", count, want, err)
+		}
+	}
+	assertLearnable(1)
+	p.Sources = []string{"tasks"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	assertLearnable(0)
+	p.Sources = []string{"files"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	assertLearnable(1)
+	if _, err := a.db.Exec(ctx, "UPDATE connections SET status='disconnected' WHERE owner=$1 AND id=$2", user.owner, connection); err != nil {
+		t.Fatal(err)
+	}
+	assertLearnable(0)
+	if _, err := a.db.Exec(ctx, "UPDATE connections SET status='connected' WHERE owner=$1 AND id=$2", user.owner, connection); err != nil {
+		t.Fatal(err)
+	}
+	assertLearnable(1)
+	user.call("DELETE", "sources/"+source, nil, 200, nil)
+	assertLearnable(0)
+	var history []struct {
+		Rating string `json:"trial_feedback"`
+	}
+	user.call("GET", "proactive/feedback", nil, 200, &history)
+	if len(history) != 1 || history[0].Rating != "useful" {
+		t.Fatalf("revoking the source should preserve editable rating metadata: %+v", history)
+	}
 }

@@ -24,6 +24,8 @@ const gmailSend = "https://www.googleapis.com/auth/gmail.send"
 const calendarRead = "https://www.googleapis.com/auth/calendar.readonly"
 const calendarWrite = "https://www.googleapis.com/auth/calendar.events"
 
+var errProviderReconnect = errors.New("reconnect required")
+
 type oauthSpec struct{ id, secret, authorize, token, scopes string }
 
 func spec(p string, write bool) oauthSpec {
@@ -201,6 +203,14 @@ func (a *app) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	raw, _ := json.Marshal(t)
+	if _, err = tx.Exec(ctx, `UPDATE jobs j SET available_at=now(),attempts=0,error=''
+ FROM connections c WHERE (c.owner,c.id)=(j.owner,j.target) AND c.owner=$1 AND c.provider=$2
+ AND j.kind='sync' AND j.active AND j.available_at>now()
+ AND (j.lease_until IS NULL OR j.lease_until<=now())
+ AND (c.error=$3 OR c.error LIKE 'provider returned HTTP 401%')`, owner, provider, errProviderReconnect.Error()); err != nil {
+		internal(w, err)
+		return
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO connections(owner,provider,account,credential,scopes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(owner,provider)
  DO UPDATE SET account=excluded.account,credential=excluded.credential,scopes=excluded.scopes,status='connected',error='',next_sync=now()`, owner, provider, account, a.seal(raw, binding), t.Scopes)
 	if err == nil {
@@ -222,24 +232,42 @@ func lockOwner(ctx context.Context, tx pgx.Tx, owner string) error {
 func (a *app) exchange(ctx context.Context, cfg oauthSpec, form url.Values) (token, error) {
 	form.Set("client_id", cfg.id)
 	form.Set("client_secret", cfg.secret)
-	var value token
+	var value struct {
+		token
+		Error string `json:"error"`
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", cfg.token, strings.NewReader(form.Encode()))
 	if err != nil {
-		return value, err
+		return token{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	if err = a.do(req, &value); err != nil {
-		return value, err
+		var upstream upstreamError
+		if form.Get("grant_type") == "refresh_token" && errors.As(err, &upstream) && rejectedRefresh(upstream.reason) {
+			return token{}, errProviderReconnect
+		}
+		return token{}, err
 	}
 	if value.Access == "" {
-		return value, errors.New("authorization rejected")
+		if form.Get("grant_type") == "refresh_token" && rejectedRefresh(value.Error) {
+			return token{}, errProviderReconnect
+		}
+		return token{}, errors.New("authorization rejected")
 	}
 	if value.ExpiresIn > 0 {
 		value.Expiry = time.Now().Add(time.Duration(value.ExpiresIn) * time.Second)
 	}
-	return value, nil
+	return value.token, nil
 }
+func rejectedRefresh(code string) bool {
+	switch code {
+	case "invalid_grant", "bad_refresh_token", "expired_token":
+		return true
+	}
+	return false
+}
+
 func hasScope(granted, wanted string) bool {
 	for _, s := range strings.Fields(granted) {
 		if s == wanted {
@@ -283,7 +311,7 @@ func (a *app) access(ctx context.Context, c connection) (string, error) {
 		return t.Access, nil
 	}
 	if t.Refresh == "" {
-		return "", errors.New("reconnect required")
+		return "", errProviderReconnect
 	}
 	fresh, err := a.exchange(ctx, spec(c.Provider, false), url.Values{"grant_type": {"refresh_token"}, "refresh_token": {t.Refresh}})
 	if err != nil {
@@ -350,6 +378,13 @@ func decodeProviderResponse(res *http.Response, out any) error {
 			}
 		}
 		reason := ""
+		if res.StatusCode == http.StatusBadRequest && res.Request != nil &&
+			(res.Request.URL.Hostname() == "oauth2.googleapis.com" || res.Request.URL.Hostname() == "github.com" && res.Request.URL.Path == "/login/oauth/access_token") {
+			var detail struct{ Error string }
+			if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&detail) == nil && rejectedRefresh(detail.Error) {
+				reason = detail.Error
+			}
+		}
 		if res.StatusCode == http.StatusForbidden && res.Request != nil && res.Request.URL.Hostname() == "gmail.googleapis.com" {
 			var detail struct {
 				Error struct{ Errors []struct{ Reason string } }
@@ -433,7 +468,16 @@ func (a *app) conditionalGet(ctx context.Context, token, endpoint, etag string, 
 }
 
 func (a *app) connections(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(c)-'owner'-'credential'-'cursor' ORDER BY provider),'[]') FROM connections c WHERE owner=$1 AND provider NOT IN('chatgpt','claude','codex','claude-code')`, uid(r))
+	a.query(w, r, `SELECT coalesce(jsonb_agg((to_jsonb(c)-'owner'-'credential'-'cursor') || jsonb_build_object(
+ 'sync_state',CASE WHEN c.provider='demo' OR c.status<>'connected' THEN NULL
+ WHEN j.lease_until>now() THEN 'syncing' WHEN j.available_at>now() THEN 'retrying'
+ WHEN j.id IS NOT NULL OR c.next_sync<=now() THEN 'queued' ELSE 'scheduled' END,
+ 'sync_at',coalesce(j.available_at,c.next_sync),
+ 'initial_indexing',c.last_sync IS NULL OR c.provider='gmail' AND coalesce(c.cursor->>'backfillPage','')<>'',
+ 'needs_reconnect',c.error='reconnect required' OR c.error LIKE 'provider returned HTTP 401%')
+ ORDER BY c.provider),'[]')
+ FROM connections c LEFT JOIN jobs j ON (j.owner,j.target)=(c.owner,c.id) AND j.kind='sync' AND j.active
+ WHERE c.owner=$1 AND c.provider NOT IN('chatgpt','claude','codex','claude-code')`, uid(r))
 }
 
 var repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)

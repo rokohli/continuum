@@ -13,13 +13,14 @@ type Provider = MonitoringProvider;
 export type MonitoringConfig = {
   enabled: boolean; sources: Provider[]; minutes: number; quietStart: string; quietEnd: string;
   dailyLimit: number; confidence: number; mode: "observe" | "prepare"; proposalLimit: number; perScanLimit:number; attemptLimit:number; prepare: boolean; notifications: boolean;
-  observationTrial?: boolean; observationBatch?: number;
+  observationTrial?: boolean; observationBatch?: number; personalizeHome?: boolean;
 };
 type Suggestion = {
   id: string; title: string; provider: Provider; reason: keyof typeof reasons; classification: "confirmed" | "likely" | "informational";
   confidence: number; due_at?: string; task?: string; task_status?: string; accepted_at?: string;
   source?: string; related?: string; workflow?: string; project: string; file_path?: string;
   observation_trial?: boolean; trial_feedback?: string; prior_schedule?: string;
+  ranking_reason?: string; baseline_rank?: number;
 };
 export type Briefing = {
   mode?: "observe" | "prepare"; unhealthy?: boolean;
@@ -113,6 +114,7 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
           <summary><strong>{item.title}</strong>{item.due_at && <small> · {item.reason === "calendar_conflict" ? "Overlap " : "Due "}{date(item.due_at, true)}</small>}</summary>
           <div className="stack">
             <p>{reasons[item.reason]}</p>
+            {item.ranking_reason && <p>{item.ranking_reason}. Usual briefing position {item.baseline_rank}.</p>}
             {item.observation_trial && item.project && <p>Project · {item.project}</p>}
             {item.prior_schedule && <p>Previous start · {date(item.prior_schedule, true)}</p>}
             <div className="inline">
@@ -172,7 +174,7 @@ const metricLabels: Record<string, string> = {
 function ObservationRatings() {
   const client=useQueryClient();
   const [open,setOpen]=useState(false),[page,setPage]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string};
+  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null};
   const ratings=useQuery({queryKey:["observation-feedback",page],queryFn:()=>api<Rating[]>("proactive/feedback?offset="+page*50),enabled:open});
   async function rate(id:string,decision:string) {
     setBusy(true);setError("");
@@ -186,7 +188,8 @@ function ObservationRatings() {
     {(error||ratings.error)&&<p role="alert" className="form-error">{error||errorMessage(ratings.error)}</p>}
     {ratings.data?.length===0&&<p className="muted">No ratings on this page.</p>}
     <ul className="history">{ratings.data?.map(item=><li key={item.id}><label className="field">
-      <span>{item.title||providers[item.provider]+" observation"}</span><small>{date(item.shown_at,true)}</small>
+      <span>{item.title||providers[item.provider]+" observation"}</span>
+      <small>Shown {date(item.shown_at,true)} · {item.trial_feedback_at?"Rated "+date(item.trial_feedback_at,true):"Rating date unavailable"}</small>
       <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item.id,event.target.value)}>
         <option value="useful">Useful</option><option value="irrelevant">Irrelevant</option>
         <option value="false_positive">Incorrect</option><option value="resolved">Already resolved</option>
@@ -205,7 +208,7 @@ function ObservationPriorityPreview() {
   const preview=useQuery({queryKey:["observation-priority-preview"],queryFn:()=>api<Rank[]>("proactive/priority-preview"),enabled:open});
   return <details onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Preview observation ranking</summary>
-    <p className="muted">Compare the trial order with context and your explicit ratings. Home keeps the trial order.</p>
+    <p className="muted">Compare the trial order with context and ratings recorded before each observation was shown. Home keeps the trial order.</p>
     {preview.isPending&&<p role="status">Loading comparison…</p>}
     {preview.error&&<p role="alert" className="form-error">{errorMessage(preview.error)}</p>}
     {preview.data?.length===0&&<p>No trial observations are available to compare.</p>}
@@ -258,6 +261,8 @@ export function ProactiveSettings() {
           onChange={()=>void update({...p,mode:"prepare",prepare:false,observationTrial:false})}/> Surface updates and prepare actions for my review</label>
       </fieldset>
       <p className="muted">Actions still require your approval before they run.</p>
+      <label className="check"><input type="checkbox" checked={!!p.personalizeHome} disabled={busy}
+        onChange={event=>void update({...p,personalizeHome:event.target.checked})}/> Use my ratings to rank routine Home suggestions</label>
       {p.observationTrial&&<p>Your observation trial is selected. <a href="#advanced">Manage it in Advanced</a>.</p>}
       {p.prepare&&<p>Your earlier setting allows Gmail acknowledgment drafts. Choose an option above to change it.</p>}
       {saved&&<p role="status">Assistance settings updated.</p>}

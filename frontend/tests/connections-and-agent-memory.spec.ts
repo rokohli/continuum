@@ -145,7 +145,8 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
     await page.getByRole("button", { name: "Activity", exact: true }).click();
     await page.getByRole("button", { name: "Activity tools", exact: true }).click();
     await page.getByText("Codex retrieval log", { exact: true }).click();
-    await expect(page.getByText(/Codex read context .*session codex-e2e-s2/)).toBeVisible();
+    await page.getByText("Retrieval details", { exact: true }).first().click();
+    await expect(page.getByText(/Codex read context .*session codex-e2e-s2/i)).toBeVisible();
   } finally {
     await agent.dispose();
   }

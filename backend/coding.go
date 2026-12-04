@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func codingOwner(owner string) bool { return owner == os.Getenv("CODING_OWNER_ID") }
@@ -137,10 +139,9 @@ func (a *app) codingHistory(ctx context.Context, owner, intent string) (map[[2]s
 	return history, rows.Err()
 }
 
-func (a *app) codingHandoffs(ctx context.Context, owner, repository string) (string, error) {
+func (a *app) codingHandoffs(ctx context.Context, owner, repository, prompt string) (string, error) {
 	var notes string
-	err := a.db.QueryRow(ctx, `SELECT coalesce(string_agg(
- title||' ['||origin||' '||id||']'||E'\n'||summary,E'\n\n' ORDER BY occurred_at DESC,id),'') FROM (
+	err := a.db.QueryRow(ctx, `WITH candidates AS (
  (SELECT s.id,'source' origin,left(s.title,160) title,left(s.metadata#>>'{Handoff,summary}',360) summary,s.occurred_at
  FROM sources s WHERE s.owner=$1 AND s.kind='agent_handoff' AND NOT s.suppressed
  AND EXISTS(SELECT 1 FROM source_entities x JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
@@ -148,15 +149,81 @@ func (a *app) codingHandoffs(ctx context.Context, owner, repository string) (str
  AND e.kind IN('project','repository') AND e.identifier=$2
  AND NOT EXISTS(SELECT 1 FROM source_entities excluded
  WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))
- ORDER BY s.occurred_at DESC,s.id LIMIT 2)
+ ORDER BY s.occurred_at DESC,s.id LIMIT 12)
  UNION ALL
  (SELECT id,'run',left(outcome->>'provider',40)||' report',left(outcome->>'summary',360),created_at
  FROM runs WHERE owner=$1 AND tool='coding.run' AND connection IS NULL AND state='observed'
  AND payload->>'repository'=$2 AND outcome->>'summary'<>'' AND outcome->>'provider' IN('codex','claude','grok','antigravity')
- ORDER BY created_at DESC,id LIMIT 2)
- ORDER BY occurred_at DESC,id LIMIT 2
- ) handoffs`, owner, repository).Scan(&notes)
+ ORDER BY created_at DESC,id LIMIT 12)
+ ), prompt_terms AS (
+ SELECT tsvector_to_array(to_tsvector('english',$3)) AS terms
+ ), ranked AS (
+ SELECT c.*, (SELECT count(*) FROM unnest(tsvector_to_array(to_tsvector('english',c.title||' '||c.summary))) word
+ WHERE word=ANY(p.terms)) AS relevance
+ FROM candidates c CROSS JOIN prompt_terms p
+ ORDER BY relevance DESC,occurred_at DESC,id LIMIT 2
+ ) SELECT coalesce(string_agg(title||' ['||origin||' '||id||']'||E'\n'||summary,E'\n\n'
+ ORDER BY relevance DESC,occurred_at DESC,id),'') FROM ranked`, owner, repository, prompt).Scan(&notes)
 	return notes, err
+}
+
+func (a *app) sealCodingAction(ctx context.Context, owner string, p *action, demo bool) (int, error) {
+	p.Model, p.WireModel, p.FallbackAgent, p.FallbackModel, p.ProjectContext = "", "", "", "", ""
+	if demo {
+		if p.Agent == "auto" {
+			p.Agent = "codex"
+		}
+		return 0, nil
+	}
+	if codingSpool() == "" || len(codingRepos()) == 0 {
+		return 409, errors.New("Enable the isolated runner before requesting a live run")
+	}
+	if !codingOwner(owner) || !allowedCodingRepo(p.Repository) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
+	}
+	var history map[[2]string]codingProviderStatus
+	var err error
+	if p.Agent == "auto" {
+		history, err = a.codingHistory(ctx, owner, p.Intent)
+		if err != nil {
+			return 500, err
+		}
+	}
+	if err := bindCodingSnapshot(p, loadCodingRegistry(), history); err != nil {
+		return 409, err
+	}
+	p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
+	return 500, err
+}
+
+func codingPlanError(w http.ResponseWriter, status int, err error) {
+	if status == 500 {
+		internal(w, err)
+	} else {
+		fail(w, status, err.Error())
+	}
+}
+
+// The caller holds the owner lock so simultaneous standalone and workflow approvals cannot overlap.
+func codingApprovalOverlaps(ctx context.Context, tx pgx.Tx, owner, id string, workflow bool) (bool, error) {
+	var overlaps bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM runs candidate JOIN runs active ON active.owner=candidate.owner AND active.id<>candidate.id
+ WHERE candidate.owner=$1 AND candidate.tool='coding.run' AND candidate.connection IS NULL
+ AND CASE WHEN $3 THEN candidate.workflow=$2 ELSE candidate.id=$2 AND candidate.workflow IS NULL END
+ AND active.tool='coding.run' AND active.connection IS NULL
+ AND (candidate.workflow IS NULL OR active.workflow IS DISTINCT FROM candidate.workflow)
+ AND ARRAY[active.payload->>'repository',active.payload->>'base',active.payload->>'intent',btrim(active.payload->>'prompt'),
+           active.payload->>'agent',active.payload->>'model',active.payload->>'wireModel']
+   = ARRAY[candidate.payload->>'repository',candidate.payload->>'base',candidate.payload->>'intent',btrim(candidate.payload->>'prompt'),
+           candidate.payload->>'agent',candidate.payload->>'model',candidate.payload->>'wireModel']
+ AND (active.state='executing' OR active.state='queued' AND active.execute_until>now()
+   OR active.state='cancelled' AND active.started_at IS NOT NULL AND active.outcome='{}'::jsonb
+   OR active.state='approval' AND EXISTS(
+     SELECT 1 FROM workflows w JOIN workflow_status s USING(owner,id)
+     WHERE (w.owner,w.id)=(active.owner,active.workflow) AND w.expires_at>now() AND s.state IN('running','waiting'))))`,
+		owner, id, workflow).Scan(&overlaps)
+	return overlaps, err
 }
 
 func (a *app) codingInfo(w http.ResponseWriter, r *http.Request) {
@@ -197,17 +264,13 @@ func atomicFile(path string, payload []byte) error {
 func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, string, error) {
 	spool := codingSpool()
 	if spool == "" || !codingOwner(r.Owner) || !allowedCodingRepo(r.Payload.Repository) {
+		if r.State == "cancelled" {
+			return effect{result: map[string]any{"error": "Runner unavailable to confirm that the sandbox stopped"}}, "uncertain", nil
+		}
 		return effect{result: map[string]any{"error": "Coding runner or repository unavailable"}}, "failed", nil
 	}
 	dir := filepath.Join(spool, r.ID)
 	requestPath := filepath.Join(dir, "request.json")
-	if r.State == "cancelled" {
-		if _, err := os.Stat(requestPath); errors.Is(err, os.ErrNotExist) {
-			return effect{result: map[string]any{"summary": "Cancelled before runner dispatch"}}, "cancelled", nil
-		} else if err != nil {
-			return effect{}, "", err
-		}
-	}
 	if !sealedCodingSnapshot(r.Payload.Base, r.Payload.Agent, r.Payload.Model, r.Payload.WireModel) {
 		if r.State == "executing" || r.State == "cancelled" {
 			if _, err := os.Stat(dir); err == nil {
@@ -221,22 +284,17 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		return effect{result: map[string]any{"error": "Prepare a fresh coding proposal with an exact commit and model"}},
 			stageFor(r.State == "executing" || r.State == "cancelled"), nil
 	}
-	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	deadline, state, err := a.dispatchCoding(ctx, j, r, requestPath)
+	if err != nil || state == "" {
 		return effect{}, "", err
 	}
-	var started time.Time
-	if err := a.db.QueryRow(ctx, `SELECT coalesce(started_at,now()) FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&started); err != nil {
-		return effect{}, "", err
-	}
-	deadline := started.Add(time.Duration(r.Payload.Minutes) * time.Minute)
-	payload, err := json.Marshal(map[string]any{"id": r.ID, "action": r.Payload, "deadline": deadline})
-	if err != nil {
-		return effect{}, "", err
-	}
-	if r.State != "cancelled" && time.Now().Before(deadline) {
-		if err = atomicFile(requestPath, payload); err != nil {
-			return effect{}, "", err
+	if _, err = os.Stat(requestPath); errors.Is(err, os.ErrNotExist) {
+		if state == "cancelled" {
+			return effect{result: map[string]any{"summary": "Cancelled before runner dispatch"}}, "cancelled", nil
 		}
+		return effect{result: map[string]any{"error": "The approved time limit elapsed before runner dispatch"}}, "expired", nil
+	} else if err != nil {
+		return effect{}, "", err
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -279,27 +337,9 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		if !stopBy.IsZero() && !time.Now().Before(stopBy) {
 			return effect{result: map[string]any{"error": "Runner did not confirm that the sandbox stopped"}}, "uncertain", nil
 		}
-		result, e := os.Open(filepath.Join(dir, "result.json"))
-		if e == nil {
-			b, err := readBounded(result, 1<<20)
-			_ = result.Close()
-			if err != nil {
-				return effect{}, "", err
-			}
-			var value struct {
-				Status string
-				Result map[string]any
-			}
-			if err = json.Unmarshal(b, &value); err != nil {
-				return effect{}, "", errors.New("invalid coding result")
-			}
-			switch value.Status {
-			case "observed", "failed", "uncertain", "cancelled":
-				return effect{ref: r.ID, result: value.Result}, value.Status, nil
-			}
-			return effect{}, "", fmt.Errorf("invalid coding outcome")
-		} else if !errors.Is(e, os.ErrNotExist) {
-			return effect{}, "", e
+		result, state, err := readCodingReceipt(dir, r)
+		if !errors.Is(err, os.ErrNotExist) {
+			return result, state, err
 		}
 		select {
 		case <-ctx.Done():
@@ -307,4 +347,83 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		case <-ticker.C:
 		}
 	}
+}
+
+func (a *app) dispatchCoding(ctx context.Context, j job, r runRecord, path string) (time.Time, string, error) {
+	var deadline, started time.Time
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return deadline, "", err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, r.Owner); err != nil {
+		return deadline, "", err
+	}
+	var state string
+	err = tx.QueryRow(ctx, `SELECT r.state,coalesce(r.started_at,now()) FROM runs r JOIN jobs j ON (j.owner,j.target)=(r.owner,r.id)
+ WHERE r.owner=$1 AND r.id=$2 AND r.state IN('executing','cancelled')
+ AND j.id=$3 AND j.lease_token=$4 AND j.active AND j.lease_until>clock_timestamp() FOR UPDATE OF j`,
+		r.Owner, r.ID, j.id, j.lease).Scan(&state, &started)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return deadline, "", nil
+	}
+	if err != nil {
+		return deadline, "", err
+	}
+	deadline = started.Add(time.Duration(r.Payload.Minutes) * time.Minute)
+	if r.Workflow != "" && r.Expires.Before(deadline) {
+		deadline = r.Expires
+	}
+	// Publish while holding the same owner lock as cancellation.
+	if state == "executing" && time.Now().Before(deadline) {
+		if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return deadline, "", err
+			}
+			payload, err := json.Marshal(map[string]any{"id": r.ID, "action": r.Payload, "deadline": deadline})
+			if err != nil {
+				return deadline, "", err
+			}
+			if err = atomicFile(path, payload); err != nil {
+				return deadline, "", err
+			}
+		} else if err != nil {
+			return deadline, "", err
+		}
+	}
+	return deadline, state, tx.Commit(ctx)
+}
+
+func readCodingReceipt(dir string, r runRecord) (effect, string, error) {
+	file, err := os.Open(filepath.Join(dir, "result.json"))
+	if err != nil {
+		return effect{}, "", err
+	}
+	defer file.Close()
+	b, err := readBounded(file, 1<<20)
+	if err != nil {
+		return effect{}, "", err
+	}
+	var value struct {
+		Status string
+		Result map[string]any
+	}
+	if err = json.Unmarshal(b, &value); err != nil || len(value.Result) == 0 {
+		return effect{}, "", errors.New("invalid coding result")
+	}
+	switch value.Status {
+	case "observed", "failed", "uncertain", "cancelled":
+	default:
+		return effect{}, "", fmt.Errorf("invalid coding outcome")
+	}
+	if r.Workflow != "" && value.Status == "observed" {
+		report, _ := value.Result["summary"].(string)
+		provider, model := value.Result["provider"], value.Result["model"]
+		p := r.Payload
+		if strings.TrimSpace(report) == "" || value.Result["base"] != p.Base ||
+			!(provider == p.Agent && model == p.Model || p.FallbackAgent != "" && provider == p.FallbackAgent && model == p.FallbackModel) {
+			return effect{ref: r.ID, result: map[string]any{"error": "The runner report was incomplete or did not match the approved snapshot and provider"}}, "uncertain", nil
+		}
+	}
+	return effect{ref: r.ID, result: value.Result}, value.Status, nil
 }

@@ -8,4 +8,6 @@ The existing bearer grant, contribution store and auditing stay in place. Contex
 
 The two Codex sessions made three calls to Continuum. Their runtime reported 161,162 input tokens, including 123,008 cached, and 278 output tokens. Billing was not evaluated. These totals include Codex session overhead. A Claude Code model session remains unevaluated.
 
+A project token now selects full project context and source search without an explicit project ID. Scoped reads include decision resolution and owner confirmation when available. An optional `CONTINUUM_AGENT_SESSION` label is recorded with the read scope and returned record IDs. Codex can supply its thread ID automatically. Audit records omit query text and source excerpts.
+
 Use a disposable project token and run the existing `scripts/agent_memory.py` client with `contribute`, then `search` from another process. Keep the token in the environment or a private connection file. A synthetic contribution body is `{"session":"fixture-writer","title":"Pagination handoff","summary":"The second page has a test fixture.","artifacts":["backend/example_test.go"],"tests":["go test ./..."],"remaining":"Verify the empty page."}`.

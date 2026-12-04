@@ -69,8 +69,16 @@ func (a *app) settings(w http.ResponseWriter, r *http.Request) {
 var modelRE = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{0,120}$`)
 
 func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
-	p := defaults()
-	if !decode(w, r, &p) {
+	input := struct {
+		settings
+		ResetWeekdayHours bool `json:"resetWeekdayHours"`
+	}{settings: defaults()}
+	if !decode(w, r, &input) {
+		return
+	}
+	p := input.settings
+	if input.ResetWeekdayHours && p.WeekdayHours != nil {
+		fail(w, 400, "Choose custom weekday hours or reset to the default window")
 		return
 	}
 	if _, _, ok := p.WeekdayHours.clocks(); !ok {
@@ -99,7 +107,8 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 	raw, _ := json.Marshal(p)
-	err = tx.QueryRow(ctx, `UPDATE users SET settings=settings||$2::jsonb,retention_check_at=now() WHERE id=$1 RETURNING settings`, owner, raw).Scan(&p)
+	err = tx.QueryRow(ctx, `UPDATE users SET settings=(CASE WHEN $3 THEN settings-'weekdayHours' ELSE settings END)||$2::jsonb,
+ retention_check_at=now() WHERE id=$1 RETURNING settings`, owner, raw, input.ResetWeekdayHours).Scan(&p)
 	if err == nil {
 		_, err = tx.Exec(ctx, `UPDATE connections SET next_sync=now() WHERE owner=$1`, owner)
 	}

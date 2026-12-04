@@ -23,9 +23,13 @@ var projectSlotDuration = regexp.MustCompile(`(?i)\b(?:schedule|reserve|block|bo
 var reviewLimitationHeading = regexp.MustCompile(`(?i)\b(?:limitations?|unmeasured|unverified|not verified)\b`)
 var reviewNamedExperiment = regexp.MustCompile(`(?i)\b(?:current|latest) ([^.,;!?]{3,100}?) experiment\b`)
 
-func projectCalendarTiming(goal, defaultZone string, p *action) error {
+func projectCalendarTiming(goal, clarification, defaultZone string, p *action) error {
+	input := goal
+	if clarification != "" {
+		input = clarification
+	}
 	fields := map[string]string{}
-	for _, match := range projectCalendarField.FindAllStringSubmatch(goal, -1) {
+	for _, match := range projectCalendarField.FindAllStringSubmatch(input, -1) {
 		name := strings.ToLower(match[1])
 		value := strings.TrimRight(match[2], ".,;")
 		if name != "time zone" && !projectCalendarDate.MatchString(value) {
@@ -36,7 +40,7 @@ func projectCalendarTiming(goal, defaultZone string, p *action) error {
 		}
 		fields[name] = value
 	}
-	if fields["start"] != "" || fields["end"] != "" {
+	if clarification != "" || fields["start"] != "" || fields["end"] != "" {
 		p.Start, p.End, p.Timezone = fields["start"], fields["end"], fields["time zone"]
 		if p.Timezone == "" {
 			p.Timezone = defaultZone
@@ -71,34 +75,71 @@ func projectReviewDuration(goal string) (time.Duration, error) {
 }
 
 type reviewSource struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Hash  string `json:"-"`
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Hash         string `json:"-"`
+	DecisionHash string `json:"-"`
 }
 
 type reviewEntry struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Kind     string `json:"kind"`
-	State    string `json:"state,omitempty"`
-	Heading  string `json:"heading,omitempty"`
-	Passage  string `json:"passage,omitempty"`
-	SourceID string `json:"-"`
+	ID       string      `json:"id"`
+	Title    string      `json:"title"`
+	Kind     string      `json:"kind"`
+	State    string      `json:"state,omitempty"`
+	Heading  string      `json:"heading,omitempty"`
+	Passage  string      `json:"passage,omitempty"`
+	SourceID string      `json:"-"`
+	Task     *reviewTask `json:"-"`
 }
 
 type reviewDocument struct {
 	Body    string
 	Entries []reviewEntry
 	Used    map[string]bool
+	Tasks   map[string]string
 }
 
 type reviewRecord struct {
 	reviewSource
 	Kind, State, Body string
 	ContentHash       string `json:"hash"`
+	Superseded        []string
+	SupersededHash    string `json:"decision_hash"`
 }
 
-type reviewTask struct{ Title, Status string }
+type reviewTask struct{ ID, Title, Status, Hash string }
+
+// Both preparation and execution require the task to belong to this project.
+const projectReviewTaskScope = `t.owner=e.owner AND t.origin<>'demo'
+ AND t.status NOT IN('dismissed','historical_candidate','suggested')
+ AND (lower(t.project)=e.identifier OR EXISTS(SELECT 1 FROM task_evidence te
+ JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
+ JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed
+ AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
+ WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))))`
+
+const projectReviewTaskHash = `encode(sha256(convert_to(jsonb_build_array(t.title,t.status,t.updated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex')`
+
+const projectReviewSupersessions = `SELECT coalesce(jsonb_agg(DISTINCT m.statement ORDER BY m.statement),'[]') AS statements
+ FROM memories m JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ WHERE (m.owner,m.source,m.fact_project)=(s.owner,s.id,e.identifier) AND d.resolution='superseded'`
+
+const projectReviewDecisionHash = `encode(sha256(convert_to(decisions.statements::text,'UTF8')),'hex')`
+
+func (s *reviewRecord) omitSuperseded() {
+	if len(s.Superseded) == 0 {
+		return
+	}
+	superseded := func(line string) bool {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-* "))
+		return slices.Contains(s.Superseded, line) || slices.Contains(s.Superseded, truncate(line, 1000))
+	}
+	s.Body = strings.Join(slices.DeleteFunc(strings.Split(s.Body, "\n"), superseded), "\n")
+	if superseded(s.Title) {
+		s.Title = "Project evidence"
+	}
+}
 
 type checklistFile struct{ id, title, url, path string }
 
@@ -182,7 +223,7 @@ func reviewEntries(tasks []reviewTask, sources []reviewRecord) []reviewEntry {
 		entries = append(entries, entry)
 	}
 	for _, task := range tasks[:min(len(tasks), 10)] {
-		appendEntry(reviewEntry{Title: task.Title, Kind: "Tracked task", State: task.Status})
+		appendEntry(reviewEntry{Title: task.Title, Kind: "Tracked task", State: task.Status, Task: &task})
 	}
 	for _, s := range sources {
 		if len(entries) >= 32 {
@@ -230,6 +271,7 @@ func renderProjectReview(doc *reviewDocument, ids []string) (string, error) {
 	}
 	var items, excerpts []string
 	used := make(map[string]bool)
+	tasks := make(map[string]string)
 	plain := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "[", "\\[", "]", "\\]")
 	selected := make([]reviewEntry, 0, len(ids))
 	for _, id := range ids {
@@ -240,6 +282,9 @@ func renderProjectReview(doc *reviewDocument, ids []string) (string, error) {
 		delete(byID, id)
 		if entry.SourceID != "" {
 			used[entry.SourceID] = true
+		}
+		if entry.Task != nil {
+			tasks[entry.Task.ID] = entry.Task.Hash
 		}
 		selected = append(selected, entry)
 	}
@@ -275,14 +320,14 @@ func renderProjectReview(doc *reviewDocument, ids []string) (string, error) {
 	section += reviewEnd
 	before, after, found := strings.Cut(doc.Body, reviewStart)
 	if !found && !strings.Contains(doc.Body, reviewEnd) {
-		doc.Used = used
+		doc.Used, doc.Tasks = used, tasks
 		return doc.Body + "\n\n" + section + "\n", nil
 	}
 	_, suffix, ends := strings.Cut(after, reviewEnd)
 	if !ends || strings.Count(doc.Body, reviewStart) != 1 || strings.Count(doc.Body, reviewEnd) != 1 {
 		return "", errors.New("The checklist has an incomplete project review section")
 	}
-	doc.Used = used
+	doc.Used, doc.Tasks = used, tasks
 	return before + section + suffix, nil
 }
 
@@ -356,21 +401,20 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	var taskJSON, sourceJSON json.RawMessage
 	err = a.db.QueryRow(ctx, `SELECT
  (SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
- SELECT title,status FROM tasks t
- WHERE t.owner=e.owner AND t.origin<>'demo' AND t.status NOT IN('dismissed','historical_candidate','suggested')
- AND (lower(t.project)=e.identifier OR EXISTS(SELECT 1 FROM task_evidence te
- JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
- JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed))
+ SELECT t.id,t.title,t.status,`+projectReviewTaskHash+` AS hash FROM tasks t
+ WHERE `+projectReviewTaskScope+`
  ORDER BY (status='completed'),priority,due_at NULLS LAST,updated_at DESC,id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
- SELECT s.id,s.kind,s.title,left(s.body,1500) body,s.metadata->>'State' state,s.content_hash AS hash
- FROM sources s WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
+ SELECT s.id,s.kind,s.title,CASE WHEN length(s.body)>1500 THEN regexp_replace(left(s.body,1500),E'[^\\n]*$','') ELSE s.body END AS body,
+ s.state,s.content_hash AS hash,decisions.statements AS superseded,`+projectReviewDecisionHash+` AS decision_hash
+ FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
+ WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3
  ORDER BY row_number() OVER (PARTITION BY CASE WHEN s.kind IN('ai_conversation','ai_summary') THEN 'discussion' ELSE s.kind END
- ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s)
+ ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s
+ CROSS JOIN LATERAL (`+projectReviewSupersessions+`) decisions)s)
  FROM entities e WHERE e.owner=$1 AND e.id=$2`, owner, project.ID, file.path).Scan(&taskJSON, &sourceJSON)
 	if err != nil {
 		internal(w, err)
@@ -385,6 +429,9 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		internal(w, err)
 		return false
 	}
+	for i := range sources {
+		sources[i].omitSuperseded()
+	}
 	tasks, sources = focusReviewEvidence(req.Goal, tasks, sources)
 	entries := reviewEntries(tasks, sources)
 	if len(entries) == 0 {
@@ -393,6 +440,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	}
 	for _, s := range sources {
 		s.reviewSource.Hash = s.ContentHash
+		s.reviewSource.DecisionHash = s.SupersededHash
 		evidence.projectSources = append(evidence.projectSources, s.reviewSource)
 	}
 	evidence.projectReview = &reviewDocument{Body: snapshot.body, Entries: entries}

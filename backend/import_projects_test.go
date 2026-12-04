@@ -133,4 +133,44 @@ func TestProjectRelatedEntityFiltersBeforeCap(t *testing.T) {
 	}
 	owner.call("GET", path+"?relationship=excluded", nil, 400, nil)
 	other.call("GET", path+"?entity_kind=repository&relationship=import", nil, 404, nil)
+
+	relatedPath := "entities/" + project + "/related"
+	var nearby struct {
+		Name, Kind string
+		HasMore    bool `json:"has_more"`
+		Related    []struct{ ID, Source, Name, Kind string }
+	}
+	owner.call("GET", relatedPath, nil, 200, &nearby)
+	if nearby.Name != "Atlas" || nearby.Kind != "project" || !nearby.HasMore || len(nearby.Related) != 12 {
+		t.Fatalf("unexpected first relationship page: %+v", nearby)
+	}
+	seen := make(map[string]bool)
+	for _, item := range nearby.Related {
+		seen[item.ID] = true
+	}
+	person := nearby.Related[0]
+	owner.call("GET", relatedPath+"?offset=12", nil, 200, &nearby)
+	if nearby.HasMore || len(nearby.Related) != 2 || nearby.Related[1].Name != "Forge" {
+		t.Fatalf("unexpected last relationship page: %+v", nearby)
+	}
+	for _, item := range nearby.Related {
+		if seen[item.ID] {
+			t.Fatalf("duplicate node at page boundary: %+v", item)
+		}
+	}
+	personPath := "entities/" + person.ID + "/related"
+	owner.call("GET", personPath+"?entity_kind=project", nil, 200, &nearby)
+	if nearby.Kind != "person" || len(nearby.Related) != 1 || nearby.Related[0].ID != project ||
+		nearby.Related[0].Source != person.Source {
+		t.Fatalf("person navigation lost the project or shared evidence: %+v", nearby)
+	}
+	owner.call("GET", "projects/"+person.ID, nil, 404, nil)
+	other.call("GET", personPath, nil, 404, nil)
+	if _, err := a.db.Exec(t.Context(), `UPDATE sources SET suppressed=true WHERE owner=$1 AND id=$2`, owner.owner, person.Source); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("GET", personPath, nil, 200, &nearby)
+	if nearby.HasMore || len(nearby.Related) != 0 {
+		t.Fatalf("suppressed evidence continued to expose relationships: %+v", nearby)
+	}
 }

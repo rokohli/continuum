@@ -1,5 +1,11 @@
 # Continuum execution handoff through Phase 9
 
+See [execution status](STATUS.md) for this continuation's implementation and validation. Resume in `/private/tmp/continuum-phase-7-9` on `codex/phase-7-9-follow-through`. The working tree contains the integrated candidate. Preserve the installed checkout, the original worktrees and the private recovery copy. The installed services still use schema 019. The candidate uses schema 022 and requires separate rollout authorization.
+
+The following snapshot records the handoff received at the start of this continuation. Its branch and validation notes are historical. Use the current status for decisions about what still needs implementation or acceptance.
+
+---
+
 Snapshot December 3, 2026. The owner expanded implementation beyond Home and Codex memory, then requested a handoff and implementation pause. Read [AGENTS.md](../../AGENTS.md) and [product vision](../PRODUCT_VISION.md) before continuing. The owner’s later instruction authorizes work on Phases 7–9. This handoff does not authorize a new rollout, provider writes, or production use of experiments.
 
 **Resume in `/private/tmp/continuum-phase-7-9` on `codex/phase-7-9-follow-through`.** That worktree has uncommitted Phase 7B changes. The pending Phase 9 workflow implementation has its own dirty worktree. Clean Phase 7A and Phase 8 commits are ready for integration review. The main checkout at `/Users/rohankohli/continuum` is the installed-stack checkout and holds this handoff. [Status](STATUS.md) · [Requirements audit](ACCEPTANCE.md) · [Roadmap](ROADMAP.md) · [Architecture decisions](DECISIONS.md)

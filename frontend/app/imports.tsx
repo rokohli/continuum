@@ -30,7 +30,6 @@ type Timeline = {
   name: string; first_discussed?: string; known_status?: string; status_source?: string;
   blockers?:{memory:string;source:string;statement:string}[];
   objectives:{source:string;statement:string}[];
-  related:{id:string;name:string;kind:string;relationship:string;source:string;source_title:string}[];
   events: {
     source:string; title:string; body:string; url:string; kind:string; agent?:string; agent_session?:string; agent_state?:string;
     handoff?:{
@@ -38,7 +37,7 @@ type Timeline = {
       artifacts?:string[]; tests?:string[]; refs?:string[]; blockers?:string[];
       remaining?:string; next_action?:string;
     };
-    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string;
+    occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string; owner_confirmed?:boolean;
   }[];
   tasks: Pick<Task,"id"|"title"|"status">[];
 };
@@ -223,7 +222,7 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
   </div>;
 }
 
-export function ImportedConversation({source,conversation}:{source:string;conversation:string}) {
+export function ImportedConversation({source,conversation,onChanged}:{source:string;conversation:string;onChanged:()=>void}) {
   const client=useQueryClient();
   const [page,setPage]=useState(0),[error,setError]=useState<unknown>(),[busy,setBusy]=useState(false);
   const evidence=useQuery({queryKey:["import-source",source],queryFn:()=>api<ImportedSource>("sources/"+source),enabled:!!source});
@@ -233,7 +232,7 @@ export function ImportedConversation({source,conversation}:{source:string;conver
   const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
   async function correctProject(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();setBusy(true);setError(undefined);
-    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});await client.invalidateQueries();}
+    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});onChanged();await client.invalidateQueries();}
     catch(e){setError(e);}finally{setBusy(false);}
   }
   const c=thread.data;
@@ -270,32 +269,135 @@ const relatedSourceLinks:Record<string,string> = {
   "":"All source links",confirmed:"Confirmed association",references:"Source reference",import:"Extracted association",agent_reported:"Agent report",
 };
 
-export function ProjectTimelines({open,project,onProject,view}:{open:(id:string)=>void;project:string;onProject:(id:string)=>void;view:"Graph"|"Timeline"}) {
+type GraphNode = {id:string;name:string;kind?:string};
+type RelatedPage = {related:(GraphNode&{relationship:string;source:string;source_title:string;occurred_at?:string;evidence_confidence?:number;evidence_conflict?:boolean})[];has_more:boolean};
+
+function RelatedEntities({project}:{project:GraphNode}) {
+  const [options,setOptions]=useState(false),[page,setPage]=useState(0),[zoom,setZoom]=useState(100);
+  const [kind,setKind]=useState(""),[relationship,setRelationship]=useState(""),[name,setName]=useState("");
+  const [trail,setTrail]=useState([project]);
+  const heading=useRef<HTMLHeadingElement>(null);
+  const graph=useRef<HTMLDivElement>(null);
+  const node=trail[trail.length-1];
+  const root=node.id===project.id;
+  const relations=useQuery({
+    queryKey:["related-entities",node.id,page,kind,relationship,name],
+    queryFn:()=>api<RelatedPage>("entities/"+node.id+"/related?"+new URLSearchParams({
+      offset:String(page*12),entity_kind:kind,relationship,entity_query:name,
+    })),
+  });
+  function explore(next:GraphNode) {
+    const existing=trail.findIndex(item=>item.id===next.id);
+    setTrail(existing<0?[...trail,next]:trail.slice(0,existing+1));
+    setKind("");setRelationship("");setName("");setPage(0);
+    heading.current?.focus({preventScroll:true});
+    graph.current?.scrollTo({left:0,top:0});
+  }
+  return <div className="stack">
+      {trail.length>1&&<div className="inline" aria-label="Relationship path">
+        {trail.slice(0,-1).map(item=><Button key={item.id} variant="ghost" onClick={()=>explore(item)}>Back to {item.name}</Button>)}
+      </div>}
+      <div><Button variant="ghost" aria-expanded={options} onClick={()=>setOptions(!options)}>Graph filters</Button></div>
+      {options&&<div className="stack"><form className="inline" onSubmit={event=>{
+        event.preventDefault();
+        setName(String(new FormData(event.currentTarget).get("entity")??"").trim());setPage(0);
+      }}>
+        <label className="field">Entity name<Input key={node.id} name="entity" defaultValue={name} maxLength={60}/></label>
+        <Button variant="outline" type="submit">Search entities</Button>
+      </form>
+      <div className="inline">
+        <label className="field">Entity type<select value={kind} onChange={event=>{setKind(event.target.value);setPage(0);}}>
+          {Object.entries(relatedEntityTypes).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="field">Source link<select value={relationship} onChange={event=>{setRelationship(event.target.value);setPage(0);}}>
+          {Object.entries(relatedSourceLinks).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="field">Zoom<select value={zoom} onChange={event=>setZoom(Number(event.target.value))}>
+          {[80,100,125,150].map(level=><option key={level} value={level}>{level}%</option>)}
+        </select></label>
+        <div className="inline" aria-label="Graph view">
+          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:-220})}>Pan left</Button>
+          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:220})}>Pan right</Button>
+        </div>
+      </div>
+      </div>}
+      <div className="project-graph" ref={graph} role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}
+        tabIndex={0} style={{fontSize:zoom+"%"}}>
+        <div className="graph-nodes">
+          <h3 ref={heading} tabIndex={-1}>{node.name}{node.kind&&<> <small>{pretty(node.kind)}</small></>}</h3>
+          <Problem error={relations.error}/>
+        {relations.isPending?<p role="status">Loading related entities…</p>:!!relations.data&&
+          (relations.data.related.length?<ul className="history">{relations.data.related.map(item=><li key={item.id}>
+            <div className="inline">
+              <Button variant="ghost" aria-label={"Explore "+item.name} onClick={()=>explore(item)}>{item.name}</Button>
+              <small>{pretty(item.kind??"")}</small>
+              {item.kind!=="person"&&<a href={"/?view=memory&project="+item.id+"#project-memory"}>Open project</a>}
+            </div>
+            <span>{relatedSourceLinks[item.relationship]??pretty(item.relationship)} · <a href={"/?view=memory&source="+item.source}>{item.source_title}</a>
+              {item.occurred_at&&<> · {date(item.occurred_at,true)}</>}
+              {typeof item.evidence_confidence==="number"&&<> · Evidence memory confidence {Math.round(item.evidence_confidence*100)}%</>}
+              {item.evidence_conflict&&<> · Decision conflict in source</>}</span>
+          </li>)}</ul>:<p className="muted">No related entities match these filters.</p>)}
+        </div>
+      </div>
+      {(page>0||relations.data?.has_more)&&<Pages page={page} size={1} count={relations.data?.has_more?1:0} setPage={setPage}/>}
+    </div>;
+}
+
+function DecisionResolution({id,chosen,onChanged}:{id:string;chosen:boolean;onChanged:()=>void}) {
+  const client=useQueryClient();
+  const [review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
+  const path="memory/"+id+"/resolution";
+  const query=useQuery({queryKey:["decision-resolution",id],queryFn:()=>api<{id:string;statement:string;source:string;title:string}[]>(path),enabled:review&&!chosen,staleTime:0});
+  async function save() {
+    setBusy(true);setError(undefined);
+    try {
+      await api(path,chosen?"DELETE":"POST",chosen?undefined:{supersede:query.data?.filter(item=>item.id!==id).map(item=>item.id)});
+      onChanged();
+      setReview(false);
+      await client.invalidateQueries();
+    } catch(e) {
+      setError(e);
+      if(!chosen)void query.refetch();
+    } finally {setBusy(false);}
+  }
+  return <>
+    <div><Button variant="outline" onClick={()=>setReview(!review)} aria-expanded={review}>{chosen?"Restore conflicting decisions":"Review conflicting decisions"}</Button></div>
+    {review&&<div className="stack">
+      <Problem error={error??query.error}/>
+      {chosen?<p>Make the previously displaced decisions eligible for review again.</p>:
+        query.isPending?<p role="status">Loading competing decisions…</p>:<ul className="history">{query.data?.map(item=><li key={item.id}>
+          <span>{item.id===id?"Keep current: ":"Move to history: "}{item.statement}</span>
+          <a href={"/?view=memory&source="+item.source}>{item.title}</a>
+        </li>)}</ul>}
+      <div className="inline">
+        <Button disabled={busy||(!chosen&&(query.isFetching||(query.data?.length??0)<2))} onClick={()=>void save()}>{chosen?"Restore conflict":"Confirm current decision"}</Button>
+        <Button variant="ghost" disabled={busy} onClick={()=>{setReview(false);setError(undefined);}}>Cancel</Button>
+      </div>
+    </div>}
+  </>;
+}
+
+export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(id:string)=>void;project:string;onProject:(id:string)=>void;onChanged?:()=>void;view:"Graph"|"Timeline"}) {
   const client=useQueryClient();
   const [page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [timelineView,setTimelineView]=useState("");
-  const [choose,setChoose]=useState(false),[filters,setFilters]=useState(false),[showExport,setShowExport]=useState(false);
-  const [kind,setKind]=useState(""),[relationship,setRelationship]=useState(""),[entityQuery,setEntityQuery]=useState("");
-  const [node,setNode]=useState(""),[entry,setEntry]=useState("");
+  const [choose,setChoose]=useState(false),[showExport,setShowExport]=useState(false);
+  const [entry,setEntry]=useState("");
   const [reviewBusy,setReviewBusy]=useState(false),[reviewError,setReviewError]=useState<unknown>();
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
   const selected=project||projects.data?.[0]?.id||"";
   const timeline=useQuery({
-    queryKey:["project",selected,page,timelineView,kind,relationship,entityQuery],
-    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view:timelineView,entity_kind:kind,relationship,entity_query:entityQuery})),
+    queryKey:["project",selected,page,timelineView],
+    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view:timelineView})),
     enabled:!!selected,
   });
   const p=timeline.data;
-  const related=p?.related.find(item=>item.id===node);
   function select(id:string) {
     onProject(id);
     setPage(0);
     setChoose(false);
-    setNode("");
     setEntry("");
-    setKind("");
-    setRelationship("");
-    setEntityQuery("");
   }
   async function reviewContribution(source:string, decision:"approve"|"verify"|"reject") {
     setReviewBusy(true);setReviewError(undefined);
@@ -319,42 +421,7 @@ export function ProjectTimelines({open,project,onProject,view}:{open:(id:string)
       </li>)}</ul>
       {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={setProjectPage}/>}
     </div>}
-    {p&&view==="Graph"&&<>
-      <div className="memory-project-heading">
-        <p className="muted">Explore people, repositories, and projects linked by shared sources.</p>
-        <Button variant="ghost" aria-expanded={filters} onClick={()=>setFilters(!filters)}>Graph filters</Button>
-      </div>
-      {filters&&<form className="inline memory-filters" onSubmit={event=>{
-        event.preventDefault();
-        const form=new FormData(event.currentTarget);
-        setEntityQuery(String(form.get("entity")??"").trim());
-        setKind(String(form.get("kind")??""));
-        setRelationship(String(form.get("relationship")??""));
-        setNode("");
-      }}>
-        <label className="field">Entity name<Input name="entity" defaultValue={entityQuery} maxLength={60}/></label>
-        <label className="field">Entity type<select name="kind" defaultValue={kind}>
-          {Object.entries(relatedEntityTypes).map(([value,label])=><option key={value} value={value}>{label}</option>)}
-        </select></label>
-        <label className="field">Source link<select name="relationship" defaultValue={relationship}>
-          {Object.entries(relatedSourceLinks).map(([value,label])=><option key={value} value={value}>{label}</option>)}
-        </select></label>
-        <Button variant="outline" type="submit">Search entities</Button>
-      </form>}
-      {p.related.length?<div className="project-graph" role="group" aria-label="Project entities that share evidence">
-        <strong>{p.name}</strong>
-        <ul className="history">{p.related.map(item=><li key={item.id}>
-          <button type="button" className="memory-item" aria-expanded={node===item.id} onClick={()=>setNode(node===item.id?"":item.id)}>
-            {item.name} <small>{pretty(item.kind)}</small>
-          </button>
-          {related?.id===item.id&&<div className="memory-detail stack" role="region" aria-label={"Relationship with "+related.name}>
-            <h3>{related.name}</h3>
-            <p>{relatedSourceLinks[related.relationship]??pretty(related.relationship)} · <a href={"/?view=memory&source="+related.source}>{related.source_title}</a></p>
-            {related.kind!=="person"&&<Button variant="outline" onClick={()=>select(related.id)}>Explore {related.name}</Button>}
-          </div>}
-        </li>)}</ul>
-      </div>:<p className="muted">No related entities match this view.</p>}
-    </>}
+    {p&&view==="Graph"&&<RelatedEntities key={selected} project={{id:selected,name:p.name}}/>}
     {p&&view==="Timeline"&&<>
       {p.first_discussed&&<p className="muted">First dated evidence · {date(p.first_discussed,true)}</p>}
       {p.known_status&&<p>{p.known_status} {p.status_source&&<a href={"/?view=memory&source="+p.status_source}>View status evidence</a>}</p>}
@@ -389,6 +456,8 @@ export function ProjectTimelines({open,project,onProject,view}:{open:(id:string)
           {entry===key&&<div className="memory-detail stack">
             {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
             <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
+            {timelineView==="decisions"&&ev.memory&&(ev.resolution==="needs_review"||ev.owner_confirmed)&&
+              <DecisionResolution id={ev.memory} chosen={!!ev.owner_confirmed} onChanged={()=>onChanged?.()}/>}
             {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
             {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
             {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
@@ -416,8 +485,8 @@ export function ProjectTimelines({open,project,onProject,view}:{open:(id:string)
 }
 
 function formatRetrievalEvent(event:string):string {
-  if(event.startsWith("Codex read handoffs (project")) return "Project-only read";
-  if(event.startsWith("Codex read handoffs (all-projects")) return "Workspace read";
+  if(event.includes(" (project)")) return "Project-only read";
+  if(event.includes(" (all-projects)")) return "Workspace read";
   return event;
 }
 
@@ -432,7 +501,8 @@ export function RetrievalLog() {
     {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
     {reads?.length===0&&<p>No recent agent retrievals.</p>}
     {!!reads?.length&&<ul className="history">{reads.map(row=><li key={row.id}>
-      <span>{formatRetrievalEvent(row.event)}</span><small>{date(row.created_at,true)}</small>
+      <div><span>{formatRetrievalEvent(row.event)}</span>
+        <details><summary>Retrieval details</summary><small>{row.event}</small></details></div><small>{date(row.created_at,true)}</small>
     </li>)}</ul>}
   </details>;
 }

@@ -19,7 +19,7 @@ const workflowReviewUnavailable = `(s.state='awaiting_approval' AND EXISTS(SELEC
 
 func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH listed AS (
- SELECT w.id,w.goal,w.version,w.created_at,s.state,coalesce(w.task,(SELECT task FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))) AS task,w.automatic,
+ SELECT w.id,w.goal,w.version,w.created_at,w.completion,s.state,coalesce(w.task,(SELECT task FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))) AS task,w.automatic,
  CASE WHEN length(w.goal)<=92 OR w.automatic THEN concise_activity_title(w.goal)
  ELSE concat_ws(' · ',activity_action_title(first_step.tool,first_step.payload),
  CASE WHEN w.step_count>1 THEN (w.step_count-1)||' more '||CASE WHEN w.step_count=2 THEN 'step' ELSE 'steps' END END) END AS title,
@@ -33,7 +33,7 @@ func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
  ), grouped AS (
  SELECT listed.*,CASE
  WHEN state='awaiting_approval' AND NOT unavailable THEN 'approval'
- WHEN state='running' THEN 'running'
+ WHEN state IN('running','cancelling') THEN 'running'
  WHEN state='waiting' OR (state IN('failed','partially_completed') AND expires_at>now()) THEN 'attention'
  ELSE 'history' END AS activity_group
  FROM listed
@@ -79,11 +79,11 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	var planHash, approvedHash string
+	var planHash, approvedHash, completion string
 	var cancelled, expired bool
 	var version int
-	err = tx.QueryRow(ctx, `SELECT plan_hash,approved_hash,cancelled_at IS NOT NULL,expires_at<=now(),version
- FROM workflows WHERE owner=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&planHash, &approvedHash, &cancelled, &expired, &version)
+	err = tx.QueryRow(ctx, `SELECT plan_hash,approved_hash,cancelled_at IS NOT NULL,expires_at<=now(),version,completion
+ FROM workflows WHERE owner=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&planHash, &approvedHash, &cancelled, &expired, &version, &completion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Workflow not found")
 		return
@@ -103,7 +103,7 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var pending bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND workflow=$2 AND state<>'verified')`, owner, id).Scan(&pending)
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND workflow=$2 AND state<>$3)`, owner, id, workflowReceiptState(completion)).Scan(&pending)
 		if err != nil {
 			internal(w, err)
 			return
@@ -114,8 +114,11 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err = tx.Exec(ctx, `UPDATE workflows SET cancelled_at=now() WHERE owner=$1 AND id=$2`, owner, id); err == nil {
 			_, err = tx.Exec(ctx, `WITH skipped AS(UPDATE runs SET state='cancelled' WHERE owner=$1 AND workflow=$2 AND state IN('approval','queued') RETURNING id),
- stopped AS(UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND kind='run' AND target IN(SELECT id FROM skipped))
- INSERT INTO run_events(owner,run,stage,data) SELECT $1,id,'cancelled','{}' FROM skipped`, owner, id)
+ stopped AS(UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND kind='run' AND target IN(SELECT id FROM skipped)),
+ cancelling AS(UPDATE runs SET state='cancelled' WHERE owner=$1 AND workflow=$2 AND state='executing' AND tool='coding.run' RETURNING id)
+ INSERT INTO run_events(owner,run,stage,data)
+ SELECT $1,id,'cancelled','{}'::jsonb FROM skipped
+ UNION ALL SELECT $1,id,'cancelling','{}'::jsonb FROM cancelling`, owner, id)
 		}
 	} else {
 		if decision != "approve" && decision != "retry" && decision != "reconcile" {
@@ -142,6 +145,17 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if decision == "approve" {
+			if completion == "coding_reports" {
+				overlaps, err := codingApprovalOverlaps(ctx, tx, owner, id, true)
+				if err != nil {
+					internal(w, err)
+					return
+				}
+				if overlaps {
+					fail(w, 409, "A coding step matches a run that is already active or approved in another workflow")
+					return
+				}
+			}
 			var destinationsCurrent bool
 			err = tx.QueryRow(ctx, `SELECT NOT EXISTS(
  SELECT 1 FROM runs r JOIN workflows w ON (w.owner,w.id)=(r.owner,r.workflow)
@@ -175,8 +189,12 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
+			if completion == "coding_reports" && decision == "retry" {
+				fail(w, 409, "Review the runner receipt before preparing a fresh coding workflow")
+				return
+			}
 			var target, stage string
-			err = tx.QueryRow(ctx, `SELECT id,state FROM runs WHERE owner=$1 AND workflow=$2 AND state<>'verified' ORDER BY workflow_step LIMIT 1`, owner, id).Scan(&target, &stage)
+			err = tx.QueryRow(ctx, `SELECT id,state FROM runs WHERE owner=$1 AND workflow=$2 AND state<>$3 ORDER BY workflow_step LIMIT 1`, owner, id, workflowReceiptState(completion)).Scan(&target, &stage)
 			if err != nil || decision == "retry" && (stage != "failed" || !workflowRetryable(ctx, tx, owner, target)) || decision == "reconcile" && stage != "uncertain" {
 				fail(w, 409, "This step has no safe retry for that operation")
 				return
@@ -249,24 +267,40 @@ func workflowRunPermission(ctx context.Context, tx pgx.Tx, r runRecord, recoveri
 	}
 	var ready bool
 	err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM runs p JOIN runs cur ON (p.owner,p.workflow)=(cur.owner,cur.workflow)
- WHERE cur.owner=$1 AND cur.id=$2 AND p.workflow_step<cur.workflow_step AND p.state<>'verified')`, r.Owner, r.ID).Scan(&ready)
+ WHERE cur.owner=$1 AND cur.id=$2 AND p.workflow_step<cur.workflow_step AND p.state<>$3)`, r.Owner, r.ID, workflowReceiptState(plan.Completion)).Scan(&ready)
 	if err != nil || !ready || recovering {
 		return ready, err
 	}
 	return workflowEvidenceCurrent(ctx, tx, r.Owner, plan)
 }
 
+func workflowReceiptState(completion string) string {
+	if completion == "coding_reports" {
+		return "observed"
+	}
+	return "verified"
+}
+
 func (a *app) advanceWorkflow(ctx context.Context, tx pgx.Tx, r runRecord) error {
 	var next string
-	var cancelled bool
-	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,coalesce((SELECT id::text FROM runs
+	var cancelled, expired bool
+	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,w.expires_at<=clock_timestamp(),coalesce((SELECT id::text FROM runs
  WHERE owner=$1 AND workflow=w.id AND state='approval' ORDER BY workflow_step LIMIT 1),'')
- FROM workflows w WHERE owner=$1 AND id=$2`, r.Owner, r.Workflow).Scan(&cancelled, &next)
+ FROM workflows w WHERE owner=$1 AND id=$2`, r.Owner, r.Workflow).Scan(&cancelled, &expired, &next)
 	if err != nil || cancelled {
 		return err
 	}
 	if next != "" {
+		if r.Tool == "coding.run" && expired {
+			_, err = tx.Exec(ctx, `WITH expired AS(UPDATE runs SET state='expired'
+ WHERE owner=$1 AND workflow=$2 AND state='approval' RETURNING id)
+ INSERT INTO run_events(owner,run,stage,data) SELECT $1,id,'expired','{}' FROM expired`, r.Owner, r.Workflow)
+			return err
+		}
 		return queueWorkflowStep(ctx, tx, r.Owner, r.Workflow, next, "queued")
+	}
+	if r.Tool == "coding.run" {
+		return nil
 	}
 	_, err = tx.Exec(ctx, `WITH t AS(UPDATE tasks t SET
  status=CASE WHEN w.completion='scheduled' THEN 'completed' ELSE 'awaiting_review' END,updated_at=now()

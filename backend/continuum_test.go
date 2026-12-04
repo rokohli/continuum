@@ -649,6 +649,25 @@ func TestOAuthStateAndCredentialStorage(t *testing.T) {
 	if _, err = a.unseal(stored, other.owner+":gmail"); err == nil {
 		t.Fatal("credential replayed across owner")
 	}
+	if _, err = a.db.Exec(t.Context(), `WITH failed AS (
+ UPDATE connections SET error='reconnect required' WHERE owner=$1 AND provider='gmail' RETURNING owner,id
+ ) INSERT INTO jobs(owner,kind,target,available_at,attempts,error)
+ SELECT owner,'sync',id,now()+interval '1 hour',4,'reconnect required' FROM failed`, user.owner); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "connections/gmail/start", map[string]bool{"write": false}, 200, &start)
+	reconnect, err := url.Parse(start.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.call("GET", "oauth/gmail/callback?code=synthetic&state="+url.QueryEscape(reconnect.Query().Get("state")), nil, 303, nil)
+	var resumed bool
+	err = a.db.QueryRow(t.Context(), `SELECT j.available_at<=now() AND j.attempts=0 AND j.error='' AND c.error='' AND c.next_sync<=now()
+ FROM jobs j JOIN connections c ON (c.owner,c.id)=(j.owner,j.target)
+ WHERE c.owner=$1 AND c.provider='gmail' AND j.active AND j.kind='sync'`, user.owner).Scan(&resumed)
+	if err != nil || !resumed {
+		t.Fatalf("fresh authorization did not resume deferred indexing: %v", err)
+	}
 }
 
 func TestPreferenceSearchAndSuppression(t *testing.T) {

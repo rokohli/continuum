@@ -215,11 +215,7 @@ func (a *app) prepareProactiveCalendar(ctx context.Context, tx pgx.Tx, c connect
 		return step, false, nil
 	}
 	title := truncate("Work on "+strings.TrimSpace(item.title), 200)
-	step.Payload = action{Calendar: calendar, Timezone: now.Location().String(), Title: title,
-		Start: start.Format(time.RFC3339), End: end.Format(time.RFC3339), Attendees: []string{}}
-	if !validateAction(step.Tool, step.Payload) {
-		return step, false, nil
-	}
+	step.Payload = action{Calendar: calendar, Timezone: now.Location().String(), Title: title, Attendees: []string{}}
 	var duplicate bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND NOT suppressed
  AND kind='event' AND occurred_at BETWEEN $3 AND $4 AND lower(title)=lower($5)
@@ -235,9 +231,12 @@ func (a *app) prepareProactiveCalendar(ctx context.Context, tx pgx.Tx, c connect
 	// Free/busy is read-only and has a short deadline so pause and sync stay responsive.
 	check, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := a.checkAvailability(check, c, step.Payload); err != nil {
+	// Keep the original first slot eligible because the weekday search starts on the next minute.
+	payload, err := a.nextWeekdayCalendarSlot(check, c, step.Payload, start.Add(-time.Minute), *item.due, 30*time.Minute, nil)
+	if err != nil || !validateAction(step.Tool, payload) {
 		return step, false, nil
 	}
+	step.Payload = payload
 	return step, true, nil
 }
 

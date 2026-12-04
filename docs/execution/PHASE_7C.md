@@ -4,6 +4,8 @@ Project links open the intended project inside Memory. Home opens project contex
 
 Chromium used fixture accounts and actual indexed data. The existing mobile keyboard and exact-review journeys passed. A full owner walkthrough across real providers remains pending.
 
-## Follow-through checkpoint
+## Setup and navigation
 
-`5d2e3b6` adds **Set up sources** to fresh Home and directs earlier connection links and OAuth returns to the same Settings section. Connections, Folders and Imports precede monitoring and diagnostics. Seven Chromium scenarios and the production build passed. The owner walkthrough with authorized real providers remains open. [Handoff](HANDOFF.md)
+Home points a new account to **Set up sources**, which opens Connections inside Settings. Legacy connection links and OAuth returns use the same screen. Settings puts Connections, Folders and Imports before monitoring and diagnostics. The setup prompt disappears once a source or the demo workspace is available.
+
+Seven Chromium scenarios passed across the mobile Home and demo suites, including first-run setup, one-click Google connection, Memory correction, and the exact-approval flow. The production web build passed.

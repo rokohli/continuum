@@ -61,9 +61,10 @@ const sandbox = [
   "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=384m,mode=1777",
   "--user", uid + ":" + gid, "--env", "HOME=/tmp", "--init",
 ];
-function command(executable, args, options = {}) {
+function command(executable, args, {allow, omitOverflow, ...options} = {}) {
   const result = spawnSync(executable, args, {encoding: "utf8", timeout: 25000, maxBuffer: 650000, ...options});
-  if (result.error || (result.status !== 0 && !options.allow?.includes(result.status))) {
+  if (omitOverflow && result.error?.code === "ENOBUFS") return null;
+  if (result.error || (result.status !== 0 && !allow?.includes(result.status))) {
     throw new Error(executable + " operation failed (" + (result.status ?? "unavailable") + ")");
   }
   return result.stdout;
@@ -76,9 +77,21 @@ function cleanup(names) {
     spawnSync("docker",args,{stdio:"ignore",timeout:15000});
   }
 }
+const maxReceiptBytes = 1 << 20;
+const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
+
 async function publish(dir, result) {
   const tmp = join(dir, ".result-pending");
-  await writeFile(tmp, JSON.stringify(result), {mode: 0o600});
+  let raw = JSON.stringify(result);
+  if (Buffer.byteLength(raw) > maxReceiptBytes && result.result.diff) {
+    delete result.result.diff;
+    result.result.patchUnavailable = patchSizeMessage;
+    raw = JSON.stringify(result);
+  }
+  if (Buffer.byteLength(raw) > maxReceiptBytes) {
+    raw = JSON.stringify({status:"failed",result:{error:"The complete runner receipt exceeds the size limit."}});
+  }
+  await writeFile(tmp, raw, {mode: 0o600});
   await rename(tmp, join(dir, "result.json"));
 }
 
@@ -228,14 +241,15 @@ async function run(dir, id) {
     // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
     const diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
       "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
-      "git","-c","core.quotePath=true","diff","--no-index","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1]});
-    const files = diff.split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
+      "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
+    if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
+    const files = (diff ?? "").split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
       const path=line.slice(4).replace(/^([ab]\/(work|base)\/)/,"");
       return path==="/dev/null"?[]:[path];
     }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
-    if (p.intent !== "coding" && files.length) throw new Error("A read-only run produced unexpected changes");
-    output = {status:"observed",result:{...result,base,files,diff:diff.slice(0,500000),
-      verification:p.intent === "coding" ? "Diff independently collected. Issue resolution and test results require review." : "Read-only report produced."}};
+    output = {status:"observed",result:{...result,base,files,diff:diff!==null&&diff.length<500000?diff:undefined,
+      patchUnavailable:diff===null||diff.length>=500000?patchSizeMessage:undefined,
+      verification:p.intent === "coding" ? "Changes independently checked. Issue resolution and test results require review." : "Read-only report produced."}};
   } catch (error) {
     output = {status:"failed",result:{error:(error instanceof Error?error.message:"Runner failed").slice(0,400)}};
   } finally {

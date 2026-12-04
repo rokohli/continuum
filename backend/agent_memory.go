@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -100,19 +102,16 @@ type agentHandoff struct {
 }
 
 func agentReadSession(r *http.Request) string {
-	raw := strings.TrimSpace(r.URL.Query().Get("session"))
-	if raw == "" {
-		raw = strings.TrimSpace(r.Header.Get("X-Continuum-Session"))
-	}
-	if raw == "" || len(raw) > 120 {
-		return ""
-	}
-	for _, ch := range raw {
-		if ch < 0x20 || ch == 0x7f {
-			return ""
+	for _, raw := range []string{
+		r.URL.Query().Get("session"),
+		r.Header.Get("X-Continuum-Session"),
+		r.Header.Get("X-Continuum-Agent-Session"),
+	} {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return trimmed
 		}
 	}
-	return raw
+	return ""
 }
 
 func cleanSlice(items []string) []string {
@@ -136,6 +135,36 @@ func hasControlOrNull(values ...string) bool {
 		}
 	}
 	return false
+}
+
+func agentReadEvent(agent, view, scope, project, session string, records ...json.RawMessage) string {
+	event := memoryAgentNames[agent] + " read " + view + " (" + scope + ")"
+	if project != "" {
+		event += " · Project " + project
+	}
+	if session != "" {
+		event += " · Session " + session
+	}
+	var evidence []string
+	for _, raw := range records {
+		var items []struct{ ID, Source string }
+		if json.Unmarshal(raw, &items) != nil {
+			continue
+		}
+		for _, item := range items {
+			id := item.ID
+			if id == "" {
+				id = item.Source
+			}
+			if id != "" && !slices.Contains(evidence, id) {
+				evidence = append(evidence, id)
+			}
+		}
+	}
+	if len(evidence) != 0 {
+		event += " · Records " + strings.Join(evidence, ", ")
+	}
+	return event
 }
 
 func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +209,10 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "Provide a valid project ID and up to 240 bytes of search text")
 			return
 		}
+		if len(session) > 120 || strings.ContainsFunc(session, unicode.IsControl) {
+			fail(w, 400, "Provide a valid agent session label")
+			return
+		}
 		if project != "" {
 			if filter != "" && filter != project {
 				fail(w, 403, "This token is limited to its approved project")
@@ -217,7 +250,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  WHERE (te.owner,te.task)=(t.owner,t.id)))
  ORDER BY t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(m)),'[]') FROM (
- SELECT m.statement,m.decision_state,coalesce(d.resolution,'') AS resolution,m.fact_type,m.provenance,s.id AS source FROM memories m
+ SELECT m.statement,m.decision_state,coalesce(d.resolution,'') AS resolution,d.owner_confirmed,m.fact_type,m.provenance,s.id AS source FROM memories m
  JOIN visible_sources s ON (s.owner,s.id)=(m.owner,m.source)
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE m.owner=$1 AND m.invalidated_at IS NULL
@@ -241,7 +274,13 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  coalesce((SELECT m.statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id)
   AND m.invalidated_at IS NULL AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
   AND ($3='' OR to_tsvector('english',m.statement) @@ websearch_to_tsquery('english',$3))
-  ORDER BY (m.provenance='user') DESC,m.created_at DESC,m.id LIMIT 1),'') AS matched_memory
+  ORDER BY (m.provenance='user') DESC,m.created_at DESC,m.id LIMIT 1),'') AS matched_memory,
+ (SELECT coalesce(jsonb_agg(to_jsonb(item)),'[]') FROM (
+ SELECT m.statement,d.resolution,d.owner_confirmed FROM memories m
+ JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ WHERE (m.owner,m.source)=(s.owner,s.id)
+ ORDER BY d.owner_confirmed DESC,m.fact_at DESC NULLS LAST,m.id LIMIT 8
+ ) item) AS decisions
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE ($3='' OR s.search @@ websearch_to_tsquery('english',$3)
   OR EXISTS(SELECT 1 FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id)
@@ -249,22 +288,22 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
    AND to_tsvector('english',m.statement) @@ websearch_to_tsquery('english',$3)))
  ORDER BY (s.kind IN('agent_handoff','agent_decision')) DESC,s.occurred_at DESC,s.id LIMIT 15)s)`, owner, filter, query).Scan(&tasks, &memories, &handoffs, &decisions, &matches)
 			if err == nil {
+				var records []json.RawMessage
 				switch view {
 				case "tasks":
 					result["tasks"] = tasks
+					records = []json.RawMessage{tasks}
 				case "search":
 					result["matches"] = matches
+					records = []json.RawMessage{matches}
 				default:
 					result["tasks"] = tasks
 					result["memories"] = memories
 					result["handoffs"] = handoffs
 					result["decisions"] = decisions
+					records = []json.RawMessage{tasks, memories, handoffs, decisions}
 				}
-				auditMeta := filter
-				if session != "" {
-					auditMeta += "; session " + session
-				}
-				_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, memoryAgentNames[agent]+" read "+view+" ("+auditMeta+")")
+				_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, agentReadEvent(agent, view, scope, filter, session, records...))
 			}
 			if err == nil {
 				err = tx.Commit(ctx)
@@ -297,11 +336,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			result["projects"] = projects
 		}
 		if err == nil {
-			auditMeta := scope
-			if session != "" {
-				auditMeta += "; session " + session
-			}
-			_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, memoryAgentNames[agent]+" read handoffs ("+auditMeta+")")
+			_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, agentReadEvent(agent, "handoffs", scope, filter, session, handoffs))
 		}
 		if err == nil {
 			err = tx.Commit(ctx)
