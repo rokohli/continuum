@@ -38,3 +38,7 @@ Grok requires `XAI_API_KEY` and `CONTINUUM_GROK_MODEL`. Antigravity requires `GE
 - **Dependency advisory.** The unchanged runner lockfile contains `cross-spawn@7.0.6` via the MCP SDK. The verified advisory applies to Windows batch-file execution and lists `7.1.0` as the fixed release. The runner image executes on Linux. Lockfile SHA-256 `e7da2dbfadd162687ae56e0257703c07d14c5fb7ccc04cd1969142d89bcf922a`. [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
 
 Authenticated Codex and Claude gateway runs, native Linux Grok and Antigravity runs and a live fixed-provider comparison remain open. The comparison needs comparable quality ratings, usage, pricing and any authorized quota signals. Parallel execution covers independently approved runs on separate checkouts. Composing multiple runs from one approval and resuming a provider session remain deferred.
+
+## Follow-through candidate
+
+`d9ffbf6` adds keyword-ranked same-repository handoffs, confirmed cancellation states and intact-or-omitted patch receipts. The dirty `codex/phase9-coding-sequences` worktree adds migration 021, two to six sealed sequential coding steps and a workflow cancellation path. The browser review passed with fixtures. Confirm terminal backend, vetted migration, build and worker cancellation tests before integration. Parallel workflow branches, verified patch/artifact dependencies, session reconciliation and authenticated provider tests remain open. [Handoff](HANDOFF.md)

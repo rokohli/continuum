@@ -1,6 +1,6 @@
 # Execution status through December 3, 2026
 
-The implementation is local on `codex/phase-6a-observation`. The starting commit was `85fa738`. The first December 3 rollout applied migration `018.sql`, and its first check found one monitor in Prepare mode, zero active observation trials, and zero queued or executing actions. The follow-up rollout applied migration `019.sql` with the existing database volume and file mounts.
+The installed checkout is `codex/phase-6a-observation` at `efcd382`. The running stack reported migration `019.sql`, healthy API readiness, one enabled observation trial and zero queued or executing runs. The active implementation branch is `codex/phase-7-9-follow-through` at `5d2e3b6` with preserved Phase 7B edits. Separate Phase 7A and Phase 8 commits and dirty Phase 9 sequence work await integration. [Exact worktree and evidence handoff](HANDOFF.md)
 
 | Milestone | Commit | Status |
 | --- | --- | --- |
@@ -10,12 +10,12 @@ The implementation is local on `codex/phase-6a-observation`. The starting commit
 | 6B Contextual ranking | `ff278fd` | **Verified synthetic, shadow only.** Owner-rated usefulness, discovery recall and live ordering remain unevaluated. [Phase 6B](PHASE_6B.md) |
 | 6C Preparation | `fefd57a` | **Verified synthetic** for obsolete-evidence replacement, duplicate protection, approval and recovery. Live tests for autonomous preparation and exact approval remain open. [Phase 6C](PHASE_6C.md) |
 | 6D Feedback | `26872fc` | **Verified synthetic** for owner correction and clearing. Learned recommendations are evaluated separately in shadow. [Phase 6D](PHASE_6D.md) |
-| 7A Integrations | `c274eed` | **Verified synthetic** for vault indexing, folder permissions, frontmatter, links, backlinks and attachment references. Complete fresh-provider onboarding remains open. [Phase 7A](PHASE_7A.md) |
-| 7B Project memory | `46e84ce` | **Verified synthetic** for one-hop evidence exploration, decision and source navigation and portable exports. Deeper graph exploration and restoration remain open. [Phase 7B](PHASE_7B.md) |
-| 7C Navigation | `9049696` | **Verified synthetic** for direct project navigation and progressive disclosure. Integrated live usability remains unevaluated. [Phase 7C](PHASE_7C.md) |
-| 8 Personalization | `b49ea63` | **Verified synthetic, shadow only.** Preference-driven changes remain disabled in normal ranking. No live relevance lift has been established. [Phase 8](PHASE_8.md) |
-| 9 Orchestration | `680fa52`, `8268f92` | **Verified synthetic.** Exact commit and model approvals, optional automatic routing with one approved pre-start fallback, scoped handoffs, cancellation, separate-checkout concurrency, and the experimental adapter protocols. Native Linux CLI and authenticated provider acceptance, quotas and live routing comparisons remain open. [Phase 9](PHASE_9.md) |
+| 7A Integrations | `c274eed`, `8954c94`, `5d2e3b6`, `789c026` | **Verified in fixture stacks.** Vault indexing and guided one-click Connect exist on follow-through. The unmerged candidate adds sync progress and credential recovery. Fresh-provider onboarding and upstream revocation need live accounts. [Phase 7A](PHASE_7A.md) |
+| 7B Project memory | `46e84ce`, `1d3dad8`, `d9ffbf6` | **Verified synthetic** for paged multi-hop relationships, source navigation, stale-answer clearing and reference exports. The uncommitted pan, evidence indicators and decision resolution need final fixture checks. Workspace restoration remains open. [Phase 7B](PHASE_7B.md) |
+| 7C Navigation | `9049696`, `5d2e3b6` | **Verified synthetic** for contextual project navigation and unified first-time setup under Settings. Seven Chromium cases and production web build passed. The real owner walkthrough remains open. [Phase 7C](PHASE_7C.md) |
+| 8 Personalization | `b49ea63`, `1d3dad8`, `d9ffbf6`, `354890b` | **Verified in fixtures.** Weekday hours, reset, dated feedback and shadow ranking exist. The unmerged `354890b` candidate applies an explicit routine-Home opt-in outside the trial. Owner-rated lift is unevaluated. [Phase 8](PHASE_8.md) |
+| 9 Orchestration | `680fa52`, `8268f92`, `d9ffbf6` | **Verified synthetic** for sealed single-run execution, bounded receipts and cancellation. Dirty coding-only linear sequences have a passing browser review and pending backend integration. Native providers, DAGs, artifact integration, reconciliation and normalized accounting remain open. [Phase 9](PHASE_9.md) |
 
-Home, file indexing and feedback changes are available with the new build. Vault metadata is incremental. Shadow experiments are invoked explicitly. No hosted deployment or provider mutations were part of this run. [Evaluation](EVALUATION.md) · [Reproduction](HANDOFF.md)
+The installed Home workflow was authorized and verified. Phase 7–9 follow-through candidates remain outside the installed stack. [Test evidence](EVALUATION.md) · [Reproduction](HANDOFF.md)
 
 The December 3 re-audit tracks remaining implementation and live acceptance separately for every phase and records the authorized local rollout. [Completion audit](COMPLETION.md)

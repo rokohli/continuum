@@ -2,7 +2,7 @@
 
 Audit date December 3, 2026. Starting revision `adcb969` on `codex/phase-6a-observation`. Requirements come from the requested Phases 1–9 acceptance criteria, [product vision](../PRODUCT_VISION.md), [roadmap](ROADMAP.md), [milestone status](STATUS.md), [architecture](../architecture.md), and the original phase reports linked below. Foundational phase names group the initial implementation and later evidence work because Git history records the foundation as one initial import.
 
-The scoped changes and regressions are in implementation commit `67cfa0e`.
+The scoped baseline changes and regressions are in implementation commit `67cfa0e`. This report preserves the earlier 72-row audit. For implemented follow-through, branch-specific evidence, and current closure steps, use the [December 3 handoff](HANDOFF.md) and [status](STATUS.md).
 
 The current implementation cycle covers Home task execution and Codex shared memory. The audit traces the wider requested scope, including work that needs another implementation cycle. The installed stack and owner-approved observation trial were outside this run's fixture environment. The last recorded installed schema was 018 and the observed trial published zero suggestions on its first 100-revision scan. Those are historical observations from [the local rollout record](COMPLETION.md) and commit `d12f22d`. Hosted activation and owner usefulness remain unevaluated.
 

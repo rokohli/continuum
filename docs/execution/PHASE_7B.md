@@ -9,3 +9,7 @@ JSON and Markdown exports include active project memory, typed source and entity
 Exports are reference snapshots. Original source bodies, raw metadata, attachments, off-project note links, sessions, credentials, approvals and execution history are outside the snapshot. Authored titles and statements are included. Reimport and workspace restoration remain unimplemented.
 
 The graph is a bounded one-hop view. Multi-hop exploration, relationship correction beyond existing project reassignment, and graph usability at larger scales remain unevaluated.
+
+## Follow-through candidate
+
+`d9ffbf6` adds paginated, multi-hop related entity navigation with filters and stale-answer clearing. Uncommitted migration 022 and UI work add explicit pan, evidence confidence and conflict indicators, and reversible decision conflict review. A focused DB suite passed before the final evidence metadata was added. The combined browser stack failed to reserve its port, so final browser and database evidence for this candidate remain pending. [Preserved worktree and recovery copy](HANDOFF.md)
