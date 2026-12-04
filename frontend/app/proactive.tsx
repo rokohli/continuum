@@ -8,7 +8,8 @@ import { api, date, type Action } from "./api";
 const providers = {
   gmail: "Gmail", github: "GitHub", calendar: "Google Calendar", files: "Local files", tasks: "Confirmed commitments",
 };
-type Provider = keyof typeof providers;
+export type MonitoringProvider = keyof typeof providers;
+type Provider = MonitoringProvider;
 export type MonitoringConfig = {
   enabled: boolean; sources: Provider[]; minutes: number; quietStart: string; quietEnd: string;
   dailyLimit: number; confidence: number; mode: "observe" | "prepare"; proposalLimit: number; perScanLimit:number; attemptLimit:number; prepare: boolean; notifications: boolean;
@@ -216,15 +217,13 @@ function ObservationPriorityPreview() {
   </details>;
 }
 
-export function ProactiveSettings() {
+export function useMonitoringSettings() {
   const client = useQueryClient();
   const config = useQuery({ queryKey: ["proactive-settings"], queryFn: () => api<MonitoringConfig>("proactive/settings") });
-  const metrics = useQuery({ queryKey: ["proactive-metrics"], queryFn: () => api<Record<string, number>>("proactive/metrics") });
   const [updating,setUpdating] = useState<MonitoringConfig>();
   const busy=!!updating;
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
-  const [formVersion,setFormVersion] = useState(0);
   async function update(next: MonitoringConfig) {
     setUpdating(next);
     setSaved(false);
@@ -239,6 +238,37 @@ export function ProactiveSettings() {
       setUpdating(undefined);
     }
   }
+  return {config:updating??config.data,busy,error:error||(config.error&&errorMessage(config.error)),saved,update};
+}
+
+export function ProactiveSettings() {
+  const {config:p,busy,error,saved,update}=useMonitoringSettings();
+  return <section className="settings-section stack" id="monitoring" aria-label="Proactive assistance">
+    <h2>Proactive assistance</h2>
+    {error&&<p role="alert" className="form-error">{error}</p>}
+    {p&&<>
+      <label className="check"><input type="checkbox" role="switch" checked={p.enabled} disabled={busy||!p.sources.length}
+        onChange={event=>void update({...p,enabled:event.target.checked})}/> Proactive assistance</label>
+      <p className="muted">{p.sources.length?"Continuum can check sources you’ve allowed while the app is closed.":"Allow at least one source before turning on proactive assistance."} <a href="#connections">Manage sources</a></p>
+      <fieldset className="stack" disabled={busy}>
+        <legend>What Continuum can do</legend>
+        <label className="check"><input type="radio" name="proactive-mode" checked={p.mode==="observe"&&!p.prepare&&!p.observationTrial}
+          onChange={()=>void update({...p,mode:"observe",prepare:false,observationTrial:false})}/> Surface important updates</label>
+        <label className="check"><input type="radio" name="proactive-mode" checked={p.mode==="prepare"}
+          onChange={()=>void update({...p,mode:"prepare",prepare:false,observationTrial:false})}/> Surface updates and prepare actions for my review</label>
+      </fieldset>
+      <p className="muted">Actions still require your approval before they run.</p>
+      {p.observationTrial&&<p>Your observation trial is selected. <a href="#advanced">Manage it in Advanced</a>.</p>}
+      {p.prepare&&<p>Your earlier setting allows Gmail acknowledgment drafts. Choose an option above to change it.</p>}
+      {saved&&<p role="status">Assistance settings updated.</p>}
+    </>}
+  </section>;
+}
+
+export function AdvancedMonitoring() {
+  const {config:p,busy,error,saved,update}=useMonitoringSettings();
+  const [metricsOpen,setMetricsOpen]=useState(false);
+  const metrics=useQuery({queryKey:["proactive-metrics"],queryFn:()=>api<Record<string,number>>("proactive/metrics"),enabled:metricsOpen});
   function saveSchedule(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if(!p)return;
@@ -251,35 +281,13 @@ export function ProactiveSettings() {
       notifications: form.has("notifications"), observationBatch: Number(form.get("observationBatch")),
     });
   }
-  const p = updating??config.data;
-  return <section className="panel stack personal-actions" id="monitoring" aria-label="Proactive monitoring">
-    <div className="panel-head"><div><h2>Monitoring</h2><p>Monitoring runs with the backend, even with this tab closed. It pauses when the backend stops.</p></div></div>
-    {(error || config.error || metrics.error) && <p role="alert" className="form-error">{error || errorMessage(config.error || metrics.error)}</p>}
-    {p?.enabled && <div className="inline">
-      <Button variant="outline" disabled={busy} onClick={async()=>{await update({...p,enabled:false});setFormVersion(v=>v+1);}}>Pause monitoring</Button>
-      {(p.mode==="prepare"||p.prepare)&&<Button variant="outline" disabled={busy} onClick={async()=>{await update({...p,mode:"observe",prepare:false});setFormVersion(v=>v+1);}}>Pause preparation</Button>}
-    </div>}
-    {p && <>
-      <label className="check"><input type="checkbox" checked={p.enabled} disabled={busy||!p.sources.length}
-        onChange={event=>void update({...p,enabled:event.target.checked})}/> Enable proactive monitoring</label>
-      {!p.sources.length&&<p className="muted">Choose a source to enable monitoring.</p>}
-      <label className="field"><span>Mode</span><select value={p.observationTrial?"trial":p.mode} disabled={busy} onChange={event=>{
-        const mode=event.target.value;
-        void update({...p,observationTrial:mode==="trial",mode:mode==="prepare"?"prepare":"observe",prepare:false});
-      }}>
-        <option value="observe">Observe</option><option value="trial">Observation trial</option><option value="prepare">Prepare</option>
-      </select></label>
-      <p className="muted">Choose Observation trial and enable monitoring to see source-backed observations on Home and leave optional feedback.</p>
-      {p.prepare&&<p className="muted">Your earlier Gmail acknowledgment setting stays active until you change mode or pause preparation.</p>}
-      <fieldset className="stack"><legend>Sources to monitor</legend>
-        {Object.entries(providers).map(([id,label])=><label className="check" key={id}>
-          <input type="checkbox" checked={p.sources.includes(id as Provider)} disabled={busy} onChange={event=>{
-            const sources=event.target.checked?[...p.sources,id as Provider]:p.sources.filter(source=>source!==id);
-            void update({...p,sources,enabled:p.enabled&&sources.length>0});
-          }}/>{label}
-        </label>)}
-      </fieldset>
-      <details><summary>Schedule and limits</summary><form key={formVersion} className="stack" onSubmit={saveSchedule}><div className="form-grid">
+  return <section className="settings-section stack" aria-label="Advanced monitoring">
+    <h2>Monitoring schedule and limits</h2>
+    {error&&<p role="alert" className="form-error">{error}</p>}
+    {p&&<>
+      <label className="check"><input type="checkbox" checked={!!p.observationTrial} disabled={busy}
+        onChange={event=>void update({...p,observationTrial:event.target.checked,mode:event.target.checked?"observe":p.mode,prepare:event.target.checked?false:p.prepare})}/> Run the observation trial</label>
+      <form className="stack" onSubmit={saveSchedule}><div className="form-grid">
         <label className="field"><span>Scan interval (minutes)</span><Input type="number" name="minutes" min={5} max={1440} defaultValue={p.minutes} required/></label>
         <label className="field"><span>Maximum new suggestions per day</span><Input type="number" name="dailyLimit" min={1} max={20} defaultValue={p.dailyLimit} required/></label>
         <label className="field"><span>Maximum proposals per day</span><Input type="number" name="proposalLimit" min={1} max={5} defaultValue={p.proposalLimit} required/></label>
@@ -294,13 +302,15 @@ export function ProactiveSettings() {
 
       <label className="check"><input type="checkbox" name="notifications" defaultChecked={p.notifications}/> Show an in-app notification for new suggestions</label>
       <Button type="submit" disabled={busy}>Apply schedule and limits</Button>
-      </form></details>
+      </form>
       {saved && <p role="status">Monitoring settings updated.</p>}
     </>}
     <ObservationRatings/>
     <ObservationPriorityPreview/>
-    {metrics.data && <details><summary>Private feedback and processing metrics</summary>
-      <dl className="payload">{Object.entries(metricLabels).map(([key,label]) => <div key={key}><dt>{label}</dt><dd>{metrics.data![key]?.toLocaleString(undefined,{maximumFractionDigits:2})}</dd></div>)}</dl>
-    </details>}
+    <details onToggle={event=>setMetricsOpen(event.currentTarget.open)}><summary>Private feedback and processing metrics</summary>
+      {metrics.isError&&<p role="alert" className="form-error">{errorMessage(metrics.error)}</p>}
+      {metricsOpen&&metrics.isPending&&<p>Loading metrics…</p>}
+      {metrics.data&&<dl className="payload">{Object.entries(metricLabels).map(([key,label])=><div key={key}><dt>{label}</dt><dd>{metrics.data![key]?.toLocaleString(undefined,{maximumFractionDigits:2})}</dd></div>)}</dl>}
+    </details>
   </section>;
 }

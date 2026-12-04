@@ -57,7 +57,16 @@ func (a *app) schedule(ctx context.Context) error {
  ORDER BY retention_check_at LIMIT 50 ON CONFLICT DO NOTHING;
  INSERT INTO jobs(owner,kind,target) SELECT owner,'proactive',owner FROM proactive_monitor
  WHERE config->>'enabled'='true' AND next_scan<=now() ORDER BY next_scan LIMIT 50 ON CONFLICT DO NOTHING;
- UPDATE runs SET state='expired' WHERE state='approval' AND execute_until<=now() AND workflow IS NULL;
+ WITH expired_workflows AS MATERIALIZED (
+ SELECT owner,id FROM workflows WHERE approved_at IS NULL AND cancelled_at IS NULL AND expires_at<=now()
+ AND EXISTS(SELECT 1 FROM runs WHERE (runs.owner,runs.workflow)=(workflows.owner,workflows.id) AND state='approval')
+ ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
+ ), expired_runs AS (
+ UPDATE runs SET state='expired' WHERE state='approval'
+ AND (workflow IS NULL AND execute_until<=now() OR EXISTS(SELECT 1 FROM expired_workflows w WHERE (w.owner,w.id)=(runs.owner,runs.workflow)))
+ RETURNING owner,id
+ ) INSERT INTO run_events(owner,run,stage,data)
+ SELECT owner,id,'expired','{"reason":"Approval expired"}'::jsonb FROM expired_runs;
  UPDATE imports SET raw=NULL,raw_expires=NULL WHERE raw_expires<=now();
  DELETE FROM imports WHERE status='preview' AND created_at<now()-interval '24 hours';
  DELETE FROM oauth_states WHERE expires_at<now();

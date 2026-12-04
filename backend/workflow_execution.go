@@ -18,13 +18,28 @@ const workflowReviewUnavailable = `(s.state='awaiting_approval' AND EXISTS(SELEC
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))))`
 
 func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(p)-'owner' ORDER BY p.created_at DESC),'[]') FROM (
+	a.query(w, r, `WITH listed AS (
  SELECT w.id,w.goal,w.version,w.created_at,s.state,coalesce(w.task,(SELECT task FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))) AS task,w.automatic,
+ CASE WHEN length(w.goal)<=92 OR w.automatic THEN concise_activity_title(w.goal)
+ ELSE concat_ws(' · ',activity_action_title(first_step.tool,first_step.payload),
+ CASE WHEN w.step_count>1 THEN (w.step_count-1)||' more '||CASE WHEN w.step_count=2 THEN 'step' ELSE 'steps' END END) END AS title,
  CASE WHEN s.state='completed' THEN (SELECT max(e.created_at) FROM runs r JOIN run_events e ON (e.owner,e.run)=(r.owner,r.id)
  WHERE (r.owner,r.workflow)=(w.owner,w.id) AND e.stage='verified') END AS completed_at,
+ w.expires_at,
  `+workflowReviewUnavailable+` AS unavailable
  FROM workflows w JOIN workflow_status s USING(owner,id)
- WHERE w.owner=$1 ORDER BY (s.state IN('awaiting_approval','running','waiting','failed','partially_completed')) DESC,w.created_at DESC LIMIT 50)p`, uid(r))
+ LEFT JOIN runs first_step ON (first_step.owner,first_step.workflow)=(w.owner,w.id) AND first_step.workflow_step=1
+ WHERE w.owner=$1
+ ), grouped AS (
+ SELECT listed.*,CASE
+ WHEN state='awaiting_approval' AND NOT unavailable THEN 'approval'
+ WHEN state='running' THEN 'running'
+ WHEN state='waiting' OR (state IN('failed','partially_completed') AND expires_at>now()) THEN 'attention'
+ ELSE 'history' END AS activity_group
+ FROM listed
+ )
+ SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.created_at DESC),'[]') FROM (
+ SELECT * FROM grouped ORDER BY (activity_group<>'history') DESC,created_at DESC,id LIMIT 50)p`, uid(r))
 }
 
 func (a *app) workflowDetail(w http.ResponseWriter, r *http.Request) {

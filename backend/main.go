@@ -118,6 +118,11 @@ func migrate(ctx context.Context, db *pgxpool.Pool) error {
 		if _, err = tx.Exec(ctx, string(sql)); err != nil {
 			return err
 		}
+		if entry.Name() == "020.sql" {
+			if err = reconcileActivity(ctx, tx); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit(ctx)
 }

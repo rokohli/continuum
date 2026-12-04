@@ -2,14 +2,14 @@
 
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, ArrowUpRight, CalendarDays, ChevronRight, ClipboardCheck, Inbox, MessageSquareText, Search, Sparkles } from "lucide-react";
+import { ArrowUp, ChevronRight, Inbox, MessageSquareText, Sparkles } from "lucide-react";
 import { Button, Textarea } from "../components/ui";
-import { actionStatus, api, ApiError, date, pretty, runState, safeLink, tools, type Action, type Run, type Source, type Task, type View } from "./api";
-import { BriefingGroups, type Briefing, type BriefingPlan, type MonitoringConfig } from "./proactive";
+import { actionStatus, api, ApiError, date, pretty, runState, safeLink, tools, type Action, type ActivityGroup, type Run, type Source, type Task, type View } from "./api";
+import { BriefingGroups, type Briefing, type BriefingPlan } from "./proactive";
 import { PersonalActions } from "./personal-actions";
 
-type Workflow = {id:string; goal:string; state:string; created_at:string; completed_at?:string; task?:string; automatic?:boolean; unavailable?:boolean};
-type Entry = {id:string;title:string;state:string;kind:"workflow"|"run"|"task";task?:string;at?:string;unavailable?:boolean};
+type Workflow = {id:string; title?:string; activity_group?:ActivityGroup; goal:string; state:string; created_at:string; completed_at?:string; task?:string; automatic?:boolean; unavailable?:boolean};
+type Entry = {id:string;title:string;state:string;group:ActivityGroup;kind:"workflow"|"run"|"task";task?:string;at?:string;unavailable?:boolean};
 type Selection = {id:string;kind:"workflow"|"run"};
 type Work = {title:string; task?:string; repository?:string; intent?:string; url?:string};
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
@@ -38,11 +38,6 @@ function chosenChecklist(prompt:string, paths:string[]) {
   }
   return paths.find(path=>path===text) ?? (paths.filter(path=>path.endsWith("/"+text)).length===1 ? paths.find(path=>path.endsWith("/"+text)) : undefined);
 }
-const starters = [
-  {label:"Find a project decision", prompt:"What did I decide about my project architecture?", icon:Search},
-  {label:"See my calendar", prompt:"What’s on my calendar this week?", icon:CalendarDays},
-  {label:"Plan a project review", prompt:"Review my project, update the checklist, and schedule 30 minutes to finish it.", icon:ClipboardCheck},
-];
 export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; run?:string; action?:{label:string; run:()=>void; confirm?:boolean}};
 
 function useWork() {
@@ -60,32 +55,41 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
   selection?:Selection; select:(value?:Selection)=>void; renderReview:(value:Selection)=>ReactNode; turns?:Turn[];
 }) {
   const {workflows,runs,suggested,humanReview}=useWork();
+  const taskHistory=useQuery({queryKey:["tasks","activity-history"],queryFn:()=>api<Task[]>("tasks?activity=history"),
+    enabled:activity,refetchInterval:15000});
   const records:Entry[]=[
-    ...(workflows.data??[]).map(item=>({id:item.id,title:item.goal,state:item.state,kind:"workflow" as const,task:item.task,at:item.completed_at??item.created_at,unavailable:item.unavailable})),
-    ...(runs.data??[]).map(item=>({id:item.id,title:item.payload.subject||item.payload.title||tools[item.tool]||item.tool,
-      state:runState(item),kind:"run" as const,task:item.task,at:item.completed_at??item.created_at})),
+    ...(workflows.data??[]).map(item=>({id:item.id,title:item.title||item.goal,state:item.state,
+      group:item.activity_group??activityGroup(item.state,item.unavailable),kind:"workflow" as const,task:item.task,
+      at:item.completed_at??item.created_at,unavailable:item.unavailable})),
+    ...(runs.data??[]).map(item=>({id:item.id,title:item.title||item.payload.subject||item.payload.title||tools[item.tool]||item.tool,
+      state:runState(item),group:item.activity_group??activityGroup(runState(item)),kind:"run" as const,
+      task:item.task,at:item.completed_at??item.created_at})),
   ];
-  const waiting=records.filter(item=>!item.unavailable&&["approval","awaiting_approval"].includes(item.state));
-  const needsAttention=records.filter(item=>item.unavailable||["failed","partially_completed","waiting","uncertain","expired"].includes(item.state));
-  const actionable=[...waiting,...needsAttention];
-  const linkedTasks=new Set(actionable.map(item=>item.task).filter(Boolean));
-  // TODO: A shared backend identity is needed to dedupe source-only suggestions without a task or workflow link.
+  const waiting=records.filter(item=>item.group==="approval");
+  const running=records.filter(item=>item.group==="running");
+  const needsAttention=records.filter(item=>item.group==="attention");
+  const linkedTasks=new Set([...waiting,...running,...needsAttention].map(item=>item.task).filter(Boolean));
   const briefTasks=new Set(data?.suggestions.filter(item=>item.classification!=="informational").map(item=>item.task));
   const tasks:Entry[]=[...(suggested.data??[]),...(humanReview.data??[])].filter(task=>!linkedTasks.has(task.id)&&(activity||!briefTasks.has(task.id)))
-    .map(task=>({id:task.id,title:task.title,state:task.status,kind:"task",task:task.id}));
-  const history=records.filter(item=>!actionable.includes(item)).sort((a,b)=>(b.at??"").localeCompare(a.at??""));
+    .filter(task=>activity||task.status==="awaiting_review")
+    .map(task=>({id:task.id,title:task.activity_title||task.title,state:task.status,group:"attention",kind:"task",task:task.id}));
+  const history:Entry[]=[
+    ...records.filter(item=>item.group==="history"),
+    ...(taskHistory.data??[]).map((task):Entry=>({id:task.id,title:task.activity_title||task.title,
+      state:task.status,group:"history",kind:"task",at:task.updated_at})),
+  ];
+  history.sort((a,b)=>(b.at??"").localeCompare(a.at??""));
   const isExpanded=(item:Entry)=>item.kind===selection?.kind&&item.id===selection.id;
-  const list=(items:Entry[],review=false)=>!!items.length&&<ul className="assistant-rows panel">
+  const list=(items:Entry[],review=false)=>!!items.length&&<ul className="assistant-rows">
     {items.map(item=>{
       const expanded=isExpanded(item);
       const turn=turns.findIndex(turn=>turn[item.kind==="workflow"?"workflow":"run"]===item.id);
-      const alsoInBriefing=!activity&&data?.suggestions.some(s=>s.workflow===item.id||!!item.task&&s.task===item.task);
       return <li className="activity-row" key={item.kind+item.id}>
         <div className="activity-row-main">
-          <div><strong>{item.title}</strong><small>{item.unavailable?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small>
-            {alsoInBriefing&&<small>Also surfaced by monitoring</small>}</div>
+          <div><strong>{item.title}</strong><small>{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small>
+          </div>
           <Button variant="outline" aria-label={(expanded?"Close ":review?"Review ":"View ")+item.title}
-            aria-expanded={item.kind!=="task"&&turn<0?expanded:undefined} onClick={()=>{
+            aria-haspopup={activity?"dialog":undefined} aria-expanded={!activity&&item.kind!=="task"&&turn<0?expanded:undefined} onClick={()=>{
               if(item.kind==="task"){openTask(item.id);return;}
               if(turn>=0){document.getElementById("conversation-turn-"+turn)?.focus();return;}
               select(expanded?undefined:{kind:item.kind,id:item.id});
@@ -95,27 +99,42 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
       </li>;
     })}
   </ul>;
-  const queryError=workflows.error||runs.error||suggested.error||humanReview.error;
-  const attentionList=activity?[...actionable,...tasks.filter(item=>item.state==="awaiting_review")]:waiting;
-  const shown=activity?[...attentionList,...history]:attentionList;
-  return <div className="assistant-today">
-    {selection&&!shown.some(isExpanded)&&<div className="stack">
+  const queryError=workflows.error||runs.error||suggested.error||humanReview.error||taskHistory.error;
+  const showReview=selection&&!waiting.some(isExpanded);
+  return <div className="assistant-today" data-has-items={activity||!!(showReview||queryError||error||waiting.length||tasks.length||data?.suggestions.length)}>
+    {showReview&&<div className="stack">
       <div><Button variant="ghost" onClick={()=>select()}>Close review</Button></div>{renderReview(selection)}
     </div>}
-    <section className="stack home-group" id="review-inbox" tabIndex={-1} aria-label={activity?"Needs your attention":"Needs your approval"}>
-      <h2>{activity?"Needs your attention":"Needs your approval"}</h2>
-      {queryError&&<p role="alert" className="form-error">{queryError.message}</p>}
-      {attentionList.length?list(attentionList,true):<p className="muted">{activity?"Nothing needs your attention.":"No changes are waiting for your approval."}</p>}
-    </section>
-    {activity?<section className="stack home-group" aria-label="What happened">
-      <h2>What happened</h2>{history.length?list(history):<p className="muted">No action history yet.</p>}
-    </section>:prepare&&<BriefingGroups data={data} error={error} covered={records.filter(item=>!item.unavailable&&["approval","awaiting_approval","queued","executing","running"].includes(item.state))}
+    {queryError&&<p role="alert" className="form-error">{queryError.message}</p>}
+    {(activity||!!waiting.length)&&<section className="stack home-group" id="review-inbox" tabIndex={-1} aria-label="Needs your approval">
+      <h2>Needs your approval</h2>
+      {waiting.length?list(waiting,true):<p className="muted">No changes are waiting for approval.</p>}
+    </section>}
+    {activity?<>
+      <section className="stack home-group" aria-label="Needs your attention">
+        <h2>Needs your attention</h2>
+        {list([...needsAttention,...tasks],true)||<p className="muted">Nothing needs your attention.</p>}
+      </section>
+      <section className="stack home-group" aria-label="In progress">
+        <h2>In progress</h2>{list(running)||<p className="muted">No work is running.</p>}
+      </section>
+      <section className="stack home-group" aria-label="Recent activity">
+        <h2>Recent activity</h2>{list(history)||<p className="muted">No action history yet.</p>}
+      </section>
+    </>:prepare&&<BriefingGroups data={data} error={error} covered={[...waiting,...running]}
       openTask={openTask} prepare={prepare} extra={list(tasks)||undefined}/>}
   </div>;
 }
 
-export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,renderRun,approvalCount}:{
-  data?:Briefing; error:unknown; settings:()=>void;
+function activityGroup(state:string, unavailable?:boolean):ActivityGroup {
+  if (["approval","awaiting_approval"].includes(state)&&!unavailable) return "approval";
+  if (["queued","executing","running"].includes(state)&&!unavailable) return "running";
+  if (state!=="expired"&&(unavailable||["failed","partially_completed","waiting","uncertain"].includes(state))) return "attention";
+  return "history";
+}
+
+export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun,approvalCount}:{
+  data?:Briefing; error:unknown;
   openTask:(id:string)=>void; renderRun:(id:string)=>ReactNode; approvalCount:number;
   navigate:(view:View,project?:string)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
 }) {
@@ -130,23 +149,12 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
   const preparing = useRef(false);
   const messageArea = useRef<HTMLDivElement>(null);
   const latestTurn = useRef<HTMLLIElement>(null);
-  const composer = useRef<HTMLTextAreaElement>(null);
-  const [pausing,setPausing]=useState(false);
-  const [monitorError,setMonitorError]=useState("");
   useEffect(()=>{
     const area=messageArea.current;
     const turn=latestTurn.current;
     if (area&&turn) area.scrollTop=turn.offsetHeight>area.clientHeight-40 ? turn.offsetTop-20 : area.scrollHeight;
   },[turns,busy,problem]);
-  async function pause() {
-    setPausing(true);setMonitorError("");
-    try {
-      const config=await api<MonitoringConfig>("proactive/settings");
-      await api("proactive/settings","PUT",{...config,enabled:false});
-      await client.invalidateQueries();
-    } catch(e) {setMonitorError(e instanceof Error?e.message:"Could not pause monitoring");}
-    finally {setPausing(false);}
-  }
+
 
   const append = (turn:Turn) => setTurns(previous=>[...previous,turn].slice(-10));
   const say = (result:Omit<Turn,"question">) => setTurns(previous=>{
@@ -229,7 +237,11 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
     if (!prompt||busy||preparing.current) return;
     const q = prompt.toLowerCase().replaceAll("’","'").replace(/^please\s+/,"");
     const add = (result:Omit<Turn,"question">) => {append({question:prompt,...result});setQuestion("");};
-    const show = (id:string) => document.getElementById(id)?.focus();
+    const show = (id:string) => {
+      const target=document.getElementById(id);
+      if(target?.checkVisibility())target.focus();
+      else navigate("agent");
+    };
     setProblem("");
     if (reviewFollowup) {
       if (/^cancel[.!]?$/.test(q)) {
@@ -323,14 +335,15 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
       add({text:"Open a review to see what’s prepared, the supporting evidence, and the proposed changes.",action:{label:"Go to review inbox",run:()=>show("review-inbox")}});
     } else if (/\b(today|daily briefing|needs my attention)\b/.test(q)&&/\b(important|briefing|attention|due)\b/.test(q)) {
       const titles = data?.suggestions.slice(0,3).map(item=>item.title);
-      add({text:titles?.length?"Your briefing highlights "+titles.join(", ")+".":"See your briefing for deadlines, blockers, and suggestions.",action:{label:"Go to daily briefing",run:()=>show("daily-briefing")}});
+      add(titles?.length?{text:"Your briefing highlights "+titles.join(", ")+".",action:{label:"Go to daily briefing",run:()=>show("daily-briefing")}}:
+        {text:"There are no new priorities in your briefing."});
     } else if (/\b(finished|completed|did you do|execution history)\b/.test(q)&&/\b(you|history)\b/.test(q)&&
       !/^(?:what (?:did you (?:do|finish|complete)|have you (?:done|finished|completed))|(?:show (?:me )?)?(?:the )?execution history) (?:for|on|in)\s+\S/.test(q)) {
       const yesterday = new Date();
       yesterday.setDate(yesterday.getDate()-1);
       const dated = /\byesterday\b/.test(q);
-      const records = [...(client.getQueryData<Workflow[]>(["workflows"])??[]).filter(item=>item.state==="completed").map(item=>({title:item.goal,at:item.completed_at})),
-        ...(client.getQueryData<Run[]>(["runs"])??[]).filter(item=>item.state==="verified").map(item=>({title:item.payload.subject||item.payload.title||tools[item.tool],at:item.completed_at}))];
+      const records = [...(client.getQueryData<Workflow[]>(["workflows"])??[]).filter(item=>item.state==="completed").map(item=>({title:item.title||item.goal,at:item.completed_at})),
+        ...(client.getQueryData<Run[]>(["runs"])??[]).filter(item=>item.state==="verified").map(item=>({title:item.title||item.payload.subject||item.payload.title||tools[item.tool],at:item.completed_at}))];
       const finished = records.filter(item=>item.at&&(!dated||new Date(item.at).toDateString()===yesterday.toDateString()))
         .sort((a,b)=>b.at!.localeCompare(a.at!)).slice(0,3).map(item=>item.title);
       add({text:finished.length?finished.join(" · "):dated?"I didn’t find any completed actions from yesterday.":"Your activity history shows completed actions and receipts.",
@@ -458,7 +471,7 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
             add({answer});
             await prepareWork(work);
           } else {
-            add({answer,workflow:answer.workflow,action:answer.connectCalendar?{label:"Open Settings",run:()=>navigate("settings")}:
+            add({answer,workflow:answer.workflow,action:answer.connectCalendar?{label:"Open Connections",run:()=>navigate("connections")}:
               answer.connectGitHub?{label:"Open GitHub Connections",run:()=>navigate("connections")}:
               work?{label:"Prepare this work",run:()=>void prepareWork(work)}:undefined});
           }
@@ -477,24 +490,19 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
         <div>
           <h1>Assistant</h1>
           <div className="assistant-status">
-            <span className={data?.enabled&&!data.unhealthy?"monitor-on":""}>{error||data?.unhealthy?"Monitoring needs attention":data?.enabled?"Monitoring active":data?"Monitoring paused":"Checking monitoring"}</span>
+            {(error||data?.unhealthy||data?.enabled)&&<span className={data?.enabled&&!data.unhealthy&&!error?"monitor-on":""}>{error||data?.unhealthy?"Proactive assistance needs attention":"Monitoring active"}</span>}
             {" "}<span role="status">{data?.notify?"New briefing items":""}</span>
           </div>
         </div>
       </div>
-      <Button className="conversation-approvals" variant="outline" onClick={()=>document.getElementById("review-inbox")?.focus()}>
-        <Inbox size={16} aria-hidden="true"/> Approvals{approvalCount>0&&<span>{approvalCount}</span>}
-      </Button>
+      {approvalCount>0&&<Button className="conversation-approvals" variant="outline" onClick={()=>document.getElementById("review-inbox")?.focus()}>
+        <Inbox size={16} aria-hidden="true"/> Approvals <span>{approvalCount}</span>
+      </Button>}
     </header>
     <div className="conversation-scroll" ref={messageArea}>
       {!turns.length&&<div className="conversation-empty">
         <div className="conversation-emblem" aria-hidden="true"><Sparkles size={30} strokeWidth={1.55}/></div>
         <h2>What are we working on?</h2>
-        <p>Pick up a project, find something you remember, or make a plan for what’s next.</p>
-        <div className="home-starters">{starters.map(({label,prompt,icon:Icon})=>
-          <button type="button" key={label} onClick={()=>{setQuestion(prompt);composer.current?.focus();}}>
-            <Icon size={18} aria-hidden="true"/><span>{label}</span><ArrowUpRight size={14} aria-hidden="true"/>
-          </button>)}</div>
       </div>}
       {!!turns.length&&<ol className="assistant-turns" aria-live="polite">{turns.map((turn,index)=>{
         const answer = turn.answer;
@@ -553,17 +561,12 @@ export function Assistant({data,error,settings,openTask,navigate,turns,setTurns,
     <div className="conversation-footer">
       <form onSubmit={ask} className="assistant-composer">
         <label className="sr-only" htmlFor="assistant-question">Ask Continuum</label>
-        <div className="assistant-input"><Textarea id="assistant-question" ref={composer} value={question} maxLength={1000}
+        <div className="assistant-input"><Textarea id="assistant-question" value={question} maxLength={1000}
           onChange={event=>setQuestion(event.target.value)} placeholder={pending||reviewFollowup?"Reply with the requested detail…":"Message Continuum…"} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
           <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
       </form>
-      <div className="conversation-footer-meta">
-        <small>Enter to send · Shift+Enter for a new line</small>
-        {data?.enabled?<Button variant="ghost" disabled={pausing} onClick={()=>void pause()}>Pause monitoring</Button>:
-          <Button variant="ghost" onClick={settings}>Monitoring settings</Button>}
-      </div>
-      {monitorError&&<p role="alert" className="form-error">{monitorError}</p>}
+
     </div>
   </section>;
 }

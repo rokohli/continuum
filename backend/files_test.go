@@ -213,7 +213,14 @@ func TestApprovedFileFolders(t *testing.T) {
 	if len(files) != 0 {
 		t.Fatal("saving the folder selection and reindexing restored a suppressed file")
 	}
+	monitor := defaultProactive()
+	monitor.Enabled, monitor.Sources = true, []string{"files"}
+	c.call("PUT", "proactive/settings", monitor, 200, nil)
 	c.call("DELETE", "connections/"+conn, map[string]bool{"deleteData": true}, 200, nil)
+	c.call("GET", "proactive/settings", nil, 200, &monitor)
+	if monitor.Enabled || len(monitor.Sources) != 0 {
+		t.Fatalf("revoking folders retained their monitoring grant: %+v", monitor)
+	}
 	c.call("POST", "memory/search", map[string]string{"question": "What did I decide about the MySQL database?"}, 200, &result)
 	if len(result.Results) == 0 || !strings.Contains(result.Results[0].Body, "(current)") {
 		t.Fatalf("deleting the file lost independently supported history: %+v", result.Results)

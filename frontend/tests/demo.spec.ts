@@ -5,7 +5,8 @@ test.beforeEach(async ({page})=>{
   await page.getByLabel("Email address").fill("demo-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("A synthetic local passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  await page.getByText("Try sample data",{exact:true}).click();
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
 });
@@ -24,6 +25,8 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
   });
   await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Gmail",exact:true}).click();
   await expect(page.getByText("Waiting for the first successful sync")).toBeVisible();
   const reconnect=page.waitForRequest("**/api/connections/gmail/start");
   await page.getByRole("button",{name:"Reconnect Gmail",exact:true}).click();
@@ -32,15 +35,16 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
 
 test("local account, source evidence, and simulated agent approvals", async ({page})=>{
   await page.getByRole("button",{name:"Memory",exact:true}).click();
+  await page.getByRole("button",{name:"Graph",exact:true}).click();
   const project=page.getByRole("region",{name:"Project memory"});
-  await project.getByText("Related entities",{exact:true}).click();
+  await project.getByRole("button",{name:"Graph filters",exact:true}).click();
   await project.getByRole("combobox",{name:"Entity type",exact:true}).selectOption("person");
   await project.getByLabel("Entity name",{exact:true}).fill("Devon");
   await project.getByRole("button",{name:"Search entities",exact:true}).click();
   const related=project.getByRole("group",{name:"Project entities that share evidence"});
+  await related.getByRole("button",{name:/devon@example.test/}).click();
   await expect(related.getByRole("link",{name:"Architecture decision for Studio Relay"})).toHaveCount(1);
-  await expect(related.getByText("devon@example.test",{exact:false})).toBeVisible();
-  await page.getByRole("textbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
+  await page.getByRole("searchbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Answer",exact:true})).toBeVisible();
   await expect(page.locator(".answer").getByText(/Go modular monolith/).first()).toBeVisible();
@@ -49,9 +53,10 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await expect(page.locator(".answer")).toContainText("couldn’t find evidence that answers this question");
   await expect(page.locator(".answer")).toContainText("studio/relay");
   await expect(page.getByRole("heading",{name:"Cited evidence"})).toHaveCount(0);
-  await page.getByText(/^Retrieved sources/).click();
-  await expect(page.locator(".answer .source-list")).toBeVisible();
+  await page.getByRole("button",{name:/^Retrieved sources/}).click();
+  await expect(page.locator(".answer .source-evidence")).toBeVisible();
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/share the latest design handoff/i}).click();
   await expect(page.getByRole("heading",{name:"Source evidence"})).toBeVisible();
@@ -63,6 +68,7 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await expect(page.getByRole("dialog").locator(".state-rejected")).toBeVisible();
   await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/share the latest design handoff/i}).click();
   await page.getByRole("button",{name:"Prepare action"}).click();
@@ -71,12 +77,14 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await expect(page.getByText("Verified the synthetic receipt locally")).toBeVisible({timeout:15_000});
   await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await expect(page.getByRole("button",{name:/share the latest design handoff/i})).toContainText("Waiting");
 });
 
 test("availability and interchangeable coding provider previews", async ({page})=>{
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/Schedule: Plan a Studio Relay discussion/}).click();
   await page.getByRole("button",{name:"Prepare action"}).click();
@@ -88,6 +96,7 @@ test("availability and interchangeable coding provider previews", async ({page})
   await page.getByRole("button",{name:"Close",exact:true}).click();
   for(const provider of ["codex","claude"]){
     await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
     await page.getByRole("button",{name:/Fix delayed webhook retries/}).click();
     await page.getByRole("button",{name:"Prepare action"}).click();
@@ -108,7 +117,9 @@ test("availability and interchangeable coding provider previews", async ({page})
     await page.getByRole("button",{name:"Close",exact:true}).click();
   }
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Sample data",exact:true}).click();
   await page.getByRole("button",{name:"Disconnect",exact:true}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();
-  await expect(page.getByRole("button",{name:"Load demo",exact:true})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Load demo workspace",exact:true})).toBeVisible();
 });

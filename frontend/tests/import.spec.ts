@@ -12,6 +12,8 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await page.getByLabel("Password").fill("A synthetic local passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("button",{name:"Import data",exact:true}).click();
   const form=page.getByRole("form",{name:"Preview an AI import"});
   await form.getByLabel("Export ZIP or JSON").setInputFiles({
     name:"conversations.json",mimeType:"application/json",
@@ -25,6 +27,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.locator(".import-detail").getByText("I prefer Go for backend tools.")).toBeVisible();
   await page.getByRole("button",{name:"Close details"}).click();
 
+  await page.getByRole("button",{name:"Import data",exact:true}).click();
   await form.getByLabel("Provider").selectOption("claude");
   await form.getByLabel("Data").selectOption("text");
   await form.getByRole("textbox",{name:"Memory summary",exact:true}).fill("I prefer concise profiling reports.");
@@ -40,7 +43,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await page.goto("/?view=memory&project="+atlas.id+"#project-memory");
   const timeline=page.getByRole("region",{name:"Project memory"});
   await expect(timeline.getByRole("heading",{name:atlas.name,exact:true})).toBeVisible();
-  await timeline.getByRole("button",{name:"Decisions",exact:true}).click();
+  await timeline.getByLabel("Timeline entries").selectOption("decisions");
   await expect(timeline.getByText(/We decided to use MySQL/)).toBeVisible();
   await page.screenshot({path:test.info().outputPath("project-decisions.png")});
   await timeline.getByText("Export project memory",{exact:true}).click();
@@ -49,7 +52,9 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   const data=JSON.parse(await readFile(await (await downloaded).path(),"utf8"));
   expect(data.project.id).toBe(atlas.id);
   expect(data.memories.some((memory:{statement:string})=>memory.statement.includes("use MySQL"))).toBeTruthy();
-  await page.getByText("Agent access",{exact:true}).click();
+  await page.goto("/?view=settings#advanced");
+  await expect(page.getByRole("heading",{name:"Agent access",exact:true})).toBeVisible();
+  await page.getByRole("combobox",{name:"Project for scoped access",exact:true}).selectOption(atlas.id);
   const scope=page.getByRole("region",{name:"Project-only access"});
   await scope.getByRole("button",{name:"Issue Codex token"}).click();
   await expect(scope.getByText(/^Expires /)).toBeVisible();
@@ -63,23 +68,30 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
     const read=await agent.get("/api/agent-memory");
     expect(read.ok()).toBeTruthy();
     expect(await read.text()).toContain("GPU profiling handoff");
-    await page.reload();
+    await page.goto("/?view=memory&project="+atlas.id+"#project-memory");
     await expect(timeline.getByText(/Agent report from Codex/)).toBeVisible();
+    await timeline.getByRole("button",{name:/GPU profiling handoff/}).click();
     await expect(timeline.getByText("The timing fixture is ready.")).toBeVisible();
     await expect(timeline.getByText("benchmarks/gpu.json",{exact:true})).toBeVisible();
     await expect(timeline.getByText("Fixture timing check passed.",{exact:true})).toBeVisible();
+    await page.getByRole("button",{name:"Activity",exact:true}).click();
+    await page.getByRole("button",{name:"Activity tools",exact:true}).click();
     await page.getByText("Codex retrieval log",{exact:true}).click();
     await expect(page.getByText("Project-only read",{exact:true})).toBeVisible();
-    await page.getByText("Agent access",{exact:true}).click();
+    await page.goto("/?view=settings#advanced");
+    await page.getByRole("combobox",{name:"Project for scoped access",exact:true}).selectOption(atlas.id);
+    await page.getByText("Agent contribution details",{exact:true}).click();
+    await expect(page.getByText("fixture-codex-session",{exact:true})).toBeVisible();
     await scope.getByRole("button",{name:"Revoke Codex token"}).click();
     await expect(scope.getByText("No grant issued.")).toBeVisible();
     expect((await agent.get("/api/agent-memory")).status()).toBe(401);
   } finally {
     await agent.dispose();
   }
+  await page.getByRole("button",{name:"Memory",exact:true}).click();
   await page.getByLabel("Ask your memory").fill("Find the ChatGPT conversation about GPU optimization");
   await page.getByRole("button",{name:"Search",exact:true}).click();
-  const citation=page.locator(".answer details").getByRole("link",{name:"Open source Atlas GPU optimization"}).first();
+  const citation=page.locator(".answer").getByRole("link",{name:"Open source Atlas GPU optimization"}).first();
   await expect(citation).toHaveAttribute("href",/source=/);
   await page.goto((await citation.getAttribute("href"))!);
   await expect(page.getByRole("heading",{name:"Conversation turns"})).toBeVisible();
@@ -95,7 +107,9 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.getByRole("region",{name:"Conversation"}).locator(".assistant-question")).toContainText(question);
 
   await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
+  await page.getByRole("button",{name:"Filter tasks",exact:true}).click();
   await page.getByLabel("Status",{exact:true}).selectOption("historical_candidate");
   await page.getByRole("button",{name:/write the GPU profiling notes/}).click();
   await expect(page.getByRole("button",{name:"Prepare action"})).toBeDisabled();
@@ -103,6 +117,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.getByRole("dialog").locator(".state-open")).toBeVisible();
   await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.locator(".history li").filter({hasText:"Claude · memory.txt"}).getByRole("button",{name:"View import"}).click();
   await page.getByRole("button",{name:"Delete import",exact:true}).click();
   await page.getByRole("button",{name:"Confirm deletion"}).click();

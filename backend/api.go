@@ -259,11 +259,13 @@ func (a *app) overview(w http.ResponseWriter, r *http.Request) {
 }
 
 const tasksJSON = `SELECT coalesce(jsonb_agg(to_jsonb(t)-'owner'-'dedup_key'-'mail_actionable'),'[]') FROM (
- SELECT * FROM tasks WHERE owner=$1 AND (CASE WHEN $2='' THEN status<>'historical_candidate' ELSE status=$2 END) AND ($3='' OR origin=$3)
+ SELECT tasks.*,concise_activity_title(title) AS activity_title FROM tasks
+ WHERE owner=$1 AND (CASE WHEN $9 THEN status IN('completed','dismissed') OR (origin='gmail' AND status='historical_candidate')
+ WHEN $2='' THEN status<>'historical_candidate' ELSE status=$2 END) AND ($3='' OR origin=$3)
  AND NOT ` + unqualifiedMailSuggestion + `
  AND ($4='' OR project=$4) AND ($5='' OR kind=$5) AND ($6=0 OR priority=$6)
  AND (NOT $7::boolean OR due_at BETWEEN now() AND now()+interval '7 days')
- ORDER BY priority, due_at NULLS LAST, updated_at DESC,id LIMIT 50 OFFSET $8
+ ORDER BY CASE WHEN $9 THEN updated_at END DESC,priority, due_at NULLS LAST, updated_at DESC,id LIMIT 50 OFFSET $8
  ) t`
 
 func (a *app) tasks(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +273,7 @@ func (a *app) tasks(w http.ResponseWriter, r *http.Request) {
 	var offset, priority int
 	_, _ = fmt.Sscan(q.Get("offset"), &offset)
 	_, _ = fmt.Sscan(q.Get("priority"), &priority)
-	a.query(w, r, tasksJSON, uid(r), q.Get("status"), q.Get("origin"), q.Get("project"), q.Get("kind"), priority, q.Get("soon") == "true", max(0, offset))
+	a.query(w, r, tasksJSON, uid(r), q.Get("status"), q.Get("origin"), q.Get("project"), q.Get("kind"), priority, q.Get("soon") == "true", max(0, offset), q.Get("activity") == "history")
 }
 
 type taskInput struct {
