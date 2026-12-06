@@ -20,7 +20,7 @@ const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
   connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
 };
-export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
+export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; workflowState?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
 
 function useWork() {
   const workflows = useQuery({queryKey:["workflows"],queryFn:()=>api<Workflow[]>("workflows"),
@@ -73,7 +73,12 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
           <Button variant="outline" aria-label={(expanded?"Close ":review?"Review ":"View ")+item.title}
             aria-haspopup={activity?"dialog":undefined} aria-expanded={!activity&&item.kind!=="task"&&turn<0?expanded:undefined} onClick={()=>{
               if(item.kind==="task"){openTask(item.id);return;}
-              if(turn>=0){document.getElementById("conversation-turn-"+turn)?.focus();return;}
+              if(turn>=0){
+                const target=document.getElementById("conversation-turn-"+turn);
+                target?.scrollIntoView({behavior:"smooth",block:"nearest"});
+                target?.focus();
+                return;
+              }
               select(expanded?undefined:{kind:item.kind,id:item.id});
             }}>{expanded?"Close":review?"Review":"View"}<ChevronRight size={14}/></Button>
         </div>
@@ -125,9 +130,11 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
 
   const [busy,setBusy] = useState(false);
   const [problem,setProblem] = useState("");
+  const [composerHint,setComposerHint] = useState("");
   const [cloudConsent,setCloudConsent] = useState(false);
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const preparing = useRef(false);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const messageArea = useRef<HTMLDivElement>(null);
   const latestTurn = useRef<HTMLLIElement>(null);
   useEffect(()=>{
@@ -182,6 +189,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
     preparing.current = true;
     setBusy(true);
     setProblem("");
+    setComposerHint("");
     setQuestion("");
     setCloudConsent(false);
     append({question:prompt});
@@ -271,7 +279,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
                     event.preventDefault();navigate("memory",project.id);
                   }
                 }}>{project.name}</a></p>}
-              {(turn.text||answer?.answer)&&<p className="preline">{turn.text||answer?.answer}</p>}
+              {(turn.text||(answer?.answer&&!(turn.workflow&&turn.workflowState&&turn.workflowState!=="awaiting_approval")))&&<p className="preline">{turn.text||answer?.answer}</p>}
               {!!answer?.items?.length&&<ul className="assistant-rows">{answer.items.map((item,i)=>{
                 const link = safeLink(item.url);
                 const task = item.task;
@@ -299,7 +307,9 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
               </details>}
               {turn.action&&<Button variant="outline" disabled={busy} onClick={turn.action.run}>{turn.action.label}</Button>}
               {turn.workflow&&<PersonalActions key={turn.workflow} initialWorkflow={turn.workflow} openTask={openTask} openConnections={()=>navigate("connections")}
-                onPrepared={id=>setTurns(previous=>previous.map(t=>t===turn?{...t,workflow:id}:t))}/>}
+                onReviseInChat={()=>{setComposerHint("Describe how to change this proposal…");composerRef.current?.focus();}}
+                onStateChange={state=>setTurns(previous=>previous.map(t=>t===turn&&t.workflowState!==state?{...t,workflowState:state}:t))}
+                onPrepared={id=>setTurns(previous=>previous.map(t=>t===turn?{...t,workflow:id,workflowState:undefined}:t))}/>}
               {turn.run&&renderRun(turn.run)}
             </div>
           </div>}
@@ -311,8 +321,8 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
     <div className="conversation-footer">
       <form onSubmit={ask} className="assistant-composer">
         <label className="sr-only" htmlFor="assistant-question">Ask Continuum</label>
-        <div className="assistant-input"><Textarea id="assistant-question" value={question} maxLength={3000}
-          onChange={event=>setQuestion(event.target.value)} placeholder={turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…"} rows={1}
+        <div className="assistant-input"><Textarea ref={composerRef} id="assistant-question" value={question} maxLength={3000}
+          onChange={event=>setQuestion(event.target.value)} placeholder={composerHint||(turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…")} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
           <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
         {settings?.inference==="cloud"&&<label className="check">

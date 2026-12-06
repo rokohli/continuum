@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionReview, actionLabel as label } from "./action-review";
 import type { BriefingPlan } from "./proactive";
@@ -24,7 +24,7 @@ function Field({title,children}:{title:string;children:ReactNode}) {
   return <label className="field"><span>{title}</span>{children}</label>;
 }
 
-export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void}) {
+export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void}) {
   const client=useQueryClient();
   const [task,setTask]=useState(briefingPlan?.task??initialTask), [source,setSource]=useState(briefingPlan?.source??"");
   const [goal,setGoal]=useState(briefingPlan?.goal??""), [steps,setSteps]=useState<InputStep[]>(briefingPlan?.tool?[{key:1,tool:briefingPlan.tool,initial:briefingPlan.payload}]:codingOnly?[{key:1,tool:"coding.run"},{key:2,tool:"coding.run"}]:[]), [nextKey,setNextKey]=useState(briefingPlan?.tool?2:codingOnly?3:1);
@@ -38,6 +38,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
   const focus=useQuery({queryKey:["workflow-focus"],queryFn:()=>api<Focus[]>("workflows/focus"),enabled:!id&&!codingEditor});
   const taskDetail=useQuery({queryKey:["task",task],queryFn:()=>api<TaskDetail>("tasks/"+task),enabled:!!task});
   const review=details.data;
+  useEffect(()=>{if(review?.state)onStateChange?.(review.state);},[review?.state]);
   const previous=useQuery({queryKey:["workflow",review?.replaces],queryFn:()=>api<Workflow>("workflows/"+review?.replaces),enabled:!!review?.replaces});
   const priorPlan=previous.data;
   const codingReview=review?.completion==="coding_reports";
@@ -134,8 +135,11 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       controls={<>
         {review.state==="awaiting_approval"&&<>
           {!review.unavailable&&<Button disabled={busy} onClick={()=>void decide("approve")}>{review.version>1?"Approve version "+review.version:"Approve"}</Button>}
-          {review.steps.every(step=>step.tool!=="file.restore")&&<Button variant="outline" disabled={busy} onClick={revise}>Revise</Button>}
+          {review.steps.every(step=>step.tool!=="file.restore")&&(onReviseInChat?
+            <Button variant="outline" disabled={busy} onClick={()=>onReviseInChat(review.goal)}>Revise</Button>:
+            <Button variant="outline" disabled={busy} onClick={revise}>Revise</Button>)}
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
+          {onReviseInChat&&review.steps.every(step=>step.tool!=="file.restore")&&<Button variant="ghost" disabled={busy} onClick={revise}>Edit fields</Button>}
         </>}
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}

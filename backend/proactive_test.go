@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -595,5 +596,66 @@ func TestProactivePrepareReplacesChangedEvidence(t *testing.T) {
 	c.call("GET", "proactive/metrics", nil, 200, &metrics)
 	if replayed.ID != replacement.ID || replayed.Hash != replacement.Hash || queued != 0 || f.drafts != 0 || metrics["proposals"] != 2 || metrics["dismissed"] != 0 || metrics["proposalsDismissed"] != 0 {
 		t.Fatalf("replacement must be deduplicated, private, and leave user feedback intact: queued=%d drafts=%d metrics=%v", queued, f.drafts, metrics)
+	}
+}
+
+func TestProactivePrepareMultiCalendarUsesPrimaryAndChecksAllSelected(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	ctx, c := t.Context(), f.user
+	cfgBytes, _ := json.Marshal(connectionConfig{Selected: []string{"test-1@group.calendar.google.com", "primary"}})
+	f.check(f.a.db.QueryRow(ctx, `UPDATE connections SET config=$2 WHERE owner=$1 AND provider='calendar' RETURNING id`, c.owner, cfgBytes).Scan(new(string)))
+
+	var seenItems []string
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/freeBusy") {
+			return f.provider(req)
+		}
+		var body struct {
+			TimeMin, TimeMax string
+			Items            []struct{ ID string }
+		}
+		f.check(json.NewDecoder(req.Body).Decode(&body))
+		for _, item := range body.Items {
+			seenItems = append(seenItems, item.ID)
+		}
+		start, err := time.Parse(time.RFC3339, body.TimeMin)
+		f.check(err)
+		dayStart := time.Date(start.Year(), start.Month(), start.Day(), 9, 0, 0, 0, time.UTC)
+		if dayStart.Before(start) {
+			dayStart = dayStart.AddDate(0, 0, 1)
+		}
+		for dayStart.Weekday() == time.Saturday || dayStart.Weekday() == time.Sunday {
+			dayStart = dayStart.AddDate(0, 0, 1)
+		}
+		busyEnd := dayStart.Add(2 * time.Hour)
+		return respond(200, fmt.Sprintf(`{"calendars":{
+			"owner@example.test":{"busy":[]},
+			"test-1@group.calendar.google.com":{"busy":[{"start":%q,"end":%q}]}
+		}}`, dayStart.Format(time.RFC3339), busyEnd.Format(time.RFC3339))), nil
+	})
+	p := defaultProactive()
+	p.Enabled, p.Mode = true, "prepare"
+	p.Sources, p.QuietStart, p.QuietEnd = []string{"calendar", "tasks"}, "", ""
+	c.call("PUT", "proactive/settings", p, 200, nil)
+	c.call("POST", "tasks", map[string]any{"title": "Continuum live Prepare check", "priority": 1, "dueAt": time.Now().AddDate(0, 0, 5)}, 200, nil)
+	f.proactiveScan()
+
+	b := proactiveRead(c)
+	if len(b.Suggestions) != 1 || b.Suggestions[0].Workflow == "" {
+		t.Fatalf("expected Prepare to stage a calendar workflow with multiple selected calendars: %+v", b)
+	}
+	var wf fixtureWorkflow
+	c.call("GET", "workflows/"+b.Suggestions[0].Workflow, nil, 200, &wf)
+	if len(wf.Steps) != 1 || wf.Steps[0].Tool != "calendar.create" || wf.Steps[0].Payload.Calendar != "primary" {
+		t.Fatalf("expected primary target calendar, got %+v", wf.Steps)
+	}
+	if !slices.Contains(seenItems, "test-1@group.calendar.google.com") || !slices.Contains(seenItems, "owner@example.test") {
+		t.Fatalf("expected freeBusy to inspect all selected calendars, saw %v", seenItems)
+	}
+	startAt, err := time.Parse(time.RFC3339, wf.Steps[0].Payload.Start)
+	f.check(err)
+	if startAt.UTC().Hour() < 11 {
+		t.Fatalf("proposed slot %s overlapped busy interval on secondary selected calendar", startAt)
 	}
 }

@@ -150,9 +150,9 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		return
 	}
 	coding := slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool == "coding.run" })
-	if coding && (len(req.Steps) < 2 || req.Task != "" || req.Source != "" || req.Suggestion != "" ||
+	if coding && (len(req.Steps) < 1 || req.Task != "" || req.Source != "" || req.Suggestion != "" ||
 		slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool != "coding.run" })) {
-		fail(w, 400, "A coding workflow needs two to six explicit coding steps")
+		fail(w, 400, "A coding workflow needs one to six explicit coding steps")
 		return
 	}
 	evidence, err := a.workflowEvidence(ctx, owner, req)

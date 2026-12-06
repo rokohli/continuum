@@ -19,6 +19,16 @@ type preparationCandidate struct {
 	mail                                                             bool
 }
 
+func proactiveTargetCalendar(c connection) (string, bool) {
+	if !hasScope(c.Scopes, calendarWrite) {
+		return "", false
+	}
+	if len(c.Config.Selected) == 0 || containsFold(c.Config.Selected, "primary") {
+		return "primary", true
+	}
+	return c.Config.Selected[0], true
+}
+
 func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string, config proactiveConfig, now, midnight time.Time) error {
 	var calendar connection
 	if config.Mode == "prepare" && slices.Contains(config.Sources, "calendar") {
@@ -27,7 +37,7 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if !hasScope(calendar.Scopes, calendarWrite) || len(calendar.Config.Selected) > 1 {
+		if _, ok := proactiveTargetCalendar(calendar); !ok {
 			calendar = connection{}
 		}
 	}
@@ -195,9 +205,9 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 
 func (a *app) prepareProactiveCalendar(ctx context.Context, tx pgx.Tx, c connection, item preparationCandidate, now time.Time) (workflowStepInput, bool, error) {
 	step := workflowStepInput{Tool: "calendar.create"}
-	calendar := "primary"
-	if len(c.Config.Selected) > 0 {
-		calendar = c.Config.Selected[0]
+	calendar, ok := proactiveTargetCalendar(c)
+	if !ok {
+		return step, false, nil
 	}
 	start := now.Add(2 * time.Hour).Round(time.Hour)
 	if start.Hour() < 9 || start.Hour() >= 17 || start.Day() != now.Day() {

@@ -261,6 +261,9 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   const submit=async(message:string)=>{await ask.fill(message);await ask.press("Enter");};
   await submit(initial);
   await expect(page.getByRole("button",{name:"Approve",exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Revise",exact:true}).click();
+  await expect(ask).toBeFocused();
+  await expect(ask).toHaveAttribute("placeholder","Describe how to change this proposal…");
   await submit(correction);
   await expect(page.getByText("This proposal was replaced.")).toBeVisible();
   await expect(page.getByRole("button",{name:"Approve",exact:true})).toHaveCount(0);
@@ -270,6 +273,7 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   expect(approved).toBe(0);
   await review.getByRole("button",{name:"Approve version 2"}).click();
   await expect(review.getByRole("status").first()).toHaveText("Complete");
+  await expect(page.getByText("I prepared this for your review.")).toHaveCount(0);
   expect(approved).toBe(1);
 });
 

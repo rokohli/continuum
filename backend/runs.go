@@ -533,7 +533,7 @@ func (a *app) checkAvailability(ctx context.Context, c connection, p action) err
 
 type calendarBusyInterval struct{ Start, End time.Time }
 
-func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]calendarBusyInterval, error) {
+func (a *app) calendarFreeBusyCalendars(ctx context.Context, c connection, p action, calendars []string) ([]calendarBusyInterval, error) {
 	if c.Provider != "calendar" {
 		return nil, errors.New("Connect Google Calendar before checking availability")
 	}
@@ -541,9 +541,23 @@ func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]c
 	if err != nil {
 		return nil, errors.New("Calendar authorization unavailable")
 	}
-	id := p.Calendar
-	if id == "primary" {
-		id = c.Account
+	if len(calendars) == 0 {
+		calendars = []string{p.Calendar}
+	}
+	ids := make([]string, 0, len(calendars))
+	items := make([]map[string]string, 0, len(calendars))
+	seen := make(map[string]bool, len(calendars))
+	for _, cal := range calendars {
+		id := cal
+		if id == "primary" {
+			id = c.Account
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		items = append(items, map[string]string{"id": id})
 	}
 	var response struct {
 		Calendars map[string]struct {
@@ -551,18 +565,29 @@ func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]c
 			Errors []json.RawMessage
 		}
 	}
-	payload := map[string]any{"timeMin": p.Start, "timeMax": p.End, "timeZone": p.Timezone, "items": []map[string]string{{"id": id}}}
+	payload := map[string]any{"timeMin": p.Start, "timeMax": p.End, "timeZone": p.Timezone, "items": items}
 	err = a.providerRequest(ctx, token, "POST", calendarBase+"/freeBusy", payload, &response)
-	busy, ok := response.Calendars[id]
-	if err != nil || !ok || len(busy.Errors) > 0 {
+	if err != nil {
 		return nil, errors.New("Could not verify calendar availability")
 	}
-	for _, interval := range busy.Busy {
-		if interval.Start.IsZero() || !interval.End.After(interval.Start) {
+	var allBusy []calendarBusyInterval
+	for _, id := range ids {
+		busy, ok := response.Calendars[id]
+		if !ok || len(busy.Errors) > 0 {
 			return nil, errors.New("Could not verify calendar availability")
 		}
+		for _, interval := range busy.Busy {
+			if interval.Start.IsZero() || !interval.End.After(interval.Start) {
+				return nil, errors.New("Could not verify calendar availability")
+			}
+			allBusy = append(allBusy, interval)
+		}
 	}
-	return busy.Busy, nil
+	return allBusy, nil
+}
+
+func (a *app) calendarFreeBusy(ctx context.Context, c connection, p action) ([]calendarBusyInterval, error) {
+	return a.calendarFreeBusyCalendars(ctx, c, p, nil)
 }
 
 func (a *app) nextProjectReviewSlot(ctx context.Context, c connection, p action, now time.Time, duration time.Duration, hours *weekdayHours) (action, error) {
@@ -583,7 +608,11 @@ func (a *app) nextWeekdayCalendarSlot(ctx context.Context, c connection, p actio
 		until = deadline
 	}
 	p.Start, p.End = now.Format(time.RFC3339), until.Format(time.RFC3339)
-	busy, err := a.calendarFreeBusy(ctx, c, p)
+	calendars := []string{p.Calendar}
+	if len(c.Config.Selected) > 1 {
+		calendars = append(calendars, c.Config.Selected...)
+	}
+	busy, err := a.calendarFreeBusyCalendars(ctx, c, p, calendars)
 	if err != nil {
 		return p, err
 	}

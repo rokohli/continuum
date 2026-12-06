@@ -271,3 +271,131 @@ func TestHomeWithLocalOllama(t *testing.T) {
 	f.load(p, "completed", "verified", "verified")
 	t.Logf("real local inference, synthetic providers: calls=%d tokens=%v planning_ms=%d", p.Calls, *p.Tokens, p.Planning)
 }
+
+func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
+	t.Run("project review via Home one prompt", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		f.deferProviderSync()
+		ctx := t.Context()
+		checklistPath := filepath.Join(f.root, "work", "checklist.md")
+		f.check(os.WriteFile(checklistPath, []byte("# Atlas Checklist\n- [ ] Baseline\n"), 0600))
+		var checklistID, notesID string
+		f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'work/checklist.md','local_file','work/checklist.md','# Atlas Checklist',
+ '',now(),'{"FilePath":"work/checklist.md"}','chk-hash') RETURNING id`, f.user.owner, f.files).Scan(&checklistID))
+		f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'work/notes.md','local_file','work/notes.md','We confirmed the Atlas retry fix needs end-to-end verification.',
+ '',now(),'{"FilePath":"work/notes.md"}','notes-hash') RETURNING id`, f.user.owner, f.files).Scan(&notesID))
+		tx, err := f.a.db.Begin(ctx)
+		f.check(err)
+		f.check(linkImportProject(ctx, tx, f.user.owner, checklistID, "Atlas", "confirmed"))
+		f.check(linkImportProject(ctx, tx, f.user.owner, notesID, "Atlas", "confirmed"))
+		f.check(tx.Commit(ctx))
+		f.user.call("POST", "tasks", map[string]any{"title": "Finish Atlas verification", "project": "Atlas", "priority": 1}, 200, nil)
+
+		t.Setenv("OLLAMA_URL", "http://localhost:11434")
+		chatCalls := 0
+		f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "localhost:11434" {
+				return f.provider(r)
+			}
+			switch r.URL.Path {
+			case "/api/tags":
+				return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+			case "/api/show":
+				return respond(200, `{}`), nil
+			case "/api/chat":
+				chatCalls++
+				if chatCalls == 1 {
+					return homeModelResponse(`{"use":"project_review","project":"Atlas","text":"Review unfinished Atlas work, update the checklist, and schedule 30 minutes to finish it."}`), nil
+				}
+				return homeModelResponse(`{"evidence":["E1"],"calendar":{"title":"Finish Atlas review"}}`), nil
+			default:
+				return nil, nil
+			}
+		})
+		reply := f.home(homeInput{Message: "Review unfinished Atlas work, update the checklist, and schedule 30 minutes to finish it."})
+		if reply.Workflow == "" {
+			t.Fatalf("expected project_review to prepare workflow from Home, got %+v", reply)
+		}
+		p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval", "approval")
+		if len(p.Steps) != 2 || p.Steps[0].Tool != "file.edit" || p.Steps[1].Tool != "calendar.create" {
+			t.Fatalf("unexpected project review steps: %+v", p.Steps)
+		}
+	})
+
+	t.Run("unwritable file reports authorization instead of unread error", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		f.deferProviderSync()
+		f.grant(map[string]bool{"work": false})
+		t.Setenv("OLLAMA_URL", "http://localhost:11434")
+		var toolError string
+		calls := 0
+		f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "localhost:11434" {
+				return f.provider(r)
+			}
+			switch r.URL.Path {
+			case "/api/tags":
+				return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+			case "/api/show":
+				return respond(200, `{}`), nil
+			case "/api/chat":
+				calls++
+				if calls == 1 {
+					return homeModelResponse(`{"use":"plan","steps":[{"tool":"file.edit","payload":{"file":{"path":"work/checklist.md"},"body":"updated"}}]}`), nil
+				}
+				var req struct{ Messages []struct{ Content string } }
+				f.check(json.NewDecoder(r.Body).Decode(&req))
+				toolError = req.Messages[1].Content
+				return homeModelResponse(`{"use":"answer","text":"Folder editing is not authorized in Settings."}`), nil
+			default:
+				return nil, nil
+			}
+		})
+		reply := f.home(homeInput{Message: "Update work/checklist.md"})
+		if !strings.Contains(toolError, "Local file editing is not authorized") || !strings.Contains(reply.Answer, "not authorized") {
+			t.Fatalf("expected clear authorization feedback instead of unread-file loop: toolError=%q reply=%+v", toolError, reply)
+		}
+	})
+
+	t.Run("single coding step works as a Home workflow", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		spool := t.TempDir()
+		const repo = "fixture/atlas"
+		const base = "1111111111111111111111111111111111111111"
+		t.Setenv("CODING_OWNER_ID", f.user.owner)
+		t.Setenv("CODING_REPOSITORIES", repo)
+		t.Setenv("CODING_SPOOL", spool)
+		t.Setenv("CODING_REGISTRY", filepath.Join(spool, "status.json"))
+		rawRegistry, _ := json.Marshal(codingRegistry{
+			UpdatedAt: time.Now(), Repositories: map[string]string{repo: base},
+			Providers: []codingRunnerProvider{{Agent: "codex", Model: "fixture-codex", Intents: []string{"review"}}},
+		})
+		f.check(atomicFile(filepath.Join(spool, "status.json"), rawRegistry))
+		t.Setenv("OLLAMA_URL", "http://localhost:11434")
+		f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "localhost:11434" {
+				return f.provider(r)
+			}
+			switch r.URL.Path {
+			case "/api/tags":
+				return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+			case "/api/show":
+				return respond(200, `{}`), nil
+			case "/api/chat":
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"coding.run","payload":{"repository":"fixture/atlas","intent":"review","prompt":"Review retry handling","agent":"codex"}}]}`), nil
+			default:
+				return nil, nil
+			}
+		})
+		reply := f.home(homeInput{Message: "Review retry handling in fixture/atlas"})
+		if reply.Workflow == "" {
+			t.Fatalf("expected single coding step to create a workflow from Home, got %+v", reply)
+		}
+		p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval")
+		if len(p.Steps) != 1 || p.Steps[0].Tool != "coding.run" {
+			t.Fatalf("unexpected coding workflow steps: %+v", p.Steps)
+		}
+	})
+}
