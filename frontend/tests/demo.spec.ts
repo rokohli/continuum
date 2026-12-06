@@ -39,7 +39,7 @@ test("Google Connect requests write scopes on the first authorization", async ({
     await page.getByRole("button",{name:"Manage "+name,exact:true}).click();
     const card=page.getByRole("region",{name:name+" details"});
     const request=page.waitForRequest("**/api/connections/"+provider+"/start");
-    await card.getByRole("button",{name:"Authorize writes",exact:true}).click();
+    await card.getByRole("button",{name:provider==="gmail"?"Allow Gmail drafts":"Allow new events",exact:true}).click();
     expect((await request).postDataJSON()).toEqual({write:true});
   }
 });
@@ -83,9 +83,9 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Manage Gmail",exact:true}).click();
-  await expect(page.getByText("Waiting for the first successful sync")).toBeVisible();
-  await expect(page.getByText(/Retry scheduled/)).toBeVisible();
-  await expect(page.getByText("Initial indexing",{exact:true})).toBeVisible();
+  await expect(page.getByText("Waiting for the first update")).toBeVisible();
+  await expect(page.getByText(/Trying again/)).toBeVisible();
+  await expect(page.getByText("Getting your sources ready",{exact:true})).toBeVisible();
   const reconnect=page.waitForRequest("**/api/connections/gmail/start");
   await page.getByRole("button",{name:"Reconnect Gmail",exact:true}).click();
   expect((await reconnect).postDataJSON()).toEqual({write:false});
@@ -105,7 +105,7 @@ test("GitHub connection explains retry and provider-side revocation", async ({pa
   await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Manage GitHub",exact:true}).click();
   const github=page.getByRole("region",{name:"GitHub details"});
-  await expect(github.getByText("Reconnect GitHub to restore indexing.")).toBeVisible();
+  await expect(github.getByText("Reconnect GitHub to resume updates.")).toBeVisible();
   await expect(github.getByRole("button",{name:"Cancel sync",exact:true})).toBeVisible();
   const reconnect=page.waitForRequest("**/api/connections/github/start");
   await github.getByRole("button",{name:"Reconnect GitHub",exact:true}).click();
@@ -134,8 +134,8 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.locator(".answer")).toContainText("couldn’t find evidence that answers this question");
   await expect(page.locator(".answer")).toContainText("studio/relay");
-  await expect(page.getByRole("heading",{name:"Cited evidence"})).toHaveCount(0);
-  await page.getByRole("button",{name:/^Retrieved sources/}).click();
+  await expect(page.getByRole("heading",{name:"Supporting sources"})).toHaveCount(0);
+  await page.getByRole("button",{name:/^Related sources/}).click();
   await expect(page.locator(".answer .source-evidence")).toBeVisible();
   await page.getByRole("button",{name:"Activity",exact:true}).click();
   await page.getByRole("button",{name:"Activity tools",exact:true}).click();
@@ -155,8 +155,8 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await page.getByRole("button",{name:/share the latest design handoff/i}).click();
   await page.getByRole("button",{name:"Prepare action"}).click();
   await page.getByRole("button",{name:"Request approval"}).click();
-  await page.getByRole("button",{name:"Approve version 1"}).click();
-  await expect(page.getByText("Verified the synthetic receipt locally")).toBeVisible({timeout:15_000});
+  await page.getByRole("button",{name:"Approve",exact:true}).click();
+  await expect(page.getByText("Demo action verified.")).toBeVisible({timeout:15_000});
   await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Activity",exact:true}).click();
   await page.getByRole("button",{name:"Activity tools",exact:true}).click();
@@ -173,8 +173,8 @@ test("availability and interchangeable coding provider previews", async ({page})
   await expect(page.getByLabel("Time zone")).toHaveValue("America/Los_Angeles");
   await expect(page.getByLabel("Attendee emails, separated by commas")).toHaveValue("devon@example.test");
   await page.getByRole("button",{name:"Request approval"}).click();
-  await page.getByRole("button",{name:"Approve version 1"}).click();
-  await expect(page.getByText("Verified the synthetic receipt locally")).toBeVisible({timeout:15_000});
+  await page.getByRole("button",{name:"Approve",exact:true}).click();
+  await expect(page.getByText("Demo action verified.")).toBeVisible({timeout:15_000});
   await page.getByRole("button",{name:"Close",exact:true}).click();
   for(const provider of ["codex","claude"]){
     await page.getByRole("button",{name:"Activity",exact:true}).click();
@@ -185,16 +185,17 @@ test("availability and interchangeable coding provider previews", async ({page})
     await page.getByRole("combobox",{name:"Provider",exact:true}).selectOption(provider);
     await page.getByRole("button",{name:"Request approval"}).click();
     await expect(page.getByRole("dialog").getByText(provider,{exact:true})).toBeVisible();
-    await page.getByRole("button",{name:"Approve version 1"}).click();
+    await page.getByRole("button",{name:"Approve",exact:true}).click();
     await expect(page.getByText("fixture unit suite: passed")).toBeVisible({timeout:15_000});
+    await page.getByText("Suggested code changes",{exact:true}).click();
     await expect(page.getByRole("dialog").getByText(/-const retrySeconds/)).toBeVisible();
     if(provider==="claude"){
       await page.getByRole("button",{name:"Propose GitHub comment"}).click();
       await expect(page.getByLabel("Issue or PR number")).toHaveValue("42");
       await expect(page.getByRole("textbox",{name:"Comment",exact:true})).toHaveValue(/Coding agent report/);
       await page.getByRole("button",{name:"Request approval"}).click();
-      await page.getByRole("button",{name:"Approve version 1"}).click();
-      await expect(page.getByText("Verified the synthetic receipt locally")).toBeVisible({timeout:15_000});
+      await page.getByRole("button",{name:"Approve",exact:true}).click();
+      await expect(page.getByText("Demo action verified.")).toBeVisible({timeout:15_000});
     }
     await page.getByRole("button",{name:"Close",exact:true}).click();
   }

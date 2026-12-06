@@ -203,11 +203,11 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		}
 	}
 	return map[string]any{
-		"search":    "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude). Returns source IDs and excerpts.",
+		"search":    "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code). Includes coding-agent handoffs and decisions. Returns source IDs and excerpts.",
 		"read":      "Read the current content of an authorized local document by path.",
 		"agenda":    "Check selected calendars using period (today, tomorrow, this week, next week, next 7 days).",
 		"work":      "Retrieve tracked open work using project. Use period next to look up the next available item.",
-		"recap":     "Retrieve verified workflow history using project.",
+		"recap":     "Retrieve verified workflow history and recent coding-agent handoffs or coding runs using project.",
 		"status":    "Check the verified or pending outcome of the workflow discussed in this conversation.",
 		"calculate": "Compute exact arithmetic using operation (add, subtract, multiply or divide), left and right decimal strings.",
 		"show":      "Display a structured read result by its position in toolResults.",

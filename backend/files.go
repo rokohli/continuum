@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,12 +66,26 @@ func (a *app) fileFolders(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) connectFiles(w http.ResponseWriter, r *http.Request) {
 	owner, ctx := uid(r), r.Context()
-	if !filesOwner(owner) {
-		fail(w, 403, "Enable a read-only folder for this local account in Compose first")
-		return
-	}
 	var selection struct{ Selected []string }
 	if r.ContentLength != 0 && !decode(w, r, &selection) {
+		return
+	}
+	if !filesOwner(owner) {
+		if selection.Selected != nil {
+			fail(w, 403, "Enable a read-only folder for this local account in Compose first")
+			return
+		}
+		var hostSync bool
+		err := a.db.QueryRow(ctx, `SELECT coalesce((config->>'hostSync')::boolean,false) FROM connections WHERE owner=$1 AND provider='files'`, owner).Scan(&hostSync)
+		if err != nil || !hostSync {
+			fail(w, 403, "Enable a read-only folder for this local account in Compose first")
+			return
+		}
+		if _, err := a.db.Exec(ctx, `UPDATE connections SET status='connected',error='',sync_warning='' WHERE owner=$1 AND provider='files'`, owner); err != nil {
+			internal(w, err)
+			return
+		}
+		encode(w, 200, map[string]bool{"connected": true})
 		return
 	}
 	if selection.Selected != nil && !validFileFolders(selection.Selected) {
@@ -165,10 +180,6 @@ func validFileFolders(folders []string) bool {
 func (a *app) controlFiles(w http.ResponseWriter, r *http.Request) {
 	ctx, owner := r.Context(), uid(r)
 	reindex := strings.HasSuffix(r.URL.Path, "/reindex")
-	if reindex && !filesOwner(owner) {
-		fail(w, 403, "The local folder mount is not authorized for this account")
-		return
-	}
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		internal(w, err)
@@ -180,20 +191,32 @@ func (a *app) controlFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var id string
-	err = tx.QueryRow(ctx, `WITH changed AS(UPDATE connections SET
- status=CASE WHEN $2 THEN status ELSE 'paused' END, error='',sync_warning='',
- next_sync=CASE WHEN $2 THEN now() ELSE next_sync END,
- cursor=CASE WHEN $2 THEN coalesce((SELECT jsonb_object_agg(key,'reset:'||regexp_replace(value,'^.*:',''))
- FROM jsonb_each_text(cursor)), '{}') ELSE cursor END
- WHERE owner=$1 AND provider='files' AND status IN('connected','paused') RETURNING id),
- cancelled AS(UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL
- WHERE owner=$1 AND kind='sync' AND active AND target IN(SELECT id FROM changed))
- SELECT id FROM changed`, owner, reindex).Scan(&id)
+	var rawCfg []byte
+	err = tx.QueryRow(ctx, `SELECT id,config FROM connections WHERE owner=$1 AND provider='files' AND status IN('connected','paused') FOR UPDATE`, owner).Scan(&id, &rawCfg)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Local files connection not found")
 		return
 	}
-	if err == nil && reindex {
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	var cfg connectionConfig
+	_ = json.Unmarshal(rawCfg, &cfg)
+	if reindex && !cfg.HostSync && !filesOwner(owner) {
+		fail(w, 403, "The local folder mount is not authorized for this account")
+		return
+	}
+	err = tx.QueryRow(ctx, `WITH changed AS(UPDATE connections SET
+ status=CASE WHEN $2 THEN status ELSE 'paused' END, error='',sync_warning='',
+ next_sync=CASE WHEN $2 THEN now() ELSE next_sync END,
+ cursor=CASE WHEN $2 AND NOT $3 THEN coalesce((SELECT jsonb_object_agg(key,'reset:'||regexp_replace(value,'^.*:',''))
+ FROM jsonb_each_text(cursor)), '{}') ELSE cursor END
+ WHERE owner=$1 AND id=$4 RETURNING id),
+ cancelled AS(UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL
+ WHERE owner=$1 AND kind='sync' AND active AND target IN(SELECT id FROM changed))
+ SELECT id FROM changed`, owner, reindex, cfg.HostSync, id).Scan(&id)
+	if err == nil && reindex && !cfg.HostSync {
 		_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) SELECT owner,'sync',id FROM connections
  WHERE owner=$1 AND id=$2 AND status='connected' ON CONFLICT DO NOTHING`, owner, id)
 	}
@@ -282,6 +305,9 @@ func fileCheckpoint(checkpoint string) (string, int) {
 }
 
 func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBatch, error) {
+	if c.Config.HostSync && os.Getenv("CONTINUUM_FILES_PATH") == "" {
+		return syncBatch{Cursor: c.Cursor}, nil
+	}
 	if !filesOwner(c.Owner) || os.Getenv("CONTINUUM_FILES_PATH") == "" {
 		return syncBatch{}, errors.New("Configure the read-only folder and its local account before syncing")
 	}
@@ -354,60 +380,15 @@ func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBat
 				}
 				return nil
 			}
-			body, err := localFileText(ctx, ext, raw)
+			items, cursorValue, fileSkipped, err := indexFileSections(ctx, ext, fileType, name, raw, at, hash, checkpoint, oldCount, &sections)
 			if err != nil {
 				return err
 			}
-			if body == "" {
+			if fileSkipped {
 				skipped++
-				b.Cursor[name] = checkpoint + ":-1"
-				for part := 0; part < oldCount; part++ {
-					b.Sources = append(b.Sources, source{ID: fileSectionID(name, part), Deleted: true})
-				}
-				return nil
 			}
-			pages := []string{body}
-			if fileType == "pdf" {
-				pages = strings.Split(body, "\f")
-			}
-			project := explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
-			var note *fileNote
-			if fileType == "markdown" {
-				note = readFileNote(body)
-				if note != nil && len(note.Properties["project"]) == 1 {
-					label := note.Properties["project"][0]
-					if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
-						project = label
-					}
-				}
-			}
-			part := 0
-			for page, text := range pages {
-				if strings.TrimSpace(text) == "" {
-					continue
-				}
-				offset := 0
-				for _, chunk := range splitSourceText(text, 2000) {
-					sections++
-					if sections > maxFileSections {
-						return errors.New("The folder exceeds 2,500 text sections. Select a narrower folder.")
-					}
-					meta := metadata{FilePath: name, FileSection: part + 1, FileProject: project, FileType: fileType, FileHash: hash, FileStart: offset, FileEnd: offset + len(chunk)}
-					if part == 0 {
-						meta.FileNote = note
-					}
-					if fileType == "pdf" {
-						meta.FilePage = page + 1
-					}
-					b.Sources = append(b.Sources, source{ID: fileSectionID(name, part), Kind: "local_file", Title: name, Body: chunk, At: at, Meta: meta})
-					offset += len(chunk)
-					part++
-				}
-			}
-			b.Cursor[name] = checkpoint + ":" + strconv.Itoa(part)
-			for ; part < oldCount; part++ {
-				b.Sources = append(b.Sources, source{ID: fileSectionID(name, part), Deleted: true})
-			}
+			b.Cursor[name] = cursorValue
+			b.Sources = append(b.Sources, items...)
 			return nil
 		})
 	}
@@ -534,4 +515,330 @@ func ingestFileFacts(ctx context.Context, tx pgx.Tx, owner, id string, s source)
 		}
 	}
 	return nil
+}
+
+func indexFileSections(ctx context.Context, ext, fileType, name string, raw []byte, at time.Time, hash, checkpoint string, oldCount int, sections *int) ([]source, string, bool, error) {
+	body, err := localFileText(ctx, ext, raw)
+	if err != nil {
+		return nil, "", false, err
+	}
+	var out []source
+	if body == "" {
+		for part := 0; part < oldCount; part++ {
+			out = append(out, source{ID: fileSectionID(name, part), Deleted: true})
+		}
+		return out, checkpoint + ":-1", true, nil
+	}
+	pages := []string{body}
+	if fileType == "pdf" {
+		pages = strings.Split(body, "\f")
+	}
+	project := explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
+	var note *fileNote
+	if fileType == "markdown" {
+		note = readFileNote(body)
+		if note != nil && len(note.Properties["project"]) == 1 {
+			label := note.Properties["project"][0]
+			if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
+				project = label
+			}
+		}
+	}
+	part := 0
+	for page, text := range pages {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		offset := 0
+		for _, chunk := range splitSourceText(text, 2000) {
+			*sections++
+			if *sections > maxFileSections {
+				return nil, "", false, errors.New("The folder exceeds 2,500 text sections. Select a narrower folder.")
+			}
+			meta := metadata{FilePath: name, FileSection: part + 1, FileProject: project, FileType: fileType, FileHash: hash, FileStart: offset, FileEnd: offset + len(chunk)}
+			if part == 0 {
+				meta.FileNote = note
+			}
+			if fileType == "pdf" {
+				meta.FilePage = page + 1
+			}
+			out = append(out, source{ID: fileSectionID(name, part), Kind: "local_file", Title: name, Body: chunk, At: at, Meta: meta})
+			offset += len(chunk)
+			part++
+		}
+	}
+	for ; part < oldCount; part++ {
+		out = append(out, source{ID: fileSectionID(name, part), Deleted: true})
+	}
+	return out, checkpoint + ":" + strconv.Itoa(part), false, nil
+}
+
+func validHostFolders(folders []string) ([]string, bool) {
+	if len(folders) == 0 || len(folders) > 32 {
+		return nil, false
+	}
+	out := make([]string, len(folders))
+	for i, folder := range folders {
+		folder = strings.TrimRight(strings.TrimSpace(folder), "/")
+		if folder == "" || !strings.HasPrefix(folder, "/") || len(folder) > 512 ||
+			strings.ContainsAny(folder, "\\\x00\r\n") || path.Clean(folder) != folder || !utf8.ValidString(folder) {
+			return nil, false
+		}
+		for _, part := range strings.Split(strings.TrimPrefix(folder, "/"), "/") {
+			if part == ".." {
+				return nil, false
+			}
+		}
+		for _, prev := range out[:i] {
+			if folder == prev || strings.HasPrefix(folder, prev+"/") || strings.HasPrefix(prev, folder+"/") {
+				return nil, false
+			}
+		}
+		out[i] = folder
+	}
+	return out, true
+}
+
+func validHostFilePath(filePath string, folders []string) (string, string, bool) {
+	filePath = strings.TrimSpace(filePath)
+	if !strings.HasPrefix(filePath, "/") || len(filePath) > 1024 ||
+		strings.ContainsAny(filePath, "\\\x00\r\n") || path.Clean(filePath) != filePath || !utf8.ValidString(filePath) {
+		return "", "", false
+	}
+	for _, folder := range folders {
+		if !strings.HasPrefix(filePath, folder+"/") {
+			continue
+		}
+		rel := strings.TrimPrefix(filePath, folder+"/")
+		if rel == "" || !fs.ValidPath(rel) {
+			return "", "", false
+		}
+		for _, part := range strings.Split(rel, "/") {
+			if strings.HasPrefix(part, ".") {
+				return "", "", false
+			}
+		}
+		ext := strings.ToLower(path.Ext(filePath))
+		fileType := localFileTypes[ext]
+		if fileType == "" {
+			return "", "", false
+		}
+		return ext, fileType, true
+	}
+	return "", "", false
+}
+
+func (a *app) hostFileState(w http.ResponseWriter, r *http.Request) {
+	var rawConfig, rawCursor []byte
+	err := a.db.QueryRow(r.Context(), `SELECT config,cursor FROM connections WHERE owner=$1 AND provider='files'`, uid(r)).Scan(&rawConfig, &rawCursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		encode(w, 200, map[string]any{"hostSync": false, "folders": []string{}, "cursor": map[string]string{}})
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	var cfg connectionConfig
+	var cursor map[string]string
+	_ = json.Unmarshal(rawConfig, &cfg)
+	_ = json.Unmarshal(rawCursor, &cursor)
+	if !cfg.HostSync {
+		encode(w, 200, map[string]any{"hostSync": false, "folders": []string{}, "cursor": map[string]string{}})
+		return
+	}
+	if cfg.Selected == nil {
+		cfg.Selected = []string{}
+	}
+	if cursor == nil {
+		cursor = map[string]string{}
+	}
+	encode(w, 200, map[string]any{"hostSync": true, "folders": cfg.Selected, "cursor": cursor})
+}
+
+func (a *app) hostSyncFiles(w http.ResponseWriter, r *http.Request) {
+	ctx, owner := r.Context(), uid(r)
+	if filesOwner(owner) && os.Getenv("CONTINUUM_FILES_PATH") != "" {
+		fail(w, 409, "This account uses a container folder mount. Manage folders with Choose folders.")
+		return
+	}
+	var input struct {
+		Folders      []string `json:"folders"`
+		Prune        bool     `json:"prune,omitempty"`
+		KeepExisting bool     `json:"keepExisting,omitempty"`
+		KeepPaths    []string `json:"keepPaths,omitempty"`
+		Files        []struct {
+			Path          string `json:"path"`
+			ModifiedNanos int64  `json:"modifiedNanos"`
+			ContentBase64 string `json:"contentBase64,omitempty"`
+			Deleted       bool   `json:"deleted,omitempty"`
+		} `json:"files"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil || dec.Decode(new(any)) != io.EOF {
+		fail(w, 400, "Invalid host folder sync payload")
+		return
+	}
+	folders, ok := validHostFolders(input.Folders)
+	if !ok || len(input.Files) > 500 || len(input.KeepPaths) > maxFileEntries {
+		fail(w, 400, "Provide up to 32 valid non-overlapping local folders")
+		return
+	}
+	settingsCfg, err := a.loadSettings(ctx, owner)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var connID string
+	var rawCursor []byte
+	var busy bool
+	err = tx.QueryRow(ctx, `SELECT id,cursor,EXISTS(SELECT 1 FROM runs r JOIN sources s ON (r.owner,r.source)=(s.owner,s.id)
+ WHERE s.owner=c.owner AND s.connection=c.id AND r.state='executing') FROM connections c WHERE owner=$1 AND provider='files' FOR UPDATE`, owner).Scan(&connID, &rawCursor, &busy)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		internal(w, err)
+		return
+	}
+	if busy {
+		fail(w, 409, "An action using file evidence is executing")
+		return
+	}
+	cursor := map[string]string{}
+	if len(rawCursor) > 0 {
+		_ = json.Unmarshal(rawCursor, &cursor)
+	}
+	cfgBytes, _ := json.Marshal(connectionConfig{Selected: folders, HostSync: true})
+	err = tx.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,scopes,config,status,last_sync,next_sync,error,sync_warning)
+ VALUES($1,'files','Mac local folders','Read only (Mac sync)',$2,'connected',now(),now()+interval '20 minutes','','')
+ ON CONFLICT(owner,provider) DO UPDATE SET account=excluded.account,scopes=excluded.scopes,config=excluded.config,
+ status='connected',last_sync=now(),next_sync=now()+interval '20 minutes',error='',sync_warning='' RETURNING id`, owner, cfgBytes).Scan(&connID)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+
+	sections := 0
+	for p, entry := range cursor {
+		_, _, valid := validHostFilePath(p, folders)
+		if valid {
+			_, cnt := fileCheckpoint(entry)
+			sections += max(0, cnt)
+		}
+	}
+	indexed, skipped := 0, 0
+	for _, f := range input.Files {
+		ext, fileType, valid := validHostFilePath(f.Path, folders)
+		if !valid {
+			fail(w, 400, "File path is outside the selected folders or unsupported")
+			return
+		}
+		_, oldCount := fileCheckpoint(cursor[f.Path])
+		if f.Deleted {
+			delete(cursor, f.Path)
+			for part := 0; part < oldCount; part++ {
+				if err = ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, source{ID: fileSectionID(f.Path, part), Deleted: true}); err != nil {
+					internal(w, err)
+					return
+				}
+			}
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(f.ContentBase64)
+		if err != nil || len(raw) > maxFileBytes {
+			fail(w, 400, "Invalid or oversized file content")
+			return
+		}
+		at := time.Now().UTC()
+		if f.ModifiedNanos > 0 {
+			at = time.Unix(0, f.ModifiedNanos).UTC()
+		}
+		hash := digest(raw)
+		prior, _ := fileCheckpoint(cursor[f.Path])
+		checkpoint := "v2-" + hash + ":" + strconv.FormatInt(at.UnixNano(), 10)
+		if checkpoint == prior {
+			continue
+		}
+		sections -= max(0, oldCount)
+		items, cursorVal, fileSkipped, err := indexFileSections(ctx, ext, fileType, f.Path, raw, at, hash, checkpoint, oldCount, &sections)
+		if err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+		if fileSkipped {
+			skipped++
+		} else {
+			indexed++
+		}
+		cursor[f.Path] = cursorVal
+		for _, item := range items {
+			if err = ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, item); err != nil {
+				internal(w, err)
+				return
+			}
+		}
+	}
+
+	if input.KeepExisting || input.Prune {
+		keepSet := map[string]bool{}
+		if input.Prune && !input.KeepExisting {
+			if len(input.KeepPaths) > 0 {
+				for _, p := range input.KeepPaths {
+					keepSet[p] = true
+				}
+			} else {
+				for _, f := range input.Files {
+					if !f.Deleted {
+						keepSet[f.Path] = true
+					}
+				}
+			}
+		}
+		for p, entry := range cursor {
+			_, _, inFolders := validHostFilePath(p, folders)
+			if !inFolders || (input.Prune && !input.KeepExisting && !keepSet[p]) {
+				_, oldCount := fileCheckpoint(entry)
+				delete(cursor, p)
+				for part := 0; part < oldCount; part++ {
+					if err = ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, source{ID: fileSectionID(p, part), Deleted: true}); err != nil {
+						internal(w, err)
+						return
+					}
+				}
+			}
+		}
+	}
+	if err = prune(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	nextCursor, _ := json.Marshal(cursor)
+	if _, err = tx.Exec(ctx, `UPDATE connections SET cursor=$3 WHERE owner=$1 AND id=$2`, owner, connID, nextCursor); err != nil {
+		internal(w, err)
+		return
+	}
+	if settingsCfg.EmbeddingModel != "" {
+		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2) ON CONFLICT DO NOTHING`, owner, connID); err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,'Synced Mac local folders')`, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	if err = tx.Commit(ctx); err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, map[string]any{"connected": true, "indexed": indexed, "skipped": skipped, "folders": folders})
 }

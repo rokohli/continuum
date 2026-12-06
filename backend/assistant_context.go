@@ -129,7 +129,55 @@ func (a *app) projectRecap(ctx context.Context, owner, name string) (assistantRe
 		}
 		reply.Items = append(reply.Items, item)
 	}
-	return reply, rows.Err()
+	if err = rows.Err(); err != nil {
+		return assistantReply{}, err
+	}
+	hasWorkflow := len(reply.Items) > 0
+	agentRows, err := a.db.Query(ctx, `SELECT s.id::text,s.kind,s.title,c.provider,coalesce(s.metadata->>'State',''),
+ coalesce(s.metadata#>>'{Handoff,summary}','')
+ FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
+ WHERE s.owner=$1 AND x.entity=$2 AND NOT s.suppressed AND s.kind IN('agent_handoff','agent_decision')
+ AND coalesce(s.metadata->>'State','')<>'rejected'
+ AND NOT EXISTS(SELECT 1 FROM source_entities ex WHERE (ex.owner,ex.source,ex.entity)=(x.owner,x.source,x.entity) AND ex.relationship='excluded')
+ ORDER BY s.occurred_at DESC,s.id LIMIT 5`, owner, project.ID)
+	if err != nil {
+		return assistantReply{}, err
+	}
+	defer agentRows.Close()
+	var agentItems []assistantItem
+	for agentRows.Next() {
+		var id, kind, title, provider, state, summary string
+		if err := agentRows.Scan(&id, &kind, &title, &provider, &state, &summary); err != nil {
+			return assistantReply{}, err
+		}
+		label := "Agent handoff"
+		if kind == "agent_decision" {
+			label = "Agent decision"
+		}
+		if provider != "" {
+			label = provider + " " + strings.ToLower(label)
+		}
+		detail := label + " (" + strings.ReplaceAll(state, "_", "-") + ")"
+		if summary != "" {
+			detail += ": " + truncate(summary, 180)
+		}
+		agentItems = append(agentItems, assistantItem{
+			Title:  title,
+			Detail: detail,
+			URL:    "/?view=memory&source=" + id,
+		})
+	}
+	if err = agentRows.Err(); err != nil {
+		return assistantReply{}, err
+	}
+	if len(agentItems) > 0 {
+		reply.Items = append(reply.Items, agentItems...)
+		if !hasWorkflow {
+			reply.Answer = "I didn’t find a verified workflow for " + project.Name + ", but here is recent coding-agent activity."
+		}
+	}
+	return reply, nil
 }
 
 func agendaWindow(now time.Time, period string) (time.Time, time.Time) {

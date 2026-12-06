@@ -74,6 +74,8 @@ func (a *app) routes() http.Handler {
 		"POST /api/agent-contributions/{id}/{decision}": a.reviewAgentContribution,
 		"PATCH /api/sources/{id}/project":        a.correctImportProject,
 		"GET /api/connections/files/folders":     a.fileFolders,
+		"GET /api/connections/files/host-state":  a.hostFileState,
+		"POST /api/connections/files/host-sync":  a.hostSyncFiles,
 		"POST /api/connections/files/connect":    a.connectFiles,
 		"POST /api/connections/files/pause":      a.controlFiles,
 		"POST /api/connections/files/reindex":    a.controlFiles,

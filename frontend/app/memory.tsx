@@ -94,7 +94,7 @@ function MemorySearch({project}:{project:string}) {
         <Problem error={projects.error}/>
       </div>}
       {settings.data?.inference==="cloud"&&<label className="check"><input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
-        Allow the configured cloud model to receive this question and its retrieved excerpts for this search</label>}
+        Allow the cloud model to use this question and matching excerpts for this search</label>}
     </form>
     <Problem error={error}/>
     {busy&&<p role="status" className="muted">Searching your memory…</p>}
@@ -102,10 +102,10 @@ function MemorySearch({project}:{project:string}) {
       <h2>Answer</h2>
       <p className="preline">{answer.answer}</p>
       {answer.warning&&<p className="muted">{answer.warning}</p>}
-      {!!answer.context.projects?.length&&<p className="muted">Project context · {answer.context.projects.map(item=>item.name).join(", ")}</p>}
-      {!!answer.citations.length&&<><h3>Cited evidence</h3><Evidence sources={answer.citations} cited/></>}
+      {!!answer.context.projects?.length&&<p className="muted">Project · {answer.context.projects.map(item=>item.name).join(", ")}</p>}
+      {!!answer.citations.length&&<><h3>Supporting sources</h3><Evidence sources={answer.citations} cited/></>}
       {!!answer.results.length&&<div className="stack">
-        <Button variant="ghost" aria-expanded={showResults} onClick={()=>setShowResults(!showResults)}>Retrieved sources ({answer.results.length})</Button>
+        <Button variant="ghost" aria-expanded={showResults} onClick={()=>setShowResults(!showResults)}>Related sources ({answer.results.length})</Button>
         {showResults&&<Evidence sources={answer.results}/>}
       </div>}
     </div>}

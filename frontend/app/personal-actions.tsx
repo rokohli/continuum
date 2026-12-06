@@ -102,7 +102,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     if(created) { setID(created.id);onPrepared?.(created.id);await client.invalidateQueries(); }
   }
   return <section className="stack">
-    {id&&details.isPending&&<p role="status">Loading workflow…</p>}
+    {id&&details.isPending&&<p role="status">Loading proposal…</p>}
     {error&&<p role="alert" className="form-error">{error}</p>}
     {/^(?:Connect |Authorize |Select the (?:calendar|repository))/.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
     {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
@@ -113,47 +113,46 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
         {review.state==="expired"&&<p>Approval expired. Prepare a fresh proposal to review current details.</p>}
         {review.state==="completed"&&<p>Every required change was verified.</p>}
-        {review.state==="reports_ready"&&<p>All runner reports are available. Review suggested changes before applying them.</p>}
+        {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
-          {label(uncertain.tool)} needs a provider check before Continuum can confirm the outcome.</p>}
+          {label(uncertain.tool)} still needs to be checked.</p>}
         {(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
-          <details open={!!review.evidence.project||undefined}><summary>Supporting evidence</summary><div className="stack">
+          <details open={!!review.evidence.project||undefined}><summary>Supporting sources</summary><div className="stack">
             {review.evidence.reason&&<p>{review.evidence.reason}</p>}
             {review.evidence.taskTitle&&review.task&&<Button variant="ghost" onClick={()=>openTask(review.task!)}>{review.evidence.taskTitle}</Button>}
             {review.evidence.sourceTitle&&<p>{(review.source||review.evidence.sourceID)?
               <a href={"/?view=memory&source="+(review.source||review.evidence.sourceID)}>{review.evidence.sourceTitle}</a>:review.evidence.sourceTitle}
               {safeLink(review.evidence.sourceURL)&&<> · <a href={safeLink(review.evidence.sourceURL)}>Original source</a></>}</p>}
             {!!review.evidence.projectSources?.length&&<ul>{review.evidence.projectSources.map(source=><li key={source.id}>
-              <a href={"/?view=memory&source="+source.id}>{source.title||"Inspect indexed source"}</a>
+              <a href={"/?view=memory&source="+source.id}>{source.title||"Open source"}</a>
             </li>)}</ul>}
           </div></details>}
         {priorPlan&&<div className="stack"><strong>Changes since version {priorPlan.version}</strong>
-          {changes.length?<ul>{changes.map(change=><li key={change}>{change}</li>)}</ul>:<small>The action payloads match the previous version.</small>}
+          {changes.length?<ul>{changes.map(change=><li key={change}>{change}</li>)}</ul>:<small>The proposed actions are the same.</small>}
         </div>}
       </>}
       controls={<>
         {review.state==="awaiting_approval"&&<>
-          {!review.unavailable&&<Button disabled={busy} onClick={()=>void decide("approve")}>Approve version {review.version}</Button>}
+          {!review.unavailable&&<Button disabled={busy} onClick={()=>void decide("approve")}>{review.version>1?"Approve version "+review.version:"Approve"}</Button>}
           {review.steps.every(step=>step.tool!=="file.restore")&&<Button variant="outline" disabled={busy} onClick={revise}>Revise</Button>}
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
         </>}
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
         {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&
-          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check runner receipt":uncertain.tool==="calendar.create"?"Check calendar outcome":"Check outcome"}</Button>}
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"?"Check calendar outcome":"Check outcome"}</Button>}
         {["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
           <Button key={step.id} variant="outline" disabled={busy} onClick={()=>void restore(step)}>Review restore{step.payload.file?.displayPath?" · "+step.payload.file.displayPath:""}</Button>)}
-        {review.state==="running"&&!codingReview&&<small>A step in progress may finish after cancellation. Its receipt will remain here.</small>}
+        {review.state==="running"&&!codingReview&&<small>A step in progress may finish after cancellation. You can check its result here.</small>}
       </>}
-      technical={<p className="preline">Plan ID {review.id}<br/>Plan hash {review.plan_hash}</p>}
     />}
     {details.error&&<p role="alert" className="form-error">{message(details.error)}</p>}
     {!id&&<form className="panel stack workflow-editor" onSubmit={plan}>
       <h3>{replacing?"Revise proposal":codingEditor?"Coding steps":"Plan a workflow"}</h3>
       {codingEditor&&<p>Each run uses its reviewed snapshot. The next run starts after a report arrives. Apply and review any suggested patches separately.</p>}
       {suggestion&&source&&<p><a href={"/?view=memory&source="+source}>Inspect source attached from the daily briefing</a></p>}
-      {replacing&&<p role="status">Preparing a new version will supersede the unapproved plan. The new version needs your approval.</p>}
+      {replacing&&<p role="status">You’ll need to approve the revised proposal.</p>}
       {task&&<div className="inline"><span>Commitment · {taskDetail.data?.title??"Loading task…"}</span><Button type="button" variant="ghost" onClick={()=>selectTask("")}>Clear task</Button></div>}
       <Field title="Goal"><Textarea value={goal} onChange={e=>setGoal(e.target.value)} required={!task} maxLength={3000} placeholder="Create a project brief and schedule a review."/></Field>
       {taskDetail.data?.evidence.length? <Field title="Task evidence"><select value={source} onChange={e=>setSource(e.target.value)}>

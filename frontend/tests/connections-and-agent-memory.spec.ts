@@ -22,21 +22,34 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   const sampleRow = page.locator(".settings-list > li").filter({ hasText: "Sample data" });
   await expect(sampleRow.getByText("Connected", { exact: true })).toBeVisible();
 
-  // Local folders modal explains account ID mount config when unmounted.
+  // Local folders links to setup when folder access is unavailable.
   await page.getByRole("button", { name: "Choose folders", exact: true }).click();
   await expect(page.getByText("Folder access is not available for this account yet.")).toBeVisible();
-  await expect(page.getByText(/CONTINUUM_FILES_OWNER=/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "folder setup guide" })).toBeVisible();
   await page.getByRole("dialog", { name: "Local folders" }).getByRole("button", { name: "Close", exact: true }).click();
 
   // Coding agents are accessible directly inside Connections without going to Advanced.
   await page.getByRole("button", { name: "Manage coding agents", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Connect coding agents", exact: true })).toBeVisible();
+  await expect(page.getByText(/persistent MCP access/i).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Codex", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Claude Code", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Workspace access" })).toHaveCount(0);
+  await page.getByText("Manual & project-scoped tokens", { exact: true }).click();
   const workspaceAccess = page.getByRole("region", { name: "Workspace access" });
   await workspaceAccess.getByRole("button", { name: "Issue Codex token", exact: true }).click();
   await expect(workspaceAccess.getByLabel("Codex token", { exact: true })).toBeVisible();
   await expect(workspaceAccess.getByRole("button", { name: "Copy token", exact: true })).toBeVisible();
   await expect(workspaceAccess.getByRole("button", { name: "Copy MCP setup", exact: true })).toBeVisible();
   await expect(workspaceAccess.locator("small").getByText(/python3 scripts\/agent_memory\.py mcp-install codex/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reconnect Codex", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Disconnect Codex", exact: true })).toBeVisible();
+
+  // Advanced no longer duplicates Connect coding agents.
+  await page.getByRole("link", { name: "Advanced", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Agent memory audit", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Connect coding agents", exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
 
   // GitHub connected with 0 selected repos shows inline guidance and quick Choose repositories button.
   await page.route("**/api/connections", async route => {
@@ -62,7 +75,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("link", { name: "Connections and data", exact: true }).click();
   const githubRow = page.locator(".settings-list > li").filter({ hasText: "GitHub" });
-  await expect(githubRow.getByText("Connected · Select repositories to start syncing")).toBeVisible();
+  await expect(githubRow.getByText("Connected · Choose repositories to get started")).toBeVisible();
   await expect(githubRow.getByRole("button", { name: "Choose repositories", exact: true })).toBeVisible();
 });
 
@@ -84,7 +97,8 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
   expect(project).toBeTruthy();
 
   await page.getByRole("button", { name: "Manage coding agents", exact: true }).click();
-  await page.getByRole("combobox", { name: "Project for scoped access", exact: true }).selectOption(project.id);
+  await page.getByText("Manual & project-scoped tokens", { exact: true }).click();
+  await page.getByRole("combobox", { name: "Limit access to a project", exact: true }).selectOption(project.id);
   const scoped = page.getByRole("region", { name: "Project-only access" });
   await scoped.getByRole("button", { name: "Issue Codex token", exact: true }).click();
   const token = await scoped.getByLabel("Codex token", { exact: true }).inputValue();
@@ -141,10 +155,8 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
     await timeline.getByRole("button", { name: "Verify handoff", exact: true }).click();
     await expect(timeline.getByRole("button", { name: /MCP streaming check/ })).toContainText("Verified agent report from Codex");
 
-    // Confirm context read appears in Activity -> Activity tools -> Codex retrieval log.
-    await page.getByRole("button", { name: "Activity", exact: true }).click();
-    await page.getByRole("button", { name: "Activity tools", exact: true }).click();
-    await page.getByText("Codex retrieval log", { exact: true }).click();
+    await page.goto("/?view=settings#advanced");
+    await page.getByText("Coding agent retrieval log", { exact: true }).click();
     await page.getByText("Retrieval details", { exact: true }).first().click();
     await expect(page.getByText(/Codex read context .*session codex-e2e-s2/i)).toBeVisible();
   } finally {

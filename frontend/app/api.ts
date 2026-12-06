@@ -21,11 +21,11 @@ export type Source = {id:string;title:string;body:string;url:string;kind:string;
 export type TaskDetail = Task & {evidence:Source[];workflows:{id:string;goal:string;state:string}[];dependencies:Pick<Task,"id"|"title"|"status">[];review_evidence:Source[];related:Pick<Task,"id"|"title"|"status"|"origin">[];history:{id:number;status:string;reason:string;created_at:string}[]};
 export type Summary = {open:number;waiting:number;approval:number;done:number;demo:boolean;hasSources:boolean};
 export type FileAction = {path:string;destination?:string;displayPath?:string;displayDestination?:string;diff?:string;consequence?:string};
-export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;model?:string;wireModel?:string;fallbackAgent?:string;fallbackModel?:string;projectContext?:string;intent?:string;base?:string;minutes?:number};
+export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;thread?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;model?:string;wireModel?:string;fallbackAgent?:string;fallbackModel?:string;projectContext?:string;intent?:string;base?:string;minutes?:number};
 export type ActivityGroup = "approval"|"running"|"attention"|"history";
 export type Run = {id:string;title?:string;activity_group?:ActivityGroup;task?:string;account?:string;started_at?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;outcome?:Record<string,unknown>;has_outcome?:boolean;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
 export type Memory = {id:string;source?:string;source_title?:string;url?:string;statement:string;provenance:string;confidence:number;category:string;created_at:string;occurred_at?:string;invalidated_at?:string;resolution?:string};
-export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;sync_warning?:string;sync_state?:"syncing"|"retrying"|"queued"|"scheduled";sync_at?:string;initial_indexing?:boolean;needs_reconnect?:boolean;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>}};
+export type Connection = {id:string;provider:string;account:string;scopes:string;status:string;last_sync?:string;error:string;sync_warning?:string;sync_state?:"syncing"|"retrying"|"queued"|"scheduled";sync_at?:string;initial_indexing?:boolean;needs_reconnect?:boolean;config:{selected?:string[];exclude?:string[];historyDays?:number;writeFolders?:Record<string,boolean>;hostSync?:boolean}};
 export type Settings = {timezone:string;inference:string;model:string;embeddingModel:string;retentionDays:number;syncMinutes:number;dailyCents:number;codingProvider:string;codingMinutes:number;weekdayHours?:{start:string;end:string}};
 export const date = (v?:string, withTime=false) => v ? new Intl.DateTimeFormat(undefined, withTime ? {dateStyle:"medium",timeStyle:"short"} : {month:"short",day:"numeric"}).format(new Date(v)) : "—";
 export const pretty = (v:string) => v.replaceAll("_"," ").replace(/^./,x=>x.toUpperCase());
@@ -41,7 +41,7 @@ export function actionStatus(state:string) {
     queued:"Running", executing:"Running", running:"Running", verified:"Verified",
     completed:"Complete", reports_ready:"Reports ready", observed:"Awaiting review", partially_completed:"Partially complete",
     waiting:"Awaiting check", uncertain:"Awaiting check", failed:"Needs attention",
-    cancelling:"Waiting for the runner to stop",
+    cancelling:"Stopping",
   } as Record<string,string>)[state] ?? pretty(state);
 }
 

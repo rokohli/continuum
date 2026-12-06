@@ -22,7 +22,7 @@ Use local PostgreSQL 17 with pgvector, or temporarily publish the Compose databa
 
 ## Index local folders
 
-1. Start Continuum, sign in, then copy **Local account ID** from **Settings → Account**.
+1. Start Continuum, sign in, then copy **Local account ID** from **Settings → Advanced → Diagnostics and audit log**.
 2. Choose a dedicated folder containing the folders and documents you may want to index. Run with the optional read-only worker mount.
 
    ```sh
@@ -31,7 +31,7 @@ Use local PostgreSQL 17 with pgvector, or temporarily publish the Compose databa
    docker compose -f compose.yaml -f compose.files.yaml up --build -d
    ```
 
-3. In **Connections → Local files**, select **Choose folders** and enter one relative path per line. Use `.` to approve the entire mount. **Manage folders** lists indexed files and lets you change the selection. **Pause indexing** keeps the current index, and **Reindex files** checks the approved folders immediately. Periodic scans detect additions, edits, and deletions.
+3. In **Settings → Connections and data → Local files**, select **Choose folders**. Select **This folder** to approve the entire mount. **Manage Local files** lets you change the selection. **Pause file updates** keeps the current index, and **Check for file changes** checks the approved folders immediately. Periodic scans detect additions, edits, and deletions.
 4. Removing a folder from the list removes its indexed excerpts and derived records. **Revoke access → Remove imported data** removes the entire file connection and its derived data. Start the base stack with `make dev` to remove the worker mount as well.
 
 Continuum supports up to 32 non-overlapping folder trees inside the operator-selected mount. It indexes UTF-8 TXT, Markdown, CSV, LOG, JSON, common source code, and PDFs with embedded text. It skips hidden entries, symlinks, and files without supported text. Scans are bounded to 10,000 entries, 128 MiB of supported input, and 2,500 sections. Individual files are limited to 8 MiB with 256 KiB of extracted text. Citations retain the relative path and text section or PDF page. File memory is exempt from the provider retention window. Configure a trusted local Ollama server for semantic search. Cloud answers require consent on each search.

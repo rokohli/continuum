@@ -81,16 +81,83 @@ def project_for_read(port, headers, project=None):
     return result.get("project_id") if status == 200 else None
 
 
-def connect(agent):
+def default_connection_dir():
+    return Path.home() / ".continuum" / "agent-connections"
+
+
+def default_connection_path(agent, directory=None):
+    base = Path(directory) if directory is not None else default_connection_dir()
+    return base / f"{agent}.json"
+
+
+def write_persistent_connection(agent, port, token, scope="all-projects", directory=None):
+    target_dir = Path(directory) if directory is not None else default_connection_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.chmod(0o700)
+    path = default_connection_path(agent, target_dir)
+    payload = json.dumps({
+        "token": token,
+        "port": int(port),
+        "agent": agent,
+        "scope": scope,
+    }, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{agent}-", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.chmod(tmp_name, 0o600)
+        Path(tmp_name).replace(path)
+    except OSError:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def find_agent_executable(binary):
+    found = shutil.which(binary)
+    if found:
+        return found
+    for candidate_dir in (
+        Path.home() / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ):
+        candidate = candidate_dir / binary
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def register_mcp_server(agent, executable, connection_file, name="continuum", runner=subprocess.run):
+    script = str(Path(__file__).resolve().with_name("continuum_mcp.py"))
+    python_bin = sys.executable or "python3"
+    if agent == "codex":
+        runner([executable, "mcp", "remove", name], capture_output=True)
+        runner(
+            [executable, "mcp", "add", name, "--", python_bin, script, "--connection", str(connection_file)],
+            check=True,
+        )
+        return
+    if agent == "claude-code":
+        runner([executable, "mcp", "remove", "-s", "user", name], capture_output=True)
+        runner(
+            [executable, "mcp", "add", "-s", "user", name, "--", python_bin, script, "--connection", str(connection_file)],
+            check=True,
+        )
+        return
+    raise ValueError(f"Automatic MCP registration is unsupported for {agent}")
+
+
+def connect(agent, terminal=False):
     command = "claude" if agent == "claude-code" else "codex"
-    executable = shutil.which(command)
+    executable = find_agent_executable(command)
     if executable is None:
         sys.exit(f"The {command} CLI is not on PATH. Make it available before connecting.")
     port = local_port("CONTINUUM_WEB_PORT", "3000")
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     query = urlencode({"view": "settings", "connectAgent": agent, "connectHash": token_hash, "connectScope": "all"})
-    url = f"http://localhost:{port}/?{query}#advanced"
+    url = f"http://localhost:{port}/?{query}#connections"
     print(f"Confirm code {token_hash[-8:]} in Continuum to connect all projects.\n{url}", flush=True)
     webbrowser.open(url)
     deadline = time.monotonic() + 300
@@ -102,50 +169,73 @@ def connect(agent):
         if status == 200:
             if result.get("agent") != agent or result.get("scope") != "all-projects":
                 sys.exit("The browser approved a different connection. Start again.")
-            with tempfile.NamedTemporaryFile(mode="w", prefix="continuum-agent-") as credential:
-                json.dump({"token": token, "port": port}, credential)
-                credential.flush()
-                context = write_session_context(Path(credential.name).parent, port, token, name=Path(credential.name).name + ".context.json")
-                print("Connected to all projects. Continuum memory is loaded for this session.", flush=True)
-                environment = dict(os.environ, CONTINUUM_CONNECTION_FILE=credential.name)
-                try:
-                    sys.exit(subprocess.call(opening_command(executable, context, credential.name, Path(__file__).resolve()), env=environment))
-                finally:
-                    context.unlink(missing_ok=True)
+            if terminal:
+                with tempfile.NamedTemporaryFile(mode="w", prefix="continuum-agent-") as credential:
+                    json.dump({"token": token, "port": port}, credential)
+                    credential.flush()
+                    context = write_session_context(Path(credential.name).parent, port, token, name=Path(credential.name).name + ".context.json")
+                    print("Connected to all projects. Continuum memory is loaded for this session.", flush=True)
+                    environment = dict(os.environ, CONTINUUM_CONNECTION_FILE=credential.name)
+                    try:
+                        sys.exit(subprocess.call(opening_command(executable, context, credential.name, Path(__file__).resolve()), env=environment))
+                    finally:
+                        context.unlink(missing_ok=True)
+            connection_path = write_persistent_connection(agent, port, token)
+            register_mcp_server(agent, executable, connection_path)
+            print(
+                f"Connected {command} to Continuum shared memory via MCP ({connection_path}). "
+                f"Any new {command} session now has Continuum memory tools.",
+                flush=True,
+            )
+            return
         if status != 401:
             sys.exit("Continuum could not complete the connection. Verify the local web port and try again.")
         time.sleep(1)
     sys.exit("Connection window expired. Run the connect command again.")
 
 
-def mcp_install(agent, name, api_port, apply):
+def mcp_install(agent, name, api_port, apply, connection_file=None):
     script = str(Path(__file__).resolve().with_name("continuum_mcp.py"))
-    if agent == "codex":
-        cmd = [
-            "codex", "mcp", "add", name,
-            "--env", f"CONTINUUM_API_PORT={api_port}",
-            "--", "python3", script,
-        ]
-        if apply:
-            if shutil.which("codex") is None:
-                sys.exit("The codex CLI is not on PATH.")
-            subprocess.run(cmd, check=True)
-            print(f"Configured Codex MCP server '{name}'. Export CONTINUUM_AGENT_TOKEN in your shell before launching Codex.")
+    conn = str(connection_file) if connection_file else str(default_connection_path(agent))
+    has_conn_file = connection_file is not None or Path(conn).is_file()
+    if agent in ("codex", "claude-code"):
+        binary = "codex" if agent == "codex" else "claude"
+        base_cmd = [binary, "mcp", "add"]
+        if agent == "claude-code":
+            base_cmd.extend(["-s", "user"])
+        if has_conn_file:
+            cmd = base_cmd + [name, "--", "python3", script, "--connection", conn]
         else:
-            print("Run this command to register Continuum MCP in Codex (with CONTINUUM_AGENT_TOKEN in your shell environment):")
+            cmd = base_cmd + [name]
+            if agent == "codex":
+                cmd.extend(["--env", f"CONTINUUM_API_PORT={api_port}"])
+            else:
+                cmd.extend(["-e", f"CONTINUUM_API_PORT={api_port}"])
+            cmd.extend(["--", "python3", script])
+        if apply:
+            executable = find_agent_executable(binary)
+            if executable is None:
+                sys.exit(f"The {binary} CLI is not on PATH.")
+            if has_conn_file:
+                register_mcp_server(agent, executable, conn, name=name)
+                print(f"Configured {binary} MCP server '{name}' using {conn}.")
+            else:
+                exec_cmd = [executable] + cmd[1:]
+                subprocess.run(exec_cmd, check=True)
+                print(f"Configured {binary} MCP server '{name}'. Export CONTINUUM_AGENT_TOKEN in your shell before launching {binary}.")
+        else:
+            note = f"using {conn}" if has_conn_file else "with CONTINUUM_AGENT_TOKEN in your shell environment"
+            print(f"Run this command to register Continuum MCP in {binary} ({note}):")
             print(shlex.join(cmd))
         return
 
-    config = {
-        "mcpServers": {
-            name: {
-                "command": "python3",
-                "args": [script],
-                "env": {"CONTINUUM_API_PORT": str(api_port)},
-            }
-        }
-    }
-    print(f"Add this MCP server entry for {agent} (keeping CONTINUUM_AGENT_TOKEN in your environment):")
+    config_entry = {"command": "python3", "args": [script]}
+    if has_conn_file:
+        config_entry["args"].extend(["--connection", conn])
+    else:
+        config_entry["env"] = {"CONTINUUM_API_PORT": str(api_port)}
+    config = {"mcpServers": {name: config_entry}}
+    print(f"Add this MCP server entry for {agent}:")
     print(json.dumps(config, indent=2))
 
 
@@ -153,7 +243,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--connection", help="Use a connection file from a running connect command")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("connect", help="Connect in the browser and launch the agent").add_argument("agent", choices=("codex", "claude-code"))
+    connect_cmd = commands.add_parser("connect", help="Connect in the browser and configure persistent MCP access")
+    connect_cmd.add_argument("agent", choices=("codex", "claude-code"))
+    connect_cmd.add_argument("--terminal", action="store_true", help="Launch a one-off Terminal session instead of configuring MCP")
     context = commands.add_parser("context")
     context.add_argument("--project", help="Read tasks, decisions, and handoffs for this project ID")
     context.add_argument("--offset", type=int, default=0, help="Skip projects in the workspace directory")
@@ -167,18 +259,19 @@ def main():
     install = commands.add_parser("mcp-install", help="Show or run MCP registration for an agent")
     install.add_argument("agent", choices=("codex", "claude-code", "cursor", "antigravity"))
     install.add_argument("--name", default="continuum")
+    install.add_argument("--connection", help="Path to a persistent Continuum connection JSON file")
     install.add_argument("--api-port", type=int, default=local_port("CONTINUUM_API_PORT", os.environ.get("CONTINUUM_WEB_PORT", "8080")))
-    install.add_argument("--apply", action="store_true", help="Run the agent's MCP registration command (Codex)")
+    install.add_argument("--apply", action="store_true", help="Run the agent's MCP registration command (Codex or Claude Code)")
     args = parser.parse_args()
     if args.command == "connect":
-        connect(args.agent)
+        connect(args.agent, terminal=args.terminal)
         return
     if args.command == "mcp":
         from continuum_mcp import serve
         serve(connection_file=args.connection)
         return
     if args.command == "mcp-install":
-        mcp_install(args.agent, args.name, args.api_port, args.apply)
+        mcp_install(args.agent, args.name, args.api_port, args.apply, connection_file=args.connection)
         return
     credential = args.connection or os.environ.get("CONTINUUM_CONNECTION_FILE")
     if credential:

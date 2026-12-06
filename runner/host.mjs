@@ -4,9 +4,51 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { findCliExecutable, readDefaultCliModel, runLocalCli } from "./cli.mjs";
+import { addRunnerRepo, installRunnerService, loadRunnerEnv, printRunnerStatus, removeRunnerRepo, resolveAllowlist, uninstallRunnerService } from "./service.mjs";
 
+const subcommand = process.argv[2];
+if (subcommand === "install") {
+  installRunnerService(fileURLToPath(import.meta.url));
+  process.exit(0);
+}
+if (subcommand === "uninstall") {
+  uninstallRunnerService();
+  process.exit(0);
+}
+if (subcommand === "status") {
+  printRunnerStatus();
+  process.exit(0);
+}
+if (subcommand === "add-repo") {
+  const target = process.argv[3];
+  if (!target) {
+    console.error("Usage: node runner/host.mjs add-repo <path> [owner/repo]");
+    process.exit(1);
+  }
+  console.log(JSON.stringify(addRunnerRepo(target, process.argv[4])));
+  process.exit(0);
+}
+if (subcommand === "remove-repo") {
+  const slug = process.argv[3];
+  if (!slug) {
+    console.error("Usage: node runner/host.mjs remove-repo <owner/repo>");
+    process.exit(1);
+  }
+  console.log(JSON.stringify(removeRunnerRepo(slug)));
+  process.exit(0);
+}
+if (subcommand !== undefined) {
+  console.error("Usage: node runner/host.mjs [install|uninstall|status|add-repo|remove-repo]");
+  process.exit(1);
+}
+
+loadRunnerEnv();
+
+const runnerMode = (process.env.CODING_RUNNER_MODE || "local-cli").toLowerCase();
 const spool = resolve(process.env.CODING_SPOOL || ".continuum/coding");
-const allowlist = JSON.parse(process.env.CODING_LOCAL_REPOS || "{}");
+const allowlist = resolveAllowlist();
 const image = process.env.CODING_IMAGE || "continuum-coding:local";
 const uid = process.getuid?.() || 1000;
 const gid = process.getgid?.() || 1000;
@@ -15,17 +57,28 @@ const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const commitID = /^[0-9a-f]{40}$/;
 const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
 const providers = {
-  codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",intents:["coding","review","triage"]},
-  claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",intents:["coding","review","triage"]},
+  codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",cli:"codex",intents:["coding","review","triage"]},
+  claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",cli:"claude",intents:["coding","review","triage"]},
   grok:{key:"XAI_API_KEY",model:"CONTINUUM_GROK_MODEL",binary:"/usr/local/bin/grok",intents:["review","triage"]},
   antigravity:{key:"GEMINI_API_KEY",model:"CONTINUUM_ANTIGRAVITY_MODEL",wireModel:"CONTINUUM_GEMINI_MODEL",binary:"/usr/local/bin/agy",intents:["review","triage"]},
 };
 const experimental = new Set((process.env.CODING_EXPERIMENTAL_PROVIDERS ?? "").split(",").map(item=>item.trim()));
 const installed = new Set();
 let checkedImage;
+function providerModel(agent) {
+  const provider = Object.hasOwn(providers,agent) ? providers[agent] : null;
+  if (!provider) return "";
+  if (runnerMode === "local-cli" && provider.cli) return readDefaultCliModel(agent);
+  return process.env[provider.model] ?? "";
+}
 function providerAvailable(agent,model,intent,wireModel) {
   const provider = Object.hasOwn(providers,agent) ? providers[agent] : null;
-  return provider && provider.intents.includes(intent) && !!process.env[provider.key] &&
+  if (!provider || !provider.intents.includes(intent)) return false;
+  if (runnerMode === "local-cli" && provider.cli) {
+    const cliModel = readDefaultCliModel(agent);
+    return !!findCliExecutable(provider.cli) && modelName.test(cliModel) && (!model || model === cliModel);
+  }
+  return !!process.env[provider.key] &&
     modelName.test(process.env[provider.model] ?? "") && (!model || model === process.env[provider.model]) &&
     (!provider.binary || experimental.has(agent) && installed.has(agent)) &&
     (!provider.wireModel || modelName.test(wireModel ?? "") && wireModel === process.env[provider.wireModel]);
@@ -108,23 +161,29 @@ async function publishRegistry() {
     } catch { /* Omit unavailable checkouts. */ }
   }
   let configured = [];
-  try {
-    const imageID = docker(["image","inspect","--format","{{.Id}}",image]).trim();
-    if (imageID !== checkedImage) {
-      installed.clear();
-      for (const [agent,{binary}] of Object.entries(providers)) {
-        if (!binary || !experimental.has(agent)) continue;
-        try {
-          docker(["run","--rm",...sandbox,"--network","none",image,"/usr/bin/test","-x",binary]);
-          installed.add(agent);
-        } catch { /* An unprovisioned adapter remains unavailable. */ }
+  if (runnerMode === "local-cli") {
+    configured = Object.entries(providers).flatMap(([agent, { intents }]) =>
+      providerAvailable(agent, undefined, intents[0]) ?
+        [{ agent, model: providerModel(agent), intents }] : []);
+  } else {
+    try {
+      const imageID = docker(["image","inspect","--format","{{.Id}}",image]).trim();
+      if (imageID !== checkedImage) {
+        installed.clear();
+        for (const [agent,{binary}] of Object.entries(providers)) {
+          if (!binary || !experimental.has(agent)) continue;
+          try {
+            docker(["run","--rm",...sandbox,"--network","none",image,"/usr/bin/test","-x",binary]);
+            installed.add(agent);
+          } catch { /* An unprovisioned adapter remains unavailable. */ }
+        }
+        checkedImage = imageID;
       }
-      checkedImage = imageID;
-    }
-    configured = Object.entries(providers).flatMap(([agent,{model,wireModel,intents,binary}]) =>
-      providerAvailable(agent,undefined,intents[0],process.env[wireModel]) ?
-        [{agent,model:process.env[model],wireModel:process.env[wireModel],intents,experimental:!!binary}] : []);
-  } catch { /* The image is not ready. */ }
+      configured = Object.entries(providers).flatMap(([agent,{model,wireModel,intents,binary}]) =>
+        providerAvailable(agent,undefined,intents[0],process.env[wireModel]) ?
+          [{agent,model:process.env[model],wireModel:process.env[wireModel],intents,experimental:!!binary}] : []);
+    } catch { /* The image is not ready. */ }
+  }
   const tmp = join(registry,".pending");
   await writeFile(tmp,JSON.stringify({updatedAt:new Date().toISOString(),repositories,providers:configured}),{mode:0o644});
   await chmod(tmp,0o644);
@@ -134,12 +193,12 @@ async function publishRegistry() {
 async function run(dir, id) {
   const names = Object.fromEntries(["agent","gateway","network","verify"].map(kind => [kind,"continuum-"+kind+"-"+id]));
   if (await exists(join(dir, "started"))) {
-    cleanup(names);
-    await publish(dir,{status:"uncertain",result:{error:"Runner restarted during execution. Confirm that the previous sandbox stopped."}});
+    if (runnerMode !== "local-cli") cleanup(names);
+    await publish(dir,{status:"uncertain",result:{error:"Runner restarted during execution. Confirm that the previous runner stopped."}});
     return;
   }
   await writeFile(join(dir,"started"),"",{flag:"wx",mode:0o600});
-  let root, repository, branch, checkout;
+  let root, repository, branch, checkout, usedDocker = false;
   let selected, selectedModel, providerStarted, usage;
   let output = {status:"failed",result:{error:"Coding setup failed"}};
   let logBytes = 0;
@@ -168,8 +227,8 @@ async function run(dir, id) {
       selected = p.fallbackAgent;
       await log("routing",{requested:p.agent,selected,reason:"Approved provider unavailable before launch"});
     }
-    const {key,model,wireModel} = providers[selected];
-    selectedModel = process.env[model];
+    const {key,model,wireModel,cli} = providers[selected];
+    selectedModel = providerModel(selected);
     if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
     repository = await realpath(allowlist[p.repository]);
     const top = git(["-C",repository,"rev-parse","--show-toplevel"]).trim();
@@ -187,64 +246,101 @@ async function run(dir, id) {
     await mkdir(workspace);
     command("tar",["-xf",archive,"-C",workspace]);
     await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
-    await log("sandbox",{base,repo:p.repository,provider:selected,intent:p.intent});
-    docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
-    docker(["run","-d","--name",names.gateway,...sandbox,"--network","bridge","--env",key,"--env",model,
-      ...(wireModel ? ["--env",wireModel] : []),
-      "--env","CONTINUUM_CALL_LIMIT=20",image,"node","/opt/continuum/gateway.mjs"]);
-    docker(["network","connect","--alias","gateway",names.network,names.gateway]);
-    if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
-      output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
-      return;
-    }
-    const mount = p.intent === "coding" ? workspace+":/work:rw" : workspace+":/work:ro";
-    providerStarted = Date.now();
-    const child = spawn("docker",["run","--rm","-i","--name",names.agent,...sandbox,"--network",names.network,
-      "--env",model,"--env","CONTINUUM_CLAUDE_BUDGET","--volume",mount,image],{stdio:["pipe","pipe","pipe"]});
-    child.stdin.on("error",()=>{});
-    child.stdin.end(JSON.stringify({id,deadline:request.deadline,action:{agent:selected,intent:p.intent,prompt:p.prompt,projectContext:p.projectContext}}));
-    child.stderr.resume();
-    const exited = new Promise(resolve => { child.on("close",resolve); child.on("error",()=>resolve(-1)); });
-    let cancelled = false;
-    let stopped = false;
-    const check = setInterval(async () => {
-      if (!cancelled && (stopping || Date.now()>=deadline || await exists(join(dir,"cancel")))) {
-        cancelled = true;
-        stopped = spawnSync("docker",["rm","-f",names.agent],{stdio:"ignore",timeout:15000}).status===0;
-        child.kill();
-      }
-    },500);
-    let result;
-    try {
-      const lines = createInterface({input:child.stdout});
-      for await (const line of lines) {
-        if (line.length > 100000) continue;
-        try {
-          const e = JSON.parse(line);
-          if (e.stage === "result") result=e.data;
-          else {
-            if (e.stage === "usage") usage=reportedUsage(e.data,selected);
-            await log(e.stage,e.data);
-          }
-        } catch {
-          // SDK stderr and non-JSON diagnostic output are excluded from the event stream.
-        }
-      }
-      const code = await exited;
-      if (cancelled) {
-        output = stopped ? {status:"cancelled",result:{summary:"Sandbox stop confirmed"}} :
-          {status:"uncertain",result:{error:"Sandbox stop could not be confirmed"}};
+    const useLocalCli = runnerMode === "local-cli" && !!cli;
+    await log("sandbox",{base,repo:p.repository,provider:selected,intent:p.intent,mode:useLocalCli?"local-cli":"docker"});
+    let result, diff;
+    if (useLocalCli) {
+      const executable = findCliExecutable(cli);
+      if (!executable) throw new Error(`${selected} CLI is unavailable`);
+      if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
+        output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
         return;
       }
-      if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
-    } finally { clearInterval(check); }
-    // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
-    const diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
-      "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
-      "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
+      const abortController = new AbortController();
+      const check = setInterval(async () => {
+        if (!abortController.signal.aborted && (stopping || Date.now()>=deadline || await exists(join(dir,"cancel")))) {
+          abortController.abort();
+        }
+      },500);
+      providerStarted = Date.now();
+      try {
+        const outcome = await runLocalCli({
+          agent:selected, executable, workspace, intent:p.intent, model:selectedModel,
+          prompt:p.prompt, projectContext:p.projectContext, signal:abortController.signal,
+          emit: async (stage, data) => {
+            if (stage === "usage") usage = reportedUsage(data, selected);
+            await log(stage, data);
+          },
+        });
+        if (outcome.cancelled) {
+          output = outcome.stopped ? {status:"cancelled",result:{summary:"CLI stop confirmed"}} :
+            {status:"uncertain",result:{error:"CLI stop could not be confirmed"}};
+          return;
+        }
+        result = outcome.report;
+      } finally {
+        clearInterval(check);
+      }
+      diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
+    } else {
+      usedDocker = true;
+      docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
+      docker(["run","-d","--name",names.gateway,...sandbox,"--network","bridge","--env",key,"--env",model,
+        ...(wireModel ? ["--env",wireModel] : []),
+        "--env","CONTINUUM_CALL_LIMIT=20",image,"node","/opt/continuum/gateway.mjs"]);
+      docker(["network","connect","--alias","gateway",names.network,names.gateway]);
+      if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
+        output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
+        return;
+      }
+      const mount = p.intent === "coding" ? workspace+":/work:rw" : workspace+":/work:ro";
+      providerStarted = Date.now();
+      const child = spawn("docker",["run","--rm","-i","--name",names.agent,...sandbox,"--network",names.network,
+        "--env",model,"--env","CONTINUUM_CLAUDE_BUDGET","--volume",mount,image],{stdio:["pipe","pipe","pipe"]});
+      child.stdin.on("error",()=>{});
+      child.stdin.end(JSON.stringify({id,deadline:request.deadline,action:{agent:selected,intent:p.intent,prompt:p.prompt,projectContext:p.projectContext}}));
+      child.stderr.resume();
+      const exited = new Promise(resolve => { child.on("close",resolve); child.on("error",()=>resolve(-1)); });
+      let cancelled = false;
+      let stopped = false;
+      const check = setInterval(async () => {
+        if (!cancelled && (stopping || Date.now()>=deadline || await exists(join(dir,"cancel")))) {
+          cancelled = true;
+          stopped = spawnSync("docker",["rm","-f",names.agent],{stdio:"ignore",timeout:15000}).status===0;
+          child.kill();
+        }
+      },500);
+      try {
+        const lines = createInterface({input:child.stdout});
+        for await (const line of lines) {
+          if (line.length > 100000) continue;
+          try {
+            const e = JSON.parse(line);
+            if (e.stage === "result") result=e.data;
+            else {
+              if (e.stage === "usage") usage=reportedUsage(e.data,selected);
+              await log(e.stage,e.data);
+            }
+          } catch {
+            // SDK stderr and non-JSON diagnostic output are excluded from the event stream.
+          }
+        }
+        const code = await exited;
+        if (cancelled) {
+          output = stopped ? {status:"cancelled",result:{summary:"Sandbox stop confirmed"}} :
+            {status:"uncertain",result:{error:"Sandbox stop could not be confirmed"}};
+          return;
+        }
+        if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
+      } finally { clearInterval(check); }
+      // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
+      diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
+        "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
+        "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
+    }
     if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
     const files = (diff ?? "").split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
-      const path=line.slice(4).replace(/^([ab]\/(work|base)\/)/,"");
+      const path=line.slice(4).replace(/^([ab]\/(work|base|workspace|baseline)\/)/,"");
       return path==="/dev/null"?[]:[path];
     }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
     output = {status:"observed",result:{...result,base,files,diff:diff!==null&&diff.length<500000?diff:undefined,
@@ -255,7 +351,7 @@ async function run(dir, id) {
   } finally {
     if (providerStarted) Object.assign(output.result,{provider:selected,model:selectedModel,
       elapsedMs:Date.now()-providerStarted,usage:usage??reportedUsage()});
-    cleanup(names);
+    if (usedDocker) cleanup(names);
     if (repository && checkout && checkout.startsWith(root ?? "-")) {
       try { git(["-C",repository,"worktree","remove","--force",checkout]); } catch {
         console.error("Unable to unregister scratch Git worktree", checkout);

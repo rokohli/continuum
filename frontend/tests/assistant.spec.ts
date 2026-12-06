@@ -180,13 +180,13 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await expect(dialog.locator('time[datetime="2026-11-27T10:00:00-08:00"]')).toBeVisible();
   const reviewMs = Math.round(performance.now()-reviewStart);
   const evidenceStart=performance.now();
-  await dialog.getByText("Supporting evidence",{exact:true}).click();
+  await dialog.getByText("Supporting sources",{exact:true}).click();
   await expect(dialog.getByText("A confirmed review request is due soon.")).toBeVisible();
   console.info("review_open_ms=%d evidence_open_ms=%d", reviewMs,Math.round(performance.now()-evidenceStart));
   if (process.env.CONTINUUM_SCREENSHOTS) {
     await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"workflow-review.png"),animations:"disabled"});
   }
-  await dialog.getByRole("button",{name:"Approve version 1"}).click();
+  await dialog.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(dialog.getByRole("button",{name:"Check calendar outcome"})).toBeVisible();
   await expect(dialog.getByRole("status")).toHaveText("Awaiting check");
   await page.getByRole("button",{name:"Activity",exact:true}).click();
@@ -260,10 +260,10 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   const ask=page.getByLabel("Ask Continuum");
   const submit=async(message:string)=>{await ask.fill(message);await ask.press("Enter");};
   await submit(initial);
-  await expect(page.getByRole("button",{name:"Approve version 1"})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Approve",exact:true})).toBeVisible();
   await submit(correction);
   await expect(page.getByText("This proposal was replaced.")).toBeVisible();
-  await expect(page.getByRole("button",{name:"Approve version 1"})).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"Approve",exact:true})).toHaveCount(0);
   const review=page.getByRole("article",{name:"Action review"});
   await expect(review.getByText("Second survey",{exact:true})).toBeVisible();
   await expect(review.getByText(/Reeds: 14/).first()).toBeVisible();
@@ -279,7 +279,7 @@ test("Cloud authorization is explicit and resets after each Home message",async 
   await page.getByLabel("Password").fill("Synthetic inference policy passphrase");
   await page.route("**/api/settings",route=>route.fulfill({json:{inference:"cloud"}}));
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const consent=page.getByRole("checkbox",{name:/Allow cloud processing/});
+  const consent=page.getByRole("checkbox",{name:/Allow the cloud model/});
   const ask=page.getByLabel("Ask Continuum");
   const requests:boolean[]=[];
   await page.route("**/api/assistant/turn",route=>{

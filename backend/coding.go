@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,8 +21,21 @@ func codingOwner(owner string) bool { return owner == os.Getenv("CODING_OWNER_ID
 
 func codingSpool() string { return os.Getenv("CODING_SPOOL") }
 func codingRepos() []string {
+	raw := strings.TrimSpace(os.Getenv("CODING_REPOSITORIES"))
+	if raw == "" || raw == "*" {
+		registry := loadCodingRegistry()
+		repos := make([]string, 0, len(registry.Repositories))
+		for repo := range registry.Repositories {
+			repo = strings.ToLower(strings.TrimSpace(repo))
+			if validRepo(repo) {
+				repos = append(repos, repo)
+			}
+		}
+		slices.Sort(repos)
+		return repos
+	}
 	repos := []string{}
-	for _, repo := range strings.Split(os.Getenv("CODING_REPOSITORIES"), ",") {
+	for _, repo := range strings.Split(raw, ",") {
 		repo = strings.ToLower(strings.TrimSpace(repo))
 		if validRepo(repo) {
 			repos = append(repos, repo)
@@ -139,31 +153,197 @@ func (a *app) codingHistory(ctx context.Context, owner, intent string) (map[[2]s
 	return history, rows.Err()
 }
 
+func codingAgentInfo(agent string) (provider, label string, ok bool) {
+	switch agent {
+	case "codex":
+		return "codex", "Codex", true
+	case "claude", "claude-code":
+		return "claude-code", "Claude Code", true
+	case "grok":
+		return "grok", "Grok Build", true
+	case "antigravity":
+		return "antigravity", "Google Antigravity", true
+	default:
+		return "", "", false
+	}
+}
+
+func stringFieldList(raw any, limit int) []string {
+	items, ok := raw.([]any)
+	if !ok {
+		if strs, ok := raw.([]string); ok {
+			out := make([]string, 0, min(limit, len(strs)))
+			for _, s := range strs {
+				if s = strings.TrimSpace(s); s != "" && len(out) < limit {
+					out = append(out, truncate(s, 240))
+				}
+			}
+			return out
+		}
+		return nil
+	}
+	out := make([]string, 0, min(limit, len(items)))
+	for _, item := range items {
+		if len(out) >= limit {
+			break
+		}
+		switch v := item.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				out = append(out, truncate(s, 240))
+			}
+		case map[string]any:
+			cmd, _ := v["command"].(string)
+			cmd = strings.TrimSpace(cmd)
+			if cmd == "" {
+				continue
+			}
+			if code, ok := v["exitCode"].(float64); ok {
+				cmd = fmt.Sprintf("%s (exit %d)", cmd, int(code))
+			}
+			out = append(out, truncate(cmd, 240))
+		}
+	}
+	return out
+}
+
+func (a *app) recordCodingRunHandoff(ctx context.Context, tx pgx.Tx, r runRecord, result map[string]any) error {
+	if r.Connection != "" || r.Payload.Repository == "" || len(result) == 0 {
+		return nil
+	}
+	summary, _ := result["summary"].(string)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil
+	}
+	providerName, _ := result["provider"].(string)
+	if providerName == "" {
+		providerName = r.Payload.Agent
+	}
+	provider, label, ok := codingAgentInfo(providerName)
+	if !ok {
+		return nil
+	}
+	repoID := strings.ToLower(strings.TrimSpace(r.Payload.Repository))
+	if !validRepo(repoID) {
+		return nil
+	}
+	var connectionID, projectID string
+	if _, err := tx.Exec(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,$2,$3,'paused') ON CONFLICT(owner,provider) DO NOTHING`, r.Owner, provider, label); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2`, r.Owner, provider).Scan(&connectionID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'repository',$2,$3) ON CONFLICT(owner,kind,identifier) DO NOTHING`, r.Owner, repoID, r.Payload.Repository); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier=$2`, r.Owner, repoID).Scan(&projectID); err != nil {
+		return err
+	}
+
+	session, _ := result["session"].(string)
+	session = strings.TrimSpace(session)
+	if session == "" {
+		session = "coding-run-" + r.ID
+	}
+	model, _ := result["model"].(string)
+	if model == "" {
+		model = r.Payload.Model
+	}
+	var refs []string
+	refs = append(refs, "run:"+r.ID)
+	if r.Payload.Base != "" {
+		refs = append(refs, "base:"+r.Payload.Base)
+	}
+	if model != "" {
+		refs = append(refs, "model:"+model)
+	}
+	title := strings.TrimSpace(strings.SplitN(r.Payload.Prompt, "\n", 2)[0])
+	if title == "" {
+		title = r.Payload.Repository + " " + r.Payload.Intent
+	}
+	handoff := agentHandoff{
+		Title:     truncate(title, 200),
+		Summary:   truncate(summary, 3500),
+		Goal:      truncate(strings.TrimSpace(r.Payload.Prompt), 1000),
+		Artifacts: stringFieldList(result["files"], 20),
+		Tests:     append(stringFieldList(result["tests"], 10), stringFieldList(result["commands"], 10)...),
+		Refs:      refs,
+	}
+	if len(handoff.Tests) > 20 {
+		handoff.Tests = handoff.Tests[:20]
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"Role":    "assistant",
+		"State":   "agent_reported",
+		"Session": truncate(session, 120),
+		"RunID":   r.ID,
+		"Handoff": handoff,
+	})
+	bodyParts := []string{label + " coding run (agent-reported)", handoff.Goal, handoff.Summary}
+	for _, list := range [][]string{handoff.Artifacts, handoff.Tests, handoff.Refs} {
+		if len(list) > 0 {
+			bodyParts = append(bodyParts, strings.Join(list, "\n"))
+		}
+	}
+	bodyText := strings.Join(bodyParts, "\n")
+	hash := digest([]byte(bodyText))
+	remote := "coding-run:" + r.ID
+	var sourceID string
+	err := tx.QueryRow(ctx, `INSERT INTO sources(id,owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT id,$1,$2,$3,'agent_handoff',$4,$5,'/?view=memory&source='||id,now(),$6,$7 FROM (SELECT gen_random_uuid() id) fresh
+ ON CONFLICT(owner,connection,remote_id) DO NOTHING RETURNING id`,
+		r.Owner, connectionID, remote, handoff.Title, bodyText, meta, hash).Scan(&sourceID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,'agent_reported') ON CONFLICT DO NOTHING`, r.Owner, sourceID, projectID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, r.Owner, label+" coding run recorded agent_handoff "+sourceID+" for "+projectID)
+	return err
+}
+
 func (a *app) codingHandoffs(ctx context.Context, owner, repository, prompt string) (string, error) {
 	var notes string
 	err := a.db.QueryRow(ctx, `WITH candidates AS (
- (SELECT s.id,'source' origin,left(s.title,160) title,left(s.metadata#>>'{Handoff,summary}',360) summary,s.occurred_at
- FROM sources s WHERE s.owner=$1 AND s.kind='agent_handoff' AND NOT s.suppressed
+ (SELECT s.id,'source' origin,left(s.title,160) title,
+ left(concat_ws(E'\n',
+  nullif(s.metadata#>>'{Handoff,summary}',''),
+  CASE WHEN coalesce(s.metadata#>>'{Handoff,remaining}','')<>'' THEN 'Remaining: '||left(s.metadata#>>'{Handoff,remaining}',180) END,
+  CASE WHEN coalesce(s.metadata#>>'{Handoff,next_action}','')<>'' THEN 'Next: '||left(s.metadata#>>'{Handoff,next_action}',180) END
+ ),520) summary,
+ s.occurred_at,
+ CASE WHEN s.kind='agent_decision' AND s.metadata->>'State'='approved' THEN 1 ELSE 0 END AS priority
+ FROM sources s WHERE s.owner=$1 AND s.kind IN('agent_handoff','agent_decision') AND NOT s.suppressed
+ AND coalesce(s.metadata->>'State','')<>'rejected'
  AND EXISTS(SELECT 1 FROM source_entities x JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
  WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
- AND e.kind IN('project','repository') AND e.identifier=$2
+ AND e.kind IN('project','repository') AND lower(e.identifier)=lower($2)
  AND NOT EXISTS(SELECT 1 FROM source_entities excluded
  WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))
  ORDER BY s.occurred_at DESC,s.id LIMIT 12)
  UNION ALL
- (SELECT id,'run',left(outcome->>'provider',40)||' report',left(outcome->>'summary',360),created_at
+ (SELECT id,'run',left(outcome->>'provider',40)||' report',left(outcome->>'summary',360),created_at,0 AS priority
  FROM runs WHERE owner=$1 AND tool='coding.run' AND connection IS NULL AND state='observed'
- AND payload->>'repository'=$2 AND outcome->>'summary'<>'' AND outcome->>'provider' IN('codex','claude','grok','antigravity')
+ AND lower(payload->>'repository')=lower($2) AND outcome->>'summary'<>'' AND outcome->>'provider' IN('codex','claude','grok','antigravity')
+ AND NOT EXISTS(SELECT 1 FROM sources s2 WHERE s2.owner=runs.owner AND s2.remote_id='coding-run:'||runs.id::text)
  ORDER BY created_at DESC,id LIMIT 12)
  ), prompt_terms AS (
  SELECT tsvector_to_array(to_tsvector('english',$3)) AS terms
- ), ranked AS (
+ ), scored AS (
  SELECT c.*, (SELECT count(*) FROM unnest(tsvector_to_array(to_tsvector('english',c.title||' '||c.summary))) word
  WHERE word=ANY(p.terms)) AS relevance
  FROM candidates c CROSS JOIN prompt_terms p
- ORDER BY relevance DESC,occurred_at DESC,id LIMIT 2
- ) SELECT coalesce(string_agg(title||' ['||origin||' '||id||']'||E'\n'||summary,E'\n\n'
- ORDER BY relevance DESC,occurred_at DESC,id),'') FROM ranked`, owner, repository, prompt).Scan(&notes)
+ ), ranked AS (
+ SELECT * FROM scored
+ ORDER BY (relevance>0) DESC, relevance DESC, priority DESC, occurred_at DESC, id LIMIT 3
+ ) SELECT left(coalesce(string_agg(title||' ['||origin||' '||id||']'||E'\n'||summary,E'\n\n'
+ ORDER BY (relevance>0) DESC, relevance DESC, priority DESC, occurred_at DESC, id),''),2200) FROM ranked`, owner, repository, prompt).Scan(&notes)
 	return notes, err
 }
 
@@ -175,10 +355,14 @@ func (a *app) sealCodingAction(ctx context.Context, owner string, p *action, dem
 		}
 		return 0, nil
 	}
-	if codingSpool() == "" || len(codingRepos()) == 0 {
+	if codingSpool() == "" {
 		return 409, errors.New("Enable the isolated runner before requesting a live run")
 	}
-	if !codingOwner(owner) || !allowedCodingRepo(p.Repository) {
+	if !codingOwner(owner) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
+	}
+	rawRepos := strings.TrimSpace(os.Getenv("CODING_REPOSITORIES"))
+	if rawRepos != "" && rawRepos != "*" && !allowedCodingRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	var history map[[2]string]codingProviderStatus
@@ -191,6 +375,9 @@ func (a *app) sealCodingAction(ctx context.Context, owner string, p *action, dem
 	}
 	if err := bindCodingSnapshot(p, loadCodingRegistry(), history); err != nil {
 		return 409, err
+	}
+	if !allowedCodingRepo(p.Repository) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
 	return 500, err
@@ -232,14 +419,19 @@ func (a *app) codingInfo(w http.ResponseWriter, r *http.Request) {
 	repos := []string{}
 	providers := []codingRunnerProvider{}
 	available := false
+	var updatedAt *time.Time
 	enabled := codingOwner(uid(r)) && codingSpool() != ""
 	if enabled {
 		repos = codingRepos()
 		registry := loadCodingRegistry()
 		available = !registry.UpdatedAt.IsZero()
+		if available {
+			ts := registry.UpdatedAt
+			updatedAt = &ts
+		}
 		providers = append(providers, registry.Providers...)
 	}
-	encode(w, 200, map[string]any{"enabled": enabled, "available": available, "repositories": repos, "providers": providers, "codexCli": codex == nil, "claudeCli": claude == nil})
+	encode(w, 200, map[string]any{"enabled": enabled, "available": available, "updatedAt": updatedAt, "repositories": repos, "providers": providers, "codexCli": codex == nil, "claudeCli": claude == nil})
 }
 
 func atomicFile(path string, payload []byte) error {

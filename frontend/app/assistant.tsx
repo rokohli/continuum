@@ -317,7 +317,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
           <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
         {settings?.inference==="cloud"&&<label className="check">
           <input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
-          Allow cloud processing of this message, recent conversation, and retrieved context
+          Allow the cloud model to use this message, recent conversation, and related excerpts
         </label>}
       </form>
 

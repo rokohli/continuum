@@ -7,8 +7,8 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_launcher import launcher_server
-from agent_memory import opening_command, write_session_context
+from agent_launcher import configure_mcp, launcher_server, scan_host_folders
+from agent_memory import opening_command, register_mcp_server, write_persistent_connection, write_session_context
 
 
 class LauncherTest(unittest.TestCase):
@@ -80,6 +80,87 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(saved["projects"], projects)
         self.assertEqual([record["title"] for record in saved["handoffs"]], ["Latest"])
         self.assertIn("shortened", saved["notice"])
+
+    def test_persistent_mcp_configuration_writes_private_connection_and_registers_cli(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+
+        with tempfile.TemporaryDirectory() as directory:
+            conn_path = configure_mcp("codex", "/opt/homebrew/bin/codex", "secret-token", 3000, directory=directory, runner=fake_run)
+            saved = json.loads(conn_path.read_text())
+            self.assertEqual(saved["token"], "secret-token")
+            self.assertEqual(saved["port"], 3000)
+            self.assertEqual(saved["agent"], "codex")
+            self.assertEqual(saved["scope"], "all-projects")
+            self.assertEqual(conn_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(calls[0][0], ["/opt/homebrew/bin/codex", "mcp", "remove", "continuum"])
+            self.assertEqual(calls[1][0][:4], ["/opt/homebrew/bin/codex", "mcp", "add", "continuum"])
+            self.assertIn("--connection", calls[1][0])
+            self.assertIn(str(conn_path), calls[1][0])
+
+            calls.clear()
+            claude_conn = write_persistent_connection("claude-code", 3000, "claude-token", directory=directory)
+            register_mcp_server("claude-code", "/usr/local/bin/claude", claude_conn, runner=fake_run)
+            self.assertEqual(calls[0][0], ["/usr/local/bin/claude", "mcp", "remove", "-s", "user", "continuum"])
+            self.assertEqual(calls[1][0][:7], ["/usr/local/bin/claude", "mcp", "add", "-s", "user", "continuum", "--"])
+
+    def test_default_launcher_server_configures_mcp_without_terminal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("agent_launcher.request", return_value=(200, {"agent": "claude-code", "scope": "all-projects"})):
+                with patch("agent_launcher.configure_mcp", return_value=Path(directory) / "claude-code.json") as mock_mcp:
+                    with launcher_server(3000, {"claude-code": "/test/claude"}, port=0) as server:
+                        worker = Thread(target=server.serve_forever)
+                        worker.start()
+                        try:
+                            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                            conn.request("POST", "/prepare", json.dumps({"agent": "claude-code"}), {
+                                "Origin": "http://localhost:3000", "Content-Type": "application/json",
+                            })
+                            prep = json.loads(conn.getresponse().read())
+                            conn.request("POST", "/launch", json.dumps(prep), {
+                                "Origin": "http://localhost:3000", "Content-Type": "application/json",
+                            })
+                            res = json.loads(conn.getresponse().read())
+                            conn.close()
+                            self.assertTrue(res["configured"])
+                            self.assertEqual(res["method"], "mcp")
+                            self.assertTrue(res["connectionFile"].endswith("claude-code.json"))
+                            mock_mcp.assert_called_once()
+                        finally:
+                            server.shutdown()
+                            worker.join()
+
+    def test_scan_host_folders_skips_hidden_symlinks_and_unchanged_checkpoints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            notes = root / "notes"
+            notes.mkdir()
+            (notes / ".hidden.md").write_text("hidden")
+            (notes / "skip.bin").write_bytes(b"\x00\x01")
+            doc = notes / "roadmap.md"
+            doc.write_text("# Roadmap\nUse Mac folders.")
+            secret = root / "secret"
+            secret.mkdir()
+            (secret / "key.txt").write_text("secret")
+            (notes / "link").symlink_to(secret)
+
+            first = scan_host_folders([str(notes)])
+            self.assertEqual(first["folders"], [str(notes)])
+            self.assertEqual(first["keepPaths"], [str(doc)])
+            self.assertEqual(len(first["files"]), 1)
+            self.assertEqual(first["files"][0]["path"], str(doc))
+
+            st = doc.stat()
+            digest_hex = hashlib.sha256(doc.read_bytes()).hexdigest()
+            cursor = {str(doc): f"v2-{digest_hex}:{st.st_mtime_ns}:1"}
+            second = scan_host_folders([str(notes)], cursor=cursor)
+            self.assertEqual(second["files"], [])
+            self.assertEqual(second["keepPaths"], [str(doc)])
+
+            with self.assertRaises(ValueError):
+                scan_host_folders([str(notes), str(notes / "sub")])
 
 
 if __name__ == "__main__":

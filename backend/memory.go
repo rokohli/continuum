@@ -598,11 +598,29 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		}
 		from, to = &start, &end
 	}
-	if p.Provider == "" && !sourceComparison.MatchString(question) && strings.Contains(question, "chatgpt") != strings.Contains(question, "claude") {
-		if strings.Contains(question, "chatgpt") {
-			p.Provider = "chatgpt"
-		} else {
-			p.Provider = "claude"
+	if p.Provider == "" && !sourceComparison.MatchString(question) {
+		hasChatGPT := strings.Contains(question, "chatgpt")
+		hasClaudeCode := strings.Contains(question, "claude code") || strings.Contains(question, "claude-code")
+		hasClaude := strings.Contains(question, "claude") && !hasClaudeCode
+		hasCodex := strings.Contains(question, "codex")
+		matches := 0
+		var inferred string
+		for _, candidate := range []struct {
+			ok       bool
+			provider string
+		}{
+			{hasChatGPT, "chatgpt"},
+			{hasClaude, "claude"},
+			{hasClaudeCode, "claude-code"},
+			{hasCodex, "codex"},
+		} {
+			if candidate.ok {
+				matches++
+				inferred = candidate.provider
+			}
+		}
+		if matches == 1 {
+			p.Provider = inferred
 		}
 	}
 	decisionQuery := strings.Contains(question, "decision") || strings.Contains(question, "decide") ||

@@ -2,6 +2,7 @@
 """Launch a connected Continuum agent in macOS Terminal."""
 
 import argparse
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -16,27 +17,140 @@ import sys
 import tempfile
 import time
 
-from agent_memory import local_port, opening_command, request, write_session_context
+from agent_memory import (
+    find_agent_executable,
+    local_port,
+    opening_command,
+    register_mcp_server,
+    request,
+    write_persistent_connection,
+    write_session_context,
+)
 
 AGENTS = {"codex": "codex", "claude-code": "claude"}
 LABEL = "org.continuum.agent-launcher"
 PORT = 8319
 SCRIPT = Path(__file__).resolve()
+REPO_ROOT = SCRIPT.parent.parent
+RUNNER_HOST = REPO_ROOT / "runner" / "host.mjs"
+LOCAL_FILE_EXTS = {
+    ".txt", ".log", ".csv", ".md", ".markdown", ".pdf", ".json",
+    ".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".java",
+    ".kt", ".swift", ".c", ".h", ".cpp", ".cs", ".rb", ".php", ".sql", ".sh",
+}
+MAX_FILE_BYTES = 8 << 20
+MAX_SCAN_BYTES = 128 << 20
+MAX_ENTRIES = 10000
+
+
+def pick_mac_folder(prompt="Choose a folder for Continuum"):
+    if sys.platform != "darwin":
+        raise RuntimeError("Native folder picker requires macOS.")
+    script = f'POSIX path of (choose folder with prompt {json.dumps(prompt)})'
+    proc = subprocess.run(
+        ["/usr/bin/osascript", "-e", script],
+        capture_output=True, text=True, timeout=115,
+    )
+    if proc.returncode != 0:
+        if "-128" in (proc.stderr or ""):
+            return None
+        raise RuntimeError(proc.stderr.strip() or "Could not open the folder picker.")
+    chosen = proc.stdout.strip().rstrip("/")
+    return chosen or None
+
+
+def scan_host_folders(folders, cursor=None):
+    if not isinstance(folders, list) or not (1 <= len(folders) <= 32):
+        raise ValueError("Choose 1 to 32 folders.")
+    cursor = cursor if isinstance(cursor, dict) else {}
+    normalized = []
+    for raw in folders:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Invalid folder path.")
+        p = Path(raw.strip()).expanduser().resolve()
+        if not p.is_dir():
+            raise ValueError(f"Folder not found: {raw}")
+        s = str(p).rstrip("/")
+        if any(s == prev or s.startswith(prev + "/") or prev.startswith(s + "/") for prev in normalized):
+            raise ValueError("Selected folders cannot overlap.")
+        normalized.append(s)
+
+    changed = []
+    keep_paths = []
+    entries = 0
+    scanned = 0
+    skipped = 0
+    for folder in normalized:
+        for root, dirs, files in os.walk(folder, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not Path(root, d).is_symlink())
+            for name in sorted(files):
+                if name.startswith("."):
+                    continue
+                entries += 1
+                if entries > MAX_ENTRIES:
+                    raise ValueError("The selected folders exceed 10,000 entries. Select a narrower folder.")
+                full = Path(root, name)
+                if full.is_symlink() or not full.is_file():
+                    continue
+                if full.suffix.lower() not in LOCAL_FILE_EXTS:
+                    continue
+                try:
+                    st = full.stat()
+                except OSError:
+                    skipped += 1
+                    continue
+                if st.st_size > MAX_FILE_BYTES:
+                    skipped += 1
+                    continue
+                scanned += st.st_size
+                if scanned > MAX_SCAN_BYTES:
+                    raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
+                try:
+                    raw = full.read_bytes()
+                except OSError:
+                    skipped += 1
+                    continue
+                path_str = str(full)
+                keep_paths.append(path_str)
+                digest_hex = hashlib.sha256(raw).hexdigest()
+                mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+                checkpoint = f"v2-{digest_hex}:{mtime_ns}"
+                prior = cursor.get(path_str, "")
+                if prior.startswith(checkpoint + ":"):
+                    continue
+                changed.append({
+                    "path": path_str,
+                    "modifiedNanos": mtime_ns,
+                    "contentBase64": base64.b64encode(raw).decode("ascii"),
+                })
+    return {"folders": normalized, "files": changed, "keepPaths": keep_paths, "skipped": skipped}
+
+
+def run_runner_cli(args):
+    node_bin = find_agent_executable("node")
+    if not node_bin:
+        raise RuntimeError("Node.js was not found on PATH.")
+    env = dict(os.environ)
+    env["PATH"] = f"{Path.home() / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    proc = subprocess.run([node_bin, str(RUNNER_HOST), *args], cwd=REPO_ROOT, capture_output=True, text=True, env=env, timeout=20)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Runner update failed.")
+    return json.loads(proc.stdout.strip() or "{}")
 
 
 def install(web_port):
     if sys.platform != "darwin":
-        sys.exit("The Terminal launcher requires macOS.")
+        sys.exit("The local agent setup helper requires macOS.")
     launch_agents = Path.home() / "Library" / "LaunchAgents"
     launch_agents.mkdir(exist_ok=True)
     plist = launch_agents / (LABEL + ".plist")
     command = [sys.executable, str(SCRIPT), "serve", str(web_port)]
     for agent, binary in AGENTS.items():
-        executable = shutil.which(binary)
+        executable = find_agent_executable(binary)
         if executable:
             command.extend(["--" + agent, executable])
     if len(command) == 4:
-        sys.exit("Install Codex or Claude Code before installing the launcher.")
+        sys.exit("Install Codex or Claude Code before installing the helper.")
     service = f"gui/{os.getuid()}"
     loaded = subprocess.run(
         ["/bin/launchctl", "print", f"{service}/{LABEL}"], capture_output=True
@@ -47,7 +161,13 @@ def install(web_port):
         plistlib.dump({"Label": LABEL, "ProgramArguments": command, "RunAtLoad": True}, output)
         Path(output.name).replace(plist)
     subprocess.run(["/bin/launchctl", "bootstrap", service, str(plist)], check=True)
-    print("Continuum launcher installed for this Mac user.")
+    print("Continuum local MCP setup helper installed for this Mac user.")
+
+
+def configure_mcp(agent, executable, token, web_port, directory=None, runner=subprocess.run):
+    connection_path = write_persistent_connection(agent, web_port, token, directory=directory)
+    register_mcp_server(agent, executable, connection_path, runner=runner)
+    return connection_path
 
 
 def open_terminal(executable, token, web_port):
@@ -87,7 +207,7 @@ def run(directory, executable):
         directory.rmdir()
 
 
-def launcher_server(web_port, executables, launcher=open_terminal, port=PORT):
+def launcher_server(web_port, executables, launcher=None, port=PORT):
     origins = {f"http://{host}:{web_port}" for host in ("localhost", "127.0.0.1")}
     pending = {}
 
@@ -102,7 +222,7 @@ def launcher_server(web_port, executables, launcher=open_terminal, port=PORT):
         def allowed(self):
             return (self.headers.get("Origin") in origins
                     and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
-                    and self.path in ("/prepare", "/launch"))
+                    and self.path in ("/prepare", "/launch", "/pick-folder", "/scan-folders", "/pick-repo", "/remove-repo"))
 
         def reply(self, status, data=None):
             self.send_response(status)
@@ -116,6 +236,8 @@ def launcher_server(web_port, executables, launcher=open_terminal, port=PORT):
                 body = json.dumps(data).encode()
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+            else:
+                self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if data is not None:
@@ -126,17 +248,69 @@ def launcher_server(web_port, executables, launcher=open_terminal, port=PORT):
 
         def do_POST(self):
             if not self.allowed() or self.headers.get_content_type() != "application/json":
+                length = min(max(int(self.headers.get("Content-Length", "0") or 0), 0), 4096)
+                if length:
+                    self.rfile.read(length)
                 self.reply(403)
                 return
             try:
+                max_len = (1 << 20) if self.path == "/scan-folders" else 1024
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 1024:
+                if not 0 < length <= max_len:
                     raise ValueError
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
                     raise ValueError
             except (ValueError, UnicodeError):
                 self.reply(400, {"error": "Invalid launcher request"})
+                return
+
+            if self.path == "/pick-folder":
+                self.connection.settimeout(120)
+                try:
+                    chosen = pick_mac_folder("Choose a folder for Continuum to index")
+                    if not chosen:
+                        self.reply(200, {"cancelled": True})
+                    else:
+                        self.reply(200, {"path": chosen, "name": Path(chosen).name})
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    self.reply(502, {"error": str(exc)})
+                return
+
+            if self.path == "/scan-folders":
+                self.connection.settimeout(60)
+                try:
+                    result = scan_host_folders(payload.get("folders"), payload.get("cursor"))
+                    self.reply(200, result)
+                except ValueError as exc:
+                    self.reply(400, {"error": str(exc)})
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self.reply(502, {"error": str(exc)})
+                return
+
+            if self.path == "/pick-repo":
+                self.connection.settimeout(120)
+                try:
+                    chosen = pick_mac_folder("Choose a local Git repository for the coding runner")
+                    if not chosen:
+                        self.reply(200, {"cancelled": True})
+                        return
+                    added = run_runner_cli(["add-repo", chosen])
+                    self.reply(200, added)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    self.reply(400, {"error": str(exc)})
+                return
+
+            if self.path == "/remove-repo":
+                repo = payload.get("repository")
+                if not isinstance(repo, str) or not repo.strip():
+                    self.reply(400, {"error": "Provide a repository name"})
+                    return
+                try:
+                    removed = run_runner_cli(["remove-repo", repo.strip()])
+                    self.reply(200, removed)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    self.reply(400, {"error": str(exc)})
                 return
 
             now = time.monotonic()
@@ -171,16 +345,20 @@ def launcher_server(web_port, executables, launcher=open_terminal, port=PORT):
                 if status != 200 or context.get("scope") != "all-projects" or context.get("agent") != agent:
                     self.reply(403, {"error": "Continuum did not approve this workspace connection"})
                     return
-                launcher(executables[agent], token, web_port)
+                if launcher is not None:
+                    launcher(executables[agent], token, web_port)
+                    self.reply(200, {"launched": True})
+                    return
+                connection_path = configure_mcp(agent, executables[agent], token, web_port)
             except (OSError, ValueError, subprocess.SubprocessError):
-                self.reply(502, {"error": "Could not open the connected agent in Terminal"})
+                self.reply(502, {"error": f"Could not configure {AGENTS[agent]} MCP access"})
                 return
-            self.reply(200, {"launched": True})
+            self.reply(200, {"launched": True, "configured": True, "method": "mcp", "connectionFile": str(connection_path)})
 
     return HTTPServer(("127.0.0.1", port), Handler)
 
 
-def serve(web_port, executables, launcher=open_terminal):
+def serve(web_port, executables, launcher=None):
     with launcher_server(web_port, executables, launcher) as server:
         server.serve_forever()
 

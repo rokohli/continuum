@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -259,5 +262,71 @@ func TestCodingTokenHistoryRequiresCompleteOwnerScopedReceipts(t *testing.T) {
 	codex, claude := history[[2]string{"codex", "fixture"}], history[[2]string{"claude", "fixture"}]
 	if codex.Reliability == nil || codex.TotalTokens != nil || claude.TotalTokens == nil || *claude.TotalTokens != 200 {
 		t.Fatalf("unexpected complete or owner-scoped token history: %+v", history)
+	}
+}
+
+func TestCodingRunSharesMemoryWithAgentsAndHome(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	const repo = "fixture/atlas"
+	const base = "1111111111111111111111111111111111111111"
+	spool := t.TempDir()
+	path := filepath.Join(spool, "status.json")
+	t.Setenv("CODING_OWNER_ID", user.owner)
+	t.Setenv("CODING_REPOSITORIES", repo)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", path)
+	rawRegistry, _ := json.Marshal(codingRegistry{
+		UpdatedAt:    time.Now(),
+		Repositories: map[string]string{repo: base},
+		Providers:    []codingRunnerProvider{{Agent: "claude", Model: "fixture-claude", Intents: []string{"coding", "review"}}},
+	})
+	if err := atomicFile(path, rawRegistry); err != nil {
+		t.Fatal(err)
+	}
+
+	var proposal struct{ ID, Hash string }
+	user.call("POST", "runs", map[string]any{"tool": "coding.run", "payload": action{
+		Repository: repo, Agent: "claude", Intent: "coding", Prompt: "Fix retry backoff in worker",
+	}}, 201, &proposal)
+	user.call("POST", "runs/"+proposal.ID+"/approve", map[string]string{"hash": proposal.Hash}, 200, nil)
+	dir := filepath.Join(spool, proposal.ID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicFile(filepath.Join(dir, "result.json"), []byte(`{
+		"status":"observed",
+		"result":{"provider":"claude","model":"fixture-claude","base":"`+base+`","session":"claude-run-1","summary":"Reduced retry delay to 5s and added backoff unit tests.","files":["worker.go"],"commands":[{"command":"go test ./...","exitCode":0}]}
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// External Codex session can read the observed Claude coding run via /api/agent-memory.
+	var grant struct{ Token string }
+	user.call("POST", "agent-grants/codex", nil, 201, &grant)
+	req := httptest.NewRequest(http.MethodGet, "/api/agent-memory", nil)
+	req.Header.Set("Authorization", "Bearer "+grant.Token)
+	rec := httptest.NewRecorder()
+	a.routes().ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Reduced retry delay to 5s") || !strings.Contains(rec.Body.String(), "worker.go") {
+		t.Fatalf("external agent did not see observed coding run handoff (%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Memory search distinguishes Claude Code from Claude chat exports and surfaces coding handoffs.
+	var reply assistantReply
+	user.call("POST", "memory/search", map[string]any{"question": "What did Claude Code do on retry backoff?"}, 200, &reply)
+	if len(reply.Citations) == 0 || reply.Citations[0].Provider != "claude-code" || !strings.Contains(reply.Citations[0].Body, "Reduced retry delay to 5s") {
+		t.Fatalf("memory search did not find claude-code coding run handoff: %+v", reply)
+	}
+
+	// Assistant project recap surfaces the recorded coding-agent handoff.
+	var recap assistantReply
+	user.call("POST", "memory/search", map[string]any{"question": "What did you do for " + repo + "?", "assistant": true}, 200, &recap)
+	if len(recap.Items) == 0 || !strings.Contains(recap.Items[0].Detail, "Reduced retry delay to 5s") {
+		t.Fatalf("project recap omitted coding-agent handoff: %+v", recap)
 	}
 }

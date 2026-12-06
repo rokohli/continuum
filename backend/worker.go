@@ -520,6 +520,11 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			return err
 		}
 	}
+	if r.Tool == "coding.run" && state == "observed" {
+		if err = a.recordCodingRunHandoff(ctx, tx, r, result.result); err != nil {
+			return err
+		}
+	}
 	if state == "verified" && r.Task != "" {
 		next := "completed"
 		if r.Tool == "email.draft" {

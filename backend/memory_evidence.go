@@ -44,7 +44,9 @@ var comparisonSources = []struct {
 	{"gmail", regexp.MustCompile(`(?i)\b(?:e-?mail|gmail)s?\b`)},
 	{"calendar", regexp.MustCompile(`(?i)\bcalendars?\b`)},
 	{"files", regexp.MustCompile(`(?i)\b(?:files?|project notes)\b`)},
+	{"claude-code", regexp.MustCompile(`(?i)\bclaude[- ]code\b`)},
 	{"claude", regexp.MustCompile(`(?i)\bclaude\b`)},
+	{"codex", regexp.MustCompile(`(?i)\bcodex\b`)},
 	{"chatgpt", regexp.MustCompile(`(?i)\bchatgpt\b`)},
 	{"github", regexp.MustCompile(`(?i)\bgithub\b`)},
 }
@@ -52,8 +54,13 @@ var comparisonSources = []struct {
 func comparisonProviders(question string) []string {
 	var providers []string
 	if sourceComparison.MatchString(strings.ToLower(question)) {
+		cleaned := regexp.MustCompile(`(?i)\bclaude[- ]code\b`).ReplaceAllString(question, " ")
 		for _, source := range comparisonSources {
-			if source.mention.MatchString(question) {
+			text := question
+			if source.provider == "claude" {
+				text = cleaned
+			}
+			if source.mention.MatchString(text) {
 				providers = append(providers, source.provider)
 			}
 		}

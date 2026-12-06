@@ -8,8 +8,8 @@ import { api, date, pretty, safeLink, type Memory, type Source, type Task } from
 type Batch = {
   id: string; provider: string; filename: string; status: string; created_at: string; started_at?: string;
   completed_at?: string; raw_expires?: string; error: string; skipped_files: number; conversations: number; selected: number;
-  messages_selected: number; messages_processed: number; memories: number; entities: number; tasks: number;
-  duplicates: number; input_tokens: number; output_tokens: number; reserved_cents: number; embedding_operations: number;
+  messages_selected: number; messages_processed: number; memories: number; tasks: number;
+  duplicates: number; reserved_cents: number;
   failed_attempts: number; failures: number; extract: boolean; inference: string; model: string;
 };
 type ImportItem = {
@@ -21,10 +21,10 @@ type ImportedSource = Source & {conversation_id: string; projects: string[]; met
 type NoteLink = {id:string;path:string};
 type NoteDetails = {properties:Record<string,string[]>|null;links:NoteLink[];backlinks:NoteLink[];attachments:string[]|null};
 type Message = {
-  id: string; body: string; ordinal: number; part: number;
-  metadata: {ID: string; Node: string; Parent: string; Role: string; Created?: string; Updated?: string; ContentType: string; ExcludedBranch: boolean; References?: unknown[]; Metadata?: unknown};
+  id: string; body: string;
+  metadata: {Role: string; Created?: string; ExcludedBranch: boolean};
 };
-type Conversation = {title: string; provider: string; current_node: string; created_at?: string; messages: Message[]};
+type Conversation = {title: string; provider: string; created_at?: string; messages: Message[]};
 type Project = {id: string; name: string; evidence_count: number; first_discussed?: string};
 type Timeline = {
   name: string; first_discussed?: string; known_status?: string; status_source?: string;
@@ -93,12 +93,12 @@ export function ImportSettings({notify}:{notify:(text:string)=>void}) {
     </div>
     {importing&&<form className="stack" onSubmit={preview} aria-label="Preview an AI import">
       <div className="form-grid">
-        <label className="field"><span>Provider</span><select name="provider"><option value="chatgpt">ChatGPT</option><option value="claude">Claude</option></select></label>
+        <label className="field"><span>Source app</span><select name="provider"><option value="chatgpt">ChatGPT</option><option value="claude">Claude</option></select></label>
         <label className="field"><span>Data</span><select aria-label="Data" value={mode} onChange={e=>setMode(e.target.value)}><option value="file">Conversation export</option><option value="summary">Memory summary file</option><option value="text">Paste a memory summary</option></select></label>
 
       </div>
       {mode==="text"?<label className="field"><span>Memory summary</span><Textarea name="summary" required maxLength={500000}/></label>:
-        <label className="field"><span>{mode==="file"?"Export ZIP or JSON":"Memory summary file"}</span><Input type="file" name="file" required accept={mode==="file"?".zip,.json":".txt,.md,.json"}/></label>}
+        <label className="field"><span>{mode==="file"?"Conversation export file":"Memory summary file"}</span><Input type="file" name="file" required accept={mode==="file"?".zip,.json":".txt,.md,.json"}/></label>}
       <label className="check"><input type="checkbox" checked={retaining} onChange={e=>setRetaining(e.target.checked)}/> Keep an encrypted copy of the original</label>
       {retaining&&<label className="field"><span>Keep the encrypted original for</span><select name="retain" defaultValue="7"><option value="7">7 days</option><option value="30">30 days</option></select></label>}
       <Problem error={error}/>
@@ -150,22 +150,18 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
     <Problem error={batch.error||error}/>
     {b&&<>
       <p role="status">{providerName(b.provider)} · {pretty(b.status)}{b.error&&" · "+b.error}</p>
-      {b.status==="preview"&&<p className="muted">Project matches are available after import.</p>}
-      {/* TODO: Include project-match counts in the import preview once the backend computes them before import. */}
       <p>{b.conversations} items · {b.memories} memories{b.failed_attempts>0&&" · "+b.failed_attempts+" attempts failed"}</p>
       {b.status!=="preview"&&<div><Button variant="ghost" aria-expanded={processingDetails} onClick={()=>setProcessingDetails(value=>!value)}>{processingDetails?"Hide processing details":"Processing details"}</Button></div>}
       {processingDetails&&<dl className="import-stats">
         <div><dt>Messages processed</dt><dd>{b.messages_processed} / {b.messages_selected}</dd></div>
-        <div><dt>Entities</dt><dd>{b.entities}</dd></div><div><dt>Potential tasks</dt><dd>{b.tasks}</dd></div>
+        <div><dt>Suggested tasks</dt><dd>{b.tasks}</dd></div>
         <div><dt>Duplicate messages</dt><dd>{b.duplicates}</dd></div>
         <div><dt>Processing failures</dt><dd>{b.failures} excerpts · {b.failed_attempts} attempts</dd></div>
         <div><dt>Estimated cost</dt><dd>{b.reserved_cents}¢</dd></div>
         {b.started_at&&b.completed_at&&<div><dt>Elapsed</dt><dd>{Math.round((Date.parse(b.completed_at)-Date.parse(b.started_at))/1000)}s</dd></div>}
-        <div><dt>Input / output tokens</dt><dd>{b.input_tokens} / {b.output_tokens}</dd></div>
-        <div><dt>Embedding operations</dt><dd>{b.embedding_operations}</dd></div>
       </dl>}
       {processing(b.status)&&b.messages_selected>0&&<progress aria-label="Messages processed" value={b.messages_processed} max={b.messages_selected}/>}
-      {b.skipped_files>0&&<p>{b.skipped_files} archive entries were outside the supported formats. Original attachments and binaries are excluded.</p>}
+      {b.skipped_files>0&&<p>{b.skipped_files} files were skipped. Attachments and unsupported files are excluded.</p>}
       {b.raw_expires&&<p>Encrypted original retained until {date(b.raw_expires,true)}.</p>}
       <div className="inline">
         <label className="field"><span>Category</span><select value={category} onChange={e=>{setCategory(e.target.value);setPage(0);setExceptions([]);}}>
@@ -240,7 +236,7 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
     <div className="panel-head"><div><h2>{c?.title??selected?.title??"Source evidence"}</h2>{c&&<p>{providerName(c.provider)} · {date(c.created_at,true)}</p>}</div></div>
     <div className="settings-form stack">
       <Problem error={evidence.error||thread.error||error}/>
-      {selected&&<>{selected.metadata.FilePath&&<p>{selected.metadata.FilePath} · {selected.metadata.FilePage?"Page "+selected.metadata.FilePage:"Section "+selected.metadata.FileSection}</p>}<h3>Cited excerpt</h3><p className="preline">{selected.body||"This turn contains only context or content references."}</p>
+      {selected&&<>{selected.metadata.FilePath&&<p>{selected.metadata.FilePath} · {selected.metadata.FilePage?"Page "+selected.metadata.FilePage:"Section "+selected.metadata.FileSection}</p>}<h3>Excerpt</h3><p className="preline">{selected.body||"This excerpt has no text."}</p>
         {note&&(note.links.length>0||note.backlinks.length>0||!!note.attachments?.length||note.properties)&&<details>
           <summary>Note properties and relationships</summary>
           {note.properties&&<dl>{Object.entries(note.properties).map(([key,values])=><div key={key}><dt>{key}</dt><dd>{values.join(", ")}</dd></div>)}</dl>}
@@ -249,13 +245,11 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
           </div>)}
           {!!note.attachments?.length&&<div><h3>Attachment references</h3><ul>{note.attachments.map(path=><li key={path}>{path}</li>)}</ul></div>}
         </details>}
-        {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Project association</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
-          defaultValue={selected.projects.join(", ")} placeholder="Leave empty to remove association"/></label><Button disabled={busy} type="submit" variant="outline">Save association</Button></form>}</>}
-      {c&&<><h3>Conversation turns</h3><ul className="source-list">{c.messages.map(m=><li key={m.id} className="stack">
-        <strong>{pretty(m.metadata.Role||"unknown")} · {date(m.metadata.Created,true)}{m.metadata.ExcludedBranch&&" · Alternate branch"}</strong>
-        <p className="preline">{m.body||"Content reference or conversation node"}</p>
-        <details><summary>Message details</summary><small>Node {m.metadata.Node}{m.metadata.Parent&&" · Parent "+m.metadata.Parent}{m.part>0&&" · Section "+(m.part+1)}</small>
-          <pre className="preline">{JSON.stringify(m.metadata,null,2)}</pre></details>
+        {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Related project</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
+          defaultValue={selected.projects.join(", ")} placeholder="Leave blank to clear"/></label><Button disabled={busy} type="submit" variant="outline">Save project</Button></form>}</>}
+      {c&&<><h3>Messages</h3><ul className="source-list">{c.messages.map(m=><li key={m.id} className="stack">
+        <strong>{pretty(m.metadata.Role||"unknown")} · {date(m.metadata.Created,true)}{m.metadata.ExcludedBranch&&" · Alternate reply"}</strong>
+        <p className="preline">{m.body||"No message text available."}</p>
       </li>)}</ul>
       {(page>0||c.messages.length>=100)&&<Pages page={page} size={100} count={c.messages.length} setPage={setPage}/>}</>}
     </div>
@@ -495,7 +489,7 @@ export function RetrievalLog() {
   const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
   const reads=audit.data?.filter(row=>row.event.startsWith("Codex read ")||row.event.startsWith("Claude Code read "));
   return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>Codex retrieval log</summary>
+    <summary>Coding agent retrieval log</summary>
     <p className="muted">Recent workspace audit records show when connected agents read project context, searches, or handoffs.</p>
     <Problem error={audit.error}/>
     {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
@@ -522,22 +516,23 @@ function AgentSessions({project}:{project:string}) {
     {open&&timeline.isPending&&<p role="status">Loading agent contributions…</p>}
     {timeline.data&&!sessions.length&&<p className="muted">No agent sessions on this page.</p>}
     <ul className="history">{sessions.map(event=><li key={event.source}>
-      <a className="preline" href={"/?view=memory&source="+event.source}>{event.title}</a><code className="preline">{event.agent_session}</code>
+      <a className="preline" href={"/?view=memory&source="+event.source}>{event.title}</a>
+      <small>{event.agent_session}</small>
     </li>)}</ul>
     {(page>0||events.length>=50)&&<Pages page={page} size={50} count={events.length} setPage={setPage}/>}
   </details>;
 }
 
-async function macLauncher<T>(path:string, body:unknown):Promise<T> {
+export async function macLauncher<T>(path:string, body:unknown, timeoutMs=8000):Promise<T> {
   let response:Response;
   try {
     response=await fetch("http://127.0.0.1:8319/"+path,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+      body:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs)});
   } catch {
-    throw new Error("The Mac launcher is unavailable. Use the terminal command below.");
+    throw new Error("The local Mac helper isn’t running. Run python3 scripts/agent_launcher.py install in the Continuum folder.");
   }
   const data=await response.json().catch(()=>null);
-  if(!response.ok)throw new Error(data?.error??"The Mac launcher couldn't open this connection.");
+  if(!response.ok)throw new Error(data?.error??"The Mac helper couldn't complete this request.");
   return data as T;
 }
 
@@ -545,7 +540,9 @@ export function AgentConnections() {
   const client=useQueryClient();
   const [pair,setPair]=useState<{agent:string;hash:string}>();
   const [project,setProject]=useState(""),[projectPage,setProjectPage]=useState(0);
-  const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100),enabled:!pair});
+  const [advancedOpen,setAdvancedOpen]=useState(false);
+  const grants=useQuery({queryKey:["agent-grants"],queryFn:()=>api<{agent:string;project:string|null;expires_at:string}[]>("agent-grants")});
+  const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100),enabled:!pair&&advancedOpen});
   const [notice,setNotice]=useState("");
   const [problem,setProblem]=useState<unknown>();
   const [busy,setBusy]=useState(false);
@@ -573,38 +570,68 @@ export function AgentConnections() {
       await client.invalidateQueries({queryKey:["agent-grants"]});
       if(pair) {
         clearPair();
-        setNotice(memoryAgents[agent]+" connected. Return to Terminal.");
+        setNotice(memoryAgents[agent]+" MCP access approved. Return to your setup command.");
       } else {
         await macLauncher("launch",{tokenHash});
-        setNotice(memoryAgents[agent]+" was opened in Terminal.");
+        setNotice(memoryAgents[agent]+" connected via MCP. Start any session—no extra terminal window needs to stay open.");
       }
+    } catch(e) {setProblem(e);} finally {setBusy(false);}
+  }
+  async function disconnect(agent:string) {
+    if(busy)return;
+    setBusy(true);setProblem(undefined);setNotice("");
+    try {
+      await api(`agent-grants/${agent}`,"DELETE");
+      await client.invalidateQueries({queryKey:["agent-grants"]});
+      setNotice(memoryAgents[agent]+" disconnected.");
     } catch(e) {setProblem(e);} finally {setBusy(false);}
   }
   return <section className="panel below" tabIndex={-1} ref={section}>
     <div className="panel-head"><h2>Connect coding agents</h2></div>
     <div className="settings-form stack">
-      <p>Let Codex or Claude Code read project memory and contribute handoffs across sessions.</p>
-      {pair&&<p>Check that your terminal shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
-      <div className="inline">
-        {(pair?[pair.agent]:Object.keys(memoryAgents)).map(agent=><Button key={agent} disabled={busy} onClick={()=>void connect(agent)}>Connect {memoryAgents[agent]}</Button>)}
-        {pair&&<Button variant="outline" disabled={busy} onClick={clearPair}>Cancel</Button>}
-      </div>
-      {!pair&&<p className="muted">One-click connect opens macOS Terminal when the launcher is installed, or issue a manual token for CLI or MCP below.</p>}
+      <p>Give your local Codex or Claude Code sessions persistent MCP access to read project memory and contribute handoffs across sessions.</p>
+      {pair&&<p>Check that your setup command shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
+      <Problem error={grants.error}/>
+      <ul className="settings-list">
+        {(pair?[pair.agent]:Object.keys(memoryAgents)).map(agent=>{
+          const grant=grants.data?.find(item=>item.agent===agent&&!item.project);
+          const active=!!grant&&Date.parse(grant.expires_at)>Date.now();
+          const expired=!!grant&&!active;
+          return <li key={agent} className="settings-row">
+            <div>
+              <h3>{memoryAgents[agent]}</h3>
+              <small>{active?`Connected · Expires ${date(grant.expires_at,true)}`:expired?`Expired ${date(grant.expires_at,true)}`:"Not connected"}</small>
+            </div>
+            <div className="inline">
+              {active&&!pair&&<span className="pill state-connected"><span/>Connected</span>}
+              <Button variant={active?"outline":undefined} disabled={busy} onClick={()=>void connect(agent)}>
+                {active&&!pair?`Reconnect ${memoryAgents[agent]}`:`Connect ${memoryAgents[agent]}`}
+              </Button>
+              {grant&&!pair&&<Button variant="ghost" disabled={busy} onClick={()=>void disconnect(agent)}>Disconnect {memoryAgents[agent]}</Button>}
+              {pair&&<Button variant="outline" disabled={busy} onClick={clearPair}>Cancel</Button>}
+            </div>
+          </li>;
+        })}
+      </ul>
+      {!pair&&<p className="muted">Configures persistent MCP access for your local CLI or IDE sessions—no terminal stays open. For autonomous coding runs, use Activity → Coding sessions.</p>}
       {notice&&<p role="status">{notice}</p>}
       <Problem error={problem}/>
-      {!pair&&<>
-        <AgentMemoryGrant/>
-        <Problem error={projects.error}/>
-        {!!projects.data?.length&&<label className="field">Project for scoped access
-          <select value={project} onChange={event=>setProject(event.target.value)}>
-            <option value="">Choose a project</option>
-            {projects.data.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
-        {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0}
-          setPage={next=>{setProjectPage(next);setProject("");}}/>}
-        {project&&<div key={project} className="stack"><AgentMemoryGrant project={project}/><AgentSessions project={project}/></div>}
-      </>}
+      {!pair&&<details onToggle={event=>setAdvancedOpen(event.currentTarget.open)}>
+        <summary>Manual &amp; project-scoped tokens</summary>
+        {advancedOpen&&<div className="stack">
+          <AgentMemoryGrant/>
+          <Problem error={projects.error}/>
+          {!!projects.data?.length&&<label className="field">Limit access to a project
+            <select value={project} onChange={event=>setProject(event.target.value)}>
+              <option value="">Choose a project</option>
+              {projects.data.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>}
+          {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0}
+            setPage={next=>{setProjectPage(next);setProject("");}}/>}
+          {project&&<div key={project} className="stack"><AgentMemoryGrant project={project}/><AgentSessions project={project}/></div>}
+        </div>}
+      </details>}
     </div>
   </section>;
 }
@@ -617,7 +644,7 @@ function AgentMemoryGrant({project}:{project?:string}) {
   const [error,setError]=useState<unknown>();
   const port=typeof window!=="undefined"&&window.location.port?window.location.port:"3000";
   const command="python3 scripts/agent_memory.py connect "+agent;
-  const mcpCommand=`python3 scripts/agent_memory.py mcp-install ${agent} --api-port ${port}${agent==="codex"?" --apply":""}`;
+  const mcpCommand=`python3 scripts/agent_memory.py mcp-install ${agent} --api-port ${port}${agent==="codex"||agent==="claude-code"?" --apply":""}`;
   const grant=grants.data?.find(item=>item.agent===agent&&(item.project??undefined)===project);
   const active=!!grant&&Date.parse(grant.expires_at)>Date.now();
   async function copy(text:string, label:string) {
@@ -640,11 +667,11 @@ function AgentMemoryGrant({project}:{project?:string}) {
       {Object.entries(memoryAgents).map(([id,label])=><option key={id} value={id}>{label}</option>)}
     </select></label>
     <Problem error={grants.error}/>
-    {grant?<p role="status">{active?"Expires":"Expired"} {date(grant.expires_at,true)}</p>:grants.data&&<p>No grant issued.</p>}
-    {!project&&<details><summary>Setup details</summary><p>Run this command from the Continuum checkout.</p><code>{command}</code>
-      <p>Or configure {memoryAgents[agent]} via stdio MCP:</p><code>{mcpCommand}</code>
+    {grant?<p role="status">{active?"Expires":"Expired"} {date(grant.expires_at,true)}</p>:grants.data&&<p>Access is off.</p>}
+    {!project&&<details><summary>Manual setup</summary><p>Register Continuum MCP automatically via browser pairing (persists across sessions):</p><code>{command}</code>
+      <p>Or configure {memoryAgents[agent]} stdio MCP using a token below:</p><code>{mcpCommand}</code>
       <div className="inline">
-        <Button variant="outline" onClick={()=>void copy(command,"Connect command")}>Copy connect command</Button>
+        <Button variant="outline" onClick={()=>void copy(command,"MCP pair command")}>Copy pair command</Button>
         <Button variant="outline" onClick={()=>void copy(mcpCommand,"MCP command")}>Copy MCP command</Button>
       </div></details>}
     <div className="inline">

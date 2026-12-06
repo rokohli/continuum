@@ -414,3 +414,73 @@ func TestFilesAndDraftApproval(t *testing.T) {
 		t.Fatalf("revoked file data remained: %+v", results)
 	}
 }
+
+func TestHostSyncedLocalFolders(t *testing.T) {
+	a := fixtureApp(t)
+	user, other := register(t, a), register(t, a)
+	notesFolder := "/Users/dev/Notes"
+	repoFolder := "/Users/dev/Repo"
+
+	// Reject path traversal and files outside selected folders.
+	user.call("POST", "connections/files/host-sync", map[string]any{
+		"folders": []string{notesFolder},
+		"files": []map[string]any{{
+			"path":          "/Users/dev/Secret/keys.txt",
+			"contentBase64": base64.StdEncoding.EncodeToString([]byte("secret")),
+		}},
+	}, 400, nil)
+
+	user.call("POST", "connections/files/host-sync", map[string]any{
+		"folders": []string{notesFolder, repoFolder},
+		"prune":   true,
+		"files": []map[string]any{
+			{
+				"path":          notesFolder + "/roadmap.md",
+				"modifiedNanos": time.Now().UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte("Project: Atlas\nWe decided to use local Mac sync for notes.")),
+			},
+			{
+				"path":          repoFolder + "/main.go",
+				"modifiedNanos": time.Now().UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte("package main\n// cobalt marker")),
+			},
+		},
+	}, 200, nil)
+
+	var state struct {
+		HostSync bool              `json:"hostSync"`
+		Folders  []string          `json:"folders"`
+		Cursor   map[string]string `json:"cursor"`
+	}
+	user.call("GET", "connections/files/host-state", nil, 200, &state)
+	if !state.HostSync || len(state.Folders) != 2 || len(state.Cursor) != 2 {
+		t.Fatalf("unexpected host state: %+v", state)
+	}
+
+	var searchReply assistantReply
+	user.call("POST", "memory/search", map[string]any{"question": "local Mac sync for notes"}, 200, &searchReply)
+	if len(searchReply.Citations) == 0 || !strings.Contains(searchReply.Citations[0].Body, "local Mac sync") {
+		t.Fatalf("host-synced note was not searchable: %+v", searchReply)
+	}
+	var otherReply assistantReply
+	other.call("POST", "memory/search", map[string]any{"question": "local Mac sync for notes"}, 200, &otherReply)
+	if len(otherReply.Citations) != 0 {
+		t.Fatalf("other account read host-synced files: %+v", otherReply)
+	}
+
+	// Pause and resume work without CONTINUUM_FILES_OWNER.
+	user.call("POST", "connections/files/pause", nil, 200, nil)
+	user.call("POST", "connections/files/connect", nil, 200, nil)
+
+	// Removing repoFolder keeps notesFolder intact and prunes cobalt marker.
+	user.call("POST", "connections/files/host-sync", map[string]any{
+		"folders":      []string{notesFolder},
+		"keepExisting": true,
+		"files":        []any{},
+	}, 200, nil)
+	var indexed []struct{ Path string }
+	user.call("GET", "connections/files/indexed", nil, 200, &indexed)
+	if len(indexed) != 1 || indexed[0].Path != notesFolder+"/roadmap.md" {
+		t.Fatalf("expected only notesFolder after removing repoFolder: %+v", indexed)
+	}
+}

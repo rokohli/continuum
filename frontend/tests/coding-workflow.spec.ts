@@ -44,10 +44,11 @@ test("reviews the exact steps of a coding workflow before approval", async ({ pa
     }
     await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
     const review = page.getByRole("dialog", { name: "Coding workflow review" });
-    await expect(review.getByText("2 coding runs, in this order")).toBeVisible();
+    await expect(review.getByText("Coding steps")).toBeVisible();
     await expect(review.getByText("fixture-codex", { exact: true })).toBeVisible();
+    await review.getByText("Code version", { exact: true }).nth(1).click();
     await expect(review.getByText("2".repeat(40), { exact: true })).toBeVisible();
-    await review.getByRole("button", { name: "Approve version 1", exact: true }).click();
+    await review.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(review.getByText("Reports ready", { exact: true })).toBeVisible();
   } finally {
     await page.request.delete("/api/me", { headers: { Origin: new URL(baseURL!).origin }, data: { confirmation: "DELETE" } });
