@@ -27,7 +27,7 @@ from agent_memory import (
     write_session_context,
 )
 
-AGENTS = {"codex": "codex", "claude-code": "claude"}
+AGENTS = {"codex": "codex", "claude-code": "claude", "cursor": "agent"}
 LABEL = "org.continuum.agent-launcher"
 PORT = 8319
 SCRIPT = Path(__file__).resolve()
@@ -322,7 +322,7 @@ def launcher_server(web_port, executables, launcher=None, port=PORT):
                 if not isinstance(agent, str) or agent not in AGENTS:
                     self.reply(400, {"error": "Unknown agent"})
                     return
-                if not executables.get(agent):
+                if agent != "cursor" and not executables.get(agent):
                     self.reply(409, {"error": f"The {AGENTS[agent]} CLI was unavailable when the launcher was installed."})
                     return
                 if len(pending) >= 16:
@@ -346,10 +346,10 @@ def launcher_server(web_port, executables, launcher=None, port=PORT):
                     self.reply(403, {"error": "Continuum did not approve this workspace connection"})
                     return
                 if launcher is not None:
-                    launcher(executables[agent], token, web_port)
+                    launcher(executables.get(agent), token, web_port)
                     self.reply(200, {"launched": True})
                     return
-                connection_path = configure_mcp(agent, executables[agent], token, web_port)
+                connection_path = configure_mcp(agent, executables.get(agent), token, web_port)
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.reply(502, {"error": f"Could not configure {AGENTS[agent]} MCP access"})
                 return
@@ -378,7 +378,7 @@ def main():
     if args.command == "install":
         install(local_port("CONTINUUM_WEB_PORT", "3000"))
     elif args.command == "serve":
-        serve(args.web_port, {"codex": args.codex, "claude-code": args.claude_code})
+        serve(args.web_port, {"codex": args.codex, "claude-code": args.claude_code, "cursor": args.cursor})
     else:
         sys.exit(run(args.directory, args.executable))
 

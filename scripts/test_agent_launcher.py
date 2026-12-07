@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_launcher import configure_mcp, launcher_server, scan_host_folders
+from agent_memory import register_mcp_server
 from agent_memory import opening_command, register_mcp_server, write_persistent_connection, write_session_context
 
 
@@ -161,6 +162,51 @@ class LauncherTest(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 scan_host_folders([str(notes), str(notes / "sub")])
+
+    def test_cursor_mcp_registration_preserves_existing_servers_and_launches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cursor_mcp = root / "mcp.json"
+            cursor_mcp.write_text(json.dumps({"mcpServers": {"omnigent": {"command": "uv"}}}))
+            conn_file = root / "cursor.json"
+            calls = []
+            register_mcp_server(
+                "cursor",
+                "/test/agent",
+                conn_file,
+                runner=lambda cmd, **kwargs: calls.append(cmd),
+                cursor_mcp_path=cursor_mcp,
+            )
+            saved = json.loads(cursor_mcp.read_text())
+            self.assertIn("omnigent", saved["mcpServers"])
+            self.assertEqual(
+                saved["mcpServers"]["continuum"]["args"][-2:],
+                ["--connection", str(conn_file)],
+            )
+            self.assertEqual(calls, [["/test/agent", "mcp", "enable", "continuum"]])
+
+            with patch("agent_launcher.request", return_value=(200, {"agent": "cursor", "scope": "all-projects"})):
+                with patch("agent_launcher.configure_mcp", return_value=conn_file) as mock_mcp:
+                    with launcher_server(3000, {}, port=0) as server:
+                        worker = Thread(target=server.serve_forever)
+                        worker.start()
+                        try:
+                            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                            conn.request("POST", "/prepare", json.dumps({"agent": "cursor"}), {
+                                "Origin": "http://localhost:3000", "Content-Type": "application/json",
+                            })
+                            prep = json.loads(conn.getresponse().read())
+                            conn.request("POST", "/launch", json.dumps(prep), {
+                                "Origin": "http://localhost:3000", "Content-Type": "application/json",
+                            })
+                            res = json.loads(conn.getresponse().read())
+                            conn.close()
+                            self.assertTrue(res["configured"])
+                            self.assertTrue(res["connectionFile"].endswith("cursor.json"))
+                            mock_mcp.assert_called_once()
+                        finally:
+                            server.shutdown()
+                            worker.join()
 
 
 if __name__ == "__main__":

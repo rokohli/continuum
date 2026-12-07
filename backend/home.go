@@ -225,7 +225,7 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		}
 	}
 	return map[string]any{
-		"search":         "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code). Includes coding-agent handoffs and decisions. Returns source IDs and excerpts.",
+		"search":         "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor). Includes coding-agent handoffs and decisions. Returns source IDs and excerpts.",
 		"read":           "Read the current content of an authorized local document by path.",
 		"project_review": "Review unfinished project work and linked evidence, prepare a checklist update, and schedule a work block using optional project, checklist, calendarTiming, and text (goal).",
 		"agenda":         "Check selected calendars using period (today, tomorrow, this week, next week, next 7 days).",

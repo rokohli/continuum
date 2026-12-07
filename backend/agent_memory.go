@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var memoryAgentNames = map[string]string{"codex": "Codex", "claude-code": "Claude Code"}
+var memoryAgentNames = map[string]string{"codex": "Codex", "claude-code": "Claude Code", "cursor": "Cursor / Grok Build"}
 
 func (a *app) agentMemoryGrants(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(g) ORDER BY g.expires_at DESC),'[]') FROM (

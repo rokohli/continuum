@@ -256,7 +256,7 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
   </section>;
 }
 
-const memoryAgents:Record<string,string> = {codex:"Codex", "claude-code":"Claude Code"};
+const memoryAgents:Record<string,string> = {codex:"Codex", "claude-code":"Claude Code", cursor:"Cursor / Grok Build"};
 
 const relatedEntityTypes = {"":"All entity types",person:"People",project:"Projects",repository:"Repositories"};
 const relatedSourceLinks:Record<string,string> = {
@@ -487,7 +487,7 @@ function formatRetrievalEvent(event:string):string {
 export function RetrievalLog() {
   const [open,setOpen]=useState(false);
   const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
-  const reads=audit.data?.filter(row=>row.event.startsWith("Codex read ")||row.event.startsWith("Claude Code read "));
+  const reads=audit.data?.filter(row=>Object.values(memoryAgents).some(name=>row.event.startsWith(name+" read ")));
   return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Coding agent retrieval log</summary>
     <p className="muted">Recent workspace audit records show when connected agents read project context, searches, or handoffs.</p>
@@ -589,7 +589,7 @@ export function AgentConnections() {
   return <section className="panel below" tabIndex={-1} ref={section}>
     <div className="panel-head"><h2>Connect coding agents</h2></div>
     <div className="settings-form stack">
-      <p>Give your local Codex or Claude Code sessions persistent MCP access to read project memory and contribute handoffs across sessions.</p>
+      <p>Give your local Codex, Claude Code, or Cursor / Grok Build sessions persistent MCP access to read project memory and contribute handoffs across sessions.</p>
       {pair&&<p>Check that your setup command shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
       <Problem error={grants.error}/>
       <ul className="settings-list">
@@ -644,7 +644,7 @@ function AgentMemoryGrant({project}:{project?:string}) {
   const [error,setError]=useState<unknown>();
   const port=typeof window!=="undefined"&&window.location.port?window.location.port:"3000";
   const command="python3 scripts/agent_memory.py connect "+agent;
-  const mcpCommand=`python3 scripts/agent_memory.py mcp-install ${agent} --api-port ${port}${agent==="codex"||agent==="claude-code"?" --apply":""}`;
+  const mcpCommand=`python3 scripts/agent_memory.py mcp-install ${agent} --api-port ${port}${agent==="codex"||agent==="claude-code"||agent==="cursor"?" --apply":""}`;
   const grant=grants.data?.find(item=>item.agent===agent&&(item.project??undefined)===project);
   const active=!!grant&&Date.parse(grant.expires_at)>Date.now();
   async function copy(text:string, label:string) {

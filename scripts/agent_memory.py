@@ -128,7 +128,11 @@ def find_agent_executable(binary):
     return None
 
 
-def register_mcp_server(agent, executable, connection_file, name="continuum", runner=subprocess.run):
+def default_cursor_mcp_path():
+    return Path.home() / ".cursor" / "mcp.json"
+
+
+def register_mcp_server(agent, executable, connection_file, name="continuum", runner=subprocess.run, cursor_mcp_path=None):
     script = str(Path(__file__).resolve().with_name("continuum_mcp.py"))
     python_bin = sys.executable or "python3"
     if agent == "codex":
@@ -145,14 +149,53 @@ def register_mcp_server(agent, executable, connection_file, name="continuum", ru
             check=True,
         )
         return
+    if agent == "cursor":
+        target = Path(cursor_mcp_path) if cursor_mcp_path is not None else default_cursor_mcp_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o700)
+        data = {}
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                data = {}
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+        servers[name] = {
+            "command": python_bin,
+            "args": [script, "--connection", str(connection_file)],
+        }
+        data["mcpServers"] = servers
+        fd, tmp_name = tempfile.mkstemp(prefix=".mcp-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, indent=2) + "\n")
+            os.chmod(tmp_name, 0o600)
+            Path(tmp_name).replace(target)
+        except OSError:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+        if executable:
+            try:
+                runner([executable, "mcp", "enable", name], capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return
     raise ValueError(f"Automatic MCP registration is unsupported for {agent}")
 
 
 def connect(agent, terminal=False):
-    command = "claude" if agent == "claude-code" else "codex"
-    executable = find_agent_executable(command)
-    if executable is None:
-        sys.exit(f"The {command} CLI is not on PATH. Make it available before connecting.")
+    if agent == "cursor":
+        executable = find_agent_executable("agent") or find_agent_executable("cursor")
+        command = "Cursor / Grok Build"
+    else:
+        command = "claude" if agent == "claude-code" else "codex"
+        executable = find_agent_executable(command)
+        if executable is None:
+            sys.exit(f"The {command} CLI is not on PATH. Make it available before connecting.")
     port = local_port("CONTINUUM_WEB_PORT", "3000")
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -169,7 +212,7 @@ def connect(agent, terminal=False):
         if status == 200:
             if result.get("agent") != agent or result.get("scope") != "all-projects":
                 sys.exit("The browser approved a different connection. Start again.")
-            if terminal:
+            if terminal and executable:
                 with tempfile.NamedTemporaryFile(mode="w", prefix="continuum-agent-") as credential:
                     json.dump({"token": token, "port": port}, credential)
                     credential.flush()
@@ -229,6 +272,15 @@ def mcp_install(agent, name, api_port, apply, connection_file=None):
             print(shlex.join(cmd))
         return
 
+    if agent == "cursor":
+        if apply:
+            executable = find_agent_executable("agent") or find_agent_executable("cursor")
+            if has_conn_file:
+                register_mcp_server("cursor", executable, conn, name=name)
+                print(f"Configured Cursor / Grok Build MCP server '{name}' in {default_cursor_mcp_path()} using {conn}.")
+                return
+            sys.exit("Pass --connection <file> or run 'python3 scripts/agent_memory.py connect cursor' first.")
+
     config_entry = {"command": "python3", "args": [script]}
     if has_conn_file:
         config_entry["args"].extend(["--connection", conn])
@@ -244,7 +296,7 @@ def main():
     parser.add_argument("--connection", help="Use a connection file from a running connect command")
     commands = parser.add_subparsers(dest="command", required=True)
     connect_cmd = commands.add_parser("connect", help="Connect in the browser and configure persistent MCP access")
-    connect_cmd.add_argument("agent", choices=("codex", "claude-code"))
+    connect_cmd.add_argument("agent", choices=("codex", "claude-code", "cursor"))
     connect_cmd.add_argument("--terminal", action="store_true", help="Launch a one-off Terminal session instead of configuring MCP")
     context = commands.add_parser("context")
     context.add_argument("--project", help="Read tasks, decisions, and handoffs for this project ID")

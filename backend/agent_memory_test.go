@@ -430,3 +430,38 @@ func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
 		t.Fatalf("session-attributed read audit log missing: %+v", audit)
 	}
 }
+
+func TestAgentMemoryCursorCrossAgentHandoff(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	var projectID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id`, user.owner).Scan(&projectID); err != nil {
+		t.Fatal(err)
+	}
+	var codexGrant, cursorGrant struct{ Token string }
+	user.call("POST", "agent-grants/codex", nil, 201, &codexGrant)
+	user.call("POST", "agent-grants/cursor", nil, 201, &cursorGrant)
+
+	call := func(method, token, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/agent-memory", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		a.routes().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s /api/agent-memory returned %d (wanted %d): %s", method, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	call("POST", codexGrant.Token, `{"session":"codex-s1","project":"`+projectID+`","title":"Cursor pairing check","summary":"Recorded shared handoff for Cursor / Grok Build."}`, 201)
+	cursorMem := call("GET", cursorGrant.Token, "", 200)
+	if !strings.Contains(cursorMem, "Recorded shared handoff for Cursor / Grok Build.") {
+		t.Fatalf("cursor could not read codex handoff: %s", cursorMem)
+	}
+	call("POST", cursorGrant.Token, `{"session":"cursor-s1","project":"`+projectID+`","title":"Cursor follow-up","summary":"Cursor verified and extended the Codex handoff."}`, 201)
+	codexMem := call("GET", codexGrant.Token, "", 200)
+	if !strings.Contains(codexMem, "Cursor verified and extended the Codex handoff.") {
+		t.Fatalf("codex could not read cursor handoff: %s", codexMem)
+	}
+}

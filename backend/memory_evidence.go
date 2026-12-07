@@ -47,6 +47,7 @@ var comparisonSources = []struct {
 	{"claude-code", regexp.MustCompile(`(?i)\bclaude[- ]code\b`)},
 	{"claude", regexp.MustCompile(`(?i)\bclaude\b`)},
 	{"codex", regexp.MustCompile(`(?i)\bcodex\b`)},
+	{"cursor", regexp.MustCompile(`(?i)\b(?:cursor|grok\s+build)\b`)},
 	{"chatgpt", regexp.MustCompile(`(?i)\bchatgpt\b`)},
 	{"github", regexp.MustCompile(`(?i)\bgithub\b`)},
 }

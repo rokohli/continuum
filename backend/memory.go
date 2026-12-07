@@ -603,6 +603,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		hasClaudeCode := strings.Contains(question, "claude code") || strings.Contains(question, "claude-code")
 		hasClaude := strings.Contains(question, "claude") && !hasClaudeCode
 		hasCodex := strings.Contains(question, "codex")
+		hasCursor := strings.Contains(question, "cursor") || strings.Contains(question, "grok build")
 		matches := 0
 		var inferred string
 		for _, candidate := range []struct {
@@ -613,6 +614,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 			{hasClaude, "claude"},
 			{hasClaudeCode, "claude-code"},
 			{hasCodex, "codex"},
+			{hasCursor, "cursor"},
 		} {
 			if candidate.ok {
 				matches++

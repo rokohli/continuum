@@ -34,6 +34,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await expect(page.getByText(/persistent MCP access/i).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Connect Codex", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Connect Claude Code", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Cursor / Grok Build", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Workspace access" })).toHaveCount(0);
   await page.getByText("Manual & project-scoped tokens", { exact: true }).click();
   const workspaceAccess = page.getByRole("region", { name: "Workspace access" });

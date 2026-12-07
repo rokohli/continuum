@@ -24,6 +24,25 @@ func openActionDirectory(name string) (int, string, error) {
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
 	})
+	if errors.Is(err, unix.EXDEV) && name != "." && name != "" {
+		// Allow Docker per-folder bind mounts directly under CONTINUUM_FILES_PATH while still blocking nested mounts inside them.
+		top, rest, hasRest := strings.Cut(name, "/")
+		mountFD, mountErr := unix.Openat2(root, top, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+		})
+		if mountErr == nil {
+			if !hasRest || rest == "" {
+				fd, err = mountFD, nil
+			} else {
+				fd, err = unix.Openat2(mountFD, rest, &unix.OpenHow{
+					Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+					Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+				})
+				unix.Close(mountFD)
+			}
+		}
+	}
 	if err != nil {
 		return -1, "", err
 	}
