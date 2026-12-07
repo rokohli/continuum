@@ -289,6 +289,10 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			fail(w, 409, "The checklist changed during planning. Try again with the current version.")
 			return
 		}
+		if dup := duplicateWorkflowStep(steps, step); dup != "" {
+			fail(w, 409, dup)
+			return
+		}
 		steps = append(steps, preparedWorkflowStep{step, c.ID, c.Account})
 	}
 	tx, err := a.db.Begin(ctx)
@@ -566,6 +570,39 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		return action{}, errors.New("Select the repository in Connections first")
 	}
 	return p, nil
+}
+
+func duplicateWorkflowStep(steps []preparedWorkflowStep, step workflowStepInput) string {
+	for _, previous := range steps {
+		if previous.spec.Tool != step.Tool {
+			continue
+		}
+		prior, cur := previous.spec.Payload, step.Payload
+		switch step.Tool {
+		case "calendar.create":
+			if strings.EqualFold(strings.TrimSpace(prior.Title), strings.TrimSpace(cur.Title)) &&
+				strings.EqualFold(strings.TrimSpace(prior.Calendar), strings.TrimSpace(cur.Calendar)) {
+				return "Remove the duplicate calendar event step"
+			}
+		case "calendar.delete":
+			if prior.EventID == cur.EventID && strings.EqualFold(prior.Calendar, cur.Calendar) {
+				return "Remove the duplicate calendar deletion step"
+			}
+		case "file.create", "file.edit", "file.replace", "file.mkdir", "file.rename", "file.move":
+			if prior.File != nil && cur.File != nil && prior.File.Path == cur.File.Path && prior.File.Destination == cur.File.Destination {
+				return "Remove the duplicate file step"
+			}
+		case "email.draft":
+			if strings.EqualFold(prior.To, cur.To) && strings.EqualFold(prior.Subject, cur.Subject) {
+				return "Remove the duplicate email draft step"
+			}
+		case "github.issue":
+			if prior.Repository == cur.Repository && strings.EqualFold(prior.Title, cur.Title) {
+				return "Remove the duplicate GitHub issue step"
+			}
+		}
+	}
+	return ""
 }
 
 func workflowHash(p workflowPlan) string {

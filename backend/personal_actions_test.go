@@ -897,4 +897,20 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 	if runView.State != "verified" || deletes != 2 {
 		t.Fatalf("expected verified standalone calendar.delete run, got %+v deletes=%d", runView, deletes)
 	}
+
+	start := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	f.user.call("POST", "workflows", workflowInput{
+		Goal: "Reject duplicate calendar steps",
+		Steps: []workflowStepInput{
+			{Tool: "calendar.create", Payload: action{Title: "Study time", Calendar: "primary", Timezone: "UTC", Start: start.Format(time.RFC3339), End: start.Add(time.Hour).Format(time.RFC3339)}},
+			{Tool: "calendar.create", Payload: action{Title: "Study time", Calendar: "primary", Timezone: "UTC", Start: start.Add(time.Hour).Format(time.RFC3339), End: start.Add(2 * time.Hour).Format(time.RFC3339)}},
+		},
+	}, 409, nil)
+	f.user.call("POST", "workflows", workflowInput{
+		Goal: "Reject duplicate file steps",
+		Steps: []workflowStepInput{
+			documentStep("file.create", "work/dup.md", "One"),
+			documentStep("file.create", "work/dup.md", "Two"),
+		},
+	}, 409, nil)
 }

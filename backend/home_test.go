@@ -134,6 +134,16 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 
 	modelCalls := 0
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+			at := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Minute)
+			raw, _ := json.Marshal(map[string]any{"items": []map[string]any{{
+				"id": "evt-week", "status": "confirmed", "summary": "Existing sync",
+				"htmlLink": "https://calendar.google.com/event?eid=week",
+				"start":    map[string]string{"dateTime": at.Format(time.RFC3339), "timeZone": "UTC"},
+				"end":      map[string]string{"dateTime": at.Add(30 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+			}}})
+			return respond(200, string(raw)), nil
+		}
 		if r.URL.Host != "localhost:11434" {
 			return f.provider(r)
 		}
@@ -472,5 +482,72 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 	f.user.call("GET", "assistant/turns", nil, 200, &saved)
 	if len(saved) != 0 {
 		t.Fatalf("expected Home turns cleared, got %+v", saved)
+	}
+}
+
+func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	var calConn string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+	_, err := f.a.db.Exec(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'primary:evt-week','event','Existing sync','','https://calendar.google.com/event?eid=week',now() + interval '1 day',
+ jsonb_build_object('Start',(now() + interval '1 day')::text,'End',(now() + interval '1 day 30 minutes')::text,'Calendar','primary'),'week-hash')`, f.user.owner, calConn)
+	f.check(err)
+
+	calls := 0
+	var seenAgendaErr, seenDupErr bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+			at := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Minute)
+			raw, _ := json.Marshal(map[string]any{"items": []map[string]any{{
+				"id": "evt-week", "status": "confirmed", "summary": "Existing sync",
+				"htmlLink": "https://calendar.google.com/event?eid=week",
+				"start":    map[string]string{"dateTime": at.Format(time.RFC3339), "timeZone": "UTC"},
+				"end":      map[string]string{"dateTime": at.Add(30 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+			}}})
+			return respond(200, string(raw)), nil
+		}
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			calls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			switch calls {
+			case 1:
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T16:00:00Z","timezone":"UTC"},"durationMinutes":60}]}`), nil
+			case 2:
+				seenAgendaErr = strings.Contains(last, "Call agenda first")
+				return homeModelResponse(`{"use":"agenda","period":"this week","present":false}`), nil
+			case 3:
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T16:00:00Z","timezone":"UTC"},"durationMinutes":60},{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T17:00:00Z","timezone":"UTC"},"durationMinutes":60}]}`), nil
+			default:
+				seenDupErr = strings.Contains(last, "duplicate calendar event")
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T16:00:00Z","timezone":"UTC"},"durationMinutes":60}]}`), nil
+			}
+		default:
+			return nil, nil
+		}
+	})
+
+	reply := f.home(homeInput{Message: "check my calendar for the week and create an event tomorrow for study time"})
+	if !seenAgendaErr || !seenDupErr || reply.Workflow == "" {
+		t.Fatalf("expected agenda-first and duplicate guards to fire and recover, got agenda=%v dup=%v reply=%+v", seenAgendaErr, seenDupErr, reply)
+	}
+	if len(reply.Items) == 0 || reply.Items[0].Title != "Existing sync" {
+		t.Fatalf("expected agenda items attached to Home reply, got %+v", reply.Items)
+	}
+	p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval")
+	if len(p.Steps) != 1 || p.Steps[0].Tool != "calendar.create" {
+		t.Fatalf("expected single calendar.create step, got %+v", p.Steps)
 	}
 }

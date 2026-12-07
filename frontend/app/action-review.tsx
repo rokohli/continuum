@@ -52,16 +52,17 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   const summary = typeof step.outcome?.summary === "string" ? step.outcome.summary : "";
   const url = typeof step.outcome?.url === "string" ? safeLink(step.outcome.url) : undefined;
   const showState = !approval && step.state && step.state !== "verified";
+  const target = p.file ? (p.file.displayPath ?? p.file.path) + ((p.file.displayDestination || p.file.destination) ? " → " + (p.file.displayDestination || p.file.destination) : "")
+    : (step.tool === "calendar.create" || step.tool === "calendar.delete") ? p.title
+    : (step.tool === "email.draft" || step.tool === "email.send") ? p.subject
+    : (step.tool === "github.issue" || step.tool === "github.comment") && p.repository ? p.repository + (p.number ? " #" + p.number : "") + (p.title ? " · " + p.title : "")
+    : step.tool === "coding.run" && p.repository ? p.repository + (p.intent ? " · " + pretty(p.intent) : "") + (p.agent ? " · " + p.agent : "")
+    : "";
   return <li className="chat-step">
     <div className="chat-step-head">
       <strong>{actionLabel(step.tool)}</strong>
-      {p.file && <span>{p.file.displayPath ?? p.file.path}{(p.file.displayDestination || p.file.destination) && " → " + (p.file.displayDestination || p.file.destination)}</span>}
-      {(step.tool === "calendar.create" || step.tool === "calendar.delete") && p.title && <span>{p.title}</span>}
-      {step.tool === "email.draft" && p.subject && <span>{p.subject}</span>}
-      {step.tool === "email.send" && p.subject && <span>{p.subject}</span>}
-      {(step.tool === "github.issue" || step.tool === "github.comment") && p.repository && <span>{p.repository}{p.number ? " #" + p.number : ""}{p.title ? " · " + p.title : ""}</span>}
-      {step.tool === "coding.run" && p.repository && <span>{p.repository}{p.intent ? " · " + pretty(p.intent) : ""}{p.agent ? " · " + p.agent : ""}</span>}
-      {showState && <small className="chat-step-state">{actionStatus(step.state)}</small>}
+      {target && <>{" "}<span aria-hidden="true">·</span>{" "}<span>{target}</span></>}
+      {showState && <>{" "}<small className="chat-step-state">{actionStatus(step.state)}</small></>}
     </div>
     {(step.tool === "calendar.create" || step.tool === "calendar.delete") && <p className="chat-step-meta">
       {calName}
