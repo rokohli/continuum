@@ -111,7 +111,7 @@ function Shell(){
     if(me.error instanceof ApiError&&me.error.status===401)return <Auth done={()=>client.invalidateQueries({queryKey:["me"]})}/>;
     return <div className="splash"><Brand/><p role="alert">{errorText(me.error)}</p><Button onClick={()=>me.refetch()}>Retry</Button></div>;
   }
-  const renderRun=(id:string)=><RunReview key={id} id={id} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
+  const renderRun=(id:string,chat=false)=><RunReview key={id} id={id} chat={chat} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
   const renderReview=(value:NonNullable<typeof selection>)=>value.kind==="run"?renderRun(value.id):
     <PersonalActions key={value.id} initialWorkflow={value.id} onPrepared={id=>select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={id=>{select(undefined);setTask(id);}}/>;
   return <div className="shell">
@@ -137,7 +137,7 @@ function Shell(){
         </div>}
         {view==="home"&&<>
           <Assistant data={briefing.data} error={briefing.error}
-            turns={turns} setTurns={setTurns} onClear={clearTurns} openTask={setTask} navigate={navigate} renderRun={renderRun}
+            turns={turns} setTurns={setTurns} onClear={clearTurns} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}
             approvalCount={summary.data?.approval??0}/>
           <aside className="home-companion" aria-label="Daily briefing">
             <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>

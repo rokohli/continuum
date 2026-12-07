@@ -337,7 +337,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
                 })}</ul>
               </details>}
               {turn.action&&<Button variant="outline" disabled={busy} onClick={turn.action.run}>{turn.action.label}</Button>}
-              {turn.workflow&&<PersonalActions key={turn.workflow} initialWorkflow={turn.workflow} openTask={openTask} openConnections={()=>navigate("connections")}
+              {turn.workflow&&<PersonalActions key={turn.workflow} chat initialWorkflow={turn.workflow} openTask={openTask} openConnections={()=>navigate("connections")}
                 onReviseInChat={()=>{setComposerHint("Describe how to change this proposal…");composerRef.current?.focus();}}
                 onStateChange={state=>setTurns(previous=>previous.map(t=>t===turn&&t.workflowState!==state?{...t,workflowState:state}:t))}
                 onPrepared={id=>setTurns(previous=>previous.map(t=>t===turn?{...t,workflow:id,workflowState:undefined}:t))}/>}

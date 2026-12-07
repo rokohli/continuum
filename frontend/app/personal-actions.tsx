@@ -24,7 +24,7 @@ function Field({title,children}:{title:string;children:ReactNode}) {
   return <label className="field"><span>{title}</span>{children}</label>;
 }
 
-export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void}) {
+export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange,chat=false}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void;chat?:boolean}) {
   const client=useQueryClient();
   const [task,setTask]=useState(briefingPlan?.task??initialTask), [source,setSource]=useState(briefingPlan?.source??"");
   const [goal,setGoal]=useState(briefingPlan?.goal??""), [steps,setSteps]=useState<InputStep[]>(briefingPlan?.tool?[{key:1,tool:briefingPlan.tool,initial:briefingPlan.payload}]:codingOnly?[{key:1,tool:"coding.run"},{key:2,tool:"coding.run"}]:[]), [nextKey,setNextKey]=useState(briefingPlan?.tool?2:codingOnly?3:1);
@@ -110,16 +110,16 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     {/^(?:Connect |Authorize |Select the (?:calendar|repository))/.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
     {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
     {review&&<ActionReview title={review.goal} state={review.state} version={review.version} steps={review.steps.map(step=>step.tool==="coding.run"&&step.state==="cancelled"?{...step,state:runState(step)}:step)}
-      expires={review.expires_at} unavailable={review.unavailable}
+      expires={review.expires_at} unavailable={review.unavailable} chat={chat}
       body={<>
-        {review.evidence?.project&&<p className="project-context">Project · <strong>{review.evidence.project}</strong></p>}
+        {!chat&&review.evidence?.project&&<p className="project-context">Project · <strong>{review.evidence.project}</strong></p>}
         {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
         {review.state==="expired"&&<p>Approval expired. Prepare a fresh proposal to review current details.</p>}
-        {review.state==="completed"&&<p>Every required change was verified.</p>}
+        {!chat&&review.state==="completed"&&<p>Every required change was verified.</p>}
         {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
           {label(uncertain.tool)} still needs to be checked.</p>}
-        {(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
+        {!chat&&(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
           <details open={!!review.evidence.project||undefined}><summary>Supporting sources</summary><div className="stack">
             {review.evidence.reason&&<p>{review.evidence.reason}</p>}
             {review.evidence.taskTitle&&review.task&&<Button variant="ghost" onClick={()=>openTask(review.task!)}>{review.evidence.taskTitle}</Button>}

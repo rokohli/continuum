@@ -35,15 +35,74 @@ function calendarTime(value:string,timezone?:string) {
   } catch {return value;}
 }
 
+function endTime(value:string,timezone?:string) {
+  try {
+    return new Intl.DateTimeFormat(undefined,{
+      hour:"numeric",minute:"2-digit",timeZone:timezone,timeZoneName:"short",
+    }).format(new Date(value));
+  } catch {return value;}
+}
+
 const valueText = (value:unknown) => Array.isArray(value)?value.join(", "):String(value);
 
-export function ActionReview({title,state,steps,version,expires,body,controls,unavailable}:{
+function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
+  const p = step.payload;
+  const calName = !p.calendar || p.calendar === "primary" ? "Primary calendar" : p.calendar;
+  const err = typeof step.outcome?.error === "string" ? step.outcome.error : "";
+  const summary = typeof step.outcome?.summary === "string" ? step.outcome.summary : "";
+  const url = typeof step.outcome?.url === "string" ? safeLink(step.outcome.url) : undefined;
+  const showState = !approval && step.state && step.state !== "verified";
+  return <li className="chat-step">
+    <div className="chat-step-head">
+      <strong>{actionLabel(step.tool)}</strong>
+      {p.file && <span>{p.file.displayPath ?? p.file.path}{(p.file.displayDestination || p.file.destination) && " → " + (p.file.displayDestination || p.file.destination)}</span>}
+      {(step.tool === "calendar.create" || step.tool === "calendar.delete") && p.title && <span>{p.title}</span>}
+      {step.tool === "email.draft" && p.subject && <span>{p.subject}</span>}
+      {step.tool === "email.send" && p.subject && <span>{p.subject}</span>}
+      {(step.tool === "github.issue" || step.tool === "github.comment") && p.repository && <span>{p.repository}{p.number ? " #" + p.number : ""}{p.title ? " · " + p.title : ""}</span>}
+      {step.tool === "coding.run" && p.repository && <span>{p.repository}{p.intent ? " · " + pretty(p.intent) : ""}{p.agent ? " · " + p.agent : ""}</span>}
+      {showState && <small className="chat-step-state">{actionStatus(step.state)}</small>}
+    </div>
+    {(step.tool === "calendar.create" || step.tool === "calendar.delete") && <p className="chat-step-meta">
+      {calName}
+      {p.start && <> · <time dateTime={p.start}>{calendarTime(p.start,p.timezone)}</time>{p.end && <> – <time dateTime={p.end}>{endTime(p.end,p.timezone)}</time></>}</>}
+      {step.tool === "calendar.create" && !!p.attendees?.length && <> · Attendees: {p.attendees.join(", ")}</>}
+    </p>}
+    {(step.tool === "email.draft" || step.tool === "email.send") && <p className="chat-step-meta">
+      To {p.to}
+      {approval && p.body && <> · {p.body}</>}
+    </p>}
+    {step.tool === "task.update" && p.status && <p className="chat-step-meta">Status: {pretty(p.status)}{p.body ? " · " + p.body : ""}</p>}
+    {p.file && (approval || step.state === "failed") && <>
+      {p.file.diff ? <pre className="review-diff" aria-label="Proposed file changes">{p.file.diff.split("\n").map((line,i)=><span key={i} className={line.startsWith("+")?"diff-add":line.startsWith("-")?"diff-remove":undefined}>{line}{"\n"}</span>)}</pre>
+        : p.body !== undefined && <pre className="review-diff">{p.body}</pre>}
+    </>}
+    {summary && <p className="chat-step-meta">{summary}</p>}
+    {err && <p className="form-error">{err}</p>}
+    {url && <p className="chat-step-meta"><a href={url}>Open result</a></p>}
+    {step.tool === "coding.run" && <CodingPatch run={step}/>}
+  </li>;
+}
+
+export function ActionReview({title,state,steps,version,expires,body,controls,unavailable,chat=false}:{
   title:string;state:string;steps:ReviewedStep[];version:number;expires?:string;body?:ReactNode;
-  controls?:ReactNode;unavailable?:boolean;
+  controls?:ReactNode;unavailable?:boolean;chat?:boolean;
 }) {
   const approval = state==="approval"||state==="awaiting_approval";
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
   const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state);
+  if (chat) {
+    return <article className="stack chat-review" aria-label="Action review">
+      <div className="chat-review-head">
+        <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
+        {version>1 && <small>Version {version}</small>}
+        {approval && expires && <small>Approve by {date(expires,true)}</small>}
+      </div>
+      {body}
+      <ul className="chat-steps">{steps.map(step=><ChatStepRow key={step.id} step={step} approval={approval}/>)}</ul>
+      {controls && <div className="inline chat-decisions">{controls}</div>}
+    </article>;
+  }
   return <article className="panel stack workflow-review" aria-label="Action review">
     <div className="review-heading"><div><h3>{title}</h3>{(version>1||approval&&expires)&&<small>
       {version>1&&"Version "+version}{approval&&expires&&(version>1?" · ":"")+"Approve by "+date(expires,true)}
@@ -130,7 +189,7 @@ function CodingPatch({run}:{run:Run}) {
   </details>;
 }
 
-export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
+export function RunReview({id,publish,chat=false}:{id:string;publish?:()=>void;chat?:boolean}) {
   const [error,setError]=useState(""),[busy,setBusy]=useState(false);
   const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
   const client=useQueryClient();
@@ -145,7 +204,7 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
   return <div className="stack">
     {q.isPending&&<p role="status">Loading action…</p>}
     {(error||q.error)&&<p role="alert" className="form-error">{error||q.error?.message}</p>}
-    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[{...run,state}]} version={1} expires={run.execute_until}
+    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[{...run,state}]} version={1} expires={run.execute_until} chat={chat}
       body={run.provider==="demo"&&<span className="pill demo-pill">Simulation</span>}
       controls={<>
         {state==="approval"&&<>
