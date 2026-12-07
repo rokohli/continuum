@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, ListTodo, Mail, MessageSquareText, Plus, Settings2, Sparkles, Unplug, X } from "lucide-react";
 import { z } from "zod";
@@ -52,6 +52,21 @@ function Shell(){
   const [draft,setDraft]=useState<{task?:string;tool?:string;parentRun?:string}>();
   const client=useQueryClient();
   const me=useQuery({queryKey:["me"],queryFn:()=>api<{email:string;id:string}>("me")});
+  const hydratedTurns=useRef(false);
+  const savedTurns=useQuery({queryKey:["assistant-turns"],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{workflow?:string;run?:string;question?:boolean}}[]>("assistant/turns"),enabled:!!me.data});
+  useEffect(()=>{
+    if(!savedTurns.data||hydratedTurns.current)return;
+    hydratedTurns.current=true;
+    if(savedTurns.data.length&&turns.length===0){
+      setTurns(savedTurns.data.slice(-10).map(item=>({question:item.question,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question})));
+    }
+  },[savedTurns.data,turns.length]);
+  async function clearTurns(){
+    hydratedTurns.current=true;
+    await api("assistant/turns","DELETE");
+    client.setQueryData(["assistant-turns"],[]);
+    setTurns([]);
+  }
   const briefing=useBriefing(!!me.data);
   const summary=useQuery({queryKey:["overview"],queryFn:()=>api<Summary>("overview"),enabled:!!me.data});
   useEffect(()=>{
@@ -122,7 +137,7 @@ function Shell(){
         </div>}
         {view==="home"&&<>
           <Assistant data={briefing.data} error={briefing.error}
-            turns={turns} setTurns={setTurns} openTask={setTask} navigate={navigate} renderRun={renderRun}
+            turns={turns} setTurns={setTurns} onClear={clearTurns} openTask={setTask} navigate={navigate} renderRun={renderRun}
             approvalCount={summary.data?.approval??0}/>
           <aside className="home-companion" aria-label="Daily briefing">
             <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>
@@ -782,6 +797,7 @@ function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string
           <Field label="Sync interval (minutes)"><Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={settings.syncMinutes}/></Field>
           <Field label="Default autonomous runner provider"><select name="codingProvider" defaultValue={settings.codingProvider}><option value="auto">Automatic with approved fallback</option><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
           <Field label="Autonomous run limit (minutes)"><Input type="number" name="codingMinutes" min={1} max={30} defaultValue={settings.codingMinutes}/></Field>
+          <Field label="Approval mode"><select name="approvalPolicy" defaultValue={settings.approvalPolicy??"ask"}><option value="ask">Ask before every action</option><option value="local">Approve local &amp; drafts</option><option value="full">Full approval (include external)</option></select></Field>
         </div></>:<>
           <div className="form-grid">
             <Field label="Time zone"><Input name="timezone" defaultValue={settings.timezone} required/></Field>

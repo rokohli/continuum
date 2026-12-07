@@ -236,6 +236,10 @@ form .form-error,.modal .form-error { margin:0; }
 .assistant-input textarea::placeholder { color:var(--dim); }
 .assistant-input .composer-send { width:44px; min-height:44px; flex:none; padding:0; border-radius:13px; }
 .assistant-input .composer-send:disabled { background:#354257; color:#b0c8ea; opacity:1; }
+.composer-meta { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-top:6px; padding-top:6px; border-top:1px solid #323947; font-size:.78rem; color:var(--dim); }
+.composer-policy { display:inline-flex; align-items:center; gap:6px; }
+.composer-policy select { width:auto; min-height:28px; padding:2px 8px; border-radius:8px; background:#1c212a; border:1px solid #3a4354; color:var(--ink); font-size:.78rem; }
+.composer-policy-note { color:#d9b372; font-size:.75rem; }
 .conversation-progress { max-width:760px; margin:0 auto 24px; padding-left:43px; font-size:.88rem; }
 .conversation-progress > span { display:inline-block; width:7px; height:7px; margin-right:5px; border-radius:50%; background:var(--primary); }
 .home-companion { height:100dvh; position:sticky; top:0; overflow:auto; overscroll-behavior:contain; min-width:0; padding:22px 18px; border-left:1px solid var(--line-soft); background:#1d2027; }

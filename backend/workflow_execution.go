@@ -242,6 +242,10 @@ func workflowRetryable(ctx context.Context, tx pgx.Tx, owner, id string) bool {
 }
 
 func queueWorkflowStep(ctx context.Context, tx pgx.Tx, owner, workflow, id, stage string) error {
+	return queueWorkflowStepData(ctx, tx, owner, workflow, id, stage, map[string]string{"workflow": workflow})
+}
+
+func queueWorkflowStepData(ctx context.Context, tx pgx.Tx, owner, workflow, id, stage string, data any) error {
 	_, err := tx.Exec(ctx, `UPDATE runs SET state=$3,approved_at=coalesce(approved_at,now()),
  execute_until=(SELECT expires_at FROM workflows WHERE owner=$1 AND id=$4)
  WHERE owner=$1 AND id=$2`, owner, id, stage, workflow)
@@ -251,7 +255,7 @@ func queueWorkflowStep(ctx context.Context, tx pgx.Tx, owner, workflow, id, stag
 	if err != nil {
 		return err
 	}
-	return event(ctx, tx, owner, id, stage, map[string]string{"workflow": workflow})
+	return event(ctx, tx, owner, id, stage, data)
 }
 
 func workflowRunPermission(ctx context.Context, tx pgx.Tx, r runRecord, recovering bool) (bool, error) {

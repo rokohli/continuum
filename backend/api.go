@@ -55,6 +55,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/tasks": a.tasks, "POST /api/tasks": a.createTask, "PATCH /api/tasks/{id}": a.updateTask,
 		"GET /api/tasks/{id}": a.taskDetail, "PUT /api/tasks/{id}/dependencies": a.setDependencies,
 		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/route": a.assistantRoute, "POST /api/assistant/turn": a.homeTurn,
+		"GET /api/assistant/turns": a.homeTurns, "DELETE /api/assistant/turns": a.clearHomeTurns,
 		"POST /api/memory": a.createPreference, "PATCH /api/memory/{id}": a.correctMemory,
 		"GET /api/memory/{id}/resolution": a.decisionResolution, "POST /api/memory/{id}/resolution": a.decisionResolution,
 		"DELETE /api/memory/{id}/resolution": a.decisionResolution,
@@ -95,7 +96,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/proactive/feedback":          a.proactiveFeedbackHistory,
 		"GET /api/proactive/priority-preview":  a.observationPriorityPreview,
 		"POST /api/proactive/suggestions/{id}": a.proactiveFeedback,
-		"GET /api/settings":                    a.settings, "PATCH /api/settings": a.saveSettings,
+		"GET /api/settings":                    a.settings, "PATCH /api/settings": a.saveSettings, "PUT /api/settings/approval": a.setApprovalPolicy,
 		"GET /api/audit": a.auditLog, "GET /api/diagnostics": a.diagnostics, "GET /api/coding": a.codingInfo,
 	}
 	for pattern, handler := range handlers {

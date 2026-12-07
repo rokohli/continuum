@@ -399,3 +399,56 @@ func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
 		}
 	})
 }
+
+func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			if strings.Contains(req.Messages[len(req.Messages)-1].Content, "Schedule Atlas review") {
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":20}]}`), nil
+			}
+			return homeModelResponse(`{"use":"answer","text":"Everything is on track."}`), nil
+		default:
+			return nil, nil
+		}
+	})
+
+	first := f.home(homeInput{Message: "Status check?"})
+	if first.Answer != "Everything is on track." {
+		t.Fatalf("unexpected first answer: %+v", first)
+	}
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	second := f.home(homeInput{Message: "Schedule Atlas review"})
+	if second.Workflow == "" || !strings.Contains(second.Answer, "Approved automatically (full)") {
+		t.Fatalf("expected auto-approved Home reply under full policy, got %+v", second)
+	}
+	f.work()
+	f.load(fixtureWorkflow{ID: second.Workflow}, "completed", "verified")
+
+	var saved []struct {
+		Question string
+		Reply    homeReply
+	}
+	f.user.call("GET", "assistant/turns", nil, 200, &saved)
+	if len(saved) != 2 || saved[0].Question != "Status check?" || saved[1].Reply.Workflow != second.Workflow {
+		t.Fatalf("expected two persisted Home turns, got %+v", saved)
+	}
+
+	f.user.call("DELETE", "assistant/turns", nil, 200, nil)
+	f.user.call("GET", "assistant/turns", nil, 200, &saved)
+	if len(saved) != 0 {
+		t.Fatalf("expected Home turns cleared, got %+v", saved)
+	}
+}

@@ -673,3 +673,106 @@ func TestPersonalActionsWithLocalOllama(t *testing.T) {
 	f.load(p, "completed", "verified")
 	t.Logf("local_model=%s planning_ms=%d inference_calls=%d inference_tokens=%d", model, view.Planning, view.Calls, *view.Tokens)
 }
+
+func TestApprovalPolicyExecution(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "yolo"}, 400, nil)
+	var updated settings
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, &updated)
+	if updated.ApprovalPolicy != "local" {
+		t.Fatalf("expected approvalPolicy=local, got %+v", updated)
+	}
+
+	var localRes struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Create local note automatically",
+		Steps: []workflowStepInput{documentStep("file.create", "work/auto-local.md", "Local policy draft")},
+	}, 201, &localRes)
+	if !localRes.AutoApproved || localRes.State != "running" {
+		t.Fatalf("expected local workflow to auto-approve, got %+v", localRes)
+	}
+	f.work()
+	f.load(fixtureWorkflow{ID: localRes.ID}, "completed", "verified")
+
+	var mixedRes struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Mixed local and external steps",
+		Steps: []workflowStepInput{documentStep("file.create", "work/mixed.md", "Needs review"), eventStep()},
+	}, 201, &mixedRes)
+	if mixedRes.AutoApproved || mixedRes.State != "awaiting_approval" {
+		t.Fatalf("expected mixed workflow under local policy to wait for approval, got %+v", mixedRes)
+	}
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, &updated)
+	if updated.ApprovalPolicy != "full" {
+		t.Fatalf("expected approvalPolicy=full, got %+v", updated)
+	}
+	var fullRes struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Create doc and calendar block automatically",
+		Steps: []workflowStepInput{documentStep("file.create", "work/auto-full.md", "Full policy write"), eventStep()},
+	}, 201, &fullRes)
+	if !fullRes.AutoApproved || fullRes.State != "running" {
+		t.Fatalf("expected full workflow to auto-approve, got %+v", fullRes)
+	}
+	f.work()
+	f.work()
+	f.load(fixtureWorkflow{ID: fullRes.ID}, "completed", "verified", "verified")
+
+	var calConn string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+	_, err := f.a.db.Exec(ctx, `UPDATE connections SET config='{"selected":["team@example.test","primary"]}' WHERE id=$1`, calConn)
+	f.check(err)
+	var preview struct {
+		Payload action
+	}
+	f.user.call("POST", "runs", map[string]any{"tool": "calendar.create", "preview": true, "payload": map[string]string{"title": "Primary check"}}, 200, &preview)
+	if preview.Payload.Calendar != "primary" {
+		t.Fatalf("expected default calendar to prefer primary, got %q", preview.Payload.Calendar)
+	}
+
+	var runRes struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.create",
+		"payload": action{Title: "Review Atlas", Start: "2030-04-02T15:00:00Z", End: "2030-04-02T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
+	}, 201, &runRes)
+	if !runRes.AutoApproved || runRes.State != "queued" {
+		t.Fatalf("expected standalone external run to auto-approve in full mode, got %+v", runRes)
+	}
+	f.work()
+
+	for i := 0; i < autoExternalDailyLimit; i++ {
+		_, err = f.a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'queued','{"autoApproved":"full"}')`, f.user.owner, runRes.ID)
+		f.check(err)
+	}
+	var cappedRes struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.create",
+		"payload": action{Title: "Capped calendar", Start: "2030-04-03T15:00:00Z", End: "2030-04-03T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
+	}, 201, &cappedRes)
+	if cappedRes.AutoApproved || cappedRes.State != "approval" {
+		t.Fatalf("expected external auto-approval cap to enforce review, got %+v", cappedRes)
+	}
+}

@@ -42,11 +42,56 @@ type settings struct {
 	DailyCents     int           `json:"dailyCents"`
 	CodingProvider string        `json:"codingProvider"`
 	CodingMinutes  int           `json:"codingMinutes"`
+	ApprovalPolicy string        `json:"approvalPolicy"`
 	WeekdayHours   *weekdayHours `json:"weekdayHours,omitempty"`
 }
 
 func defaults() settings {
-	return settings{Timezone: "America/Los_Angeles", Inference: "ollama", RetentionDays: 365, SyncMinutes: 20, DailyCents: 100, CodingProvider: "codex", CodingMinutes: 10}
+	return settings{Timezone: "America/Los_Angeles", Inference: "ollama", RetentionDays: 365, SyncMinutes: 20, DailyCents: 100, CodingProvider: "codex", CodingMinutes: 10, ApprovalPolicy: "ask"}
+}
+
+func validApprovalPolicy(policy string) bool {
+	return policy == "ask" || policy == "local" || policy == "full"
+}
+
+func isLocalPolicyTool(tool string) bool {
+	switch tool {
+	case "file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "file.restore", "task.update", "email.draft":
+		return true
+	}
+	return false
+}
+
+func policyAllowsStep(policy, tool string) bool {
+	switch policy {
+	case "local":
+		return isLocalPolicyTool(tool)
+	case "full":
+		return isLocalPolicyTool(tool) || tool == "calendar.create" || tool == "github.issue" || tool == "github.comment" || tool == "email.send" || tool == "coding.run"
+	default:
+		return false
+	}
+}
+
+func policyAllowsWorkflow(policy string, steps []preparedWorkflowStep) bool {
+	if policy != "local" && policy != "full" || len(steps) == 0 {
+		return false
+	}
+	for _, step := range steps {
+		if !policyAllowsStep(policy, step.spec.Tool) {
+			return false
+		}
+	}
+	return true
+}
+
+const autoExternalDailyLimit = 25
+
+func autoExternalCapReached(ctx context.Context, tx pgx.Tx, owner string) (bool, error) {
+	var used int
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM run_events
+ WHERE owner=$1 AND stage='queued' AND data->>'autoApproved'='full' AND created_at>now()-interval '24 hours'`, owner).Scan(&used)
+	return used >= autoExternalDailyLimit, err
 }
 func (a *app) loadSettings(ctx context.Context, owner string) (settings, error) {
 	p := defaults()
@@ -66,6 +111,38 @@ func (a *app) settings(w http.ResponseWriter, r *http.Request) {
 	encode(w, 200, p)
 }
 
+func (a *app) setApprovalPolicy(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ApprovalPolicy string `json:"approvalPolicy"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	if !validApprovalPolicy(input.ApprovalPolicy) {
+		fail(w, 400, "Choose ask, local, or full approval policy")
+		return
+	}
+	ctx, owner := r.Context(), uid(r)
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	p := defaults()
+	if err = tx.QueryRow(ctx, `UPDATE users SET settings=settings||jsonb_build_object('approvalPolicy',$2::text) WHERE id=$1 RETURNING settings`, owner, input.ApprovalPolicy).Scan(&p); err == nil {
+		_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, "Approval policy set to "+input.ApprovalPolicy)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, p)
+}
+
 var modelRE = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{0,120}$`)
 
 func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +154,9 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := input.settings
+	if p.ApprovalPolicy == "" {
+		p.ApprovalPolicy = "ask"
+	}
 	if input.ResetWeekdayHours && p.WeekdayHours != nil {
 		fail(w, 400, "Choose custom weekday hours or reset to the default window")
 		return
@@ -88,6 +168,7 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	_, zoneErr := time.LoadLocation(p.Timezone)
 	if zoneErr != nil || p.Timezone == "Local" || !modelRE.MatchString(p.Model) || !modelRE.MatchString(p.EmbeddingModel) ||
 		(p.Inference != "off" && p.Inference != "ollama" && p.Inference != "cloud") ||
+		!validApprovalPolicy(p.ApprovalPolicy) ||
 		p.RetentionDays < 7 || p.RetentionDays > 3650 || p.SyncMinutes < 5 || p.SyncMinutes > 1440 || p.DailyCents < 0 || p.DailyCents > 100000 ||
 		!(codingProvider(p.CodingProvider) || p.CodingProvider == "auto") || p.CodingMinutes < 1 || p.CodingMinutes > 30 {
 		fail(w, 400, "Invalid settings")

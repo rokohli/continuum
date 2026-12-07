@@ -377,6 +377,52 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			}
 		}
 	}
+	autoApproved := false
+	state := "awaiting_approval"
+	if err == nil && req.Suggestion == "" && policyAllowsWorkflow(cfg.ApprovalPolicy, steps) && len(plan.Steps) > 0 {
+		hasExternal := slices.ContainsFunc(steps, func(s preparedWorkflowStep) bool { return !isLocalPolicyTool(s.spec.Tool) })
+		allowed := true
+		if hasExternal && cfg.ApprovalPolicy == "full" {
+			var capped bool
+			capped, err = autoExternalCapReached(ctx, tx, owner)
+			if err == nil && capped {
+				allowed = false
+			}
+		}
+		if err == nil && allowed && coding {
+			var overlaps bool
+			overlaps, err = codingApprovalOverlaps(ctx, tx, owner, plan.ID, true)
+			if err == nil && overlaps {
+				allowed = false
+			}
+		}
+		if err == nil && allowed {
+			if fileErr := validateApprovedFiles(ctx, tx, owner, plan.ID); fileErr != nil {
+				allowed = false
+			}
+		}
+		if err == nil && allowed {
+			policyTag := "local"
+			if hasExternal {
+				policyTag = cfg.ApprovalPolicy
+			}
+			_, err = tx.Exec(ctx, `UPDATE workflows SET approved_hash=plan_hash,approved_at=now(),expires_at=least(expires_at,now()+interval '30 minutes') WHERE owner=$1 AND id=$2`, owner, plan.ID)
+			if err == nil {
+				err = queueWorkflowStepData(ctx, tx, owner, plan.ID, plan.Steps[0].ID, "queued", map[string]string{
+					"workflow":     plan.ID,
+					"actor":        "policy",
+					"autoApproved": policyTag,
+				})
+			}
+			if err == nil {
+				_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, "Auto-approved workflow ("+cfg.ApprovalPolicy+"): "+plan.Goal)
+			}
+			if err == nil {
+				autoApproved = true
+				state = "running"
+			}
+		}
+	}
 	if err == nil {
 		err = tx.Commit(ctx)
 	}
@@ -384,7 +430,14 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		internal(w, err)
 		return
 	}
-	encode(w, 201, map[string]any{"id": plan.ID, "hash": hash, "version": plan.Version})
+	encode(w, 201, map[string]any{
+		"id":             plan.ID,
+		"hash":           hash,
+		"version":        plan.Version,
+		"state":          state,
+		"autoApproved":   autoApproved,
+		"approvalPolicy": cfg.ApprovalPolicy,
+	})
 }
 
 // storeWorkflow persists a private approval record. Only the approval handler can queue its steps.

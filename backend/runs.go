@@ -376,6 +376,49 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	if err == nil {
 		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.description})
 	}
+	autoApproved := false
+	runState := "approval"
+	if err == nil && policyAllowsStep(cfg.ApprovalPolicy, tool) {
+		isExternal := !isLocalPolicyTool(tool)
+		allowed := true
+		if isExternal && cfg.ApprovalPolicy == "full" {
+			var capped bool
+			capped, err = autoExternalCapReached(ctx, tx, owner)
+			if err == nil && capped {
+				allowed = false
+			}
+		}
+		if err == nil && allowed && tool == "coding.run" && c.Provider != "demo" {
+			var overlaps bool
+			overlaps, err = codingApprovalOverlaps(ctx, tx, owner, run, false)
+			if err == nil && overlaps {
+				allowed = false
+			}
+		}
+		if err == nil && allowed {
+			policyTag := "local"
+			if isExternal {
+				policyTag = cfg.ApprovalPolicy
+			}
+			_, err = tx.Exec(ctx, `UPDATE runs SET state='queued',approved_at=now() WHERE owner=$1 AND id=$2`, owner, run)
+			if err == nil {
+				_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, run)
+			}
+			if err == nil {
+				err = event(ctx, tx, owner, run, "queued", map[string]string{
+					"actor":        "policy",
+					"autoApproved": policyTag,
+				})
+			}
+			if err == nil {
+				_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, "Auto-approved "+tool+" ("+cfg.ApprovalPolicy+")")
+			}
+			if err == nil {
+				autoApproved = true
+				runState = "queued"
+			}
+		}
+	}
 	if err == nil {
 		err = tx.Commit(ctx)
 	}
@@ -383,7 +426,13 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		internal(w, err)
 		return
 	}
-	encode(w, 201, map[string]string{"id": run, "hash": hash, "state": "approval"})
+	encode(w, 201, map[string]any{
+		"id":             run,
+		"hash":           hash,
+		"state":          runState,
+		"autoApproved":   autoApproved,
+		"approvalPolicy": cfg.ApprovalPolicy,
+	})
 }
 
 func containsFold(values []string, v string) bool {
@@ -436,7 +485,7 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 		}
 		if p.Calendar == "" {
 			p.Calendar = "primary"
-			if len(c.Config.Selected) > 0 {
+			if len(c.Config.Selected) > 0 && !containsFold(c.Config.Selected, "primary") {
 				p.Calendar = c.Config.Selected[0]
 			}
 		}

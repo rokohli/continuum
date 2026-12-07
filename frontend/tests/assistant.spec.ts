@@ -300,3 +300,37 @@ test("Cloud authorization is explicit and resets after each Home message",async 
   await ask.press("Enter");
   await expect.poll(()=>requests).toEqual([true,false]);
 });
+
+test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{
+  let currentPolicy:"ask"|"local"|"full" = "ask";
+  let savedTurns = [{id:1,question:"Saved prior question",reply:{answer:"Saved prior answer"}}];
+  await page.route("**/api/settings",route=>route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}}));
+  await page.route("**/api/settings/approval",route=>{
+    const body = route.request().postDataJSON();
+    currentPolicy = body.approvalPolicy;
+    return route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}});
+  });
+  await page.route("**/api/assistant/turns",route=>{
+    if (route.request().method() === "DELETE") {
+      savedTurns = [];
+      return route.fulfill({json:true});
+    }
+    return route.fulfill({json:savedTurns});
+  });
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("home-persist-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic persistence passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+
+  await expect(page.getByText("Saved prior question")).toBeVisible();
+  await expect(page.getByText("Saved prior answer")).toBeVisible();
+  const picker = page.getByLabel("Approval mode");
+  await expect(picker).toHaveValue("ask");
+  await picker.selectOption("full");
+  await expect(picker).toHaveValue("full");
+  await expect(page.getByText(/25\/day external limit/)).toBeVisible();
+
+  await page.getByRole("button",{name:"New chat"}).click();
+  await expect(page.getByRole("heading",{name:"What are we working on?"})).toBeVisible();
+  await expect(page.getByText("Saved prior answer")).toHaveCount(0);
+});

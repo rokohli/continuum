@@ -120,19 +120,22 @@ function activityGroup(state:string, unavailable?:boolean):ActivityGroup {
   return "history";
 }
 
-export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun,approvalCount}:{
+export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,renderRun,approvalCount}:{
   data?:Briefing; error:unknown;
   openTask:(id:string)=>void; renderRun:(id:string)=>ReactNode; approvalCount:number;
   navigate:(view:View,project?:string)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
+  onClear?:()=>Promise<void>|void;
 }) {
   const client = useQueryClient();
   const [question,setQuestion] = useState("");
 
   const [busy,setBusy] = useState(false);
+  const [savingPolicy,setSavingPolicy] = useState(false);
   const [problem,setProblem] = useState("");
   const [composerHint,setComposerHint] = useState("");
   const [cloudConsent,setCloudConsent] = useState(false);
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
+  const policy = settings?.approvalPolicy ?? "ask";
   const preparing = useRef(false);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const messageArea = useRef<HTMLDivElement>(null);
@@ -241,6 +244,31 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
     }
   }
 
+  async function updatePolicy(next:"ask"|"local"|"full") {
+    setSavingPolicy(true);
+    setProblem("");
+    try {
+      const updated = await api<Settings>("settings/approval","PUT",{approvalPolicy:next});
+      client.setQueryData(["settings"],updated);
+      void client.invalidateQueries({queryKey:["settings"]});
+    } catch (e) {
+      setProblem(e instanceof Error?e.message:"Could not update approval mode.");
+    } finally {
+      setSavingPolicy(false);
+    }
+  }
+
+  async function clearConversation() {
+    if (preparing.current) return;
+    setProblem("");
+    try {
+      if (onClear) await onClear();
+      else setTurns([]);
+    } catch (e) {
+      setProblem(e instanceof Error?e.message:"Could not clear conversation.");
+    }
+  }
+
   return <section className="assistant-conversation" aria-label="Conversation">
     <header className="conversation-header">
       <div className="conversation-heading">
@@ -253,9 +281,12 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
           </div>
         </div>
       </div>
-      {approvalCount>0&&<Button className="conversation-approvals" variant="outline" onClick={()=>document.getElementById("review-inbox")?.focus()}>
-        <Inbox size={16} aria-hidden="true"/> Approvals <span>{approvalCount}</span>
-      </Button>}
+      <div className="inline">
+        {turns.length>0&&<Button variant="ghost" disabled={busy} onClick={()=>void clearConversation()}>New chat</Button>}
+        {approvalCount>0&&<Button className="conversation-approvals" variant="outline" onClick={()=>document.getElementById("review-inbox")?.focus()}>
+          <Inbox size={16} aria-hidden="true"/> Approvals <span>{approvalCount}</span>
+        </Button>}
+      </div>
     </header>
     <div className="conversation-scroll" ref={messageArea}>
       {!turns.length&&<div className="conversation-empty">
@@ -325,6 +356,18 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,renderRun
           onChange={event=>setQuestion(event.target.value)} placeholder={composerHint||(turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…")} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
           <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
+        <div className="composer-meta">
+          <label className="composer-policy">
+            <span>Approval</span>
+            <select aria-label="Approval mode" disabled={!settings||savingPolicy} value={policy}
+              onChange={event=>void updatePolicy(event.target.value as "ask"|"local"|"full")}>
+              <option value="ask">Ask before every action</option>
+              <option value="local">Approve local &amp; drafts</option>
+              <option value="full">Full approval (include external)</option>
+            </select>
+          </label>
+          {policy==="full"&&<span className="composer-policy-note">Runs requested writes automatically (25/day external limit). Proactive Prepare stays gated.</span>}
+        </div>
         {settings?.inference==="cloud"&&<label className="check">
           <input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
           Allow the cloud model to use this message, recent conversation, and related excerpts

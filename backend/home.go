@@ -77,7 +77,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cfg.Inference == "off" {
-		encode(w, 200, homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
+		a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
 		return
 	}
 	if cfg.Inference == "cloud" && !in.CloudConsent {
@@ -88,7 +88,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			cfg.Model, err = a.localChatModel(ctx)
 		}
 		if err != nil || a.localModel(ctx, cfg.Model) != nil {
-			encode(w, 200, homeReply{assistantReply: assistantReply{Answer: "Local Ollama is unavailable. Start Ollama with an installed chat model, then retry."}, View: "settings"})
+			a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Local Ollama is unavailable. Start Ollama with an installed chat model, then retry."}, View: "settings"})
 			return
 		}
 	}
@@ -109,7 +109,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	input := map[string]any{"message": in.Message, "history": in.History, "projectContext": scope,
 		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": map[string]any{
-			"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours},
+			"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours, "approvalPolicy": cfg.ApprovalPolicy},
 		"now": time.Now().In(homeLocation(cfg.Timezone)).Format(time.RFC3339)}
 	observations := []homeObservation{}
 	versions := map[string]string{}
@@ -144,7 +144,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
 			started: started, readVersions: versions, calls: calls, tokens: tokens})
 		if reply != nil {
-			encode(w, 200, reply)
+			a.finishHomeTurn(w, ctx, owner, in.Message, *reply)
 			return
 		}
 		if problem != "" {
@@ -156,7 +156,58 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	if lastFailure == "" {
 		lastFailure = "I reached the limit for this request. Tell me which part you want me to continue with."
 	}
-	encode(w, 200, homeReply{assistantReply: assistantReply{Answer: lastFailure}})
+	a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: lastFailure}})
+}
+
+func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner, question string, reply homeReply) {
+	raw, err := json.Marshal(reply)
+	if err == nil {
+		if _, dbErr := a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,$2,$3::jsonb)`, owner, question, raw); dbErr == nil {
+			_, _ = a.db.Exec(ctx, `DELETE FROM home_turns WHERE owner=$1 AND id NOT IN (SELECT id FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 30)`, owner)
+		}
+	}
+	encode(w, 200, reply)
+}
+
+func (a *app) homeTurns(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.db.Query(r.Context(), `SELECT id,question,reply FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 20) t ORDER BY id`, uid(r))
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer rows.Close()
+	type storedTurn struct {
+		ID       int64     `json:"id"`
+		Question string    `json:"question"`
+		Reply    homeReply `json:"reply"`
+	}
+	turns := []storedTurn{}
+	for rows.Next() {
+		var item storedTurn
+		var raw []byte
+		if err := rows.Scan(&item.ID, &item.Question, &raw); err != nil {
+			internal(w, err)
+			return
+		}
+		if err := json.Unmarshal(raw, &item.Reply); err != nil {
+			internal(w, err)
+			return
+		}
+		turns = append(turns, item)
+	}
+	if rows.Err() != nil {
+		internal(w, rows.Err())
+		return
+	}
+	encode(w, 200, turns)
+}
+
+func (a *app) clearHomeTurns(w http.ResponseWriter, r *http.Request) {
+	if _, err := a.db.Exec(r.Context(), `DELETE FROM home_turns WHERE owner=$1`, uid(r)); err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, true)
 }
 
 type homeObservation struct {
@@ -604,7 +655,11 @@ func (c *homeCapture) read(out any) string {
 }
 
 func (c *homeCapture) prepared(run bool) (any, *homeReply, string) {
-	var result struct{ ID string }
+	var result struct {
+		ID             string
+		AutoApproved   bool
+		ApprovalPolicy string
+	}
 	if problem := c.read(&result); problem != "" || !uuidRE.MatchString(result.ID) {
 		if c.status >= 500 || problem == "" {
 			// An ambiguous persistence result must never be retried by the model.
@@ -612,7 +667,11 @@ func (c *homeCapture) prepared(run bool) (any, *homeReply, string) {
 		}
 		return nil, nil, problem
 	}
-	reply := &homeReply{assistantReply: assistantReply{Answer: "I prepared this for your review."}}
+	answer := "I prepared this for your review."
+	if result.AutoApproved {
+		answer = "Approved automatically (" + result.ApprovalPolicy + ") and started."
+	}
+	reply := &homeReply{assistantReply: assistantReply{Answer: answer}}
 	if run {
 		reply.Run = result.ID
 	} else {
