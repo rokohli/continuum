@@ -405,6 +405,17 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 	f.deferProviderSync()
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com" {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+				return respond(200, `{"items":[{"id":"evt-atlas-1","status":"confirmed","summary":"Review Atlas","start":{"dateTime":"2030-04-04T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-04T15:20:00Z","timeZone":"UTC"}}]}`), nil
+			}
+			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/events/evt-atlas-1") {
+				return respond(204, ""), nil
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events/evt-atlas-1") {
+				return respond(200, `{"id":"evt-atlas-1","status":"cancelled","htmlLink":"https://calendar.google.com/event?eid=evt-atlas-1"}`), nil
+			}
+		}
 		if r.URL.Host != "localhost:11434" {
 			return f.provider(r)
 		}
@@ -416,8 +427,12 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 		case "/api/chat":
 			var req struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&req))
-			if strings.Contains(req.Messages[len(req.Messages)-1].Content, "Schedule Atlas review") {
+			lastMsg := req.Messages[len(req.Messages)-1].Content
+			if strings.Contains(lastMsg, "Schedule Atlas review") {
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":20}]}`), nil
+			}
+			if strings.Contains(lastMsg, "Delete Review Atlas") {
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.delete","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z"}}]}`), nil
 			}
 			return homeModelResponse(`{"use":"answer","text":"Everything is on track."}`), nil
 		default:
@@ -437,13 +452,20 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 	f.work()
 	f.load(fixtureWorkflow{ID: second.Workflow}, "completed", "verified")
 
+	third := f.home(homeInput{Message: "Delete Review Atlas"})
+	if third.Workflow == "" || !strings.Contains(third.Answer, "Approved automatically (full)") {
+		t.Fatalf("expected auto-approved Home calendar.delete reply, got %+v", third)
+	}
+	f.work()
+	f.load(fixtureWorkflow{ID: third.Workflow}, "completed", "verified")
+
 	var saved []struct {
 		Question string
 		Reply    homeReply
 	}
 	f.user.call("GET", "assistant/turns", nil, 200, &saved)
-	if len(saved) != 2 || saved[0].Question != "Status check?" || saved[1].Reply.Workflow != second.Workflow {
-		t.Fatalf("expected two persisted Home turns, got %+v", saved)
+	if len(saved) != 3 || saved[0].Question != "Status check?" || saved[1].Reply.Workflow != second.Workflow || saved[2].Reply.Workflow != third.Workflow {
+		t.Fatalf("expected three persisted Home turns, got %+v", saved)
 	}
 
 	f.user.call("DELETE", "assistant/turns", nil, 200, nil)

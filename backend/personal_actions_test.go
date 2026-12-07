@@ -776,3 +776,125 @@ func TestApprovalPolicyExecution(t *testing.T) {
 		t.Fatalf("expected external auto-approval cap to enforce review, got %+v", cappedRes)
 	}
 }
+
+func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
+	f := newPersonalFixture(t)
+	type calItem struct {
+		id, cal, summary, start, end, status string
+	}
+	events := []calItem{
+		{id: "evt-1", cal: "primary", summary: "Continuum full policy check", start: "2030-04-05T15:00:00Z", end: "2030-04-05T15:30:00Z", status: "confirmed"},
+		{id: "evt-dup", cal: "primary", summary: "Ambiguous check", start: "2030-04-06T15:00:00Z", end: "2030-04-06T15:30:00Z", status: "confirmed"},
+		{id: "evt-dup-2", cal: "primary", summary: "Ambiguous check", start: "2030-04-07T15:00:00Z", end: "2030-04-07T15:30:00Z", status: "confirmed"},
+		{id: "evt-full", cal: "primary", summary: "Full mode delete check", start: "2030-04-08T15:00:00Z", end: "2030-04-08T15:30:00Z", status: "confirmed"},
+	}
+	deletes := 0
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "www.googleapis.com" || req.URL.Host == "calendar.googleapis.com" {
+			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/events") {
+				q := strings.ToLower(req.URL.Query().Get("q"))
+				var items []map[string]any
+				for _, ev := range events {
+					if q == "" || strings.Contains(strings.ToLower(ev.summary), q) {
+						items = append(items, map[string]any{
+							"id": ev.id, "status": ev.status, "summary": ev.summary,
+							"start": map[string]string{"dateTime": ev.start, "timeZone": "UTC"},
+							"end":   map[string]string{"dateTime": ev.end, "timeZone": "UTC"},
+						})
+					}
+				}
+				raw, _ := json.Marshal(map[string]any{"items": items})
+				return respond(200, string(raw)), nil
+			}
+			if strings.Contains(req.URL.Path, "/events/") {
+				id := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+				if req.Method == http.MethodDelete {
+					deletes++
+					for i := range events {
+						if events[i].id == id {
+							events[i].status = "cancelled"
+							return respond(204, ""), nil
+						}
+					}
+					return respond(404, `{}`), nil
+				}
+				if req.Method == http.MethodGet {
+					for _, ev := range events {
+						if ev.id == id {
+							if ev.id == "evt-full" && ev.status == "cancelled" {
+								return respond(410, `{}`), nil
+							}
+							raw, _ := json.Marshal(map[string]any{
+								"id": ev.id, "status": ev.status, "summary": ev.summary,
+								"htmlLink": "https://calendar.google.com/event?eid=" + ev.id,
+								"start":    map[string]string{"dateTime": ev.start, "timeZone": "UTC"},
+								"end":      map[string]string{"dateTime": ev.end, "timeZone": "UTC"},
+							})
+							return respond(200, string(raw)), nil
+						}
+					}
+					return respond(404, `{}`), nil
+				}
+			}
+		}
+		return f.provider(req)
+	})
+
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Delete missing event",
+		Steps: []workflowStepInput{{Tool: "calendar.delete", Payload: action{Title: "Does not exist"}}},
+	}, 409, nil)
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Delete ambiguous event",
+		Steps: []workflowStepInput{{Tool: "calendar.delete", Payload: action{Title: "Ambiguous check"}}},
+	}, 409, nil)
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, nil)
+	var gated struct {
+		ID           string
+		Hash         string
+		Version      int
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "workflows", workflowInput{
+		Goal:  "Delete Continuum full policy check",
+		Steps: []workflowStepInput{{Tool: "calendar.delete", Payload: action{Title: "Continuum full policy check"}}},
+	}, 201, &gated)
+	if gated.AutoApproved || gated.State != "awaiting_approval" {
+		t.Fatalf("expected calendar.delete to wait for approval under local policy, got %+v", gated)
+	}
+	view := f.load(fixtureWorkflow{ID: gated.ID}, "awaiting_approval", "approval")
+	if view.Steps[0].Payload.EventID != "evt-1" || view.Steps[0].Payload.Calendar != "primary" {
+		t.Fatalf("expected exact sealed eventId/calendar before approval, got %+v", view.Steps[0].Payload)
+	}
+	f.decide(fixtureWorkflow{ID: gated.ID, Hash: gated.Hash, Version: gated.Version}, "approve", 200)
+	f.work()
+	done := f.load(fixtureWorkflow{ID: gated.ID}, "completed", "verified")
+	if deletes != 1 || done.Steps[0].Outcome["verification"] == "" {
+		t.Fatalf("expected verified calendar deletion, deletes=%d outcome=%+v", deletes, done.Steps[0].Outcome)
+	}
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	var autoRun struct {
+		ID           string
+		State        string
+		AutoApproved bool
+	}
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.delete",
+		"payload": action{Title: "Full mode delete check", Start: "2030-04-08T15:00:00Z"},
+	}, 201, &autoRun)
+	if !autoRun.AutoApproved || autoRun.State != "queued" {
+		t.Fatalf("expected calendar.delete standalone run to auto-approve in full mode, got %+v", autoRun)
+	}
+	f.work()
+	var runView struct {
+		State   string
+		Outcome map[string]any
+	}
+	f.user.call("GET", "runs/"+autoRun.ID, nil, 200, &runView)
+	if runView.State != "verified" || deletes != 2 {
+		t.Fatalf("expected verified standalone calendar.delete run, got %+v deletes=%d", runView, deletes)
+	}
+}

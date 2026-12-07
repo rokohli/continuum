@@ -68,12 +68,15 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
         <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")).map(([key,value])=><div key={key}>
           <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="github.issue"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
           <dd className="preline">{key==="status"||key==="intent"?pretty(valueText(value)):valueText(value)}</dd></div>)}
-          {step.tool==="calendar.create"&&<>
+          {(step.tool==="calendar.create"||step.tool==="calendar.delete")&&<>
             <div><dt>Calendar</dt><dd>{!step.payload.calendar||step.payload.calendar==="primary"?"Primary calendar":step.payload.calendar}</dd></div>
             {step.payload.start&&<div><dt>Starts</dt><dd><time dateTime={step.payload.start}>{calendarTime(step.payload.start,step.payload.timezone)}</time></dd></div>}
             {step.payload.end&&<div><dt>Ends</dt><dd><time dateTime={step.payload.end}>{calendarTime(step.payload.end,step.payload.timezone)}</time></dd></div>}
-            <div><dt>Attendees</dt><dd>{step.payload.attendees?.join(", ")||"None"}</dd></div>
-            <div><dt>Notifications</dt><dd>{step.payload.attendees?.length?"Google Calendar will notify the listed attendees.":"No attendee notifications"}</dd></div>
+            {step.tool==="calendar.create"&&<>
+              <div><dt>Attendees</dt><dd>{step.payload.attendees?.join(", ")||"None"}</dd></div>
+              <div><dt>Notifications</dt><dd>{step.payload.attendees?.length?"Google Calendar will notify the listed attendees.":"No attendee notifications"}</dd></div>
+            </>}
+            {step.tool==="calendar.delete"&&step.payload.eventId&&<div><dt>Event ID</dt><dd><code>{step.payload.eventId}</code></dd></div>}
           </>}
         </dl>
         {step.payload.thread&&<p>Gmail will place this message in the <a href={safeLink("https://mail.google.com/mail/u/"+encodeURIComponent(step.account||"0")+"/#all/"+encodeURIComponent(step.payload.thread))}>original conversation</a>.</p>}
@@ -106,7 +109,7 @@ function ActionOutcome({step}:{step:ReviewedStep}) {
 function destination(step:ReviewedStep) {
   const p=step.payload;
   if(p.file)return actionLabel(step.tool)+" · "+(p.file.displayPath??p.file.path);
-  if(step.tool==="calendar.create")return actionLabel(step.tool)+" · "+(p.title??"Calendar");
+  if(step.tool==="calendar.create"||step.tool==="calendar.delete")return actionLabel(step.tool)+" · "+(p.title??"Calendar");
   if(p.repository)return actionLabel(step.tool)+" · "+p.repository+(p.number?" #"+p.number:"");
   if(p.to)return actionLabel(step.tool)+" · "+p.to;
   return actionLabel(step.tool);
@@ -155,6 +158,6 @@ export function RunReview({id,publish}:{id:string;publish?:()=>void}) {
       </>}
     />}
     {/* TODO: Standalone runs need versioned replacement and read-only reconciliation endpoints. */}
-    {state==="uncertain"&&run?.tool==="calendar.create"&&<p className="muted">Open the reviewed calendar to confirm this event before requesting another.</p>}
+    {state==="uncertain"&&(run?.tool==="calendar.create"||run?.tool==="calendar.delete")&&<p className="muted">Open the reviewed calendar to confirm this event before requesting another.</p>}
   </div>;
 }
