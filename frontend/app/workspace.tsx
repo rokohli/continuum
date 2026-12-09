@@ -784,7 +784,7 @@ function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string
   return <>
     <section className="settings-section stack" id={advanced?undefined:"models-privacy"}>
       <h2>{advanced?"Models and execution":"Privacy and working hours"}</h2>
-      {advanced?<p className="muted">Cloud inference sends request context to the configured provider only when you allow it. Home uses local Ollama by default.</p>:
+      {advanced?<p className="muted">Memory cloud synthesis requires review of the exact request. Home uses local Ollama.</p>:
         <p className="muted">{settings?.inference==="cloud"?"Cloud answers are enabled.":"Answers use local processing."} <a href="#advanced">Manage models</a></p>}
       <ErrorLine error={q.error||error}/>
       {settings&&<form className="stack" onSubmit={save}>

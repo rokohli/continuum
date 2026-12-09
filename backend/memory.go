@@ -484,6 +484,7 @@ type memorySearchInput struct {
 	Question, Kind, Provider, Entity, RecentEntity string
 	From, To                                       *time.Time
 	CloudConsent, Diagnostics, Assistant           bool
+	CloudApproval                                  string
 	Conversations                                  []string
 }
 
@@ -711,27 +712,30 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		assessment.Citations[i].Body = truncate(assessment.Citations[i].Body, 2200)
 	}
 	var fallbackReason string
+	var disclosure *memoryDisclosure
 	if !mode.noSynthesis && cfg.Inference != "off" && cfg.Model != "" && (assessment.Status == "supported" || assessment.Status == "partial") && len(scope.Projects) <= 1 {
 		registry := answerRegistry(p.Question, assessment.Citations)
 		if len(registry) > 0 {
 			if slices.ContainsFunc(registry[1:], func(e answerEvidence) bool {
 				return !sameClaim(registry[0], e)
 			}) {
-				if cfg.Inference == "cloud" && !p.CloudConsent {
-					warning = "Showing local excerpts. Cloud synthesis requires consent for this search."
+				metrics.Model = &modelAnswerMetrics{}
+				claims, err := a.answer(ctx, owner, cfg, p.Question, assessment.Status, registry, metrics.Model, p.CloudApproval, &disclosure)
+				if err == nil {
+					assessment = renderAnswer(p.Question, assessment, claims)
+				} else if disclosure != nil {
+					metrics.Model = nil
+					warning = "Showing local excerpts. Review the exact request to use cloud synthesis."
 				} else {
-					metrics.Model = &modelAnswerMetrics{}
-					claims, err := a.answer(ctx, owner, cfg, p.Question, assessment.Status, registry, metrics.Model)
-					if err == nil {
-						assessment = renderAnswer(p.Question, assessment, claims)
-					} else {
-						fallbackReason = "model_setup_failed"
-						var reason answerFailure
-						if errors.As(err, &reason) {
-							fallbackReason = string(reason)
-						}
-						metrics.Model.Failure = fallbackReason
-						warning = "Showing assessed excerpts. The model did not return a grounded answer."
+					fallbackReason = "model_setup_failed"
+					var reason answerFailure
+					if errors.As(err, &reason) {
+						fallbackReason = string(reason)
+					}
+					metrics.Model.Failure = fallbackReason
+					warning = "Showing assessed excerpts. The model did not return a grounded answer."
+					if fallbackReason == "disclosure_already_used" || fallbackReason == "disclosure_settings_changed" {
+						warning = "Showing local excerpts. Search again to review a fresh cloud request."
 					}
 				}
 			} else if len(registry) <= 8 {
@@ -746,12 +750,13 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	}
 	encode(w, 200, struct {
 		searchEvidence
-		Results        []searchResult `json:"results"`
-		Context        searchContext  `json:"context"`
-		Warning        string         `json:"warning"`
-		FallbackReason string         `json:"fallback_reason,omitempty"`
-		Diagnostics    *searchMetrics `json:"diagnostics,omitempty"`
-	}{assessment, results, scope, warning, fallbackReason, diagnostics})
+		Results        []searchResult    `json:"results"`
+		Context        searchContext     `json:"context"`
+		Warning        string            `json:"warning"`
+		FallbackReason string            `json:"fallback_reason,omitempty"`
+		Diagnostics    *searchMetrics    `json:"diagnostics,omitempty"`
+		Disclosure     *memoryDisclosure `json:"cloudDisclosure,omitempty"`
+	}{assessment, results, scope, warning, fallbackReason, diagnostics, disclosure})
 }
 
 func requestedFactTypes(question string) []string {

@@ -182,7 +182,7 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if _, err = tx.Exec(ctx, `UPDATE workflows SET approved_hash=plan_hash,approved_at=now(),expires_at=least(expires_at,now()+interval '30 minutes') WHERE owner=$1 AND id=$2`, owner, id); err == nil {
-				err = queueWorkflowStep(ctx, tx, owner, id, plan.Steps[0].ID, "queued")
+				err = queueWorkflowStepData(ctx, tx, owner, id, plan.Steps[0].ID, "queued", map[string]string{"workflow": id, "actor": "user"})
 			}
 			if err != nil {
 				internal(w, err)
@@ -203,13 +203,12 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			if decision == "reconcile" {
 				next = "executing"
 			}
-			tag, err := tx.Exec(ctx, `UPDATE runs SET workflow_retries=workflow_retries+1 WHERE owner=$1 AND id=$2 AND workflow_retries<2
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE owner=$1 AND kind='run' AND target=$2 AND active)`, owner, target)
+			reserved, err := reserveRunRecovery(ctx, tx, owner, target)
 			if err != nil {
 				internal(w, err)
 				return
 			}
-			if tag.RowsAffected() != 1 {
+			if !reserved {
 				fail(w, 409, "This step reached its retry limit or is still running")
 				return
 			}

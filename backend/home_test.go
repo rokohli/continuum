@@ -131,6 +131,8 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	f.check(err)
 	f.check(linkImportProject(t.Context(), tx, f.user.owner, id, "Otter", "confirmed"))
 	f.check(tx.Commit(t.Context()))
+	const otherDetail = "The separate Badger field scanner needs a replacement motor."
+	evidenceCorpus(t, f.a, f.user, []evidenceFixture{{"Badger", "Badger scanner notes", otherDetail, "user", "chatgpt", time.Now().UTC()}})
 
 	modelCalls := 0
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -155,12 +157,12 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 		case "/api/chat":
 			modelCalls++
 			if modelCalls == 1 {
-				return homeModelResponse(`{"use":"search","project":"Otter","query":"Otter field scanner","provider":"files"}`), nil
+				return homeModelResponse(`{"use":"search","query":"field scanner"}`), nil
 			}
 			var request struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&request))
-			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) {
-				t.Fatal("retrieved project evidence never reached the planner")
+			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) || strings.Contains(request.Messages[1].Content, otherDetail) {
+				t.Fatal("the short tool query did not preserve the project named in the Home prompt")
 			}
 			plan, _ := json.Marshal(homeChoice{Use: "plan", Sources: []string{id}, Steps: []workflowStepInput{
 				{Tool: "file.create", Payload: action{File: &fileAction{Path: "work/otter.md"}, Body: detail}},
@@ -189,7 +191,7 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	}
 }
 
-func TestHomeCloudRequiresTurnConsent(t *testing.T) {
+func TestHomeKeepsContextLocalDespiteLegacyCloudConsent(t *testing.T) {
 	f := newPersonalFixture(t)
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
 	t.Setenv("CLOUD_MODEL_NAME", "fixture")
@@ -222,11 +224,8 @@ func TestHomeCloudRequiresTurnConsent(t *testing.T) {
 		t.Fatalf("cloud policy leaked without per-turn consent: %+v", reply)
 	}
 	in.CloudConsent = true
-	if reply := f.home(in); reply.Answer != "Cloud answer" || local != 1 || cloud != 1 {
-		t.Fatalf("authorized cloud request did not use configured provider: %+v", reply)
-	}
-	if reply := f.home(in); !strings.Contains(reply.Answer, "budget") || local != 1 || cloud != 1 {
-		t.Fatalf("budget failure routed somewhere else: %+v", reply)
+	if reply := f.home(in); reply.Answer != "Local answer" || local != 2 || cloud != 0 {
+		t.Fatalf("legacy consent disclosed the Home turn: %+v", reply)
 	}
 }
 

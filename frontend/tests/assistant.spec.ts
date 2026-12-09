@@ -277,28 +277,37 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   expect(approved).toBe(1);
 });
 
-test("Cloud authorization is explicit and resets after each Home message",async ({page})=>{
+test("Memory displays the exact cloud request before consenting",async ({page})=>{
   await page.goto("/");
-  await page.getByLabel("Email address").fill("home-policy-"+Date.now()+"@example.test");
+  await page.getByLabel("Email address").fill("memory-consent-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("Synthetic inference policy passphrase");
-  await page.route("**/api/settings",route=>route.fulfill({json:{inference:"cloud"}}));
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const consent=page.getByRole("checkbox",{name:/Allow the cloud model/});
-  const ask=page.getByLabel("Ask Continuum");
-  const requests:boolean[]=[];
-  await page.route("**/api/assistant/turn",route=>{
-    requests.push(route.request().postDataJSON().cloudConsent);
-    return route.fulfill({json:{answer:"Which survey location should I use?",question:true}});
+  await page.getByRole("button",{name:"Memory",exact:true}).click();
+  const question="What is the survey launch plan?";
+  const local={answer:"Saved local evidence",status:"supported",citations:[],results:[],context:{}};
+  const requests:(string|undefined)[]=[];
+  await page.route("**/api/memory/search",route=>{
+    const {cloudApproval,question:asked}=route.request().postDataJSON();
+    expect(asked).toBe(question);
+    requests.push(cloudApproval);
+    if(cloudApproval==="updated-review")return route.fulfill({json:{...local,answer:"Reviewed synthesis"}});
+    return route.fulfill({json:{...local,cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:cloudApproval?"Revised survey date":"Original survey date",
+      token:cloudApproval?"updated-review":"first-review",
+    }}});
   });
-  await expect(consent).not.toBeChecked();
-  await consent.check();
-  await ask.fill("Make a survey plan");
-  await ask.press("Enter");
-  await expect(page.getByText("Which survey location should I use?")).toBeVisible();
-  await expect(consent).not.toBeChecked();
-  await ask.fill("Use the east bank.");
-  await ask.press("Enter");
-  await expect.poll(()=>requests).toEqual([true,false]);
+  await page.getByLabel("Ask your memory").fill(question);
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  const review=page.getByRole("region",{name:"Cloud disclosure review"});
+  await expect(review.getByText("Original survey date")).toBeVisible();
+  expect(requests).toEqual([undefined]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(review.getByText("Revised survey date")).toBeVisible();
+  expect(requests).toEqual([undefined,"first-review"]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(page.getByText("Reviewed synthesis")).toBeVisible();
+  await expect(review).toHaveCount(0);
+  expect(requests).toEqual([undefined,"first-review","updated-review"]);
 });
 
 test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{

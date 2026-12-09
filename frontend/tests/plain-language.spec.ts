@@ -3,27 +3,34 @@ import { expect, test } from "@playwright/test";
 test("everyday screens show results and source content without internal records", async ({page}) => {
   const id="fixture-action";
   const hash="fixture-approval-hash";
-  let approved=false;
+  let state:"approval"|"uncertain"|"verified"="approval";
+  let outcomeChecks=0;
   await page.route("**/api/**",async route=>{
     const path=new URL(route.request().url()).pathname;
     switch(path) {
       case "/api/me": return route.fulfill({json:{id:"fixture-account",email:"reviewer@example.test"}});
-      case "/api/overview": return route.fulfill({json:{approval:approved?0:1,hasSources:true}});
+      case "/api/overview": return route.fulfill({json:{approval:state==="approval"?1:0,hasSources:true}});
       case "/api/settings": return route.fulfill({json:{inference:"off"}});
       case "/api/proactive/briefing": return route.fulfill({json:{enabled:false,suggestions:[]}});
       case "/api/proactive/settings": return route.fulfill({json:{enabled:false,sources:[],mode:"observe"}});
-      case "/api/runs": return route.fulfill({json:[{id,tool:"email.draft",state:approved?"verified":"approval",
+      case "/api/runs": return route.fulfill({json:[{id,tool:"email.draft",state,
         execute_until:"2035-01-01T00:00:00Z",payload:{subject:"Atlas draft"}}]});
       case "/api/runs/"+id: return route.fulfill({json:{
-        id,tool:"email.draft",state:approved?"verified":"approval",account:"reviewer@example.test",
-        execute_until:"2035-01-01T00:00:00Z",payload_hash:hash,provider_ref:"fixture-receipt-id",
+        id,tool:"email.draft",state,account:"reviewer@example.test",
+        execute_until:"2035-01-01T00:00:00Z",payload_hash:hash,provider_ref:"fixture-receipt-id",can_reconcile:state==="uncertain",
+        events:state==="approval"?[]:[{id:1,stage:"queued",data:{actor:"user"}}],
         payload:{subject:"Atlas draft",to:"teammate@example.test",body:"The review is ready.",thread:"fixture-gmail-thread"},
-        outcome:approved?{verification:"Gmail confirmed the saved draft",url:"https://mail.google.com/mail/#drafts",
+        outcome:state==="verified"?{verification:"Gmail confirmed the saved draft",url:"https://mail.google.com/mail/#drafts",
           contentHash:"fixture-content-hash",usage:{inputTokens:123}}:undefined,
       }});
       case "/api/runs/"+id+"/approve":
         expect(route.request().postDataJSON()).toEqual({hash});
-        approved=true;
+        state="uncertain";
+        return route.fulfill({json:true});
+      case "/api/runs/"+id+"/reconcile":
+        expect(route.request().postDataJSON()).toEqual({hash});
+        outcomeChecks++;
+        state="verified";
         return route.fulfill({json:true});
       case "/api/connections/files/folders": return route.fulfill({status:403,json:{error:"File root not configured"}});
       case "/api/import-conversations/fixture-conversation": return route.fulfill({json:{
@@ -43,7 +50,11 @@ test("everyday screens show results and source content without internal records"
   await expect(review.getByText("The review is ready.")).toBeVisible();
   await expect(review.getByRole("link",{name:"original conversation"})).toHaveAttribute("href",/fixture-gmail-thread$/);
   await review.getByRole("button",{name:"Approve",exact:true}).click();
+  await expect(review.getByRole("status")).toHaveText("Awaiting check");
+  await review.getByRole("button",{name:"Check outcome",exact:true}).click();
   await expect(review.getByRole("status")).toHaveText("Verified");
+  await expect(review.getByText("Approved by you")).toBeVisible();
+  expect(outcomeChecks).toBe(1);
   await expect(review.getByRole("link",{name:"Open result"})).toBeVisible();
   await expect(review.getByText(/fixture-(approval-hash|receipt-id|content-hash)|inputTokens|Technical details/)).toHaveCount(0);
 

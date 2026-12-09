@@ -279,6 +279,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  SELECT m.statement,d.resolution,d.owner_confirmed FROM memories m
  JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE (m.owner,m.source)=(s.owner,s.id)
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
  ORDER BY d.owner_confirmed DESC,m.fact_at DESC NULLS LAST,m.id LIMIT 8
  ) item) AS decisions
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
@@ -438,7 +439,8 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			strings.Join(textParts, "\n"), metadata, hash, recordKind).Scan(&id)
 		created = err == nil
 		if errors.Is(err, pgx.ErrNoRows) {
-			err = tx.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3 AND NOT suppressed`, owner, connection, remote).Scan(&id)
+			err = tx.QueryRow(ctx, `SELECT id,coalesce(nullif(metadata->>'State',''),$4) FROM sources
+ WHERE owner=$1 AND connection=$2 AND remote_id=$3 AND NOT suppressed`, owner, connection, remote, recordState).Scan(&id, &recordState)
 			if errors.Is(err, pgx.ErrNoRows) {
 				fail(w, 409, "This handoff was removed from memory")
 				return
@@ -520,6 +522,14 @@ func (a *app) reviewAgentContribution(w http.ResponseWriter, r *http.Request) {
 		if kind == "agent_decision" {
 			nextState = "approved"
 			auditEvent = "Approved agent decision " + id
+		}
+		if meta["State"] == nextState {
+			if err := tx.Commit(ctx); err != nil {
+				internal(w, err)
+				return
+			}
+			encode(w, 200, map[string]any{"id": id, "state": nextState})
+			return
 		}
 		meta["State"] = nextState
 		meta["ReviewedAt"] = time.Now().UTC().Format(time.RFC3339)

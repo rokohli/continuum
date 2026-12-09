@@ -115,7 +115,7 @@ paths:
                 recentEntity: {type: string, format: uuid, description: Prior search context for an explicit follow-up reference}
                 from: {type: string, format: date-time}
                 to: {type: string, format: date-time}
-                cloudConsent: {type: boolean, default: false}
+                cloudApproval: {type: string, description: One-use token from a matching cloudDisclosure preview}
                 assistant: {type: boolean, default: false, description: Enable read-only calendar and project work answers for supported prompts without search filters.}
                 conversations:
                   description: Limit retrieval to selected imported conversations owned by the caller.
@@ -322,6 +322,24 @@ paths:
       responses:
         "200": {description: Queued}
         "409": {description: Hash mismatch, expiry or state change}
+  /runs/{id}/reconcile:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Check the original receipt of an uncertain standalone provider action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hash]
+              properties:
+                hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+      responses:
+        "200": {description: Read-only receipt check queued}
+        "404": {description: Run unavailable}
+        "409": {description: Hash, state, original account, grants, or retry limit prevents reconciliation}
 components:
   parameters:
     RecordId:

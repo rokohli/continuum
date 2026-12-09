@@ -10,7 +10,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET /api/overview, POST /api/demo | Dashboard counts and synthetic workspace |
 | GET/POST /api/tasks, GET/PATCH /api/tasks/{id} | Filtered 50-item pages, task creation, detail and status changes |
 | PUT /api/tasks/{id}/dependencies | Replace prerequisites with owner-scoped, cycle-checked IDs |
-| POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis requires `cloudConsent: true` on each search |
+| POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis returns an exact `cloudDisclosure` preview. Resubmit the same search with its one-use token in `cloudApproval` within five minutes. |
 | GET/POST /api/memory, PATCH/DELETE /api/memory/{id} | Timelines, preferences, correction and deletion |
 | GET/DELETE /api/sources/{id}, GET /api/entities | Suppress source and derived records or browse entity references |
 | GET/POST /api/imports | List batches or preview a binary upload with provider and filename query parameters |
@@ -36,9 +36,12 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/connections/{id}/sync, /cancel-sync, DELETE /api/connections/{id} | Schedule or cancel a sync, or disconnect with optional deleteData. Revoking a file connection requires `deleteData: true` |
 | GET/POST /api/runs, GET /api/runs/{id} | Preview or create a proposal, list runs or retrieve progress and outcome |
 | POST /api/runs/{id}/approve, /reject, /cancel | Approve the exact payload with hash, reject, or cancel |
+| POST /api/runs/{id}/reconcile | With the original hash, check the outcome of an uncertain standalone provider action in the originally reviewed account |
 | GET/PATCH /api/settings, GET /api/audit, GET /api/diagnostics, GET /api/coding | Preferences, audit events and runner status |
 
-Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. For uncertainty, check the provider before making another proposal.
+Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. A run that offers `can_reconcile` can be checked up to twice after background verification ends. The worker looks for the original receipt without repeating the write. If the action is still uncertain, check the original account before making another proposal.
+
+Automatic approvals use the policy in effect during preparation and again when the action is queued. Before execution starts, queued actions check the current policy. Full-mode actions reserve one slot per external step across workflows and standalone runs for a rolling 24-hour limit. The local tier includes saving Gmail drafts. Approval provenance is recorded in the queued event.
 
 An observation rating can be corrected or cleared with the existing `POST /api/proactive/suggestions/{id}` endpoint. Clearing uses `{"decision":"clear"}`. A cleared observation can appear in Home while its evidence remains current.
 
@@ -51,7 +54,7 @@ On macOS, install the launcher once from the Continuum checkout.
 python3 scripts/agent_launcher.py install
 ```
 
-Open **Memory → Agent shared memory** and choose **Connect Codex** or **Connect Claude Code**. The selected agent opens in Terminal. The launcher serves only the local Continuum web origin and launches the installed agent CLIs. Install it again if the checkout, web port, or CLI paths change.
+Open **Memory → Agent shared memory** and choose **Connect Codex** or **Connect Claude Code**. The launcher defaults to persistent MCP configuration and serves only the local Continuum web origin. Terminal launch remains available through the CLI. Install it again if the checkout, web port, or CLI paths change.
 
 To connect without the launcher, use one of these commands from the Continuum checkout.
 
@@ -74,6 +77,6 @@ python3 scripts/agent_memory.py search 'importer'
 
 The client uses the loopback API. Pass a session identifier with each contribution. Codex can also use `CODEX_THREAD_ID` when available. Workspace connections cover current and future projects in the signed-in account. The context command lists project IDs, and contributions must include the ID of the project they belong to. Use `search --project PROJECT_ID QUERY` to filter a search or `context --offset 100` to page through the project directory. Project-only tokens continue to support contributions without an explicit project ID. The grant determines which agent authored a contribution. Continuum keeps the first report when the same agent submits identical content again. Handoffs appear in the project timeline as agent reports.
 
-Each grant expires after 30 days and can be rotated or revoked independently. Revocation preserves project history. The original Codex CLI, `CONTINUUM_CODEX_TOKEN`, and `/api/projects/{id}/codex-grant` remain supported. Cursor and Antigravity can use the same contract when their provider grants are enabled in a future release.
+Each grant expires after 30 days and can be rotated or revoked independently. Revocation preserves project history. The original Codex CLI, `CONTINUUM_CODEX_TOKEN`, and `/api/projects/{id}/codex-grant` remain supported. Cursor / Grok Build has its own grant and MCP configuration. Antigravity shared-memory grant support remains pending.
 
 For manual setup or revocation, open **Terminal setup and tokens** under **Agent shared memory**. Existing project-only grants can be managed in each project timeline. A manually issued token uses `CONTINUUM_AGENT_TOKEN` and `CONTINUUM_API_PORT`. Keep tokens out of prompts and repository files.

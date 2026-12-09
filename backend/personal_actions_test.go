@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -774,6 +775,61 @@ func TestApprovalPolicyExecution(t *testing.T) {
 	}, 201, &cappedRes)
 	if cappedRes.AutoApproved || cappedRes.State != "approval" {
 		t.Fatalf("expected external auto-approval cap to enforce review, got %+v", cappedRes)
+	}
+}
+
+func TestApprovalPolicyCountsWorkflowActionsAndRechecksQueue(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	first, second := eventStep(), eventStep()
+	second.Payload.Title = "Second appointment"
+	second.Payload.Start = "2030-04-01T16:00:00Z"
+	second.Payload.End = "2030-04-01T16:30:00Z"
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Two separate appointments", Steps: []workflowStepInput{first, second}}, 201, &plan)
+	f.load(plan, "running", "queued", "approval")
+	_, err := f.a.db.Exec(t.Context(), `INSERT INTO run_events(owner,run,stage,data)
+ SELECT $1,id,'queued','{"autoApproved":"full"}' FROM runs CROSS JOIN generate_series(1,$3::int)
+ WHERE owner=$1 AND workflow=$2 AND workflow_step=1`, f.user.owner, plan.ID, autoExternalDailyLimit/2-1)
+	f.check(err)
+	var blocked fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Both appointments require review", Steps: []workflowStepInput{first, second}}, 201, &blocked)
+	f.load(blocked, "awaiting_approval", "approval", "approval")
+
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, step := range []workflowStepInput{first, second} {
+		body, err := json.Marshal(workflowInput{Goal: step.Payload.Title, Steps: []workflowStepInput{step}})
+		f.check(err)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "http://localhost:3000/api/workflows", bytes.NewReader(body))
+			req.Header.Set("Origin", "http://localhost:3000")
+			req.AddCookie(&http.Cookie{Name: "continuum_session", Value: f.user.cookie})
+			response := httptest.NewRecorder()
+			f.user.handler.ServeHTTP(response, req)
+			responses <- response
+		}()
+	}
+	var queued int
+	for range 2 {
+		response := <-responses
+		if response.Code != 201 {
+			t.Fatalf("concurrent workflow proposal failed: %d %s", response.Code, response.Body)
+		}
+		var result fixtureWorkflow
+		f.check(json.Unmarshal(response.Body.Bytes(), &result))
+		if result.State == "running" {
+			queued++
+		}
+	}
+	if queued != 1 {
+		t.Fatalf("expected one reservation for the last external slot, got %d", queued)
+	}
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, nil)
+	f.work()
+	f.load(plan, "failed", "failed", "approval")
+	if f.writes != 0 {
+		t.Fatal("a downgrade before execution did not prevent the Calendar write")
 	}
 }
 

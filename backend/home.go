@@ -80,7 +80,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
 		return
 	}
-	if cfg.Inference == "cloud" && !in.CloudConsent {
+	if cfg.Inference == "cloud" {
 		cfg.Inference, cfg.Model = "ollama", ""
 	}
 	if cfg.Inference == "ollama" {
@@ -121,7 +121,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	var previousChoice string
 	for range 6 {
 		input["toolResults"] = observations
-		choice, used, err := a.homeInfer(ctx, owner, cfg, input)
+		choice, used, err := a.homeInfer(ctx, cfg, input)
 		calls++
 		if used != nil {
 			if tokens == nil {
@@ -387,6 +387,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			if scope.Ambiguous || len(scope.Projects) != 1 {
 				return scope, nil, ""
 			}
+			entity = scope.Projects[0].ID
+		} else if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 &&
+			slices.Contains([]string{"name", "identifier", "repository_alias", "documented_alias", "explicit"}, scope.Method) {
 			entity = scope.Projects[0].ID
 		}
 		var response homeCapture
@@ -820,7 +823,7 @@ func homeSchema() map[string]any {
 	return map[string]any{"oneOf": append(variants, runVariants...)}
 }
 
-func (a *app) homeInfer(ctx context.Context, owner string, cfg settings, data map[string]any) (homeChoice, *int, error) {
+func (a *app) homeInfer(ctx context.Context, cfg settings, data map[string]any) (homeChoice, *int, error) {
 	var choice homeChoice
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	client := *a.client
@@ -839,55 +842,23 @@ func (a *app) homeInfer(ctx context.Context, owner string, cfg settings, data ma
 	messages := []map[string]string{{"role": "system", "content": homeSystem}, {"role": "user", "content": "Context and capability data:\n" + string(input) + "\n\nLatest user request:\n" + request}}
 	var content, finish string
 	var tokens *int
-	if cfg.Inference == "cloud" {
-		id, err := a.reserveModelCall(ctx, owner, cfg)
-		if err != nil {
-			return choice, nil, errors.New("Cloud inference is unavailable or its daily budget has been reached.")
-		}
-		start := time.Now()
-		var response struct {
-			Choices []struct {
-				Message struct{ Content string }
-				Finish  string `json:"finish_reason"`
-			}
-			Usage struct {
-				Total int `json:"total_tokens"`
-			}
-		}
-		err = requestModel(ctx, &client, env("CLOUD_MODEL_URL", "https://api.openai.com/v1/chat/completions"), os.Getenv("CLOUD_MODEL_KEY"),
-			map[string]any{"model": cfg.Model, "messages": messages, "max_completion_tokens": 3500, "response_format": map[string]string{"type": "json_object"}}, &response)
-		if len(response.Choices) > 0 {
-			content, finish = response.Choices[0].Message.Content, response.Choices[0].Finish
-		}
-		tokens = &response.Usage.Total
-		write, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer stop()
-		if _, writeErr := a.db.Exec(write, `UPDATE ai_usage SET tokens=$3,latency_ms=$4,failed=$5 WHERE owner=$1 AND id=$2`,
-			owner, id, *tokens, time.Since(start).Milliseconds(), err != nil || finish == "length" || content == ""); writeErr != nil {
-			return choice, tokens, errors.New("Cloud usage could not be recorded.")
-		}
-		if err != nil {
-			return choice, tokens, errors.New("The configured cloud model did not respond.")
-		}
-	} else {
-		var response struct {
-			Message    struct{ Content string }
-			Prompt     *int   `json:"prompt_eval_count"`
-			Completion *int   `json:"eval_count"`
-			Finish     string `json:"done_reason"`
-		}
-		err = requestModel(ctx, &client, strings.TrimRight(env("OLLAMA_URL", "http://127.0.0.1:11434"), "/")+"/api/chat", "", map[string]any{
-			"model": cfg.Model, "messages": messages, "stream": false, "think": false, "format": homeResponseSchema,
-			"options": map[string]int{"num_predict": 3500, "temperature": 0, "num_ctx": 8192, "repeat_penalty": 1},
-		}, &response)
-		if err != nil {
-			return choice, nil, errors.New("Local Ollama did not finish this request. Try again.")
-		}
-		content, finish = response.Message.Content, response.Finish
-		if response.Prompt != nil && response.Completion != nil {
-			total := *response.Prompt + *response.Completion
-			tokens = &total
-		}
+	var response struct {
+		Message    struct{ Content string }
+		Prompt     *int   `json:"prompt_eval_count"`
+		Completion *int   `json:"eval_count"`
+		Finish     string `json:"done_reason"`
+	}
+	err = requestModel(ctx, &client, strings.TrimRight(env("OLLAMA_URL", "http://127.0.0.1:11434"), "/")+"/api/chat", "", map[string]any{
+		"model": cfg.Model, "messages": messages, "stream": false, "think": false, "format": homeResponseSchema,
+		"options": map[string]int{"num_predict": 3500, "temperature": 0, "num_ctx": 8192, "repeat_penalty": 1},
+	}, &response)
+	if err != nil {
+		return choice, nil, errors.New("Local Ollama did not finish this request. Try again.")
+	}
+	content, finish = response.Message.Content, response.Finish
+	if response.Prompt != nil && response.Completion != nil {
+		total := *response.Prompt + *response.Completion
+		tokens = &total
 	}
 	d := json.NewDecoder(strings.NewReader(content))
 	d.DisallowUnknownFields()

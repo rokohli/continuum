@@ -376,20 +376,27 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		internal(w, err)
 		return
 	}
+	requestedPolicy := cfg.ApprovalPolicy
+	cfg.ApprovalPolicy, err = currentApprovalPolicy(ctx, tx, owner)
+	if err != nil {
+		internal(w, err)
+		return
+	}
 	var run string
-	err = tx.QueryRow(ctx, `INSERT INTO runs(owner,task,connection,source,tool,payload,payload_hash,state,parent_run)
- SELECT $1,nullif($2,'')::uuid,nullif($3,'')::uuid,nullif($7,'')::uuid,$4,$5,$6,'approval',nullif($8,'')::uuid
+	err = tx.QueryRow(ctx, `INSERT INTO runs(owner,task,connection,source,tool,payload,payload_hash,state,parent_run,reviewed_account)
+ SELECT $1,nullif($2,'')::uuid,nullif($3,'')::uuid,nullif($7,'')::uuid,$4,$5,$6,'approval',nullif($8,'')::uuid,$11
  WHERE ($7='' OR EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=nullif($7,'')::uuid AND NOT suppressed AND content_hash=$9))
  AND ($8='' OR EXISTS(SELECT 1 FROM runs WHERE owner=$1 AND id=nullif($8,'')::uuid AND state='observed'))
+ AND ($3='' OR EXISTS(SELECT 1 FROM connections WHERE owner=$1 AND id=nullif($3,'')::uuid AND account=$11 AND status='connected'))
  AND (NOT $10 OR $2='' OR EXISTS(SELECT 1 FROM tasks t WHERE t.owner=$1 AND t.id=nullif($2,'')::uuid
  AND (t.status='open' OR ($4='coding.run' AND t.status='in_progress'))
  AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
- WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash, req.StartWork).Scan(&run)
+ WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash, req.StartWork, c.Account).Scan(&run)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if req.StartWork {
 			fail(w, 409, "This item or its evidence changed. Ask for the next open item again.")
 		} else {
-			fail(w, 409, "Source evidence changed or was removed")
+			fail(w, 409, "Source evidence or the connected account changed")
 		}
 		return
 	}
@@ -398,12 +405,12 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	}
 	autoApproved := false
 	runState := "approval"
-	if err == nil && policyAllowsStep(cfg.ApprovalPolicy, tool) {
+	if err == nil && policyAllowsStep(requestedPolicy, tool) && policyAllowsStep(cfg.ApprovalPolicy, tool) {
 		isExternal := !isLocalPolicyTool(tool)
 		allowed := true
 		if isExternal && cfg.ApprovalPolicy == "full" {
 			var capped bool
-			capped, err = autoExternalCapReached(ctx, tx, owner)
+			capped, err = autoExternalCapReached(ctx, tx, owner, 1)
 			if err == nil && capped {
 				allowed = false
 			}
@@ -923,7 +930,9 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
 }
 func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
- 'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
+ 'account',coalesce(nullif(r.reviewed_account,''),c.account),
+ 'can_reconcile',coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
+ AND c.status='connected' AND c.provider IN('gmail','calendar','github') AND r.workflow_retries<2,false),'events',coalesce(
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]'))
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r))
 }
@@ -981,6 +990,35 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		stage = "queued"
+	case "reconcile":
+		if state != "uncertain" || hash != input.Hash {
+			fail(w, 409, "This action has no matching uncertain outcome")
+			return
+		}
+		var c connection
+		var payload action
+		err = tx.QueryRow(ctx, `SELECT c.provider,c.status,c.scopes,c.config,r.payload
+ FROM runs r JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
+ WHERE r.owner=$1 AND r.id=$2 AND r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
+ AND c.provider IN('gmail','calendar','github')`, owner, id).Scan(&c.Provider, &c.Status, &c.Scopes, &c.Config, &payload)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !providerRunAllowed(tool, c, payload) {
+			fail(w, 409, "The originally reviewed account or destination is unavailable")
+			return
+		}
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		reserved, err := reserveRunRecovery(ctx, tx, owner, id)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !reserved {
+			fail(w, 409, "This action reached its check limit or is still running")
+			return
+		}
+		stage = "executing"
 	case "reject":
 		if state != "approval" {
 			fail(w, 409, "Approval was already decided")
@@ -998,14 +1036,18 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err = tx.Exec(ctx, `UPDATE runs SET state=$3,approved_at=CASE WHEN $3='queued' THEN now() ELSE approved_at END WHERE owner=$1 AND id=$2`, owner, id, stage)
-	if err == nil && stage == "queued" {
+	if err == nil && (stage == "queued" || stage == "executing") {
 		_, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, id)
 	}
 	if stage == "cancelled" && state == "executing" {
 		stage = "cancelling"
 	}
 	if err == nil {
-		err = event(ctx, tx, owner, id, stage, map[string]string{"actor": "user"})
+		eventStage := stage
+		if stage == "executing" {
+			eventStage = "reconciliation_requested"
+		}
+		err = event(ctx, tx, owner, id, eventStage, map[string]string{"actor": "user"})
 	}
 	if err == nil {
 		err = tx.Commit(ctx)
@@ -1015,6 +1057,20 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encode(w, 200, map[string]string{"state": stage})
+}
+
+func reserveRunRecovery(ctx context.Context, tx pgx.Tx, owner, id string) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE runs SET workflow_retries=workflow_retries+1 WHERE owner=$1 AND id=$2 AND workflow_retries<2
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE owner=$1 AND kind='run' AND target=$2 AND active)`, owner, id)
+	return tag.RowsAffected() == 1, err
+}
+
+func providerRunAllowed(tool string, c connection, p action) bool {
+	cfg, ok := toolRegistry[tool]
+	return ok && c.Provider == cfg.provider && c.Status == "connected" &&
+		(cfg.scope == "" || hasScope(c.Scopes, cfg.scope)) &&
+		(c.Provider != "calendar" || selectedCalendar(c, p.Calendar)) &&
+		(c.Provider != "github" || containsFold(c.Config.Selected, p.Repository))
 }
 
 func gmailWire(p action, id string) string {

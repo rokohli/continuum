@@ -133,7 +133,6 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   const [savingPolicy,setSavingPolicy] = useState(false);
   const [problem,setProblem] = useState("");
   const [composerHint,setComposerHint] = useState("");
-  const [cloudConsent,setCloudConsent] = useState(false);
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const policy = settings?.approvalPolicy ?? "ask";
   const preparing = useRef(false);
@@ -194,7 +193,6 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     setProblem("");
     setComposerHint("");
     setQuestion("");
-    setCloudConsent(false);
     append({question:prompt});
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
     const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
@@ -205,7 +203,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     }));
     try {
       const reply = await api<HomeReply>("assistant/turn","POST",{
-        message:prompt,history,recentEntity,workflow,cloudConsent:settings?.inference==="cloud"&&cloudConsent,
+        message:prompt,history,recentEntity,workflow,
       });
       if (reply.workflow || reply.run) {
         void client.invalidateQueries({queryKey:[reply.workflow?"workflows":"runs"]});
@@ -368,10 +366,6 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
           </label>
           {policy==="full"&&<span className="composer-policy-note">Runs requested writes automatically (25/day external limit). Proactive Prepare stays gated.</span>}
         </div>
-        {settings?.inference==="cloud"&&<label className="check">
-          <input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
-          Allow the cloud model to use this message, recent conversation, and related excerpts
-        </label>}
       </form>
 
     </div>

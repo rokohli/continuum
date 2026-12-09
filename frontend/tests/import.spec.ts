@@ -123,7 +123,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
     const {message,recentEntity}=route.request().postDataJSON();
     const res=await page.request.post("/api/memory/search",{
       headers:{Origin:new URL(baseURL!).origin},
-      data:{question:message,cloudConsent:false,assistant:true,recentEntity},
+      data:{question:message,assistant:true,recentEntity},
     });
     await route.fulfill({response:res});
   });

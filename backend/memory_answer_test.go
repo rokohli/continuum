@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -200,5 +202,74 @@ func TestPhase3CStructuredSynthesis(t *testing.T) {
 	t.Logf("model=%s diverse_cases=%d/%d model_attempts=%d accepted=%d fallbacks=%v", model, correct, len(cases), modelCalls, accepted, failures)
 	if modelCalls != len(cases) {
 		t.Fatal("a diverse synthesis case bypassed the configured model")
+	}
+}
+
+func TestMemoryCloudDisclosureMatchesRebuiltRequest(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	t.Setenv("CLOUD_MODEL_NAME", "fixture")
+	t.Setenv("CLOUD_MODEL_KEY", "synthetic")
+	t.Setenv("CLOUD_MODEL_URL", "https://cloud.example.test/chat")
+	t.Setenv("CLOUD_MODEL_CENTS_PER_CALL", "2")
+	owner.call("PATCH", "settings", map[string]any{"inference": "cloud", "model": "fixture"}, 200, nil)
+	at := time.Date(2025, 3, 14, 12, 0, 0, 0, time.UTC)
+	evidenceCorpus(t, a, owner, []evidenceFixture{
+		{"Cormorant", "Archive format", "The archive format is encrypted ZIP for offline copies only.", "user", "chatgpt", at},
+		{"Cormorant", "Retention period", "The retention period is 30 days unless a legal hold applies.", "user", "claude", at},
+	})
+	var sends int
+	var body string
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://cloud.example.test/chat" || r.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Fatalf("unexpected model destination: %s", r.URL)
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends++
+		body = string(raw)
+		return respond(200, `{"choices":[{"message":{"content":"{"answer_status":"supported","claim_order":["E1_1","E2_1"]}"},"finish_reason":"stop"}]}`), nil
+	})
+	question := "What is the archive format and what is the retention period for Cormorant?"
+	search := func(token string) *memoryDisclosure {
+		var out struct{ CloudDisclosure *memoryDisclosure }
+		owner.call("POST", "memory/search", map[string]any{
+			"question": question, "cloudConsent": true, "cloudApproval": token,
+		}, 200, &out)
+		return out.CloudDisclosure
+	}
+	preview := search("")
+	if preview == nil || !strings.Contains(preview.Payload, "encrypted ZIP") ||
+		!strings.Contains(preview.Payload, "30 days") || sends != 0 {
+		t.Fatalf("invalid preview and transport count: %+v, %d", preview, sends)
+	}
+	t.Setenv("CLOUD_MODEL_URL", "https://moved.example.test/chat")
+	if moved := search(preview.Token); moved == nil || moved.Endpoint == preview.Endpoint || sends != 0 {
+		t.Fatalf("old token authorized a new endpoint: %+v", moved)
+	}
+	t.Setenv("CLOUD_MODEL_URL", preview.Endpoint)
+	if out := search(preview.Token); out != nil || sends != 1 || body != preview.Payload {
+		t.Fatalf("review did not authorize exactly the displayed bytes: review=%+v sends=%d", out, sends)
+	}
+	search(preview.Token)
+	search(preview.Token + "\n")
+	if sends != 1 {
+		t.Fatal("approval replay sent the payload again")
+	}
+	preview = search("")
+	var revoked string
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM sources WHERE owner=$1 AND title='Archive format'`, owner.owner).Scan(&revoked); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("DELETE", "sources/"+revoked, nil, 200, nil)
+	if out := search(preview.Token); sends != 1 || (out != nil && strings.Contains(out.Payload, "encrypted ZIP")) {
+		t.Fatalf("revoked passage was eligible for disclosure: %+v, sends=%d", out, sends)
+	}
+	var audits int
+	err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE owner=$1 AND event LIKE 'Approved cloud memory synthesis:%' AND event NOT LIKE '%encrypted ZIP%'`, owner.owner).Scan(&audits)
+	if err != nil || audits != 1 {
+		t.Fatalf("expected one content-free approval audit, got %d (%v)", audits, err)
 	}
 }
