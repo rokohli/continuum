@@ -27,6 +27,7 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Dependencies/blockers:** Operator access, backup, release approval.
   - **Acceptance:** HEAD CI green; backup restore and upgrade pass; deployed SHA/schema recorded; readiness, sync, Home and runner smoke pass; rollback rehearsed.
   - **December 9 evidence:** Local `main`, `origin/main` and public main agreed on `b26dbc3`. [Exact baseline CI](https://github.com/rokohli/continuum/actions/runs/47789593969) finished green. Installed API reported ready on 026. Image IDs lacked source commit labels. A disposable 023 dump restored, advanced to 026 and preserved its seeded account; the original fixture stayed on 023. A restore of actual owner data and a release/rollback rehearsal remain gated.
+  - **Release acceptance follow-up:** Candidate `f52e94a` built through the production Dockerfiles. Installed API and worker binaries were byte-identical to a clean `b26dbc3` rebuild, and all nine installed static web chunks matched that rebuild. Installed schema is 026. A checksummed synthetic 026 restore, fresh candidate startup, authenticated Home and MCP reads, exact approval and worker verification, and an installed API-image rollback all passed in an isolated stack. Candidate hosted CI and the owner-data restore require authorization.
   - **Refs:** [`docs/execution/STATUS.md`](docs/execution/STATUS.md), [`backend/migrations`](backend/migrations), [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`compose.yaml`](compose.yaml)
 
 - [ ] **P0-02 · Seal hosted inference disclosure** — Partially implemented / Confirmed
@@ -68,6 +69,7 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Remaining:** Verify fresh Google authorization, Gmail sync/draft and Calendar create/delete, GitHub sync/issue and reconnect, folder indexing/edit and revocation against named disposable destinations. Historical live examples are not release-wide acceptance.
   - **Dependencies/blockers:** Owner authorization and named test accounts/folders.
   - **Acceptance:** Fresh install completes each supported flow; provider read-back and sync reflect outcomes; expiry/reconnect and upstream/local disconnect behave as documented; matrix records unsupported operations separately.
+  - **Release acceptance follow-up:** Installed readiness and runner registry heartbeat passed. GitHub and one file connection recorded a successful sync within two minutes of inspection. The Gmail connection and both connected Calendar records reported reauthorization required. One file record reported a missing folder mount or local account binding. No runs were queued or executing and no active job leases were observed. Live writes and reconnect acceptance need named disposable destinations.
   - **Refs:** [`backend/connections.go`](backend/connections.go), [`backend/files.go`](backend/files.go), [`docs/execution/PHASE_7A.md`](docs/execution/PHASE_7A.md)
 
 
@@ -494,6 +496,18 @@ Implementation commit `4729168` and browser fixture follow-up `56be34d` on `code
 | P1-10/18 | 2026-12-09 | `4729168` | [Synthetic evaluation](backend/memory_evaluation_test.go) with installed all-minilm and Qwen3 4B returned scoped recall@5 of 70/70 at 33.7 ms p95. Answer evaluation passed 30/30 supported, 15/15 abstention and 5/5 conflict cases. | Owner-reviewed tasks and corpus. |
 | P1-13 | 2026-12-09 | `4729168`, isolated changes `bbe5477` | [MCP contract](docs/execution/AGENT_MEMORY.md) exercised through independent real stdio writer and reader processes, a local API restart and a durable pgvector fixture. The reader recovered a unique marker absent from its input. Project and grant boundaries, persistence and reviewed replay checked. | Fresh authenticated Codex and other supported model sessions. |
 | P2-08/11 | 2026-12-09 | `4729168`, `56be34d` | Browser, Go, Node, Python and typed contract checks above. API and privacy docs match this implementation slice. | New hosted CI and complete release capability matrix. |
+
+### December 9 release acceptance follow-up
+
+| Check | Revision and environment | Result |
+|---|---|---|
+| Hosted CI | Public main `b26dbc3` | [Exact CI run](https://github.com/rokohli/continuum/actions/runs/47789593969) green. Candidate `f52e94a` is local and has no hosted result. |
+| Installed provenance and readiness | Installed local stack, read-only | API and worker binary hash matched a clean `b26dbc3` rebuild. All nine static web chunks matched the same revision. Schema 026, API readiness, web route and local runner heartbeat passed. Runner source revision was unavailable. |
+| Candidate production artifacts | Exact Git archive of `f52e94a` | API/worker image `9baee7c378eb` and web image `23aa524a231b` built and ran in an internal-only fixture network. |
+| Backup restore and rollback | Synthetic 026 data, isolated PostgreSQL | Fresh install applied all 26 migrations. A checksum-verified 026 backup restored successfully. Home history, scoped grants, sessions and observation configuration survived candidate startup and the installed API-image rollback. The worker verified an exactly approved synthetic task. The receipt survived rollback. The only sentinel field changed by normal startup was the worker's retention-check timestamp. |
+| Live integration gate | Installed local stack, read-only | Gmail and both connected Calendar records need reauthorization. One file connection has a missing mount or account binding. GitHub and the other file connection synced recently. The runner registry heartbeat was fresh. Provider write acceptance and authenticated Codex handoff remain open. |
+
+The candidate adds no migrations relative to `b26dbc3`, so the tested rollback reused the restored 026 database. For a future incompatible migration, stop workers and writes, retain the failed volume for inspection, and restore the verified pre-release snapshot into a separate volume before starting the prior images. Owner-data restore, rollout, and live provider acceptance remain separate gates.
 
 Primary repository sources: [product vision](docs/PRODUCT_VISION.md), [acceptance matrix](docs/execution/ACCEPTANCE.md), [completion audit](docs/execution/COMPLETION.md), [status](docs/execution/STATUS.md), [roadmap](docs/execution/ROADMAP.md), [decisions](docs/execution/DECISIONS.md), [handoff](docs/execution/HANDOFF.md), [Home](docs/execution/HOME.md), [agent memory](docs/execution/AGENT_MEMORY.md), [Phase 6C](docs/execution/PHASE_6C.md), [Phase 7B](docs/execution/PHASE_7B.md), [Phase 8](docs/execution/PHASE_8.md), [Phase 9](docs/execution/PHASE_9.md). Prior owner discussions establish the local-first second-brain, simplified UI, prompt-to-settings, optional cloud and token/quota-efficiency goals. They are intent evidence, not proof of implementation.
 
