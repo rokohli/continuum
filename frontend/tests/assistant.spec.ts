@@ -315,7 +315,7 @@ test("Memory drops delayed cloud previews after changing projects",async ({page}
   const projects=[{id:first,name:"First fixture"},{id:second,name:"Second fixture"}];
   await page.route(/\/api\/projects(?:\?.*)?$/,route=>route.fulfill({json:projects}));
   await page.route(/\/api\/projects\/[a-f0-9-]+(?:\?.*)?$/,route=>route.fulfill({json:{
-    name:route.request().url().includes(second)?"Second fixture":"First fixture",events:[],relationships:[],decisions:[],activities:[],
+    name:route.request().url().includes(second)?"Second fixture":"First fixture",events:[],tasks:[],relationships:[],decisions:[],activities:[],
   }}));
   let release!:()=>void;
   const delayed=new Promise<void>(resolve=>{release=resolve;});
