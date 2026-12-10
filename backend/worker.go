@@ -366,8 +366,8 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if err != nil || checked != r.Hash {
 		return errors.New("approved action checksum mismatch")
 	}
+	var automatic bool
 	if !recovering {
-		var automatic bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM run_events e JOIN runs first ON (first.owner,first.id)=(e.owner,e.run)
  WHERE e.owner=$1 AND e.stage='queued' AND e.data->>'actor'='policy'
  AND (e.run=$2 OR first.workflow=nullif($3,'')::uuid))`, r.Owner, r.ID, r.Workflow).Scan(&automatic)
@@ -473,7 +473,10 @@ func (a *app) execute(ctx context.Context, j job) error {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
 			}
 		}
-		receipt, writeErr := a.writeEffect(callCtx, c, tok, r)
+		receipt, writeErr := a.writeEffectWithApproval(callCtx, c, tok, r, automatic)
+		if errors.Is(writeErr, errAutomaticApprovalChanged) {
+			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": writeErr.Error(), "retryable": false}})
+		}
 		if r.Workflow != "" {
 			if err = a.workflowSubmitted(ctx, j, r, receipt.ref, writeErr == nil && receipt.ref != ""); err != nil {
 				return err
@@ -497,6 +500,31 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return fmt.Errorf("provider verification pending: %w", err)
 	}
 	return a.finishRun(ctx, j, r, "uncertain", effect{ref: r.Ref, result: map[string]any{"error": "Provider outcome is uncertain. Check the original account before making another request."}})
+}
+
+var errAutomaticApprovalChanged = errors.New("Approval policy changed before execution")
+
+func (a *app) writeEffectWithApproval(ctx context.Context, c connection, tok string, r runRecord, automatic bool) (effect, error) {
+	if !automatic {
+		return a.writeEffect(ctx, c, tok, r)
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return effect{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := lockOwner(ctx, tx, r.Owner); err != nil {
+		return effect{}, err
+	}
+	policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+	if err != nil {
+		return effect{}, err
+	}
+	if !policyAllowsStep(policy, r.Tool) {
+		return effect{}, errAutomaticApprovalChanged
+	}
+	// Serialize a settings downgrade with the provider write itself.
+	return a.writeEffect(ctx, c, tok, r)
 }
 
 func stageFor(recovering bool) string {

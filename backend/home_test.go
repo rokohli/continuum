@@ -162,6 +162,15 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 			}
 			var request struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&request))
+			if modelCalls == 3 {
+				return homeModelResponse(`{"use":"search","query":"Badger field scanner"}`), nil
+			}
+			if modelCalls == 4 {
+				if !strings.Contains(request.Messages[1].Content, otherDetail) || strings.Contains(request.Messages[1].Content, detail) {
+					t.Fatal("a named tool query could not switch projects")
+				}
+				return homeModelResponse(`{"use":"answer","text":"The Badger scanner needs a motor."}`), nil
+			}
 			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) || strings.Contains(request.Messages[1].Content, otherDetail) {
 				t.Fatal("the short tool query did not preserve the project named in the Home prompt")
 			}
@@ -189,6 +198,9 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	f.load(p, "completed", "verified", "verified")
 	if f.drafts != 1 {
 		t.Fatalf("expected exactly one verified draft, got %d", f.drafts)
+	}
+	if reply := f.home(homeInput{Message: "Look at Otter and follow the cross-reference to the other scanner."}); reply.Answer != "The Badger scanner needs a motor." {
+		t.Fatalf("explicit tool scope did not override prior project: %+v", reply)
 	}
 }
 

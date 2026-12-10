@@ -232,14 +232,19 @@ func TestMemoryCloudDisclosureMatchesRebuiltRequest(t *testing.T) {
 		}
 		sends++
 		body = string(raw)
-		return respond(200, `{"choices":[{"message":{"content":"{"answer_status":"supported","claim_order":["E1_1","E2_1"]}"},"finish_reason":"stop"}]}`), nil
+		return respond(200, `{"choices":[{"message":{"content":"{\"answer_status\":\"supported\",\"claim_order\":[\"E1_1\",\"E2_1\"]}"},"finish_reason":"stop"}]}`), nil
 	})
 	question := "What is the archive format and what is the retention period for Cormorant?"
+	var synthesis searchMetrics
 	search := func(token string) *memoryDisclosure {
-		var out struct{ CloudDisclosure *memoryDisclosure }
+		var out struct {
+			CloudDisclosure *memoryDisclosure
+			Diagnostics     searchMetrics
+		}
 		owner.call("POST", "memory/search", map[string]any{
-			"question": question, "cloudConsent": true, "cloudApproval": token,
+			"question": question, "cloudConsent": true, "cloudApproval": token, "diagnostics": true,
 		}, 200, &out)
+		synthesis = out.Diagnostics
 		return out.CloudDisclosure
 	}
 	preview := search("")
@@ -254,6 +259,9 @@ func TestMemoryCloudDisclosureMatchesRebuiltRequest(t *testing.T) {
 	t.Setenv("CLOUD_MODEL_URL", preview.Endpoint)
 	if out := search(preview.Token); out != nil || sends != 1 || body != preview.Payload {
 		t.Fatalf("review did not authorize exactly the displayed bytes: review=%+v sends=%d", out, sends)
+	}
+	if synthesis.Model == nil || !synthesis.Model.SchemaValid || synthesis.Model.Failure != "" {
+		t.Fatalf("approved request did not synthesize a grounded answer: %+v", synthesis.Model)
 	}
 	search(preview.Token)
 	search(preview.Token + "\n")

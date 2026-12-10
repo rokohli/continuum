@@ -1213,8 +1213,14 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		var v struct {
 			ID, Status, HTMLLink string
 		}
-		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+url.PathEscape(p.EventID), nil, &v)
+		events := calendarBase + "/calendars/" + url.PathEscape(p.Calendar) + "/events"
+		err := a.providerRequest(ctx, tok, "GET", events+"/"+url.PathEscape(p.EventID), nil, &v)
 		if isHTTP(err, http.StatusNotFound) || isHTTP(err, http.StatusGone) {
+			var access struct{ AccessRole string }
+			if err := a.providerRequest(ctx, tok, "GET", events+"?maxResults=1&fields=accessRole", nil, &access); err != nil ||
+				(access.AccessRole != "owner" && access.AccessRole != "writer") {
+				return effect{}, errors.New("Access to the approved calendar could not be verified")
+			}
 			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar"}}, nil
 		}
 		if err != nil {

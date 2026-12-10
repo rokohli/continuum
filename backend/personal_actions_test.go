@@ -867,6 +867,53 @@ func TestApprovalPolicyCountsWorkflowActionsAndRechecksQueue(t *testing.T) {
 	}
 }
 
+func TestAutomaticCalendarWriteRechecksPolicyAfterAvailability(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	var downgrade bool
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if downgrade && strings.HasSuffix(req.URL.Path, "/freeBusy") {
+			downgrade = false
+			f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "ask"}, 200, nil)
+		}
+		return f.provider(req)
+	})
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Verify policy at the write boundary", Steps: []workflowStepInput{eventStep()}}, 201, &plan)
+	f.load(plan, "running", "queued")
+	downgrade = true
+	f.work()
+	f.load(plan, "failed", "failed")
+	if downgrade || f.writes != 0 {
+		t.Fatalf("expected no Calendar write after downgrade, got %d", f.writes)
+	}
+}
+
+func TestCalendarDeleteAbsenceRequiresCalendarAccess(t *testing.T) {
+	for _, role := range []string{"owner", "writer", "reader", "missing"} {
+		t.Run(role, func(t *testing.T) {
+			a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/events/approved") {
+					return respond(404, `{}`), nil
+				}
+				if req.URL.Query().Get("fields") != "accessRole" {
+					t.Fatalf("unexpected Calendar request %s", req.URL)
+				}
+				if role == "missing" {
+					return respond(404, `{}`), nil
+				}
+				return respond(200, fmt.Sprintf(`{"accessRole":%q}`, role)), nil
+			})}}
+			_, err := a.reconcile(t.Context(), connection{}, "fixture", runRecord{
+				Tool: "calendar.delete", Payload: action{Calendar: "shared", EventID: "approved"},
+			})
+			if (err == nil) != (role == "owner" || role == "writer") {
+				t.Fatalf("unexpected deletion read-back for Calendar access role %s: %v", role, err)
+			}
+		})
+	}
+}
+
 func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 	f := newPersonalFixture(t)
 	type calItem struct {
@@ -882,6 +929,9 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "www.googleapis.com" || req.URL.Host == "calendar.googleapis.com" {
 			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/events") {
+				if req.URL.Query().Get("fields") == "accessRole" {
+					return respond(200, `{"accessRole":"owner"}`), nil
+				}
 				q := strings.ToLower(req.URL.Query().Get("q"))
 				var items []map[string]any
 				for _, ev := range events {
