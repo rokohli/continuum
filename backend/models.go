@@ -354,29 +354,37 @@ type memoryDisclosure struct {
 	Payload  string `json:"payload"`
 	Token    string `json:"token"`
 	expires  int64
+	purpose  string
 }
 
 func (a *app) reviewMemoryDisclosure(owner, model, token string, messages []map[string]string) (*memoryDisclosure, bool) {
+	return a.reviewModelDisclosure(owner, model, token, "memory synthesis", "", messages, 600)
+}
+
+func (a *app) reviewModelDisclosure(owner, model, token, purpose, checkpoint string, messages []map[string]string, limit int) (*memoryDisclosure, bool) {
 	endpoint := env("CLOUD_MODEL_URL", "https://api.openai.com/v1/chat/completions")
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, false
 	}
 	raw, err := json.MarshalIndent(map[string]any{"model": model, "messages": messages,
-		"max_completion_tokens": 600, "response_format": map[string]string{"type": "json_object"}}, "", "  ")
+		"max_completion_tokens": limit, "response_format": map[string]string{"type": "json_object"}}, "", "  ")
 	if err != nil {
 		return nil, false
 	}
-	binding := "memory synthesis:" + owner + ":" + endpoint + ":" + digest(raw)
+	binding := purpose + ":" + owner + ":" + endpoint + ":" + digest(raw)
+	if checkpoint != "" {
+		binding += ":" + checkpoint
+	}
 	sealed, _ := base64.RawURLEncoding.DecodeString(token)
 	plain, err := a.unseal(sealed, binding)
 	expiry, parseErr := strconv.ParseInt(string(plain), 10, 64)
 	if err == nil && parseErr == nil && time.Now().Unix() < expiry && token == base64.RawURLEncoding.EncodeToString(sealed) {
-		return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw), Token: token, expires: expiry}, true
+		return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw), Token: token, expires: expiry, purpose: purpose}, true
 	}
 	expires := strconv.FormatInt(time.Now().Add(5*time.Minute).Unix(), 10)
 	return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw),
-		Token: base64.RawURLEncoding.EncodeToString(a.seal([]byte(expires), binding))}, false
+		Token: base64.RawURLEncoding.EncodeToString(a.seal([]byte(expires), binding)), purpose: purpose}, false
 }
 
 func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, disclosure *memoryDisclosure) (int64, error) {
@@ -398,15 +406,10 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 		return 0, err
 	}
 	if disclosure != nil {
-		var inference, model string
-		if err := tx.QueryRow(ctx, `SELECT settings->>'inference',settings->>'model',
- coalesce((settings->>'dailyCents')::int,$2) FROM users WHERE id=$1`, owner, p.DailyCents).Scan(&inference, &model, &p.DailyCents); err != nil {
+		if err := checkDisclosureSettings(ctx, tx, owner, &p, disclosure); err != nil {
 			return 0, err
 		}
-		if inference != "cloud" || model != p.Model || time.Now().Unix() >= disclosure.expires {
-			return 0, answerFailure("disclosure_settings_changed")
-		}
-		auditEvent := "Approved cloud memory synthesis: " + digest([]byte(disclosure.Token)) + " payload " + digest([]byte(disclosure.Payload))
+		auditEvent := "Approved cloud " + disclosure.purpose + ": " + digest([]byte(disclosure.Token)) + " payload " + digest([]byte(disclosure.Payload))
 		tag, auditErr := tx.Exec(ctx, `INSERT INTO audit(owner,event)
  SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM audit WHERE owner=$1 AND event=$2 AND created_at>now()-interval '5 minutes')`,
 			owner, auditEvent)
@@ -428,6 +431,66 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 		return 0, err
 	}
 	return id, nil
+}
+
+func checkDisclosureSettings(ctx context.Context, tx pgx.Tx, owner string, p *settings, disclosure *memoryDisclosure) error {
+	var inference, model string
+	if err := tx.QueryRow(ctx, `SELECT settings->>'inference',settings->>'model',
+ coalesce((settings->>'dailyCents')::int,$2) FROM users WHERE id=$1`, owner, p.DailyCents).Scan(&inference, &model, &p.DailyCents); err != nil {
+		return err
+	}
+	if inference != "cloud" || model != p.Model || time.Now().Unix() >= disclosure.expires {
+		return answerFailure("disclosure_settings_changed")
+	}
+	return nil
+}
+
+func (a *app) sendModelDisclosure(ctx context.Context, owner string, p settings, disclosure *memoryDisclosure, versions map[string]string, out any) (bool, error) {
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		return false, err
+	}
+	var count int
+	// Keep the reviewed rows stable until the request finishes, including against background sync.
+	err = tx.QueryRow(ctx, `WITH approved AS (SELECT key::uuid AS id,value AS version FROM jsonb_each_text($2::jsonb)),
+ live_sources AS (SELECT s.id FROM approved a JOIN sources s ON s.id=a.id
+ WHERE s.owner=$1 AND NOT s.suppressed AND s.xmin::text=split_part(a.version,':',1) ORDER BY s.id FOR SHARE OF s),
+ live_preferences AS (SELECT m.id FROM approved a JOIN memories m ON m.id=a.id
+ WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL
+ AND m.xmin::text=a.version ORDER BY m.id FOR SHARE OF m)
+ SELECT (SELECT count(*) FROM live_sources)+(SELECT count(*) FROM live_preferences)`, owner, versions).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	if count != len(versions) {
+		return false, answerFailure("disclosure_evidence_changed")
+	}
+	var projectionChanged bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_each_text($2::jsonb) a
+ JOIN sources s ON (s.owner,s.id)=($1,a.key::uuid)
+ WHERE split_part(a.value,':',2) <> `+memoryProjectionVersion+`)`, owner, versions).Scan(&projectionChanged)
+	if err != nil {
+		return false, err
+	}
+	if projectionChanged {
+		return false, answerFailure("disclosure_evidence_changed")
+	}
+	if err = checkDisclosureSettings(ctx, tx, owner, &p, disclosure); err != nil {
+		return false, err
+	}
+	var withinBudget bool
+	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(reserved_cents),0) <= $2::numeric FROM ai_usage
+ WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')`, owner, p.DailyCents).Scan(&withinBudget); err != nil {
+		return false, err
+	}
+	if !withinBudget || time.Now().Unix() >= disclosure.expires {
+		return false, answerFailure("disclosure_settings_changed")
+	}
+	return true, requestModelJSON(ctx, a.client, disclosure.Endpoint, os.Getenv("CLOUD_MODEL_KEY"), []byte(disclosure.Payload), out)
 }
 
 func (a *app) answer(ctx context.Context, owner string, p settings, question, status string, registry []answerEvidence, metrics *modelAnswerMetrics, consent string, review **memoryDisclosure) ([][]answerEvidence, error) {
@@ -461,6 +524,7 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 	}
 	var content string
 	var tokens int
+	attempted := true
 	inferenceStart := time.Now()
 	var finish string
 	if p.Inference == "ollama" {
@@ -491,7 +555,11 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 				Completion *int `json:"completion_tokens"`
 			}
 		}
-		err = requestModelJSON(ctx, a.client, disclosure.Endpoint, os.Getenv("CLOUD_MODEL_KEY"), []byte(disclosure.Payload), &response)
+		versions := map[string]string{}
+		for _, evidence := range registry {
+			versions[evidence.SourceID] = evidence.version
+		}
+		attempted, err = a.sendModelDisclosure(ctx, owner, p, disclosure, versions, &response)
 		if len(response.Choices) > 0 {
 			content, finish = response.Choices[0].Message.Content, response.Choices[0].Finish
 		}
@@ -503,6 +571,8 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 	switch {
 	case ctx.Err() != nil:
 		err = answerFailure("model_timeout_or_cancelled")
+	case !attempted:
+		// Preserve the reason that stopped the approved payload before provider contact.
 	case err != nil:
 		err = answerFailure("model_request_failed")
 	case finish == "length":
@@ -512,12 +582,18 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		claims, metrics.SchemaValid, err = validateAnswerPlan(content, status, question, registry)
 		metrics.VerificationUS = time.Since(start).Microseconds()
 	}
-	writeCtx, finishWrite := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer finishWrite()
-	if _, writeErr := a.db.Exec(writeCtx, `UPDATE ai_usage SET tokens=$3,latency_ms=$4,failed=$5 WHERE owner=$1 AND id=$2`, owner, id, tokens, time.Since(start).Milliseconds(), err != nil); writeErr != nil && err == nil {
+	if writeErr := a.recordModelCall(ctx, owner, id, tokens, start, attempted, err != nil); writeErr != nil && err == nil {
 		err = answerFailure("usage_write_failed")
 	}
 	return claims, err
+}
+
+func (a *app) recordModelCall(ctx context.Context, owner string, id int64, tokens int, start time.Time, attempted, failed bool) error {
+	writeCtx, finishWrite := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer finishWrite()
+	_, err := a.db.Exec(writeCtx, `UPDATE ai_usage SET tokens=$3,latency_ms=$4,failed=$5,
+ reserved_cents=CASE WHEN $6 THEN reserved_cents ELSE 0 END WHERE owner=$1 AND id=$2`, owner, id, tokens, time.Since(start).Milliseconds(), failed, attempted)
+	return err
 }
 
 var continueEmbedding = errors.New("More local embeddings are pending")

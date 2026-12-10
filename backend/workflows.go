@@ -126,11 +126,12 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 }
 
 type workflowPreparation struct {
-	started      time.Time
-	readVersions map[string]string
-	project      string
-	calls        int
-	tokens       *int
+	started        time.Time
+	readVersions   map[string]string
+	project        string
+	calls          int
+	tokens         *int
+	manualApproval bool
 }
 
 func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {
@@ -389,7 +390,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	}
 	autoApproved := false
 	state := "awaiting_approval"
-	if err == nil && req.Suggestion == "" && policyAllowsWorkflow(requestedPolicy, steps) && policyAllowsWorkflow(cfg.ApprovalPolicy, steps) {
+	if err == nil && !origin.manualApproval && req.Suggestion == "" && policyAllowsWorkflow(requestedPolicy, steps) && policyAllowsWorkflow(cfg.ApprovalPolicy, steps) {
 		externalActions := 0
 		for _, step := range steps {
 			if !isLocalPolicyTool(step.spec.Tool) {

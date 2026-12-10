@@ -310,6 +310,44 @@ test("Memory displays the exact cloud request before consenting",async ({page})=
   expect(requests).toEqual([undefined,"first-review","updated-review"]);
 });
 
+test("Home asks before each hosted call and allows local continuation",async ({page})=>{
+  await page.route("**/api/settings",async route=>{
+    const response=await route.fetch();
+    if(!response.ok()) return route.fulfill({response});
+    return route.fulfill({response,json:{...await response.json(),inference:"cloud"}});
+  });
+  const requests:{hosted:boolean;cloudApproval?:string;continuation?:string}[]=[];
+  await page.route("**/api/assistant/turn",route=>{
+    const request=route.request().postDataJSON();
+    requests.push(request);
+    if(!request.hosted) return route.fulfill({json:{answer:"Local answer"}});
+    const next=request.cloudApproval==="first";
+    return route.fulfill({json:{continuation:next?"second-state":"first-state",cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:next?"Fresh observation":"Original Home request",token:next?"second":"first",
+    }}});
+  });
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("home-cloud-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic hosted Home passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const hosted=page.getByRole("checkbox",{name:"Use hosted reasoning for this request"});
+  await expect(hosted).not.toBeChecked();
+  await hosted.check();
+  await page.getByLabel("Ask Continuum").fill("Find the current observation.");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  const review=page.getByRole("region",{name:"Home cloud disclosure review"});
+  await expect(review.getByText("Original Home request",{exact:true})).toBeVisible();
+  await expect(review).toBeFocused();
+  expect(requests.map(r=>r.cloudApproval)).toEqual([undefined]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(review.getByText("Fresh observation",{exact:true})).toBeVisible();
+  expect(requests.map(r=>r.continuation)).toEqual([undefined,"first-state"]);
+  await review.getByRole("button",{name:"Continue locally"}).click();
+  await expect(page.getByText("Local answer",{exact:true})).toBeVisible();
+  expect(requests.map(r=>[r.hosted,r.cloudApproval])).toEqual([[true,undefined],[true,"first"],[false,undefined]]);
+  await expect(hosted).not.toBeChecked();
+});
+
 test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{
   let currentPolicy:"ask"|"local"|"full" = "ask";
   let savedTurns = [{id:1,question:"Saved prior question",reply:{answer:"Saved prior answer"}}];

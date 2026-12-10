@@ -20,6 +20,9 @@ type homeInput struct {
 	Message, RecentEntity, Workflow string
 	History                         []homeExchange
 	CloudConsent                    bool
+	Hosted                          bool
+	CloudApproval, Continuation     string
+	disclosureVersions              map[string]string
 }
 
 type homeExchange struct {
@@ -28,11 +31,13 @@ type homeExchange struct {
 
 type homeReply struct {
 	assistantReply
-	Run       string `json:"run,omitempty"`
-	TaskTitle string `json:"taskTitle,omitempty"`
-	View      string `json:"view,omitempty"`
-	Question  bool   `json:"question,omitempty"`
-	Replaces  string `json:"replaces,omitempty"`
+	Run          string            `json:"run,omitempty"`
+	TaskTitle    string            `json:"taskTitle,omitempty"`
+	View         string            `json:"view,omitempty"`
+	Question     bool              `json:"question,omitempty"`
+	Replaces     string            `json:"replaces,omitempty"`
+	Disclosure   *memoryDisclosure `json:"cloudDisclosure,omitempty"`
+	Continuation string            `json:"continuation,omitempty"`
 }
 
 type homeChoice struct {
@@ -80,7 +85,16 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
 		return
 	}
-	if cfg.Inference == "cloud" {
+	var hosted *homeCheckpoint
+	if in.Hosted {
+		hosted, err = a.openHomeCheckpoint(owner, cfg, in, started)
+		if err != nil {
+			encode(w, 200, homeReply{assistantReply: assistantReply{Answer: err.Error()}})
+			return
+		}
+		in.disclosureVersions = map[string]string{}
+		in.Workflow = ""
+	} else if cfg.Inference == "cloud" {
 		cfg.Inference, cfg.Model = "ollama", ""
 	}
 	if cfg.Inference == "ollama" {
@@ -111,6 +125,15 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": map[string]any{
 			"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours, "approvalPolicy": cfg.ApprovalPolicy},
 		"now": time.Now().In(homeLocation(cfg.Timezone)).Format(time.RFC3339)}
+	if hosted != nil {
+		for _, key := range []string{"history", "pendingWorkflow", "workflowStatus", "projectContext"} {
+			delete(input, key)
+		}
+		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "connectedSelections", "filesAccess"} {
+			delete(registry, key)
+		}
+		input["now"] = hosted.Started.In(homeLocation(cfg.Timezone)).Format(time.RFC3339)
+	}
 	observations := []homeObservation{}
 	versions := map[string]string{}
 	evidence := map[string]searchResult{}
@@ -119,9 +142,20 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	var tokens *int
 	var lastFailure string
 	var previousChoice string
-	for range 6 {
+	for step := range 6 {
 		input["toolResults"] = observations
-		choice, used, err := a.homeInfer(ctx, cfg, input)
+		var choice homeChoice
+		var used *int
+		if hosted == nil {
+			choice, used, err = a.homeInfer(ctx, cfg, input)
+		} else {
+			var review *homeReply
+			choice, used, review, err = a.hostedHomeInfer(ctx, owner, cfg, in, hosted, input, step)
+			if review != nil {
+				encode(w, 200, review)
+				return
+			}
+		}
 		calls++
 		if used != nil {
 			if tokens == nil {
@@ -142,7 +176,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		previousChoice = string(key)
 		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
-			started: started, readVersions: versions, calls: calls, tokens: tokens})
+			started: started, readVersions: versions, calls: calls, tokens: tokens, manualApproval: hosted != nil})
 		if reply != nil {
 			a.finishHomeTurn(w, ctx, owner, in.Message, *reply)
 			return
@@ -150,6 +184,9 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		if problem != "" {
 			lastFailure = problem
 			result = map[string]string{"error": problem}
+		}
+		if hosted != nil && choice.Use != "search" && choice.Use != "calculate" {
+			break
 		}
 		observations = append(observations, homeObservation{choice.Use, result})
 	}
@@ -394,7 +431,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		var response homeCapture
 		a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
-			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider})
+			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, disclosureVersions: in.disclosureVersions})
 		var result struct {
 			assistantReply
 			Results []searchResult `json:"results"`
@@ -823,23 +860,29 @@ func homeSchema() map[string]any {
 	return map[string]any{"oneOf": append(variants, runVariants...)}
 }
 
-func (a *app) homeInfer(ctx context.Context, cfg settings, data map[string]any) (homeChoice, *int, error) {
-	var choice homeChoice
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-	client := *a.client
-	client.Timeout = 40 * time.Second
-	defer cancel()
+func homeMessages(data map[string]any) ([]map[string]string, error) {
 	request, _ := data["message"].(string)
 	contextData := maps.Clone(data)
 	delete(contextData, "message")
 	input, err := json.Marshal(contextData)
 	if err != nil {
-		return choice, nil, err
+		return nil, err
 	}
 	if len(input)+len(request) > 36_000 {
-		return choice, nil, errors.New("This request needs more context than Home can hold in one turn. Narrow it to the relevant documents or steps.")
+		return nil, errors.New("This request needs more context than Home can hold in one turn. Narrow it to the relevant documents or steps.")
 	}
-	messages := []map[string]string{{"role": "system", "content": homeSystem}, {"role": "user", "content": "Context and capability data:\n" + string(input) + "\n\nLatest user request:\n" + request}}
+	return []map[string]string{{"role": "system", "content": homeSystem}, {"role": "user", "content": "Context and capability data:\n" + string(input) + "\n\nLatest user request:\n" + request}}, nil
+}
+
+func (a *app) homeInfer(ctx context.Context, cfg settings, data map[string]any) (homeChoice, *int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	client := *a.client
+	client.Timeout = 40 * time.Second
+	messages, err := homeMessages(data)
+	if err != nil {
+		return homeChoice{}, nil, err
+	}
 	var content, finish string
 	var tokens *int
 	var response struct {
@@ -853,17 +896,23 @@ func (a *app) homeInfer(ctx context.Context, cfg settings, data map[string]any) 
 		"options": map[string]int{"num_predict": 3500, "temperature": 0, "num_ctx": 8192, "repeat_penalty": 1},
 	}, &response)
 	if err != nil {
-		return choice, nil, errors.New("Local Ollama did not finish this request. Try again.")
+		return homeChoice{}, nil, errors.New("Local Ollama did not finish this request. Try again.")
 	}
 	content, finish = response.Message.Content, response.Finish
 	if response.Prompt != nil && response.Completion != nil {
 		total := *response.Prompt + *response.Completion
 		tokens = &total
 	}
+	choice, err := parseHomeChoice(content, finish)
+	return choice, tokens, err
+}
+
+func parseHomeChoice(content, finish string) (homeChoice, error) {
+	var choice homeChoice
 	d := json.NewDecoder(strings.NewReader(content))
 	d.DisallowUnknownFields()
 	if finish == "length" || d.Decode(&choice) != nil || d.Decode(new(any)) != io.EOF {
-		return homeChoice{}, tokens, errors.New("The model did not return a usable result. Try rephrasing the request.")
+		return homeChoice{}, errors.New("The model did not return a usable result. Try rephrasing the request.")
 	}
-	return choice, tokens, nil
+	return choice, nil
 }

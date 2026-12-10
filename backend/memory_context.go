@@ -168,7 +168,7 @@ func (s searchContext) ids() []string {
 
 func scanSearchResult(row pgx.CollectableRow) (searchResult, error) {
 	var s searchResult
-	err := row.Scan(&s.ID, &s.Title, &s.Body, &s.URL, &s.Kind, &s.Provider, &s.At, &s.role, &s.state, &s.projects, &s.rawBody, &s.correction, &s.decisions)
+	err := row.Scan(&s.ID, &s.Title, &s.Body, &s.URL, &s.Kind, &s.Provider, &s.At, &s.role, &s.state, &s.projects, &s.rawBody, &s.correction, &s.decisions, &s.version)
 	return s, err
 }
 

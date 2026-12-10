@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -271,5 +273,103 @@ func TestMemoryCloudDisclosureMatchesRebuiltRequest(t *testing.T) {
 	err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM audit WHERE owner=$1 AND event LIKE 'Approved cloud memory synthesis:%' AND event NOT LIKE '%encrypted ZIP%'`, owner.owner).Scan(&audits)
 	if err != nil || audits != 1 {
 		t.Fatalf("expected one content-free approval audit, got %d (%v)", audits, err)
+	}
+}
+
+func TestMemoryCloudDisclosureStopsForConcurrentEvidenceChange(t *testing.T) {
+	t.Run("source suppression", func(t *testing.T) {
+		checkMemoryCloudDisclosureRace(t, `UPDATE sources SET suppressed=true WHERE owner=$1 AND id=$2`)
+	})
+	t.Run("derived correction", func(t *testing.T) {
+		checkMemoryCloudDisclosureRace(t, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor)
+ VALUES($1,$2,'preference','The archive format changed.','user',1,'manual')`)
+	})
+	t.Run("project link removal", func(t *testing.T) {
+		checkMemoryCloudDisclosureRace(t, `DELETE FROM source_entities WHERE owner=$1 AND source=$2`)
+	})
+}
+
+func checkMemoryCloudDisclosureRace(t *testing.T, mutation string) {
+	t.Helper()
+	a := fixtureApp(t)
+	owner := register(t, a)
+	t.Setenv("CLOUD_MODEL_NAME", "fixture")
+	t.Setenv("CLOUD_MODEL_KEY", "synthetic")
+	t.Setenv("CLOUD_MODEL_URL", "https://cloud.example.test/chat")
+	t.Setenv("CLOUD_MODEL_CENTS_PER_CALL", "2")
+	owner.call("PATCH", "settings", map[string]any{"inference": "cloud", "model": "fixture"}, 200, nil)
+	at := time.Date(2025, 3, 14, 12, 0, 0, 0, time.UTC)
+	evidenceCorpus(t, a, owner, []evidenceFixture{
+		{"Cormorant", "Archive format", "The archive format is encrypted ZIP for offline copies.", "user", "chatgpt", at},
+		{"Cormorant", "Retention period", "The retention period is 30 days unless a legal hold applies.", "user", "claude", at},
+	})
+	var sends int
+	a.client.Transport = transport(func(*http.Request) (*http.Response, error) {
+		sends++
+		return respond(500, `{}`), nil
+	})
+	question := "What is the archive format and what is the retention period for Cormorant?"
+	var preview struct{ CloudDisclosure *memoryDisclosure }
+	owner.call("POST", "memory/search", map[string]string{"question": question}, 200, &preview)
+	if preview.CloudDisclosure == nil || !strings.Contains(preview.CloudDisclosure.Payload, "encrypted ZIP") {
+		t.Fatal("review omitted the source under test")
+	}
+	ctx := t.Context()
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var source string
+	if err = tx.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND title='Archive format' FOR NO KEY UPDATE`, owner.owner).Scan(&source); err != nil {
+		t.Fatal(err)
+	}
+	if tag, err := tx.Exec(ctx, mutation, owner.owner, source); err != nil || tag.RowsAffected() == 0 {
+		t.Fatalf("fixture could not change reviewed evidence: %s %v", tag, err)
+	}
+	blockingPID := int32(tx.Conn().PgConn().PID())
+	raw, _ := json.Marshal(map[string]string{"question": question, "cloudApproval": preview.CloudDisclosure.Token})
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:3000/api/memory/search", strings.NewReader(string(raw)))
+	req.Header.Set("Origin", "http://localhost:3000")
+	req.AddCookie(&http.Cookie{Name: "continuum_session", Value: owner.cookie})
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		owner.handler.ServeHTTP(rec, req)
+		response <- rec
+	}()
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		var waiting bool
+		err = a.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, blockingPID).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case rec := <-response:
+			t.Fatalf("search bypassed the evidence lock: %d %s", rec.Code, rec.Body.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("approved search did not reach the evidence lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rec := <-response:
+		if rec.Code != 200 || sends != 0 || strings.Contains(rec.Body.String(), "encrypted ZIP") || !strings.Contains(rec.Body.String(), "evidence changed") {
+			t.Fatalf("revoked evidence survived the dispatch check: HTTP %d, sends=%d, %s", rec.Code, sends, rec.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("approved search did not finish after source revocation")
+	}
+	var charged int
+	if err = a.db.QueryRow(ctx, `SELECT coalesce(sum(reserved_cents),0) FROM ai_usage WHERE owner=$1`, owner.owner).Scan(&charged); err != nil || charged != 0 {
+		t.Fatalf("unsent request reserved %d cents: %v", charged, err)
 	}
 }

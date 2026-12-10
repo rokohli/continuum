@@ -31,11 +31,15 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Refs:** [`docs/execution/STATUS.md`](docs/execution/STATUS.md), [`backend/migrations`](backend/migrations), [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`compose.yaml`](compose.yaml)
 
 - [ ] **P0-02 · Seal hosted inference disclosure** — Partially implemented / Confirmed
-  - **Remaining:** Existing cloud consent flag and cost ceiling are not sufficient evidence of exact excerpt consent. Bind approval to model/provider, exact serialized excerpts and purpose; cover iterative Home tool observations and Memory answers; re-consent if new sensitive content enters payload. Avoid silent Ollama cloud proxies.
+  - **Remaining:** Run live hosted-provider acceptance. Expand the hosted Home read set only with equivalent revocation checks and explicit review of each payload.
   - **Dependencies/blockers:** Cloud test credentials only for live test.
   - **Acceptance:** Intercept requests: no unapproved excerpt leaves device, consent expires on changed payload, revoked data excluded, local mode makes no hosted inference calls; audit records consent without raw secrets.
-  - **December 9 evidence:** Memory now requires an exact HTTPS destination and serialized-payload review with a five-minute, one-use token. It rebuilds retrieval before using the token and logs hashes. Home is local-only while iterative hosted consent is open. Remaining: hosted Home checkpoint/re-consent, current live provider acceptance, and the concurrency boundary between fresh retrieval and outbound dispatch.
-  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/models.go`](backend/models.go), [`backend/memory_answer.go`](backend/memory_answer.go), [`docs/execution/ACCEPTANCE.md`](docs/execution/ACCEPTANCE.md)
+  - **December 9 evidence:** Memory and optional hosted Home require an exact HTTPS destination and serialized-payload review with a five-minute, one-use token. Home defaults to local Ollama. Hosted Home replays local search and calculator results on resume, requires another review before disclosure, and keeps workflow approval manual.
+  - [x] **P0-02a · Recheck Memory source rows at cloud dispatch.** On the working tree based on `36e439c`, PostgreSQL rechecks the retrieved source and saved-preference versions and locks those rows through the request. An intercepted-provider test committed a concurrent source suppression while the approved search was waiting for the row. The search withheld the payload and the stale excerpts, and released its unused cost reservation. The existing exact-byte, endpoint drift, replay and sequential revocation checks also passed. [Backend fixture](backend/memory_answer_test.go).
+  - [x] **P0-02b · Recheck derived Memory evidence.** Disposable PostgreSQL tests committed a correction or project-link change while the approved search waited for its dispatch lock. Both withheld provider requests and stale results. [Backend fixtures](backend/memory_answer_test.go).
+  - [x] **P0-02c · Gate optional hosted Home calls.** Intercepted-provider coverage verified zero sends before review, a fresh review after search content changed, one-use tokens, exact payload bytes, and an independently approved and verified demo draft. [Home fixture](backend/home_test.go).
+  - **Still open:** Live hosted-provider acceptance, plus any expansion beyond hosted search and calculation. The disclosure locks can remain held until the bounded provider call finishes.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/home_disclosure.go`](backend/home_disclosure.go), [`backend/models.go`](backend/models.go), [`backend/memory_answer.go`](backend/memory_answer.go), [`docs/execution/ACCEPTANCE.md`](docs/execution/ACCEPTANCE.md)
 
 - [ ] **P0-03 · Validate three-tier approval policy and destructive actions** — Partially implemented / Confirmed
   - **Remaining:** Audit new policy branches, defaults, auto-external caps, standalone versus workflow gates, policy changes during queued execution, destructive Calendar deletion and exact target resolution. Verify settings changes cannot self-escalate authority; keep sensitive operations explicitly reviewed unless an intentionally authorized policy covers them.
@@ -478,6 +482,8 @@ Reconciled against local `main` and its local `origin/main` ref at `b26dbc3`, mi
 
 **Active order.** Establish disposable baseline and CI evidence. Independently address hosted disclosure, exact approval limits, standalone recovery and scoped agent-memory privacy. Then run Home and Codex fixture journeys on the combined tree, including process separation. Live OAuth, release and owner-corpus checks remain separate gates. Lower-priority work outside the two cycle deliverables follows the dependency rows above in later cycles.
 
+**Continuation at `36e439c`.** Local `main` and the local `origin/main` ref are `b26dbc3`. The current branch already includes the P0 hardening, browser fixture and synthetic release rehearsal recorded below. Migrations still end at 026. P0-01 needs owner-data restore and release authorization. P0-02 is the first unblocked implementation item and its Memory source-dispatch subtask is verified in the disposable fixture. Keep the existing Home planner, Personal Actions engine and scoped Codex MCP. Owner/provider acceptance and the proposed P3 architecture evaluations remain outside this change.
+
 ## Evidence and maintenance
 
 ### December 9 verification ledger
@@ -508,6 +514,20 @@ Implementation commit `4729168` and browser fixture follow-up `56be34d` on `code
 | Live integration gate | Installed local stack, read-only | Gmail and both connected Calendar records need reauthorization. One file connection has a missing mount or account binding. GitHub and the other file connection synced recently. The runner registry heartbeat was fresh. Provider write acceptance and authenticated Codex handoff remain open. |
 
 The candidate adds no migrations relative to `b26dbc3`, so the tested rollback reused the restored 026 database. For a future incompatible migration, stop workers and writes, retain the failed volume for inspection, and restore the verified pre-release snapshot into a separate volume before starting the prior images. Owner-data restore, rollout, and live provider acceptance remain separate gates.
+
+### December 9 Memory dispatch verification
+
+| ID | Revision | Environment and result | Remaining limitation |
+|---|---|---|---|
+| P0-02a | `36e439c` plus working-tree changes | Disposable PostgreSQL 17 with pgvector and an intercepted HTTPS transport. [Dispatch regression](backend/memory_answer_test.go) verified zero sends when source suppression commits before the dispatch lock. The exact-byte fixture still sends once after approval and rejects endpoint drift and token replay. | Live hosted provider, hosted Home consent and concurrent changes to derived facts or project links remain in P0-02. |
+| P1-01/13 | Same working tree | Go race suite passed 208 tests and subtests, including the Home workflow and scoped agent-memory fixtures. Go vet, frontend and runner TypeScript, all five Home/Memory Chromium scenarios and 11 Python launcher/MCP tests passed. | Five local-model and two observation-corpus opt-ins were skipped in this run. Browser fixtures and local tests do not establish authenticated provider or Codex-session acceptance. |
+
+### December 9 hosted Home and Memory follow-up
+
+| ID | Revision | Environment and result | Remaining limitation |
+|---|---|---|---|
+| P0-02b | `36e439c` plus working-tree changes | Disposable PostgreSQL 17 with pgvector. Concurrent correction, project unlink and source suppression each led to zero intercepted model requests and zero reserved cost after rejection. | Live hosted-provider acceptance. |
+| P0-02c | Same working tree | The hosted Home fixture covered exact bytes, fresh consent after search output changed, replay, and a separately approved and verified demo draft under full approval policy. Six Chromium scenarios passed, including the check for consecutive hosted reviews and local fallback. Go race suite passed 212 tests and subtests with seven opt-ins skipped. The final disclosure fixtures, Go vet, and both TypeScript checks passed. | Hosted reads cover indexed Memory search and calculation. Live provider testing and rollout require authorization. |
 
 Primary repository sources: [product vision](docs/PRODUCT_VISION.md), [acceptance matrix](docs/execution/ACCEPTANCE.md), [completion audit](docs/execution/COMPLETION.md), [status](docs/execution/STATUS.md), [roadmap](docs/execution/ROADMAP.md), [decisions](docs/execution/DECISIONS.md), [handoff](docs/execution/HANDOFF.md), [Home](docs/execution/HOME.md), [agent memory](docs/execution/AGENT_MEMORY.md), [Phase 6C](docs/execution/PHASE_6C.md), [Phase 7B](docs/execution/PHASE_7B.md), [Phase 8](docs/execution/PHASE_8.md), [Phase 9](docs/execution/PHASE_9.md). Prior owner discussions establish the local-first second-brain, simplified UI, prompt-to-settings, optional cloud and token/quota-efficiency goals. They are intent evidence, not proof of implementation.
 

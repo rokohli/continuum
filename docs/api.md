@@ -11,6 +11,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/POST /api/tasks, GET/PATCH /api/tasks/{id} | Filtered 50-item pages, task creation, detail and status changes |
 | PUT /api/tasks/{id}/dependencies | Replace prerequisites with owner-scoped, cycle-checked IDs |
 | POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis returns an exact `cloudDisclosure` preview. Resubmit the same search with its one-use token in `cloudApproval` within five minutes. |
+| POST /api/assistant/turn | Home uses local reasoning by default. With configured cloud inference and `hosted:true`, a response can return `cloudDisclosure` and an opaque `continuation`. Resubmit the same message and recent project with that `continuation` and the preview token in `cloudApproval`. A new preview requires another approval. The continuation expires 15 minutes after the turn starts. |
 | GET/POST /api/memory, PATCH/DELETE /api/memory/{id} | Timelines, preferences, correction and deletion |
 | GET/DELETE /api/sources/{id}, GET /api/entities | Suppress source and derived records or browse entity references |
 | GET/POST /api/imports | List batches or preview a binary upload with provider and filename query parameters |

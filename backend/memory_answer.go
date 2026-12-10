@@ -23,6 +23,7 @@ type answerEvidence struct {
 	Support     string     `json:"support"`
 	Part        int        `json:"question_part"`
 	span        evidenceSpan
+	version     string
 }
 
 type answerPlan struct {
@@ -66,7 +67,7 @@ func answerRegistry(question string, sources []searchResult) []answerEvidence {
 			entries = append(entries, answerEvidence{
 				ID: fmt.Sprintf("E%d_%d", i+1, j+1), SourceID: s.ID, Kind: s.Kind, Provider: s.Provider,
 				Passage: span.Text, Attribution: role, At: s.At, State: span.state,
-				Support: span.Category, Part: span.part + 1, span: span,
+				Support: span.Category, Part: span.part + 1, span: span, version: s.version,
 			})
 		}
 	}
