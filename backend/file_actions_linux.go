@@ -230,9 +230,6 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		if err == nil && displaced.version == p.Expected {
 			return done()
 		}
-		if !mayWrite {
-			return fileError("uncertain", "The replacement and staged file differ from the approved versions")
-		}
 		// Keep both versions if we cannot safely reverse the exchange.
 		replacement, err := readActionFile(ex.from, ex.target)
 		if err == nil && replacement.identity == r.Ref && replacement.body == r.Payload.Body {

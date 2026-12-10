@@ -543,6 +543,9 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		}
 	}
 	stage := time.Now()
+	if p.priorProject != "" {
+		p.RecentEntity = ""
+	}
 	scope := searchContext{Method: "unresolved"}
 	if !mode.noResolution || p.Entity != "" {
 		scope, err = a.resolveSearchContext(ctx, owner, p.Question, p.Entity, p.RecentEntity)

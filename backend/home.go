@@ -426,7 +426,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			}
 			entity = scope.Projects[0].ID
 		} else if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 &&
-			slices.Contains([]string{"name", "identifier", "repository_alias", "documented_alias", "explicit"}, scope.Method) {
+			slices.Contains([]string{"name", "identifier", "repository_alias", "documented_alias", "explicit", "recent_context"}, scope.Method) {
 			queryScope, err := a.resolveSearchContext(ctx, owner, c.Query, "", "")
 			if err != nil {
 				return nil, nil, "Project context is temporarily unavailable."
@@ -453,7 +453,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				evidence[s.ID] = s
 			}
 		}
-		if result.Context != nil {
+		if result.Context != nil && priorProject == "" {
 			*lastContext = result.Context
 		}
 		result.Results = result.Results[:min(5, len(result.Results))]

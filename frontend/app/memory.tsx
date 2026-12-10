@@ -1,6 +1,6 @@
 "use client";
 
-import {useEffect, useState, type FormEvent} from "react";
+import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "react";
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
@@ -37,7 +37,7 @@ export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id
     if(project){setProject(project);setView("Timeline");}
   },[]);
   return <div className="memory-explorer stack">
-    <MemorySearch key={project+":"+memoryRevision} project={project}/>
+    <MemorySearch key={memoryRevision} project={project}/>
     {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
     <div className="tabs memory-views" role="group" aria-label="Memory views">{views.map(name=><Button key={name}
       aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>setView(name)}>{name}</Button>)}</div>
@@ -56,17 +56,32 @@ function MemorySearch({project}:{project:string}) {
   const projects=useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects"),enabled:filters||!!entity});
   const scopedProject=projects.data?.find(item=>item.id===entity);
   const filterCount=Number(!!provider)+Number(!!entity)+Number(!!from)+Number(!!to);
+  const searchGeneration=useRef(0);
+  useLayoutEffect(()=>{
+    searchGeneration.current++;
+    setEntity(project);
+    setAnswer(undefined);
+    setReview(undefined);
+    setError(undefined);
+    setBusy(false);
+  },[project]);
   async function search(input:MemoryQuery, cloudApproval?:string) {
     if (busy) return;
+    const generation=++searchGeneration.current;
     setBusy(true);
     setError(undefined);
     setReview(undefined);
     try {
       const result=await api<SearchAnswer>("memory/search","POST",{...input,cloudApproval});
+      if (generation!==searchGeneration.current) return;
       setAnswer(result);
       setShowResults(result.status==="sources");
       if(result.cloudDisclosure) setReview({input,disclosure:result.cloudDisclosure});
-    } catch(error) {setError(error);} finally {setBusy(false);}
+    } catch(error) {
+      if (generation===searchGeneration.current) setError(error);
+    } finally {
+      if (generation===searchGeneration.current) setBusy(false);
+    }
   }
   function submit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();

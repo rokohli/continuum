@@ -321,7 +321,7 @@ test("Memory drops delayed cloud previews after changing projects",async ({page}
   const delayed=new Promise<void>(resolve=>{release=resolve;});
   await page.route("**/api/memory/search",async route=>{
     await delayed;
-    await route.fulfill({json:{answer:"Old project answer",status:"supported",context:{},results:[],cloudDisclosure:{
+    await route.fulfill({json:{answer:"Old project answer",status:"supported",context:{},citations:[],results:[],cloudDisclosure:{
       endpoint:"https://fixture.example.test/chat",payload:"Old project excerpts",token:"old-review",
     }}});
   });
@@ -339,7 +339,8 @@ test("Memory drops delayed cloud previews after changing projects",async ({page}
   await expect(page.getByText("Searching Second fixture")).toBeVisible();
   const response=page.waitForResponse("**/api/memory/search");
   release();
-  await response;
+  await (await response).finished();
+  await expect(page.getByLabel("Ask your memory")).toHaveValue("What is the launch plan?");
   await expect(page.getByRole("region",{name:"Cloud disclosure review"})).toHaveCount(0);
   await expect(page.getByText("Old project answer")).toHaveCount(0);
 });

@@ -169,9 +169,12 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 			if modelCalls == 3 {
 				return homeModelResponse(`{"use":"search","query":"Badger field scanner"}`), nil
 			}
-			if modelCalls == 4 {
+			if modelCalls == 4 || modelCalls == 5 {
 				if !strings.Contains(request.Messages[1].Content, otherDetail) || strings.Contains(request.Messages[1].Content, detail) {
-					t.Fatal("a named tool query could not switch projects")
+					t.Fatal("a named tool query could not switch projects or preserve that scope")
+				}
+				if modelCalls == 4 {
+					return homeModelResponse(`{"use":"search","query":"More about this project’s field scanner"}`), nil
 				}
 				return homeModelResponse(`{"use":"answer","text":"The Badger scanner needs a motor."}`), nil
 			}
