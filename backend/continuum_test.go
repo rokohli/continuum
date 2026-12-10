@@ -461,6 +461,10 @@ func TestUncertainWriteRecovery(t *testing.T) {
 	if _, err := a.db.Exec(ctx, `UPDATE connections SET scopes=$3 WHERE owner=$1 AND id=$2`, c.owner, id, gmailRead); err != nil {
 		t.Fatal(err)
 	}
+	c.call("GET", path, nil, 200, &result)
+	if result.CanReconcile {
+		t.Fatal("a revoked action scope should hide outcome recovery")
+	}
 	c.call("POST", path+"/reconcile", check, 409, nil)
 	if _, err := a.db.Exec(ctx, `UPDATE connections SET scopes=$3,account='other@example.test' WHERE owner=$1 AND id=$2`, c.owner, id, gmailRead+" "+gmailSend); err != nil {
 		t.Fatal(err)

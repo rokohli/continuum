@@ -52,7 +52,7 @@ type runRecord struct {
 	Payload                                             action
 	Expires                                             time.Time
 	Workflow, ReviewedAccount                           string
-	CheckCodingReceipt                                  bool
+	CheckCodingReceipt, Automatic                       bool
 }
 type toolSpec struct{ provider, scope, description string }
 
@@ -925,12 +925,30 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
  ORDER BY (r.state IN('queued','executing','uncertain') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, uid(r))
 }
 func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
- 'account',coalesce(nullif(r.reviewed_account,''),c.account),
- 'can_reconcile',coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
- AND c.status='connected' AND c.provider IN('gmail','calendar','github') AND r.workflow_retries<2,false),'events',coalesce(
- (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]'))
- FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r))
+	var result map[string]json.RawMessage
+	var canReconcile bool
+	var c connection
+	var tool string
+	var payload action
+	err := a.db.QueryRow(r.Context(), `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
+ 'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
+ (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]')),
+ coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
+ AND c.provider IN('gmail','calendar','github') AND r.workflow_retries<2 AND NOT EXISTS(SELECT 1 FROM jobs j
+ WHERE (j.owner,j.target)=(r.owner,r.id) AND j.kind='run' AND j.active),false),
+ coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.payload
+ FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r)).
+		Scan(&result, &canReconcile, &c.Provider, &c.Status, &c.Scopes, &c.Config, &tool, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 404, "Record not found")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	result["can_reconcile"], _ = json.Marshal(canReconcile && providerRunAllowed(tool, c, payload))
+	encode(w, 200, result)
 }
 func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	var input struct{ Hash string }

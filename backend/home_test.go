@@ -132,6 +132,10 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	f.check(err)
 	f.check(linkImportProject(t.Context(), tx, f.user.owner, id, "Otter", "confirmed"))
 	f.check(tx.Commit(t.Context()))
+	const unlinked = "The field scanner calibration is due Friday."
+	_, err = f.a.db.Exec(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'scanner-unlinked','local_file','Field scanner calibration',$3,'',now(),'{}','scanner-unlinked')`, f.user.owner, f.files, unlinked)
+	f.check(err)
 	const otherDetail = "The separate Badger field scanner needs a replacement motor."
 	evidenceCorpus(t, f.a, f.user, []evidenceFixture{{"Badger", "Badger scanner notes", otherDetail, "user", "chatgpt", time.Now().UTC()}})
 
@@ -171,7 +175,7 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 				}
 				return homeModelResponse(`{"use":"answer","text":"The Badger scanner needs a motor."}`), nil
 			}
-			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) || strings.Contains(request.Messages[1].Content, otherDetail) {
+			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) || !strings.Contains(request.Messages[1].Content, unlinked) || strings.Contains(request.Messages[1].Content, otherDetail) {
 				t.Fatal("the short tool query did not preserve the project named in the Home prompt")
 			}
 			plan, _ := json.Marshal(homeChoice{Use: "plan", Sources: []string{id}, Steps: []workflowStepInput{

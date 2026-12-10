@@ -494,6 +494,7 @@ type memorySearchInput struct {
 	CloudApproval                                  string
 	Conversations                                  []string
 	disclosureVersions                             map[string]string
+	priorProject                                   string
 }
 
 func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
@@ -548,6 +549,12 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		if err != nil {
 			internal(w, err)
 			return
+		}
+	}
+	if p.priorProject != "" && len(scope.Projects) == 0 {
+		if project, ok := scope.catalog[p.priorProject]; ok {
+			scope.Projects = []searchEntity{project}
+			scope.Method = "recent_context"
 		}
 	}
 	metrics.ContextUS = time.Since(stage).Microseconds()
@@ -665,6 +672,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
  AND ($10='' OR $10=ANY(linked.ids))
+ AND ($20='' OR $20=ANY(linked.ids) OR (
+    NOT EXISTS(SELECT 1 FROM entities e WHERE e.owner=s.owner AND e.id::text=ANY(linked.ids) AND e.kind IN('project','repository'))
+    AND NOT EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id)
+    AND se.entity::text=$20 AND se.relationship='excluded')))
  AND (NOT $18 OR (s.kind IN ('ai_conversation','ai_summary') AND linked.ids && $15::text[]))
  AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
  WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
@@ -682,7 +693,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+memoryProjectionVersion+` ELSE '' END
  FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
-		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "")
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject)
 	if err != nil {
 		internal(w, err)
 		return

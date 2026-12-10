@@ -867,6 +867,30 @@ func TestApprovalPolicyCountsWorkflowActionsAndRechecksQueue(t *testing.T) {
 	}
 }
 
+func TestAutomaticFileDoesNotPublishAfterDowngrade(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, nil)
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Check file publication policy", Steps: []workflowStepInput{
+		documentStep("file.create", "work/downgraded.md", "This should stay staged"),
+	}}, 201, &plan)
+	step := f.load(plan, "running", "queued").Steps[0]
+	r := runRecord{ID: step.ID, Tool: step.Tool, Payload: step.Payload, Workflow: plan.ID}
+	ex, err := openFileExecution(r)
+	f.check(err)
+	defer ex.close()
+	r.Ref, err = ex.stageFile(r)
+	f.check(err)
+	_, err = f.a.db.Exec(t.Context(), `UPDATE runs SET state='executing',provider_ref=$2,started_at=now() WHERE id=$1`, r.ID, r.Ref)
+	f.check(err)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "ask"}, 200, nil)
+	f.work()
+	f.load(plan, "failed", "failed")
+	if _, err := os.Stat(filepath.Join(f.root, "work/downgraded.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a staged file was published after approval downgraded: %v", err)
+	}
+}
+
 func TestAutomaticCalendarWriteRechecksPolicyAfterAvailability(t *testing.T) {
 	f := newPersonalFixture(t)
 	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)

@@ -310,6 +310,40 @@ test("Memory displays the exact cloud request before consenting",async ({page})=
   expect(requests).toEqual([undefined,"first-review","updated-review"]);
 });
 
+test("Memory drops delayed cloud previews after changing projects",async ({page})=>{
+  const first="11111111-1111-4111-8111-111111111111",second="22222222-2222-4222-8222-222222222222";
+  const projects=[{id:first,name:"First fixture"},{id:second,name:"Second fixture"}];
+  await page.route(/\/api\/projects(?:\?.*)?$/,route=>route.fulfill({json:projects}));
+  await page.route(/\/api\/projects\/[a-f0-9-]+(?:\?.*)?$/,route=>route.fulfill({json:{
+    name:route.request().url().includes(second)?"Second fixture":"First fixture",events:[],relationships:[],decisions:[],activities:[],
+  }}));
+  let release!:()=>void;
+  const delayed=new Promise<void>(resolve=>{release=resolve;});
+  await page.route("**/api/memory/search",async route=>{
+    await delayed;
+    await route.fulfill({json:{answer:"Old project answer",status:"supported",context:{},results:[],cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:"Old project excerpts",token:"old-review",
+    }}});
+  });
+  await page.goto("/?view=memory&project="+first);
+  await page.getByLabel("Email address").fill("memory-switch-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic project switch passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  await expect(page.getByText("Searching First fixture")).toBeVisible();
+  await page.getByLabel("Ask your memory").fill("What is the launch plan?");
+  const request=page.waitForRequest("**/api/memory/search");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await request;
+  await page.getByRole("button",{name:"Change project"}).click();
+  await page.getByRole("button",{name:"Second fixture",exact:true}).click();
+  await expect(page.getByText("Searching Second fixture")).toBeVisible();
+  const response=page.waitForResponse("**/api/memory/search");
+  release();
+  await response;
+  await expect(page.getByRole("region",{name:"Cloud disclosure review"})).toHaveCount(0);
+  await expect(page.getByText("Old project answer")).toHaveCount(0);
+});
+
 test("Home asks before each hosted call and allows local continuation",async ({page})=>{
   await page.route("**/api/settings",async route=>{
     const response=await route.fetch();

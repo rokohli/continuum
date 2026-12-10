@@ -399,6 +399,18 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 		return finish(nil, result, state)
 	}
 	defer ex.close()
+	policyChanged := false
+	if r.Automatic && !cancelled {
+		policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+		if err != nil {
+			return true, err
+		}
+		policyChanged = !policyAllowsStep(policy, r.Tool)
+	}
+	if r.Ref == "" && policyChanged {
+		result, state := fileError("failed", errAutomaticApprovalChanged.Error())
+		return finish(ex, result, state)
+	}
 	if r.Ref == "" && !cancelled {
 		ref, err := ex.stageFile(*r)
 		if err != nil {
@@ -411,7 +423,10 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 		r.Ref = ref
 		return false, tx.Commit(ctx)
 	}
-	result, state := ex.apply(*r, !cancelled)
+	result, state := ex.apply(*r, !cancelled && !policyChanged)
+	if state == "cancelled" && policyChanged {
+		result, state = fileError("failed", errAutomaticApprovalChanged.Error())
+	}
 	return finish(ex, result, state)
 }
 

@@ -477,6 +477,9 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 			stageFor(r.State == "executing" || r.State == "cancelled"), nil
 	}
 	deadline, state, err := a.dispatchCoding(ctx, j, r, requestPath)
+	if errors.Is(err, errAutomaticApprovalChanged) {
+		return effect{result: map[string]any{"error": err.Error(), "retryable": false}}, "failed", nil
+	}
 	if err != nil || state == "" {
 		return effect{}, "", err
 	}
@@ -569,6 +572,15 @@ func (a *app) dispatchCoding(ctx context.Context, j job, r runRecord, path strin
 	// Publish while holding the same owner lock as cancellation.
 	if state == "executing" && time.Now().Before(deadline) {
 		if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			if r.Automatic {
+				policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+				if err != nil {
+					return deadline, "", err
+				}
+				if !policyAllowsStep(policy, r.Tool) {
+					return deadline, "", errAutomaticApprovalChanged
+				}
+			}
 			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 				return deadline, "", err
 			}

@@ -415,7 +415,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		reply.Answer = "Create the task “" + title + "”?"
 		return nil, &reply, ""
 	case "search":
-		var entity string
+		var entity, priorProject string
 		if c.Project != "" {
 			scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
 			if err != nil {
@@ -434,12 +434,12 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			if len(queryScope.Projects) == 1 && !queryScope.Ambiguous {
 				entity = queryScope.Projects[0].ID
 			} else if len(queryScope.Projects) == 0 {
-				entity = scope.Projects[0].ID
+				priorProject = scope.Projects[0].ID
 			}
 		}
 		var response homeCapture
 		a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
-			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, disclosureVersions: in.disclosureVersions})
+			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, priorProject: priorProject, disclosureVersions: in.disclosureVersions})
 		var result struct {
 			assistantReply
 			Results []searchResult `json:"results"`

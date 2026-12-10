@@ -37,7 +37,7 @@ export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id
     if(project){setProject(project);setView("Timeline");}
   },[]);
   return <div className="memory-explorer stack">
-    <MemorySearch key={memoryRevision} project={project}/>
+    <MemorySearch key={project+":"+memoryRevision} project={project}/>
     {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
     <div className="tabs memory-views" role="group" aria-label="Memory views">{views.map(name=><Button key={name}
       aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>setView(name)}>{name}</Button>)}</div>
@@ -56,11 +56,6 @@ function MemorySearch({project}:{project:string}) {
   const projects=useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects"),enabled:filters||!!entity});
   const scopedProject=projects.data?.find(item=>item.id===entity);
   const filterCount=Number(!!provider)+Number(!!entity)+Number(!!from)+Number(!!to);
-  useEffect(()=>{
-    setEntity(project);
-    setAnswer(undefined);
-    setReview(undefined);
-  },[project]);
   async function search(input:MemoryQuery, cloudApproval?:string) {
     if (busy) return;
     setBusy(true);
