@@ -23,7 +23,7 @@ North star: local-first persistent intelligence that turns one natural-language 
 ## P0 — Production and safety gates
 
 - [ ] **P0-01 · Reconcile and release current main** — Implemented but unverified / Unverified
-  - **Remaining:** Record deployed API/worker/web/runner SHA, schema and configuration; review HEAD CI; test clean install and actual installed-schema upgrade through 026 on restored backup; preserve volumes, grants, trial and Home history; document rollback including incompatible migrations.
+  - **Remaining:** Record deployed API/worker/web/runner SHA, schema and configuration; review HEAD CI; test clean install and installed-schema upgrade on a restored backup; preserve volumes, grants, trial and Home history; document rollback including incompatible migrations. The approval-cap slice adds migration 027. Quiesce older API writers before migration. A rollback to the earlier API needs manual external approval while the 24-hour window drains because that API counts retained run events.
   - **Dependencies/blockers:** Operator access, backup, release approval.
   - **Acceptance:** HEAD CI green; backup restore and upgrade pass; deployed SHA/schema recorded; readiness, sync, Home and runner smoke pass; rollback rehearsed.
   - **December 9 evidence:** Local `main`, `origin/main` and public main agreed on `b26dbc3`. [Exact baseline CI](https://github.com/rokohli/continuum/actions/runs/47789593969) finished green. Installed API reported ready on 026. Image IDs lacked source commit labels. A disposable 023 dump restored, advanced to 026 and preserved its seeded account; the original fixture stayed on 023. A restore of actual owner data and a release/rollback rehearsal remain gated.
@@ -45,7 +45,9 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Remaining:** Audit new policy branches, defaults, auto-external caps, standalone versus workflow gates, policy changes during queued execution, destructive Calendar deletion and exact target resolution. Verify settings changes cannot self-escalate authority; keep sensitive operations explicitly reviewed unless an intentionally authorized policy covers them.
   - **Dependencies/blockers:** Disposable Calendar and owner-approved policy tests.
   - **Acceptance:** Default ask; unauthorized or stale payload rejected; cap enforced concurrently; delete resolves correct event/account and verifies absence; ambiguous or recurring targets fail safely; receipts distinguish automatic and manual approvals.
-  - **December 9 evidence:** Approval is checked at preparation, enqueue and worker start. The rolling cap counts every full-tier step in a workflow. Test coverage includes concurrent contenders for the last slot and a queued downgrade. The cap still derives prior usage from retained run events, so assess retention and deletion behavior before full release acceptance.
+  - **December 9 evidence:** Approval is checked at preparation, enqueue and worker start. The rolling cap counts every full-tier step in a workflow. Test coverage includes concurrent contenders for the last slot and a queued downgrade.
+  - [x] **P0-03a · Preserve the rolling cap through history cleanup.** On `787701c` plus local changes, migration 027 stores the account, reservation time, and action count. In disposable PostgreSQL 17 with pgvector, replaying the migration preserved recent queue counts and ignored expired events. Deleting standalone and grouped action history left the cap enforced. Concurrent proposals reserved the last slot once, and retention removed expired counts while preserving active counts. Go vet passed, and the full backend race suite passed 212 tests and subtests with seven local-model and observation opt-ins skipped. [Migration](backend/migrations/027.sql), [approval fixtures](backend/personal_actions_test.go).
+  - **Still open:** Live approval-policy and Calendar acceptance using authorized disposable destinations. An upgrade can recover only queue events still present at migration time.
   - **Refs:** [`backend/models.go`](backend/models.go), [`backend/home.go`](backend/home.go), [`backend/workflows.go`](backend/workflows.go), [`backend/workflow_execution.go`](backend/workflow_execution.go), [`backend/runs.go`](backend/runs.go)
 
 - [ ] **P0-04 · Exercise crash recovery and external-write idempotency** — Partially implemented / Confirmed
@@ -523,6 +525,8 @@ The candidate adds no migrations relative to `b26dbc3`, so the tested rollback r
 | P1-01/13 | Same working tree | Go race suite passed 208 tests and subtests, including the Home workflow and scoped agent-memory fixtures. Go vet, frontend and runner TypeScript, all five Home/Memory Chromium scenarios and 11 Python launcher/MCP tests passed. | Five local-model and two observation-corpus opt-ins were skipped in this run. Browser fixtures and local tests do not establish authenticated provider or Codex-session acceptance. |
 
 ### December 9 hosted Home and Memory follow-up
+
+Published on `codex/continuum-backlog-p0` at [`787701c`](https://github.com/rokohli/continuum/commit/787701cbd8caa29707fd0934b01686d90fe27810). The backend and web jobs passed on that revision. [Hosted CI](https://github.com/rokohli/continuum/actions/runs/48466182016).
 
 | ID | Revision | Environment and result | Remaining limitation |
 |---|---|---|---|

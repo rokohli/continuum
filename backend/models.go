@@ -87,14 +87,12 @@ func policyAllowsWorkflow(policy string, steps []preparedWorkflowStep) bool {
 
 const autoExternalDailyLimit = 25
 
-func autoExternalCapReached(ctx context.Context, tx pgx.Tx, owner string, requested int) (bool, error) {
-	var used int
-	err := tx.QueryRow(ctx, `SELECT coalesce(sum(CASE WHEN r.workflow IS NULL THEN 1 ELSE (
- SELECT count(*) FROM runs step WHERE (step.owner,step.workflow)=(r.owner,r.workflow) AND NOT step.tool=ANY($2::text[])
- ) END),0) FROM run_events e JOIN runs r ON (r.owner,r.id)=(e.owner,e.run)
- WHERE e.owner=$1 AND e.stage='queued' AND e.data->>'autoApproved'='full' AND e.created_at>now()-interval '24 hours'`,
-		owner, localPolicyTools).Scan(&used)
-	return used+requested > autoExternalDailyLimit, err
+// The caller holds the owner lock and commits the reservation with the queue entry.
+func reserveAutomaticExternalActions(ctx context.Context, tx pgx.Tx, owner string, requested int) (bool, error) {
+	tag, err := tx.Exec(ctx, `INSERT INTO automatic_external_reservations(owner,actions)
+ SELECT $1,$2::integer WHERE $2::integer + (SELECT coalesce(sum(actions),0) FROM automatic_external_reservations
+ WHERE owner=$1 AND reserved_at>now()-interval '24 hours') <= $3`, owner, requested, autoExternalDailyLimit)
+	return tag.RowsAffected() == 1, err
 }
 
 func currentApprovalPolicy(ctx context.Context, tx pgx.Tx, owner string) (policy string, err error) {

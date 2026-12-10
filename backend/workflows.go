@@ -398,13 +398,6 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			}
 		}
 		allowed := true
-		if externalActions > 0 && cfg.ApprovalPolicy == "full" {
-			var capped bool
-			capped, err = autoExternalCapReached(ctx, tx, owner, externalActions)
-			if err == nil && capped {
-				allowed = false
-			}
-		}
 		if err == nil && allowed && coding {
 			var overlaps bool
 			overlaps, err = codingApprovalOverlaps(ctx, tx, owner, plan.ID, true)
@@ -416,6 +409,9 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			if fileErr := validateApprovedFiles(ctx, tx, owner, plan.ID); fileErr != nil {
 				allowed = false
 			}
+		}
+		if err == nil && allowed && externalActions > 0 {
+			allowed, err = reserveAutomaticExternalActions(ctx, tx, owner, externalActions)
 		}
 		if err == nil && allowed {
 			policyTag := "local"

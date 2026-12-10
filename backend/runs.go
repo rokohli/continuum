@@ -408,19 +408,15 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	if err == nil && policyAllowsStep(requestedPolicy, tool) && policyAllowsStep(cfg.ApprovalPolicy, tool) {
 		isExternal := !isLocalPolicyTool(tool)
 		allowed := true
-		if isExternal && cfg.ApprovalPolicy == "full" {
-			var capped bool
-			capped, err = autoExternalCapReached(ctx, tx, owner, 1)
-			if err == nil && capped {
-				allowed = false
-			}
-		}
 		if err == nil && allowed && tool == "coding.run" && c.Provider != "demo" {
 			var overlaps bool
 			overlaps, err = codingApprovalOverlaps(ctx, tx, owner, run, false)
 			if err == nil && overlaps {
 				allowed = false
 			}
+		}
+		if err == nil && allowed && isExternal {
+			allowed, err = reserveAutomaticExternalActions(ctx, tx, owner, 1)
 		}
 		if err == nil && allowed {
 			policyTag := "local"

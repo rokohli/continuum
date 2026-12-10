@@ -760,21 +760,57 @@ func TestApprovalPolicyExecution(t *testing.T) {
 	}
 	f.work()
 
-	for i := 0; i < autoExternalDailyLimit; i++ {
-		_, err = f.a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'queued','{"autoApproved":"full"}')`, f.user.owner, runRes.ID)
-		f.check(err)
+	// Replay the upgrade against the real queue events while preserving the test database.
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data,created_at)
+ VALUES($1,$2,'queued','{"autoApproved":"full"}',now()-interval '25 hours')`, f.user.owner, runRes.ID)
+	f.check(err)
+	_, err = tx.Exec(ctx, `DROP TABLE automatic_external_reservations`)
+	f.check(err)
+	upgrade, err := migrations.ReadFile("migrations/027.sql")
+	f.check(err)
+	_, err = tx.Exec(ctx, string(upgrade))
+	f.check(err)
+	var carried int
+	f.check(tx.QueryRow(ctx, `SELECT coalesce(sum(actions),0) FROM automatic_external_reservations WHERE owner=$1`, f.user.owner).Scan(&carried))
+	if carried != 2 {
+		t.Fatalf("migration should carry the two recent external slots, got %d", carried)
+	}
+	f.check(tx.Rollback(ctx))
+
+	_, err = f.a.db.Exec(ctx, `INSERT INTO automatic_external_reservations(owner,actions) VALUES($1,$2)`, f.user.owner, autoExternalDailyLimit-2)
+	f.check(err)
+	// Simulate source or history cleanup removing the previously approved work.
+	_, err = f.a.db.Exec(ctx, `DELETE FROM runs WHERE owner=$1 AND id=$2`, f.user.owner, runRes.ID)
+	f.check(err)
+	_, err = f.a.db.Exec(ctx, `DELETE FROM workflows WHERE owner=$1 AND id=$2`, f.user.owner, fullRes.ID)
+	f.check(err)
+	request := map[string]any{
+		"tool":    "calendar.create",
+		"payload": action{Title: "Capped calendar", Start: "2030-04-03T15:00:00Z", End: "2030-04-03T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
 	}
 	var cappedRes struct {
 		ID           string
 		State        string
 		AutoApproved bool
 	}
-	f.user.call("POST", "runs", map[string]any{
-		"tool":    "calendar.create",
-		"payload": action{Title: "Capped calendar", Start: "2030-04-03T15:00:00Z", End: "2030-04-03T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
-	}, 201, &cappedRes)
+	f.user.call("POST", "runs", request, 201, &cappedRes)
 	if cappedRes.AutoApproved || cappedRes.State != "approval" {
-		t.Fatalf("expected external auto-approval cap to enforce review, got %+v", cappedRes)
+		t.Fatalf("deleting action history reopened the external cap: %+v", cappedRes)
+	}
+	_, err = f.a.db.Exec(ctx, `UPDATE automatic_external_reservations SET reserved_at=now()-interval '25 hours' WHERE owner=$1`, f.user.owner)
+	f.check(err)
+	f.user.call("POST", "runs", request, 201, &cappedRes)
+	if !cappedRes.AutoApproved || cappedRes.State != "queued" {
+		t.Fatalf("expired reservations still blocked auto-approval: %+v", cappedRes)
+	}
+	f.check(f.a.enforceRetention(ctx, job{owner: f.user.owner}))
+	var count int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM automatic_external_reservations WHERE owner=$1`, f.user.owner).Scan(&count))
+	if count != 1 {
+		t.Fatalf("retention should keep just the active reservation, got %d", count)
 	}
 }
 
@@ -788,9 +824,7 @@ func TestApprovalPolicyCountsWorkflowActionsAndRechecksQueue(t *testing.T) {
 	var plan fixtureWorkflow
 	f.user.call("POST", "workflows", workflowInput{Goal: "Two separate appointments", Steps: []workflowStepInput{first, second}}, 201, &plan)
 	f.load(plan, "running", "queued", "approval")
-	_, err := f.a.db.Exec(t.Context(), `INSERT INTO run_events(owner,run,stage,data)
- SELECT $1,id,'queued','{"autoApproved":"full"}' FROM runs CROSS JOIN generate_series(1,$3::int)
- WHERE owner=$1 AND workflow=$2 AND workflow_step=1`, f.user.owner, plan.ID, autoExternalDailyLimit/2-1)
+	_, err := f.a.db.Exec(t.Context(), `INSERT INTO automatic_external_reservations(owner,actions) VALUES($1,$2)`, f.user.owner, autoExternalDailyLimit-3)
 	f.check(err)
 	var blocked fixtureWorkflow
 	f.user.call("POST", "workflows", workflowInput{Goal: "Both appointments require review", Steps: []workflowStepInput{first, second}}, 201, &blocked)
