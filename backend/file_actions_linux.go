@@ -230,13 +230,13 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		if readErr == nil && displaced.version == p.Expected {
 			return done()
 		}
-		// Keep both versions if we cannot safely reverse the exchange.
+		// Roll back the existing exchange by identity, even if the host edit exceeds the text-edit limit.
 		replacement, err := readActionFile(ex.from, ex.target)
-		if readErr == nil && err == nil && replacement.identity == r.Ref && replacement.body == r.Payload.Body {
-			if staged, err := actionEntry(ex.from, ex.stage); err == nil && fileIdentity(staged) == displaced.identity &&
+		if err == nil && replacement.identity == r.Ref && replacement.body == r.Payload.Body {
+			if staged, err := actionEntry(ex.from, ex.stage); err == nil && staged.Mode&unix.S_IFMT == unix.S_IFREG && staged.Nlink == 1 &&
 				unix.Renameat2(ex.from, ex.stage, ex.from, ex.target, unix.RENAME_EXCHANGE) == nil {
-				restored, err := readActionFile(ex.from, ex.target)
-				if err != nil || restored.identity != displaced.identity || restored.version != displaced.version || unix.Fsync(ex.from) != nil {
+				restored, err := actionEntry(ex.from, ex.target)
+				if err != nil || fileIdentity(restored) != fileIdentity(staged) || restored.Mode&unix.S_IFMT != unix.S_IFREG || unix.Fsync(ex.from) != nil {
 					return fileError("uncertain", "Could not confirm the displaced file was safely restored")
 				}
 				return fileError("failed", "The file changed during replacement. Its changed version was put back.")

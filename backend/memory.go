@@ -495,6 +495,7 @@ type memorySearchInput struct {
 	Conversations                                  []string
 	disclosureVersions                             map[string]string
 	priorProject                                   string
+	priorProjectOnlyRanks                          bool
 }
 
 func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
@@ -554,7 +555,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 			return
 		}
 	}
-	if p.priorProject != "" && len(scope.Projects) == 0 {
+	if p.priorProject != "" && !p.priorProjectOnlyRanks && len(scope.Projects) == 0 {
 		if project, ok := scope.catalog[p.priorProject]; ok {
 			scope.Projects = []searchEntity{project}
 			scope.Method = "recent_context"
@@ -648,6 +649,11 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		strings.Contains(question, "contradict") || strings.Contains(question, "disagree") ||
 		strings.Contains(question, "abandon") || strings.Contains(question, "unfinished") || strings.Contains(question, "projects")
 	discussion := parseDatedDiscussion(p.Question, scope)
+	rankProjects := scope.ids()
+	if p.priorProjectOnlyRanks && len(rankProjects) == 0 {
+		rankProjects = []string{p.priorProject}
+		p.priorProject = ""
+	}
 	stage = time.Now()
 	rows, err := a.db.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
  ranked AS(SELECT s.id,s.title,
@@ -696,7 +702,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+memoryProjectionVersion+` ELSE '' END
  FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
-		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject)
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, rankProjects, !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject)
 	if err != nil {
 		internal(w, err)
 		return

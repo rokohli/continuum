@@ -416,6 +416,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		return nil, &reply, ""
 	case "search":
 		var entity, priorProject string
+		var priorProjectOnlyRanks bool
 		if c.Project != "" {
 			scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
 			if err != nil {
@@ -426,7 +427,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			}
 			entity = scope.Projects[0].ID
 		} else if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 &&
-			slices.Contains([]string{"name", "identifier", "repository_alias", "documented_alias", "explicit"}, scope.Method) {
+			slices.Contains([]string{"name", "identifier", "repository_alias", "documented_alias", "explicit", "recent_context"}, scope.Method) {
 			queryScope, err := a.resolveSearchContext(ctx, owner, c.Query, "", "")
 			if err != nil {
 				return nil, nil, "Project context is temporarily unavailable."
@@ -435,11 +436,12 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				entity = queryScope.Projects[0].ID
 			} else if len(queryScope.Projects) == 0 {
 				priorProject = scope.Projects[0].ID
+				priorProjectOnlyRanks = scope.Method == "recent_context"
 			}
 		}
 		var response homeCapture
 		a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
-			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, priorProject: priorProject, disclosureVersions: in.disclosureVersions})
+			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, priorProject: priorProject, priorProjectOnlyRanks: priorProjectOnlyRanks, disclosureVersions: in.disclosureVersions})
 		var result struct {
 			assistantReply
 			Results []searchResult `json:"results"`
