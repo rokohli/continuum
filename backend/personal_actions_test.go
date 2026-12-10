@@ -536,6 +536,42 @@ func TestPersonalActionsRecoveryAfterFileMutation(t *testing.T) {
 	}
 }
 
+func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
+	for _, replacedWithDirectory := range []bool{false, true} {
+		t.Run(fmt.Sprint(replacedWithDirectory), func(t *testing.T) {
+			f := newPersonalFixture(t)
+			folder := filepath.Join(f.root, "work")
+			target := filepath.Join(folder, "rollback.md")
+			f.check(os.WriteFile(target, []byte("reviewed original"), 0600))
+			p := f.plan(documentStep("file.edit", "work/rollback.md", "approved replacement"))
+			step := f.load(p, "awaiting_approval", "approval").Steps[0]
+			r := runRecord{ID: step.ID, Tool: step.Tool, Payload: step.Payload, Workflow: p.ID}
+			ex, err := openFileExecution(r)
+			f.check(err)
+			defer ex.close()
+			r.Ref, err = ex.stageFile(r)
+			f.check(err)
+			f.check(os.WriteFile(target, []byte("host edit after review"), 0600))
+			pending := filepath.Join(folder, ex.stage)
+			displaced := filepath.Join(folder, "displaced.md")
+			f.check(os.Rename(target, displaced))
+			f.check(os.Rename(pending, target))
+			if replacedWithDirectory {
+				f.check(os.Mkdir(pending, 0700))
+			} else {
+				f.check(os.Rename(displaced, pending))
+			}
+			_, state := ex.apply(r, false)
+			data, err := os.ReadFile(target)
+			f.check(err)
+			if replacedWithDirectory && (state != "uncertain" || string(data) != "approved replacement") ||
+				!replacedWithDirectory && (state != "failed" || string(data) != "host edit after review") {
+				t.Fatalf("unexpected cancelled replacement recovery: state=%s contents=%q", state, data)
+			}
+		})
+	}
+}
+
 func TestPersonalActionsLocalPlannerContract(t *testing.T) {
 	f := newPersonalFixture(t)
 	ctx := t.Context()
