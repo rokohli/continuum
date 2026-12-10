@@ -537,9 +537,9 @@ func TestPersonalActionsRecoveryAfterFileMutation(t *testing.T) {
 }
 
 func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
-	for _, kind := range []string{"text", "oversized", "directory"} {
+	for _, kind := range []string{"text", "oversized", "directory", "unrelated-file"} {
 		t.Run(kind, func(t *testing.T) {
-			replacedWithDirectory := kind == "directory"
+			unverifiable := kind == "directory" || kind == "unrelated-file"
 			f := newPersonalFixture(t)
 			folder := filepath.Join(f.root, "work")
 			target := filepath.Join(folder, "rollback.md")
@@ -561,16 +561,18 @@ func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
 			displaced := filepath.Join(folder, "displaced.md")
 			f.check(os.Rename(target, displaced))
 			f.check(os.Rename(pending, target))
-			if replacedWithDirectory {
+			if kind == "directory" {
 				f.check(os.Mkdir(pending, 0700))
+			} else if kind == "unrelated-file" {
+				f.check(os.WriteFile(pending, []byte("unrelated file"), 0600))
 			} else {
 				f.check(os.Rename(displaced, pending))
 			}
 			_, state := ex.apply(r, false)
 			data, err := os.ReadFile(target)
 			f.check(err)
-			if replacedWithDirectory && (state != "uncertain" || string(data) != "approved replacement") ||
-				!replacedWithDirectory && (state != "failed" || string(data) != hostEdit) {
+			if unverifiable && (state != "uncertain" || string(data) != "approved replacement") ||
+				!unverifiable && (state != "failed" || string(data) != hostEdit) {
 				t.Fatalf("unexpected cancelled replacement recovery: state=%s contents=%q", state, data)
 			}
 		})

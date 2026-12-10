@@ -455,7 +455,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				evidence[s.ID] = s
 			}
 		}
-		if result.Context != nil && priorProject == "" {
+		if result.Context != nil && (priorProject == "" || priorProjectOnlyRanks) {
 			*lastContext = result.Context
 		}
 		result.Results = result.Results[:min(5, len(result.Results))]

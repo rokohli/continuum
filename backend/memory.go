@@ -649,10 +649,9 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		strings.Contains(question, "contradict") || strings.Contains(question, "disagree") ||
 		strings.Contains(question, "abandon") || strings.Contains(question, "unfinished") || strings.Contains(question, "projects")
 	discussion := parseDatedDiscussion(p.Question, scope)
-	rankProjects := scope.ids()
-	if p.priorProjectOnlyRanks && len(rankProjects) == 0 {
-		rankProjects = []string{p.priorProject}
-		p.priorProject = ""
+	var preferredProject string
+	if p.priorProjectOnlyRanks {
+		preferredProject, p.priorProject = p.priorProject, ""
 	}
 	stage = time.Now()
 	rows, err := a.db.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
@@ -695,14 +694,14 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
  CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text,m.xmin::text FROM memories m CROSS JOIN q
  WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18),
- ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 ELSE 0 END relevance
+ ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 WHEN $21=ANY(projects) THEN .02 ELSE 0 END relevance
  FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
  spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
  SELECT spread.id,spread.title,left(spread.body,12000),spread.url,spread.kind,provider,spread.occurred_at,role,state,projects,raw_body,correction,decisions,
  version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+memoryProjectionVersion+` ELSE '' END
  FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
-		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, rankProjects, !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject)
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject, preferredProject)
 	if err != nil {
 		internal(w, err)
 		return
