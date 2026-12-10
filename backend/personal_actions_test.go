@@ -537,7 +537,7 @@ func TestPersonalActionsRecoveryAfterFileMutation(t *testing.T) {
 }
 
 func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
-	for _, kind := range []string{"text", "oversized", "directory", "unrelated-file"} {
+	for _, kind := range []string{"text", "oversized", "directory", "unrelated-file", "legacy"} {
 		t.Run(kind, func(t *testing.T) {
 			unverifiable := kind == "directory" || kind == "unrelated-file"
 			f := newPersonalFixture(t)
@@ -552,6 +552,16 @@ func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
 			defer ex.close()
 			r.Ref, err = ex.stageFile(r)
 			f.check(err)
+			if kind == "legacy" {
+				r.Ref, _, _ = strings.Cut(r.Ref, "/")
+				_, state := ex.apply(r, true)
+				data, err := os.ReadFile(target)
+				f.check(err)
+				if state != "failed" || string(data) != "reviewed original" {
+					t.Fatalf("an old staged edit could exchange without binding the original: %s", state)
+				}
+				return
+			}
 			hostEdit := "host edit after review"
 			if kind == "oversized" {
 				hostEdit = strings.Repeat("x", fileActionLimit+1)

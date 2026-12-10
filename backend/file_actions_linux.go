@@ -304,6 +304,9 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		}
 		flag := uint(unix.RENAME_NOREPLACE)
 		if p.Expected != "" {
+			if originalID == "" {
+				return fileError("failed", "Prepare a fresh file proposal before resuming this older replacement")
+			}
 			flag = unix.RENAME_EXCHANGE
 		}
 		err = unix.Renameat2(ex.from, ex.stage, ex.from, ex.target, flag)
