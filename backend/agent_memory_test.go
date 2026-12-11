@@ -372,6 +372,16 @@ func TestProjectPlanningAndSearchHonorRevokedEvidence(t *testing.T) {
 		strings.Contains(string(plan), "removed prism") {
 		t.Fatalf("project reassignment lost the task or restored revoked evidence: %s (%v)", plan, err)
 	}
+	var currentSource string
+	if err := a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND title='Scanner current'`, user.owner).Scan(&currentSource); err != nil {
+		t.Fatal(err)
+	}
+	user.call("PATCH", "sources/"+currentSource+"/project", map[string]string{"project": ""}, 200, nil)
+	user.call("PATCH", "sources/"+unlinked+"/project", map[string]string{"project": ""}, 200, nil)
+	plan, err = a.planningEvidence(ctx, user.owner, "Update the Beta deployment notes")
+	if err != nil || strings.Contains(string(plan), "Scanner current task") || !strings.Contains(string(plan), "Owner reassigned scanner task") {
+		t.Fatalf("removing the last project link should hide the imported title and keep the owner-authored title: %s (%v)", plan, err)
+	}
 }
 
 func TestAgentMemoryHardeningAndPromotion(t *testing.T) {

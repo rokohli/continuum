@@ -110,14 +110,20 @@ type reviewRecord struct {
 type reviewTask struct{ ID, Title, Status, Hash string }
 
 // Both preparation and execution require the task to belong to this project.
-const projectReviewTaskScope = `t.owner=e.owner AND t.origin<>'demo'
+const projectReviewTaskScope = `t.owner=e.owner AND t.origin NOT IN('demo','gmail','calendar')
  AND t.status NOT IN('dismissed','historical_candidate','suggested')
- AND (lower(t.project)=e.identifier OR EXISTS(SELECT 1 FROM task_evidence te
+ AND ((lower(t.project)=lower(e.identifier) AND (t.origin='manual' OR EXISTS(
+ SELECT 1 FROM task_events ev WHERE (ev.owner,ev.task)=(t.owner,t.id) AND ev.reason='Task title edited by owner')))
+ OR EXISTS(SELECT 1 FROM task_evidence te
  JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
  JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed
- AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))))`
+ JOIN entities linked_project ON (linked_project.owner,linked_project.id)=(x.owner,x.entity)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND linked_project.kind IN('project','repository')
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
+ AND ` + activeRelationship + `
+ AND (x.entity=e.id OR (lower(t.project)=lower(e.identifier) AND NOT EXISTS (SELECT 1 FROM source_entities excluded
+ WHERE (excluded.owner,excluded.source,excluded.entity)=(s.owner,s.id,e.id) AND excluded.relationship='excluded')))))`
 
 const projectReviewTaskHash = `encode(sha256(convert_to(jsonb_build_array(t.title,t.status,t.updated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex')`
 
