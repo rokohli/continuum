@@ -91,12 +91,15 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
 }) {
   const approval = state==="approval"||state==="awaiting_approval";
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
+  const actor = steps[0]?.events?.find(event=>event.stage==="queued")?.data.actor;
+  const approvedBy = actor==="policy"?"Approved automatically":actor==="user"?"Approved by you":null;
   const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state);
   if (chat) {
     return <article className="stack chat-review" aria-label="Action review">
       <div className="chat-review-head">
         <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
         {version>1 && <small>Version {version}</small>}
+        {approvedBy && <small>{approvedBy}</small>}
         {approval && expires && <small>Approve by {date(expires,true)}</small>}
       </div>
       {body}
@@ -110,6 +113,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     </small>}</div>
       <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
     </div>
+    {approvedBy && <p className="muted">{approvedBy}</p>}
     {body}
     {steps.length>1&&<div className="review-order">
       <h4>{coding?"Coding steps":"Changes in order"}</h4>
@@ -213,11 +217,11 @@ export function RunReview({id,publish,chat=false}:{id:string;publish?:()=>void;c
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
+        {run.can_reconcile&&<Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>Check outcome</Button>}
         {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&publish&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}
       </>}
     />}
-    {/* TODO: Standalone runs need versioned replacement and read-only reconciliation endpoints. */}
-    {state==="uncertain"&&(run?.tool==="calendar.create"||run?.tool==="calendar.delete")&&<p className="muted">Open the reviewed calendar to confirm this event before requesting another.</p>}
+    {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}
   </div>;
 }

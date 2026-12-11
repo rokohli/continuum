@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -131,6 +132,12 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	f.check(err)
 	f.check(linkImportProject(t.Context(), tx, f.user.owner, id, "Otter", "confirmed"))
 	f.check(tx.Commit(t.Context()))
+	const unlinked = "The field scanner calibration is due Friday."
+	_, err = f.a.db.Exec(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'scanner-unlinked','local_file','Field scanner calibration',$3,'',now(),'{}','scanner-unlinked')`, f.user.owner, f.files, unlinked)
+	f.check(err)
+	const otherDetail = "The separate Badger field scanner needs a replacement motor."
+	evidenceCorpus(t, f.a, f.user, []evidenceFixture{{"Badger", "Badger scanner notes", otherDetail, "user", "chatgpt", time.Now().UTC()}})
 
 	modelCalls := 0
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -155,12 +162,24 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 		case "/api/chat":
 			modelCalls++
 			if modelCalls == 1 {
-				return homeModelResponse(`{"use":"search","project":"Otter","query":"Otter field scanner","provider":"files"}`), nil
+				return homeModelResponse(`{"use":"search","query":"field scanner"}`), nil
 			}
 			var request struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&request))
-			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) {
-				t.Fatal("retrieved project evidence never reached the planner")
+			if modelCalls == 3 {
+				return homeModelResponse(`{"use":"search","query":"Badger field scanner"}`), nil
+			}
+			if modelCalls == 4 || modelCalls == 5 {
+				if !strings.Contains(request.Messages[1].Content, otherDetail) || strings.Contains(request.Messages[1].Content, detail) {
+					t.Fatal("a named tool query could not switch projects or preserve that scope")
+				}
+				if modelCalls == 4 {
+					return homeModelResponse(`{"use":"search","query":"More about this project’s field scanner"}`), nil
+				}
+				return homeModelResponse(`{"use":"answer","text":"The Badger scanner needs a motor."}`), nil
+			}
+			if modelCalls != 2 || !strings.Contains(request.Messages[1].Content, detail) || !strings.Contains(request.Messages[1].Content, unlinked) || strings.Contains(request.Messages[1].Content, otherDetail) {
+				t.Fatal("the short tool query did not preserve the project named in the Home prompt")
 			}
 			plan, _ := json.Marshal(homeChoice{Use: "plan", Sources: []string{id}, Steps: []workflowStepInput{
 				{Tool: "file.create", Payload: action{File: &fileAction{Path: "work/otter.md"}, Body: detail}},
@@ -187,9 +206,12 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	if f.drafts != 1 {
 		t.Fatalf("expected exactly one verified draft, got %d", f.drafts)
 	}
+	if reply := f.home(homeInput{Message: "Look at Otter and follow the cross-reference to the other scanner."}); reply.Answer != "The Badger scanner needs a motor." {
+		t.Fatalf("explicit tool scope did not override prior project: %+v", reply)
+	}
 }
 
-func TestHomeCloudRequiresTurnConsent(t *testing.T) {
+func TestHomeKeepsContextLocalDespiteLegacyCloudConsent(t *testing.T) {
 	f := newPersonalFixture(t)
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
 	t.Setenv("CLOUD_MODEL_NAME", "fixture")
@@ -222,11 +244,8 @@ func TestHomeCloudRequiresTurnConsent(t *testing.T) {
 		t.Fatalf("cloud policy leaked without per-turn consent: %+v", reply)
 	}
 	in.CloudConsent = true
-	if reply := f.home(in); reply.Answer != "Cloud answer" || local != 1 || cloud != 1 {
-		t.Fatalf("authorized cloud request did not use configured provider: %+v", reply)
-	}
-	if reply := f.home(in); !strings.Contains(reply.Answer, "budget") || local != 1 || cloud != 1 {
-		t.Fatalf("budget failure routed somewhere else: %+v", reply)
+	if reply := f.home(in); reply.Answer != "Local answer" || local != 2 || cloud != 0 {
+		t.Fatalf("legacy consent disclosed the Home turn: %+v", reply)
 	}
 }
 
@@ -239,6 +258,65 @@ func TestHomeCalculatesExactly(t *testing.T) {
 	}
 	if _, err := homeCalculate("divide", "1", "0"); err == nil {
 		t.Fatal("accepted division by zero")
+	}
+}
+
+func TestHomeHostedReviewsEveryCallAndKeepsActionApprovalSeparate(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("CLOUD_MODEL_NAME", "fixture")
+	t.Setenv("CLOUD_MODEL_KEY", "synthetic")
+	t.Setenv("CLOUD_MODEL_URL", "https://cloud.example.test/chat")
+	t.Setenv("CLOUD_MODEL_CENTS_PER_CALL", "2")
+	f.user.call("PATCH", "settings", map[string]any{"inference": "cloud", "model": "fixture", "dailyCents": 4, "approvalPolicy": "full"}, 200, nil)
+	const detail = "The Otter scanner needs green calibration tape."
+	evidenceCorpus(t, f.a, f.user, []evidenceFixture{{"Otter", "Scanner note", detail, "user", "chatgpt", time.Now()}})
+	var bodies []string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "cloud.example.test" {
+			return f.provider(r)
+		}
+		raw, err := io.ReadAll(r.Body)
+		f.check(err)
+		bodies = append(bodies, string(raw))
+		choice := `{"use":"search","query":"What calibration tape does the Otter scanner need?"}`
+		if len(bodies) == 2 {
+			choice = `{"use":"plan","steps":[{"tool":"email.draft","payload":{"to":"recipient@example.test","subject":"Scanner supplies","body":"Get blue calibration tape."}}]}`
+		}
+		reply, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": choice}, "finish_reason": "stop"}}})
+		return respond(200, string(reply)), nil
+	})
+	in := homeInput{Hosted: true, Message: "Check the Otter scanner’s supplies and draft an email to recipient@example.test.",
+		History: []homeExchange{{Answer: "Private history marker"}}}
+	first := f.home(in)
+	if first.Disclosure == nil || first.Continuation == "" || len(bodies) != 0 || strings.Contains(first.Disclosure.Payload, "Private history marker") {
+		t.Fatalf("first call lacked an isolated preview: %+v", first)
+	}
+	in.CloudApproval, in.Continuation = first.Disclosure.Token, first.Continuation
+	second := f.home(in)
+	if second.Disclosure == nil || !strings.Contains(second.Disclosure.Payload, detail) || len(bodies) != 1 || bodies[0] != first.Disclosure.Payload {
+		t.Fatalf("tool output did not pause for a new review: %+v, sends=%d", second, len(bodies))
+	}
+	f.check(f.a.db.QueryRow(t.Context(), `UPDATE sources SET body=replace(body,'green','blue') WHERE owner=$1 AND title='Scanner note' RETURNING id`, f.user.owner).Scan(new(string)))
+	in.CloudApproval, in.Continuation = second.Disclosure.Token, second.Continuation
+	updated := f.home(in)
+	if updated.Disclosure == nil || len(bodies) != 1 || strings.Contains(updated.Disclosure.Payload, detail) || !strings.Contains(updated.Disclosure.Payload, "blue calibration tape") {
+		t.Fatalf("changed tool output reused a stale approval: %+v, sends=%d", updated, len(bodies))
+	}
+	in.CloudApproval, in.Continuation = updated.Disclosure.Token, updated.Continuation
+	prepared := f.home(in)
+	if prepared.Workflow == "" || len(bodies) != 2 || bodies[1] != updated.Disclosure.Payload || f.drafts != 0 {
+		t.Fatalf("fresh approval did not prepare exactly one reviewed workflow: %+v, sends=%d", prepared, len(bodies))
+	}
+	if replay := f.home(in); len(bodies) != 2 || replay.Workflow != "" {
+		t.Fatalf("one-use cloud approval was replayed: %+v", replay)
+	}
+	p := f.load(fixtureWorkflow{ID: prepared.Workflow}, "awaiting_approval", "approval")
+	f.approveHome(p)
+	f.work()
+	f.load(p, "completed", "verified")
+	if f.drafts != 1 {
+		t.Fatalf("expected one verified draft, got %d", f.drafts)
 	}
 }
 

@@ -366,7 +366,29 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if err != nil || checked != r.Hash {
 		return errors.New("approved action checksum mismatch")
 	}
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM run_events e JOIN runs first ON (first.owner,first.id)=(e.owner,e.run)
+ WHERE e.owner=$1 AND e.stage='queued' AND e.data->>'actor'='policy'
+ AND (e.run=$2 OR first.workflow=nullif($3,'')::uuid))`, r.Owner, r.ID, r.Workflow).Scan(&r.Automatic)
+	if err != nil {
+		return err
+	}
 	if !recovering {
+		if r.Automatic {
+			policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+			if err != nil {
+				return err
+			}
+			if !policyAllowsStep(policy, r.Tool) {
+				const reason = "Approval policy changed before execution"
+				if _, err = tx.Exec(ctx, `UPDATE runs SET state='failed',outcome=jsonb_build_object('error',$3::text,'retryable',false) WHERE owner=$1 AND id=$2`, r.Owner, r.ID, reason); err != nil {
+					return err
+				}
+				if err = event(ctx, tx, r.Owner, r.ID, "failed", map[string]string{"reason": reason}); err != nil {
+					return err
+				}
+				return tx.Commit(ctx)
+			}
+		}
 		if !r.Expires.After(time.Now()) {
 			if _, err = tx.Exec(ctx, `UPDATE runs SET state='expired' WHERE owner=$1 AND id=$2`, r.Owner, r.ID); err != nil {
 				return err
@@ -432,9 +454,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if c.Provider == "demo" {
 		return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Verified the synthetic receipt locally", "simulation": true}})
 	}
-	cfg, ok := toolRegistry[r.Tool]
-	if !ok || c.Provider != cfg.provider || c.Status != "connected" || cfg.scope != "" && !hasScope(c.Scopes, cfg.scope) ||
-		c.Provider == "calendar" && !selectedCalendar(c, r.Payload.Calendar) || c.Provider == "github" && !containsFold(c.Config.Selected, r.Payload.Repository) {
+	if !providerRunAllowed(r.Tool, c, r.Payload) {
 		return a.finishRun(ctx, j, r, stageFor(recovering), effect{result: map[string]any{"error": "Provider permissions changed"}})
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 80*time.Second)
@@ -452,7 +472,10 @@ func (a *app) execute(ctx context.Context, j job) error {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
 			}
 		}
-		receipt, writeErr := a.writeEffect(callCtx, c, tok, r)
+		receipt, writeErr := a.writeEffectWithApproval(callCtx, c, tok, r)
+		if errors.Is(writeErr, errAutomaticApprovalChanged) {
+			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": writeErr.Error(), "retryable": false}})
+		}
 		if r.Workflow != "" {
 			if err = a.workflowSubmitted(ctx, j, r, receipt.ref, writeErr == nil && receipt.ref != ""); err != nil {
 				return err
@@ -478,6 +501,31 @@ func (a *app) execute(ctx context.Context, j job) error {
 	return a.finishRun(ctx, j, r, "uncertain", effect{ref: r.Ref, result: map[string]any{"error": "Provider outcome is uncertain. Check the original account before making another request."}})
 }
 
+var errAutomaticApprovalChanged = errors.New("Approval policy changed before execution")
+
+func (a *app) writeEffectWithApproval(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
+	if !r.Automatic {
+		return a.writeEffect(ctx, c, tok, r)
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return effect{}, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := lockOwner(ctx, tx, r.Owner); err != nil {
+		return effect{}, err
+	}
+	policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+	if err != nil {
+		return effect{}, err
+	}
+	if !policyAllowsStep(policy, r.Tool) {
+		return effect{}, errAutomaticApprovalChanged
+	}
+	// Serialize a settings downgrade with the provider write itself.
+	return a.writeEffect(ctx, c, tok, r)
+}
+
 func stageFor(recovering bool) string {
 	if recovering {
 		return "uncertain"
@@ -492,6 +540,16 @@ func (a *app) finishRun(ctx context.Context, j job, r runRecord, state string, r
 	defer tx.Rollback(ctx)
 	if err = lockOwner(ctx, tx, r.Owner); err != nil {
 		return err
+	}
+	if r.Automatic && r.Tool == "task.update" && state == "verified" {
+		policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
+		if err != nil {
+			return err
+		}
+		if !policyAllowsStep(policy, r.Tool) {
+			state = "failed"
+			result = effect{result: map[string]any{"error": errAutomaticApprovalChanged.Error(), "retryable": false}}
+		}
 	}
 	if err = a.finalizeRun(ctx, tx, j, r, state, result); err != nil {
 		return err

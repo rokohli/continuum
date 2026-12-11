@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -535,6 +536,59 @@ func TestPersonalActionsRecoveryAfterFileMutation(t *testing.T) {
 	}
 }
 
+func TestPersonalActionsRollBackOnlyVerifiedDisplacedFile(t *testing.T) {
+	for _, kind := range []string{"text", "oversized", "directory", "unrelated-file", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			unverifiable := kind == "directory" || kind == "unrelated-file"
+			f := newPersonalFixture(t)
+			folder := filepath.Join(f.root, "work")
+			target := filepath.Join(folder, "rollback.md")
+			f.check(os.WriteFile(target, []byte("reviewed original"), 0600))
+			p := f.plan(documentStep("file.edit", "work/rollback.md", "approved replacement"))
+			step := f.load(p, "awaiting_approval", "approval").Steps[0]
+			r := runRecord{ID: step.ID, Tool: step.Tool, Payload: step.Payload, Workflow: p.ID}
+			ex, err := openFileExecution(r)
+			f.check(err)
+			defer ex.close()
+			r.Ref, err = ex.stageFile(r)
+			f.check(err)
+			if kind == "legacy" {
+				r.Ref, _, _ = strings.Cut(r.Ref, "/")
+				_, state := ex.apply(r, true)
+				data, err := os.ReadFile(target)
+				f.check(err)
+				if state != "failed" || string(data) != "reviewed original" {
+					t.Fatalf("an old staged edit could exchange without binding the original: %s", state)
+				}
+				return
+			}
+			hostEdit := "host edit after review"
+			if kind == "oversized" {
+				hostEdit = strings.Repeat("x", fileActionLimit+1)
+			}
+			f.check(os.WriteFile(target, []byte(hostEdit), 0600))
+			pending := filepath.Join(folder, ex.stage)
+			displaced := filepath.Join(folder, "displaced.md")
+			f.check(os.Rename(target, displaced))
+			f.check(os.Rename(pending, target))
+			if kind == "directory" {
+				f.check(os.Mkdir(pending, 0700))
+			} else if kind == "unrelated-file" {
+				f.check(os.WriteFile(pending, []byte("unrelated file"), 0600))
+			} else {
+				f.check(os.Rename(displaced, pending))
+			}
+			_, state := ex.apply(r, false)
+			data, err := os.ReadFile(target)
+			f.check(err)
+			if unverifiable && (state != "uncertain" || string(data) != "approved replacement") ||
+				!unverifiable && (state != "failed" || string(data) != hostEdit) {
+				t.Fatalf("unexpected cancelled replacement recovery: state=%s contents=%q", state, data)
+			}
+		})
+	}
+}
+
 func TestPersonalActionsLocalPlannerContract(t *testing.T) {
 	f := newPersonalFixture(t)
 	ctx := t.Context()
@@ -759,21 +813,181 @@ func TestApprovalPolicyExecution(t *testing.T) {
 	}
 	f.work()
 
-	for i := 0; i < autoExternalDailyLimit; i++ {
-		_, err = f.a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'queued','{"autoApproved":"full"}')`, f.user.owner, runRes.ID)
-		f.check(err)
+	// Replay the upgrade against the real queue events while preserving the test database.
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data,created_at)
+ VALUES($1,$2,'queued','{"autoApproved":"full"}',now()-interval '25 hours')`, f.user.owner, runRes.ID)
+	f.check(err)
+	_, err = tx.Exec(ctx, `DROP TABLE automatic_external_reservations`)
+	f.check(err)
+	upgrade, err := migrations.ReadFile("migrations/027.sql")
+	f.check(err)
+	_, err = tx.Exec(ctx, string(upgrade))
+	f.check(err)
+	var carried int
+	f.check(tx.QueryRow(ctx, `SELECT coalesce(sum(actions),0) FROM automatic_external_reservations WHERE owner=$1`, f.user.owner).Scan(&carried))
+	if carried != 2 {
+		t.Fatalf("migration should carry the two recent external slots, got %d", carried)
+	}
+	f.check(tx.Rollback(ctx))
+
+	_, err = f.a.db.Exec(ctx, `INSERT INTO automatic_external_reservations(owner,actions) VALUES($1,$2)`, f.user.owner, autoExternalDailyLimit-2)
+	f.check(err)
+	// Simulate source or history cleanup removing the previously approved work.
+	_, err = f.a.db.Exec(ctx, `DELETE FROM runs WHERE owner=$1 AND id=$2`, f.user.owner, runRes.ID)
+	f.check(err)
+	_, err = f.a.db.Exec(ctx, `DELETE FROM workflows WHERE owner=$1 AND id=$2`, f.user.owner, fullRes.ID)
+	f.check(err)
+	request := map[string]any{
+		"tool":    "calendar.create",
+		"payload": action{Title: "Capped calendar", Start: "2030-04-03T15:00:00Z", End: "2030-04-03T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
 	}
 	var cappedRes struct {
 		ID           string
 		State        string
 		AutoApproved bool
 	}
-	f.user.call("POST", "runs", map[string]any{
-		"tool":    "calendar.create",
-		"payload": action{Title: "Capped calendar", Start: "2030-04-03T15:00:00Z", End: "2030-04-03T15:30:00Z", Timezone: "UTC", Calendar: "primary"},
-	}, 201, &cappedRes)
+	f.user.call("POST", "runs", request, 201, &cappedRes)
 	if cappedRes.AutoApproved || cappedRes.State != "approval" {
-		t.Fatalf("expected external auto-approval cap to enforce review, got %+v", cappedRes)
+		t.Fatalf("deleting action history reopened the external cap: %+v", cappedRes)
+	}
+	_, err = f.a.db.Exec(ctx, `UPDATE automatic_external_reservations SET reserved_at=now()-interval '25 hours' WHERE owner=$1`, f.user.owner)
+	f.check(err)
+	f.user.call("POST", "runs", request, 201, &cappedRes)
+	if !cappedRes.AutoApproved || cappedRes.State != "queued" {
+		t.Fatalf("expired reservations still blocked auto-approval: %+v", cappedRes)
+	}
+	f.check(f.a.enforceRetention(ctx, job{owner: f.user.owner}))
+	var count int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM automatic_external_reservations WHERE owner=$1`, f.user.owner).Scan(&count))
+	if count != 1 {
+		t.Fatalf("retention should keep just the active reservation, got %d", count)
+	}
+}
+
+func TestApprovalPolicyCountsWorkflowActionsAndRechecksQueue(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	first, second := eventStep(), eventStep()
+	second.Payload.Title = "Second appointment"
+	second.Payload.Start = "2030-04-01T16:00:00Z"
+	second.Payload.End = "2030-04-01T16:30:00Z"
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Two separate appointments", Steps: []workflowStepInput{first, second}}, 201, &plan)
+	f.load(plan, "running", "queued", "approval")
+	_, err := f.a.db.Exec(t.Context(), `INSERT INTO automatic_external_reservations(owner,actions) VALUES($1,$2)`, f.user.owner, autoExternalDailyLimit-3)
+	f.check(err)
+	var blocked fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Both appointments require review", Steps: []workflowStepInput{first, second}}, 201, &blocked)
+	f.load(blocked, "awaiting_approval", "approval", "approval")
+
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, step := range []workflowStepInput{first, second} {
+		body, err := json.Marshal(workflowInput{Goal: step.Payload.Title, Steps: []workflowStepInput{step}})
+		f.check(err)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "http://localhost:3000/api/workflows", bytes.NewReader(body))
+			req.Header.Set("Origin", "http://localhost:3000")
+			req.AddCookie(&http.Cookie{Name: "continuum_session", Value: f.user.cookie})
+			response := httptest.NewRecorder()
+			f.user.handler.ServeHTTP(response, req)
+			responses <- response
+		}()
+	}
+	var queued int
+	for range 2 {
+		response := <-responses
+		if response.Code != 201 {
+			t.Fatalf("concurrent workflow proposal failed: %d %s", response.Code, response.Body)
+		}
+		var result fixtureWorkflow
+		f.check(json.Unmarshal(response.Body.Bytes(), &result))
+		if result.State == "running" {
+			queued++
+		}
+	}
+	if queued != 1 {
+		t.Fatalf("expected one reservation for the last external slot, got %d", queued)
+	}
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, nil)
+	f.work()
+	f.load(plan, "failed", "failed", "approval")
+	if f.writes != 0 {
+		t.Fatal("a downgrade before execution did not prevent the Calendar write")
+	}
+}
+
+func TestAutomaticFileDoesNotPublishAfterDowngrade(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "local"}, 200, nil)
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Check file publication policy", Steps: []workflowStepInput{
+		documentStep("file.create", "work/downgraded.md", "This should stay staged"),
+	}}, 201, &plan)
+	step := f.load(plan, "running", "queued").Steps[0]
+	r := runRecord{ID: step.ID, Tool: step.Tool, Payload: step.Payload, Workflow: plan.ID}
+	ex, err := openFileExecution(r)
+	f.check(err)
+	defer ex.close()
+	r.Ref, err = ex.stageFile(r)
+	f.check(err)
+	_, err = f.a.db.Exec(t.Context(), `UPDATE runs SET state='executing',provider_ref=$2,started_at=now() WHERE id=$1`, r.ID, r.Ref)
+	f.check(err)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "ask"}, 200, nil)
+	f.work()
+	f.load(plan, "failed", "failed")
+	if _, err := os.Stat(filepath.Join(f.root, "work/downgraded.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a staged file was published after approval downgraded: %v", err)
+	}
+}
+
+func TestAutomaticCalendarWriteRechecksPolicyAfterAvailability(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	var downgrade bool
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if downgrade && strings.HasSuffix(req.URL.Path, "/freeBusy") {
+			downgrade = false
+			f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "ask"}, 200, nil)
+		}
+		return f.provider(req)
+	})
+	var plan fixtureWorkflow
+	f.user.call("POST", "workflows", workflowInput{Goal: "Verify policy at the write boundary", Steps: []workflowStepInput{eventStep()}}, 201, &plan)
+	f.load(plan, "running", "queued")
+	downgrade = true
+	f.work()
+	f.load(plan, "failed", "failed")
+	if downgrade || f.writes != 0 {
+		t.Fatalf("expected no Calendar write after downgrade, got %d", f.writes)
+	}
+}
+
+func TestCalendarDeleteAbsenceRequiresCalendarAccess(t *testing.T) {
+	for _, role := range []string{"owner", "writer", "reader", "missing"} {
+		t.Run(role, func(t *testing.T) {
+			a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/events/approved") {
+					return respond(404, `{}`), nil
+				}
+				if req.URL.Query().Get("fields") != "accessRole" {
+					t.Fatalf("unexpected Calendar request %s", req.URL)
+				}
+				if role == "missing" {
+					return respond(404, `{}`), nil
+				}
+				return respond(200, fmt.Sprintf(`{"accessRole":%q}`, role)), nil
+			})}}
+			_, err := a.reconcile(t.Context(), connection{}, "fixture", runRecord{
+				Tool: "calendar.delete", Payload: action{Calendar: "shared", EventID: "approved"},
+			})
+			if (err == nil) != (role == "owner" || role == "writer") {
+				t.Fatalf("unexpected deletion read-back for Calendar access role %s: %v", role, err)
+			}
+		})
 	}
 }
 
@@ -792,6 +1006,9 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "www.googleapis.com" || req.URL.Host == "calendar.googleapis.com" {
 			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/events") {
+				if req.URL.Query().Get("fields") == "accessRole" {
+					return respond(200, `{"accessRole":"owner"}`), nil
+				}
 				q := strings.ToLower(req.URL.Query().Get("q"))
 				var items []map[string]any
 				for _, ev := range events {

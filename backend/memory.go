@@ -458,10 +458,17 @@ type searchResult struct {
 	rawBody     string
 	correction  string
 	decisions   map[string]string
+	version     string
 }
 
 var sourceComparison = regexp.MustCompile(`\b(?:across|both|disagree\w*|contradict\w*|conflict\w*|compare|versus)\b`)
 var sixMonthPeriod = regexp.MustCompile(`\b(?:last|past) (?:six|6) months\b`)
+
+// Read with the ranked result and again under the disclosure locks.
+const memoryProjectionVersion = `encode(sha256(convert_to(jsonb_build_array(
+ (SELECT jsonb_agg(to_jsonb(x) ORDER BY x.entity,x.relationship) FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id)),
+ (SELECT jsonb_agg(jsonb_build_array(m.id,m.xmin::text,to_jsonb(d)) ORDER BY m.id)
+ FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)))::text,'UTF8')),'hex')`
 
 type retrievalMode struct {
 	noVector, noLexical, noResolution, noSynthesis bool
@@ -484,7 +491,11 @@ type memorySearchInput struct {
 	Question, Kind, Provider, Entity, RecentEntity string
 	From, To                                       *time.Time
 	CloudConsent, Diagnostics, Assistant           bool
+	CloudApproval                                  string
 	Conversations                                  []string
+	disclosureVersions                             map[string]string
+	priorProject                                   string
+	priorProjectOnlyRanks                          bool
 }
 
 func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
@@ -533,12 +544,21 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		}
 	}
 	stage := time.Now()
+	if p.priorProject != "" {
+		p.RecentEntity = ""
+	}
 	scope := searchContext{Method: "unresolved"}
 	if !mode.noResolution || p.Entity != "" {
 		scope, err = a.resolveSearchContext(ctx, owner, p.Question, p.Entity, p.RecentEntity)
 		if err != nil {
 			internal(w, err)
 			return
+		}
+	}
+	if p.priorProject != "" && !p.priorProjectOnlyRanks && len(scope.Projects) == 0 {
+		if project, ok := scope.catalog[p.priorProject]; ok {
+			scope.Projects = []searchEntity{project}
+			scope.Method = "recent_context"
 		}
 	}
 	metrics.ContextUS = time.Since(stage).Microseconds()
@@ -629,6 +649,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		strings.Contains(question, "contradict") || strings.Contains(question, "disagree") ||
 		strings.Contains(question, "abandon") || strings.Contains(question, "unfinished") || strings.Contains(question, "projects")
 	discussion := parseDatedDiscussion(p.Question, scope)
+	var preferredProject string
+	if p.priorProjectOnlyRanks {
+		preferredProject, p.priorProject = p.priorProject, ""
+	}
 	stage = time.Now()
 	rows, err := a.db.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
  ranked AS(SELECT s.id,s.title,
@@ -643,7 +667,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END time_match,
  coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) role,
  coalesce(s.metadata->>'State','') state, linked.ids projects, s.body raw_body,
- coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id
+ coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id, s.xmin::text version
  FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
  LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT se.entity::text ORDER BY se.entity::text),'{}') ids
  FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id) AND se.relationship<>'excluded') linked ON true
@@ -656,6 +680,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
  AND ($10='' OR $10=ANY(linked.ids))
+ AND ($20='' OR $20=ANY(linked.ids) OR (
+    NOT EXISTS(SELECT 1 FROM entities e WHERE e.owner=s.owner AND e.id::text=ANY(linked.ids) AND e.kind IN('project','repository'))
+    AND NOT EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id)
+    AND se.entity::text=$20 AND se.relationship='excluded')))
  AND (NOT $18 OR (s.kind IN ('ai_conversation','ai_summary') AND linked.ids && $15::text[]))
  AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
  WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
@@ -664,14 +692,16 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  ($7::timestamptz IS NULL AND $8::timestamptz IS NULL OR s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
  AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
  UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
- CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text FROM memories m CROSS JOIN q
+ CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text,m.xmin::text FROM memories m CROSS JOIN q
  WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18),
- ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 ELSE 0 END relevance
+ ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 WHEN $21=ANY(projects) THEN .02 ELSE 0 END relevance
  FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
  spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
- SELECT id,title,left(body,12000),url,kind,provider,occurred_at,role,state,projects,raw_body,correction,decisions FROM spread
- ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 24`,
-		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "")
+ SELECT spread.id,spread.title,left(spread.body,12000),spread.url,spread.kind,provider,spread.occurred_at,role,state,projects,raw_body,correction,decisions,
+ version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+memoryProjectionVersion+` ELSE '' END
+ FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
+ ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
+		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject, preferredProject)
 	if err != nil {
 		internal(w, err)
 		return
@@ -711,27 +741,35 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		assessment.Citations[i].Body = truncate(assessment.Citations[i].Body, 2200)
 	}
 	var fallbackReason string
+	var disclosure *memoryDisclosure
 	if !mode.noSynthesis && cfg.Inference != "off" && cfg.Model != "" && (assessment.Status == "supported" || assessment.Status == "partial") && len(scope.Projects) <= 1 {
 		registry := answerRegistry(p.Question, assessment.Citations)
 		if len(registry) > 0 {
 			if slices.ContainsFunc(registry[1:], func(e answerEvidence) bool {
 				return !sameClaim(registry[0], e)
 			}) {
-				if cfg.Inference == "cloud" && !p.CloudConsent {
-					warning = "Showing local excerpts. Cloud synthesis requires consent for this search."
+				metrics.Model = &modelAnswerMetrics{}
+				claims, err := a.answer(ctx, owner, cfg, p.Question, assessment.Status, registry, metrics.Model, p.CloudApproval, &disclosure)
+				if err == nil {
+					assessment = renderAnswer(p.Question, assessment, claims)
+				} else if disclosure != nil {
+					metrics.Model = nil
+					warning = "Showing local excerpts. Review the exact request to use cloud synthesis."
 				} else {
-					metrics.Model = &modelAnswerMetrics{}
-					claims, err := a.answer(ctx, owner, cfg, p.Question, assessment.Status, registry, metrics.Model)
-					if err == nil {
-						assessment = renderAnswer(p.Question, assessment, claims)
-					} else {
-						fallbackReason = "model_setup_failed"
-						var reason answerFailure
-						if errors.As(err, &reason) {
-							fallbackReason = string(reason)
-						}
-						metrics.Model.Failure = fallbackReason
-						warning = "Showing assessed excerpts. The model did not return a grounded answer."
+					fallbackReason = "model_setup_failed"
+					var reason answerFailure
+					if errors.As(err, &reason) {
+						fallbackReason = string(reason)
+					}
+					metrics.Model.Failure = fallbackReason
+					warning = "Showing assessed excerpts. The model did not return a grounded answer."
+					switch fallbackReason {
+					case "disclosure_already_used", "disclosure_settings_changed":
+						warning = "Showing local excerpts. Search again to review a fresh cloud request."
+					case "disclosure_evidence_changed":
+						assessment = searchEvidence{Status: "insufficient", Answer: "The evidence changed during this search. Search again for current excerpts."}
+						results = []searchResult{}
+						warning = "The approved request was not sent."
 					}
 				}
 			} else if len(registry) <= 8 {
@@ -744,14 +782,26 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	if p.Diagnostics {
 		diagnostics = &metrics
 	}
+	if p.disclosureVersions != nil {
+		for _, sources := range [][]searchResult{results, assessment.Citations} {
+			for _, source := range sources {
+				if prior, seen := p.disclosureVersions[source.ID]; !seen || prior == source.version {
+					p.disclosureVersions[source.ID] = source.version
+				} else {
+					p.disclosureVersions[source.ID] = ""
+				}
+			}
+		}
+	}
 	encode(w, 200, struct {
 		searchEvidence
-		Results        []searchResult `json:"results"`
-		Context        searchContext  `json:"context"`
-		Warning        string         `json:"warning"`
-		FallbackReason string         `json:"fallback_reason,omitempty"`
-		Diagnostics    *searchMetrics `json:"diagnostics,omitempty"`
-	}{assessment, results, scope, warning, fallbackReason, diagnostics})
+		Results        []searchResult    `json:"results"`
+		Context        searchContext     `json:"context"`
+		Warning        string            `json:"warning"`
+		FallbackReason string            `json:"fallback_reason,omitempty"`
+		Diagnostics    *searchMetrics    `json:"diagnostics,omitempty"`
+		Disclosure     *memoryDisclosure `json:"cloudDisclosure,omitempty"`
+	}{assessment, results, scope, warning, fallbackReason, diagnostics, disclosure})
 }
 
 func requestedFactTypes(question string) []string {
@@ -795,17 +845,45 @@ func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Enter a corrected statement")
 		return
 	}
-	a.query(w, r, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
+	a.mutateMemory(w, r, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
  new AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
  SELECT owner,source,category,$3,'user',1,'manual',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at FROM old RETURNING *)
  SELECT to_jsonb(new)-'owner' FROM new`, uid(r), sqlID(r), p.Statement)
 }
 func (a *app) deleteMemory(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),
+	a.mutateMemory(w, r, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),
  suppress AS(INSERT INTO memory_suppressions(owner,source,fact_key) SELECT $1,source,fact_key FROM m WHERE source IS NOT NULL ON CONFLICT DO NOTHING),
  removed AS(DELETE FROM memories WHERE owner=$1 AND (id=$2 OR (source,category,fact_key) IN (SELECT source,category,fact_key FROM m)) RETURNING source),
  vectors AS(DELETE FROM embeddings WHERE owner=$1 AND source IN(SELECT source FROM m WHERE fact_key='') AND EXISTS(SELECT 1 FROM removed))
  SELECT to_jsonb(count(*)) FROM removed`, uid(r), sqlID(r))
+}
+
+func (a *app) mutateMemory(w http.ResponseWriter, r *http.Request, query string, args ...any) {
+	ctx := r.Context()
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err := lockOwner(ctx, tx, uid(r)); err != nil {
+		internal(w, err)
+		return
+	}
+	var result json.RawMessage
+	err = tx.QueryRow(ctx, query, args...).Scan(&result)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(result) == 0) {
+		fail(w, 404, "Record not found")
+		return
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, result)
 }
 func (a *app) deleteSource(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()

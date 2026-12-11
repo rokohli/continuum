@@ -20,6 +20,9 @@ func (a *app) enforceRetention(ctx context.Context, j job) error {
 	if err = lockOwner(ctx, tx, j.owner); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(ctx, `DELETE FROM automatic_external_reservations WHERE owner=$1 AND reserved_at<=now()-interval '24 hours'`, j.owner); err != nil {
+		return err
+	}
 	cutoff := time.Now().AddDate(0, 0, -cfg.RetentionDays)
 	tag, err := tx.Exec(ctx, `DELETE FROM sources s WHERE s.owner=$1 AND s.id IN(
  SELECT id FROM sources x WHERE x.owner=$1 AND x.occurred_at<$2 AND NOT x.suppressed AND x.kind NOT IN('ai_conversation','ai_summary','local_file')

@@ -1,0 +1,538 @@
+# Continuum — Remaining Development Backlog
+
+**Audit:** 2026-12-07 · **Repository:** [rokohli/continuum](https://github.com/rokohli/continuum) · **Baseline:** [`b26dbc3`](https://github.com/rokohli/continuum/commit/b26dbc39bebfca7c35208335833887df6db9d6b6)
+
+## Scope and execution rules
+
+North star: local-first persistent intelligence that turns one natural-language request into a grounded, authorized, verified outcome; proactively prepares useful work; shares durable context across agents. This backlog supersedes historical phase checklists for planning, not their evidence records. Historical audit evidence is retained below. The active implementation cycle follows AGENTS.md: reliable Home execution and minimal Codex shared memory.
+
+- **P0:** release/safety gates; **P1:** core product completeness; **P2:** reliability, quality and usability refinements; **P3:** expansion requiring product or architecture decisions. Priorities are proposed, not owner-approved.
+- Status vocabulary: **Not started**, **Partially implemented**, **Blocked**, **Implemented but unverified**. Evidence qualifiers: **Confirmed** = explicit missing capability or acceptance gap in inspected sources; **Unverified** = implementation exists but current live behavior not established; **Proposed** = product refinement, not an asserted defect.
+- Each checkbox represents remaining work, not an entire historical phase. Keep IDs stable; close only with acceptance evidence, tested commit, environment, and dated result. Split with suffixes if needed. Reconcile against current HEAD before editing; skip already satisfied subtasks and document evidence. Do not infer a deployment from a merge, a real provider result from mocks, or quality from a successful process exit.
+- Reuse Go/PostgreSQL/pgvector, Home, Personal Actions, existing owner-scoped source/decision contracts and runner. No second orchestrator or memory database. Default local inference; cloud explicit and bounded. Preserve observation trial order and feedback. Use disposable DBs/accounts first; live writes need named destinations and appropriate owner authorization. Do not silently broaden grants or enable autonomy.
+
+## Baseline and evidence limits
+
+**Supplemental scope review:** Browser/desktop use was explicitly deferred in Product Vision §13, but omitted as an actionable task in the first backlog. The additions below preserve existing IDs and distinguish confirmed vision gaps from proposed expansions (not newly established code defects). No fresh deployment/test run was performed for this supplement.
+
+- [PR #1](https://github.com/rokohli/continuum/pull/1) merged Dec 4 (Phase 7–9 integration); [merge CI](https://github.com/rokohli/continuum/actions/runs/47448604618) succeeded. [HEAD CI](https://github.com/rokohli/continuum/actions/runs/47789593969) was in progress at audit. Repository API returned no open issues and only one PR in the returned history. Main contains migrations 001–026. Historical installed schema 019 in execution reports is not proof of today's installed schema.
+- Later commits: [`f7fdca2`](https://github.com/rokohli/continuum/commit/f7fdca21950f1a2df0da28a676e6e340f6b17a86) host folder sync/local CLI/handoff recall; [`685a57f`](https://github.com/rokohli/continuum/commit/685a57f535200b93381bd5a0082f074591a16662) Cursor/Grok MCP and folder mounts; [`a2894c8`](https://github.com/rokohli/continuum/commit/a2894c868e3d8d8a7ed23e6131fc117b3c053023) approval policies/persistent turns; [`4b28201`](https://github.com/rokohli/continuum/commit/4b2820198711ff872e62cc5d2b9a261c39ad17ca) Calendar delete; `baa41b6`, `aa05c02`, `b26dbc3` Home review/layout/agenda-first fixes. Do not reimplement these by default.
+- Historical reports: DecisionCore file + Calendar live verified Dec 3; two independent authenticated Codex sessions exchanged a synthetic handoff Dec 2. Candidate retrieval 70/70 evidence at five, 39.3 ms p95; Qwen3 4B 30/30 answers, 15/15 abstentions, 5/5 conflicts. Observation trial snapshot: 32 scans, 1,695 revisions, three suggestions, zero ratings. These are historical, not HEAD measurements.
+- Audit examined repository tree, recent commits, PR/issue/CI listings, execution reports, and selected implementation files/symbols. No live stack access, test execution, full line-by-line review of all files, or private unpushed worktree inspection. Repository-relative references below assume this file is placed at root. Proposed thresholds are to be calibrated against owner workloads.
+
+## P0 — Production and safety gates
+
+- [ ] **P0-01 · Reconcile and release current main** — Implemented but unverified / Unverified
+  - **Remaining:** Record deployed API/worker/web/runner SHA, schema and configuration; review HEAD CI; test clean install and installed-schema upgrade on a restored backup; preserve volumes, grants, trial and Home history; document rollback including incompatible migrations. The approval-cap slice adds migration 027. Quiesce older API writers before migration. A rollback to the earlier API needs manual external approval while the 24-hour window drains because that API counts retained run events.
+  - **Dependencies/blockers:** Operator access, backup, release approval.
+  - **Acceptance:** HEAD CI green; backup restore and upgrade pass; deployed SHA/schema recorded; readiness, sync, Home and runner smoke pass; rollback rehearsed.
+  - **December 9 evidence:** Local `main`, `origin/main` and public main agreed on `b26dbc3`. [Exact baseline CI](https://github.com/rokohli/continuum/actions/runs/47789593969) finished green. Installed API reported ready on 026. Image IDs lacked source commit labels. A disposable 023 dump restored, advanced to 026 and preserved its seeded account; the original fixture stayed on 023. A restore of actual owner data and a release/rollback rehearsal remain gated.
+  - **Release acceptance follow-up:** Candidate `f52e94a` built through the production Dockerfiles. Installed API and worker binaries were byte-identical to a clean `b26dbc3` rebuild, and all nine installed static web chunks matched that rebuild. Installed schema is 026. A checksummed synthetic 026 restore, fresh candidate startup, authenticated Home and MCP reads, exact approval and worker verification, and an installed API-image rollback all passed in an isolated stack. Candidate hosted CI and the owner-data restore require authorization.
+  - **Refs:** [`docs/execution/STATUS.md`](docs/execution/STATUS.md), [`backend/migrations`](backend/migrations), [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`compose.yaml`](compose.yaml)
+
+- [ ] **P0-02 · Seal hosted inference disclosure** — Partially implemented / Confirmed
+  - **Remaining:** Run live hosted-provider acceptance. Expand the hosted Home read set only with equivalent revocation checks and explicit review of each payload.
+  - **Dependencies/blockers:** Cloud test credentials only for live test.
+  - **Acceptance:** Intercept requests: no unapproved excerpt leaves device, consent expires on changed payload, revoked data excluded, local mode makes no hosted inference calls; audit records consent without raw secrets.
+  - **December 9 evidence:** Memory and optional hosted Home require an exact HTTPS destination and serialized-payload review with a five-minute, one-use token. Home defaults to local Ollama. Hosted Home replays local search and calculator results on resume, requires another review before disclosure, and keeps workflow approval manual.
+  - [x] **P0-02a · Recheck Memory source rows at cloud dispatch.** On the working tree based on `36e439c`, PostgreSQL rechecks the retrieved source and saved-preference versions and locks those rows through the request. An intercepted-provider test committed a concurrent source suppression while the approved search was waiting for the row. The search withheld the payload and the stale excerpts, and released its unused cost reservation. The existing exact-byte, endpoint drift, replay and sequential revocation checks also passed. [Backend fixture](backend/memory_answer_test.go).
+  - [x] **P0-02b · Recheck derived Memory evidence.** Disposable PostgreSQL tests committed a correction or project-link change while the approved search waited for its dispatch lock. Both withheld provider requests and stale results. [Backend fixtures](backend/memory_answer_test.go).
+  - [x] **P0-02c · Gate optional hosted Home calls.** Intercepted-provider coverage verified zero sends before review, a fresh review after search content changed, one-use tokens, exact payload bytes, and an independently approved and verified demo draft. [Home fixture](backend/home_test.go).
+  - **Still open:** Live hosted-provider acceptance, plus any expansion beyond hosted search and calculation. The disclosure locks can remain held until the bounded provider call finishes.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/home_disclosure.go`](backend/home_disclosure.go), [`backend/models.go`](backend/models.go), [`backend/memory_answer.go`](backend/memory_answer.go), [`docs/execution/ACCEPTANCE.md`](docs/execution/ACCEPTANCE.md)
+
+- [ ] **P0-03 · Validate three-tier approval policy and destructive actions** — Partially implemented / Confirmed
+  - **Remaining:** Audit new policy branches, defaults, auto-external caps, standalone versus workflow gates, policy changes during queued execution, destructive Calendar deletion and exact target resolution. Verify settings changes cannot self-escalate authority; keep sensitive operations explicitly reviewed unless an intentionally authorized policy covers them.
+  - **Dependencies/blockers:** Disposable Calendar and owner-approved policy tests.
+  - **Acceptance:** Default ask; unauthorized or stale payload rejected; cap enforced concurrently; delete resolves correct event/account and verifies absence; ambiguous or recurring targets fail safely; receipts distinguish automatic and manual approvals.
+  - **December 9 evidence:** Approval is checked at preparation, enqueue and worker start. The rolling cap counts every full-tier step in a workflow. Test coverage includes concurrent contenders for the last slot and a queued downgrade.
+  - [x] **P0-03a · Preserve the rolling cap through history cleanup.** On `787701c` plus local changes, migration 027 stores the account, reservation time, and action count. In disposable PostgreSQL 17 with pgvector, replaying the migration preserved recent queue counts and ignored expired events. Deleting standalone and grouped action history left the cap enforced. Concurrent proposals reserved the last slot once, and retention removed expired counts while preserving active counts. Go vet passed, and the full backend race suite passed 212 tests and subtests with seven local-model and observation opt-ins skipped. [Migration](backend/migrations/027.sql), [approval fixtures](backend/personal_actions_test.go).
+  - **Still open:** Live approval-policy and Calendar acceptance using authorized disposable destinations. An upgrade can recover only queue events still present at migration time.
+  - **Refs:** [`backend/models.go`](backend/models.go), [`backend/home.go`](backend/home.go), [`backend/workflows.go`](backend/workflows.go), [`backend/workflow_execution.go`](backend/workflow_execution.go), [`backend/runs.go`](backend/runs.go)
+
+- [ ] **P0-04 · Exercise crash recovery and external-write idempotency** — Partially implemented / Confirmed
+  - **Remaining:** Extend existing workflow recovery to equivalent standalone actions where missing; inspect lost response, worker restart, lease expiry, revocation, partial completion and cancellation. Prefer shared recovery contract over duplicate engines.
+  - **Dependencies/blockers:** Disposable provider fixtures; named test accounts for live cases.
+  - **Acceptance:** No duplicate event/issue/draft/file write after retries or restart; uncertain never labeled complete; read-back reconciles original attempt; revised payload needs fresh approval; partial outcomes visible.
+  - **December 9 evidence:** Standalone uncertain Gmail, Calendar and GitHub actions now support bounded read-only reconciliation against the originally reviewed account and exact hash. A legacy action without an account pin requires a manual provider check. Remaining: live provider matrix, exhaustive restart/partial completion coverage and exact-field read-back parity beyond existing adapters.
+  - **Refs:** [`backend/runs.go`](backend/runs.go), [`backend/workflow_execution.go`](backend/workflow_execution.go), [`backend/worker.go`](backend/worker.go)
+
+- [ ] **P0-05 · Verify isolation and revocation end to end** — Partially implemented / Confirmed
+  - **Remaining:** Exercise owner/project grants, revoked sources, cached Home turns, derived recommendations, exports, embeddings, shared handoffs and runner receipts; inspect persisted chat retention and secrets/log redaction. Preserve historical audit without exposing revoked source bodies.
+  - **Dependencies/blockers:** Disposable two-owner setup.
+  - **Acceptance:** Cross-owner access denied; revoked sources excluded from fresh retrieval/planning/export and future ranking; stale proposals invalidated; retained chat behavior explicitly documented and deletion tested.
+  - **December 9 evidence:** Scoped agent search excludes suppressed derived decisions. Reviewed replay reports stored state and repeated approval preserves suppression. Fresh independent MCP processes exchanged a synthetic handoff across restart and checked grant revocation and audit redaction. Mounted-file browser coverage also verified that revoked evidence disappeared from fresh search. Broader cached Home, ranking, export and live provider revocation remain open.
+  - **Refs:** [`backend/agent_memory.go`](backend/agent_memory.go), [`backend/retention.go`](backend/retention.go), [`backend/memory.go`](backend/memory.go), [`backend/home.go`](backend/home.go), [`backend/api.go`](backend/api.go), [`docs/privacy.md`](docs/privacy.md)
+
+- [ ] **P0-06 · Verify runner and host filesystem trust boundaries** — Implemented but unverified / Unverified
+  - **Remaining:** Review local host CLI mode and new per-folder mounts against existing isolated runner. Test symlinks, traversal, aliases, malicious repo config, credential leakage, unexpected network, cancellation and pinned snapshots. Never treat local CLI as equivalent sandbox without proof.
+  - **Dependencies/blockers:** Disposable checkout and mount; no real secrets.
+  - **Acceptance:** Unauthorized paths/hosts inaccessible; original checkout unchanged in report-only mode; exact pinned base/model enforced; cancellation confirms process exit or reports uncertainty; secrets absent from logs/artifacts.
+  - **December 9 evidence:** Ran 21 runner adapter/CLI/service tests and the existing Docker smoke on temporary pinned checkouts. It verified read-only reports, pre-launch fallback, cancellation, patch integrity and separate-checkout concurrency. Host CLI runtime and real provider acceptance remain open.
+  - **Refs:** [`runner/host.mjs`](runner/host.mjs), [`runner/cli.mjs`](runner/cli.mjs), [`runner/gateway.mjs`](runner/gateway.mjs), [`backend/file_actions_linux.go`](backend/file_actions_linux.go), [`compose.files-write.yaml`](compose.files-write.yaml)
+
+- [ ] **P0-07 · Live integration release acceptance** — Blocked / Confirmed
+  - **Remaining:** Verify fresh Google authorization, Gmail sync/draft and Calendar create/delete, GitHub sync/issue and reconnect, folder indexing/edit and revocation against named disposable destinations. Historical live examples are not release-wide acceptance.
+  - **Dependencies/blockers:** Owner authorization and named test accounts/folders.
+  - **Acceptance:** Fresh install completes each supported flow; provider read-back and sync reflect outcomes; expiry/reconnect and upstream/local disconnect behave as documented; matrix records unsupported operations separately.
+  - **Release acceptance follow-up:** Installed readiness and runner registry heartbeat passed. GitHub and one file connection recorded a successful sync within two minutes of inspection. The Gmail connection and both connected Calendar records reported reauthorization required. One file record reported a missing folder mount or local account binding. No runs were queued or executing and no active job leases were observed. Live writes and reconnect acceptance need named disposable destinations.
+  - **Refs:** [`backend/connections.go`](backend/connections.go), [`backend/files.go`](backend/files.go), [`docs/execution/PHASE_7A.md`](docs/execution/PHASE_7A.md)
+
+
+- [ ] **P0-08 · Gate browser and desktop automation before enablement** — Not started / Proposed
+  - **Remaining:** Define a shared computer-use threat model and enforced capability policy: scoped sites/apps, isolated browser profile, trusted host pairing, credential handling, read versus write, downloads/uploads, explicit review of exact consequential actions, external-content prompt injection, and emergency stop. Treat page text, screenshots, documents and agent outputs as untrusted; never permit them to grant authority. Existing approval tiers must not implicitly authorize new computer-use tools.
+  - **Dependencies/blockers:** P0-02–06; applies before enabling P1-22 or P2-13 on real accounts, not a blocker for releasing the existing product without computer use.
+  - **Acceptance:** Adversarial fixtures cannot escape scope, disclose secrets, bypass review, or execute hidden instructions; changed destination/payload invalidates approval; stop/revoke prevents further operations; audit and receipt redact sensitive content.
+  - **Refs:** `docs/PRODUCT_VISION.md` §5/8/13, `backend/workflows.go`, `backend/models.go`, `runner/host.mjs` (existing contracts, not browser implementations).
+
+## P1 — Core functionality and phase acceptance
+
+- [ ] **P1-01 · Make Home the complete task entry point** — Partially implemented / Confirmed
+  - **Remaining:** Extend and validate existing bounded Home planner across memory search, tasks, files, agenda, GitHub, Gmail and coding capabilities. Ground project/target resolution, handle compound requests, conversational revisions and unsupported tools; do not route ordinary users to manual forms unnecessarily. Keep existing six-iteration bound or adjust only with measured evidence.
+  - **Dependencies/blockers:** P0-02–04; existing tool registry.
+  - **Acceptance:** Scenario suite reaches correct exact proposal or grounded answer from one prompt, with targeted clarification only when necessary; verified outcome and remaining work returned in chat; no fabricated execution.
+  - **December 9 evidence:** Home defaults shortened searches to the project explicitly resolved in the turn. The planner fixture omits the project from its tool call and confirms that only the named project reaches the planner, then verifies the approved file and draft. Broader owner-task/unsupported-intent/model coverage remains open.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/assistant_route.go`](backend/assistant_route.go), [`backend/assistant_context.go`](backend/assistant_context.go), [`frontend/app/assistant.tsx`](frontend/app/assistant.tsx)
+
+- [ ] **P1-02 · Natural-language settings and capability discovery** — Partially implemented / Unverified
+  - **Remaining:** Audit Home's current settings/approval route; expose safe typed settings operations (timezone, work hours, preferences, monitoring, inference) through same assistant with explicit review for privacy, cost or authority changes. Explain unavailable connections and direct user to minimal setup.
+  - **Dependencies/blockers:** P0-03; decide allowable settings schema.
+  - **Acceptance:** Prompt can inspect/change supported settings, read back persisted value and explain unavailable changes; no grant or policy escalation from untrusted text.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/models.go`](backend/models.go), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx)
+
+- [ ] **P1-03 · Reliable Home conversation continuity** — Implemented but unverified / Unverified
+  - **Remaining:** Validate persisted turns across refresh/restart, project switches, pending clarifications, replacement approvals and deleted/revoked sources. Bound conversation history and retrieve relevant evidence rather than repeatedly sending full transcript.
+  - **Dependencies/blockers:** P0-05.
+  - **Acceptance:** Multi-turn workflow preserves intent and exact requested time; stale review cannot execute; cleared conversations stay cleared; no cross-project bleed or duplicate turn after retry.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/project_review.go`](backend/project_review.go), [`frontend/app/assistant.tsx`](frontend/app/assistant.tsx)
+
+- [ ] **P1-04 · Close task and memory loop after actions** — Partially implemented / Confirmed
+  - **Remaining:** Define when a verified receipt updates OpenLoop state, project status, source history and memory. Keep file edits or scheduled sessions distinct from actual task completion. Reconcile read-back and source sync without duplicate facts.
+  - **Dependencies/blockers:** P0-04; P1-01.
+  - **Acceptance:** Verified action appears in Home, Activity and scoped memory; failed/partial action preserves open tasks; corrected receipt or source revision invalidates derived assertions.
+  - **Refs:** [`backend/workflow_execution.go`](backend/workflow_execution.go), [`backend/activity.go`](backend/activity.go), [`backend/memory_context.go`](backend/memory_context.go), [`backend/api.go`](backend/api.go)
+
+- [ ] **P1-05 · Expand action coverage safely** — Partially implemented / Proposed
+  - **Remaining:** Inventory tool registry and actual provider handlers (including recently added delete/send/comment capabilities); prioritize missing high-value operations from owner requests, e.g. event update/reschedule, task lifecycle, issue updates and supported file operations. Do not assume every listed tool is live.
+  - **Dependencies/blockers:** P0-03/07; provider scopes.
+  - **Acceptance:** Capability matrix shows read/prepare/execute/verify/reverse per tool; new operations have typed payload, explicit target, permissions, read-back and failure tests; unsupported operations clearly reported.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/runs.go`](backend/runs.go), [`backend/workflows.go`](backend/workflows.go), [`docs/api.md`](docs/api.md)
+
+- [ ] **P1-06 · Complete observation trial and label missed signals (6A)** — Blocked / Confirmed
+  - **Remaining:** Keep fixed publication/order and configured caps; gather explicit useful/irrelevant labels and independent labels of missed requests, deadlines, commitments and blockers across authorized sources. Record denominator and resource costs; do not interpret ignored as negative.
+  - **Dependencies/blockers:** Owner participation and healthy sync; P0-01.
+  - **Acceptance:** Dated dataset, precision/recall, duplicate/noise and association measures by source, plus owner feedback and resource tails; owner accepts baseline or identifies next fixes.
+  - **Refs:** [`backend/observation.go`](backend/observation.go), [`backend/proactive.go`](backend/proactive.go), [`docs/phase-6a-observation.md`](docs/phase-6a-observation.md)
+
+- [ ] **P1-07 · Improve candidate detection and cross-source deduplication (6A–B)** — Partially implemented / Confirmed
+  - **Remaining:** Use labeled misses to improve indirect phrasing, multi-item documents and recurring signals; canonicalize same-topic suggestions across source IDs, manual preparation and inbox while preserving evidence and resolved state. Compare contextual rank in shadow, never silently change trial order.
+  - **Dependencies/blockers:** P1-06.
+  - **Acceptance:** Regression set covers missed and duplicate examples; fixed candidate comparison reports recall, precision, noise and latency; stale/resolved/replayed items do not republish incorrectly.
+  - **Refs:** [`backend/observation.go`](backend/observation.go), [`backend/observation_priority.go`](backend/observation_priority.go), [`backend/proactive_actions.go`](backend/proactive_actions.go), [`docs/execution/PHASE_6B.md`](docs/execution/PHASE_6B.md)
+
+- [ ] **P1-08 · Validate automatic preparation and expand useful plans (6C)** — Partially implemented / Confirmed
+  - **Remaining:** Existing drafts, document changes and weekday scheduling have fixture evidence. Run real opt-in Prepare→review→execute→verify. Add bounded meeting packets, task breakdowns and coding packages using existing workflow seals, evidence expiry and daily caps.
+  - **Dependencies/blockers:** P0-07, P1-06; named destinations.
+  - **Acceptance:** One live prepared workflow verified with exact approval; stale evidence expires/replaces review without external writes; each new plan type has evidence and bounded output tests.
+  - **Refs:** [`backend/proactive_prepare.go`](backend/proactive_prepare.go), [`backend/proactive_actions.go`](backend/proactive_actions.go), [`docs/execution/PHASE_6C.md`](docs/execution/PHASE_6C.md)
+
+- [ ] **P1-09 · Close feedback adaptation and personalized ranking (6D/8)** — Partially implemented / Confirmed
+  - **Remaining:** Keep existing opt-in routine ranker, time-aware ratings, protected deadlines and reset controls. Evaluate held-out owner labels; define reversible effects of accepted/rejected/corrected/resolved items and project-specific goals/preferences. Distinguish facts from learned preferences.
+  - **Dependencies/blockers:** P1-06/07.
+  - **Acceptance:** Chronological baseline comparison shows owner-accepted improvement; correction/clear/revocation removes effect; opt-out restores baseline; no model-driven change to approval policy or trial order.
+  - **Refs:** [`backend/observation_priority.go`](backend/observation_priority.go), [`backend/models.go`](backend/models.go), [`docs/execution/PHASE_8.md`](docs/execution/PHASE_8.md)
+
+- [ ] **P1-10 · Broaden realistic memory retrieval evaluation** — Partially implemented / Confirmed
+  - **Remaining:** Extend existing synthetic benchmark with owner-approved real questions, paraphrases, ambiguous projects, dates, conflicting decisions, multi-source reasoning and no-answer cases. Measure retrieval separately from answer selection and citation correctness.
+  - **Dependencies/blockers:** Owner-approved corpus; P0-05.
+  - **Acceptance:** Versioned labeled set and reproducible baseline; report recall@k, answer correctness, citation precision, abstention, leakage and latency; no unexplained regression against existing 70/70 fixture.
+  - **Refs:** [`backend/memory_evaluation_test.go`](backend/memory_evaluation_test.go), [`scripts/memory_eval.py`](scripts/memory_eval.py), [`docs/execution/EVALUATION.md`](docs/execution/EVALUATION.md)
+
+- [ ] **P1-11 · Improve project association and relationship semantics** — Partially implemented / Confirmed
+  - **Remaining:** Measure ambiguous associations; use explicit project labels, existing source links, temporal evidence and owner overrides. Add typed relationship only when existing schema cannot express it. Never infer roles or dependencies from shared evidence alone.
+  - **Dependencies/blockers:** P1-10.
+  - **Acceptance:** Correct associations and abstentions on realistic ambiguous cases; graph edges trace to source; manual corrections persist across reindex and retrieval.
+  - **Refs:** [`backend/import_projects.go`](backend/import_projects.go), [`backend/import_extract.go`](backend/import_extract.go), [`backend/memory.go`](backend/memory.go), [`docs/execution/PHASE_7B.md`](docs/execution/PHASE_7B.md)
+
+- [ ] **P1-12 · Propagate decision resolution and corrections everywhere** — Partially implemented / Confirmed
+  - **Remaining:** Existing reversible adjudication in migration 022 is not a missing feature. Validate confirmed/superseded/conflicting state in Home, shared context, exports, cached answers, recommendations and future extraction; refresh currently displayed results when corrected.
+  - **Dependencies/blockers:** P0-05, P1-10.
+  - **Acceptance:** Owner can confirm and undo; history remains; new answers/plans reflect selected decision; stale approvals fail; corrected/deleted evidence does not resurface as current fact.
+  - **Refs:** [`backend/decision_resolution.go`](backend/decision_resolution.go), [`backend/memory_evidence.go`](backend/memory_evidence.go), [`backend/project_review.go`](backend/project_review.go), [`backend/project_export.go`](backend/project_export.go)
+
+- [ ] **P1-13 · First-class shared agent memory workflow** — Partially implemented / Confirmed
+  - **Remaining:** Reuse scoped HTTP/MCP and launcher. Verify real independent Claude Code session, Codex cross-session recall and current Cursor/Grok integration; allow agent-reported handoffs/artifact references to enter project review with attribution and optional owner confirmation. Automate scoped pre/post session context where safe.
+  - **Dependencies/blockers:** Provider auth, P0-05/06.
+  - **Acceptance:** Independent agents recall unique marker without prompt injection of marker; grants expire/revoke; project boundaries hold; handoff replay idempotent; agent reports not silently promoted to facts.
+  - **December 9 evidence:** Current code transferred a unique marker between independent MCP writer and reader processes after an API restart, using disposable PostgreSQL and a scoped grant. Current evidence is transport and persistence with synthetic data. The December 2 authenticated Codex run is historical. Fresh Codex model-session, Claude and Cursor/Grok acceptance remain open.
+  - **Refs:** [`backend/agent_memory.go`](backend/agent_memory.go), [`scripts/continuum_mcp.py`](scripts/continuum_mcp.py), [`scripts/agent_launcher.py`](scripts/agent_launcher.py), [`docs/execution/AGENT_MEMORY.md`](docs/execution/AGENT_MEMORY.md)
+
+- [ ] **P1-14 · Complete fresh onboarding and connection recovery (7A)** — Partially implemented / Confirmed
+  - **Remaining:** Use one Settings Connections experience; test one-click Google scopes, GitHub selection/revocation, host folder selection, initial indexing progress, retry and reauthorization. Reduce operator/terminal steps where platform permits; distinguish read/write grants from action approval.
+  - **Dependencies/blockers:** P0-07; OAuth app credentials and host permissions.
+  - **Acceptance:** New install reaches searchable context without unexplained terminal steps; user sees progress, actionable error and recover/revoke path for each source; no access outside chosen folders/repos.
+  - **Refs:** [`backend/connections.go`](backend/connections.go), [`backend/files.go`](backend/files.go), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx), [`docs/execution/PHASE_7A.md`](docs/execution/PHASE_7A.md)
+
+- [ ] **P1-15 · Validate actual ChatGPT and Claude archive variants** — Blocked / Confirmed
+  - **Remaining:** Test minimal representative official exports, malformed/large archives, duplicates, missing timestamps and changed formats; preserve roles, source dates, citations, project mapping and idempotency. Do not upload personal archive to hosted model without consent.
+  - **Dependencies/blockers:** Owner-selected local exports.
+  - **Acceptance:** Source counts and sampled citations match archive; repeat import no duplicates; cancel/retry works; malformed entries isolated; private content remains local by default.
+  - **Refs:** [`backend/import_format.go`](backend/import_format.go), [`backend/import_worker.go`](backend/import_worker.go), [`docs/imports.md`](docs/imports.md)
+
+- [ ] **P1-16 · Make project Memory genuinely useful (7B)** — Partially implemented / Confirmed
+  - **Remaining:** Existing multi-hop graph, zoom/pan, 12-edge paging, timeline, evidence and export remain. Validate owner-scale projects and complete objective/status/blocker/commitment views; improve temporal and observed/inferred cues only where missing, direct evidence navigation and filtering.
+  - **Dependencies/blockers:** P1-10/11; realistic corpus.
+  - **Acceptance:** Owner finds decision, blocker, next task and original evidence without knowing filename; old open commitments remain visible; large project usable on mobile and desktop; no unsupported graph claims.
+  - **Refs:** [`frontend/app/memory.tsx`](frontend/app/memory.tsx), [`backend/memory.go`](backend/memory.go), [`backend/project_review.go`](backend/project_review.go), [`docs/execution/PHASE_7B.md`](docs/execution/PHASE_7B.md)
+
+- [ ] **P1-17 · Unify Home, Memory, Activity and Settings UX (7C)** — Partially implemented / Confirmed
+  - **Remaining:** Continue latest flat-chat simplification; reduce excessive dropdowns/buttons and duplicated controls; keep contextual approvals, citations and receipts inline, secondary controls progressively disclosed. Preserve keyboard/mobile and clear empty/error states.
+  - **Dependencies/blockers:** P1-01/14/16; owner walkthrough.
+  - **Acceptance:** Typical question→evidence→action→receipt needs no manual subsystem switching; fresh user can connect/index/ask; owner validates fewer steps and understandable controls.
+  - **Refs:** [`frontend/app/assistant.tsx`](frontend/app/assistant.tsx), [`frontend/app/page.tsx`](frontend/app/page.tsx), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx), [`frontend/app/memory.tsx`](frontend/app/memory.tsx)
+
+- [ ] **P1-18 · Validate local Home intelligence and optional cloud routing** — Partially implemented / Confirmed
+  - **Remaining:** Benchmark existing local Ollama planner and memory answer path on actual owner tasks; choose models by capability and hardware, enforce structured output, bounded retries and context limits. Cloud remains opt-in and not required for core supported tasks; define explicit fallback behavior, never silently send local context.
+  - **Dependencies/blockers:** P0-02; local hardware/model availability.
+  - **Acceptance:** Local-only benchmark covers tools, ambiguity, unsupported intents and multi-turn tasks; local model unavailable gives useful fallback/error; cloud comparison records quality, latency, tokens and consent.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/models.go`](backend/models.go), [`backend/memory_answer.go`](backend/memory_answer.go), [`docs/execution/EVALUATION.md`](docs/execution/EVALUATION.md)
+
+- [ ] **P1-19 · Live coding provider acceptance and routing calibration (9)** — Blocked / Confirmed
+  - **Remaining:** Authenticate permitted Codex and Claude Code runner paths and native verified Linux Grok/Antigravity where provisioned. Compare matched tasks on same commit; distinguish operational report success from independently assessed quality, subscription quota and API billing. Keep explicit override and approved pre-launch fallback.
+  - **Dependencies/blockers:** P0-06; authorized credentials and disposable repos.
+  - **Acceptance:** Each supported provider returns valid pinned report; measured quality/cost/tokens/latency and known/unknown quota; routing reason visible; post-launch failure never silently starts another provider.
+  - **Refs:** [`backend/coding_routing.go`](backend/coding_routing.go), [`runner/agent.ts`](runner/agent.ts), [`runner/grok.mjs`](runner/grok.mjs), [`runner/antigravity.mjs`](runner/antigravity.mjs), [`docs/execution/PHASE_9.md`](docs/execution/PHASE_9.md)
+
+- [ ] **P1-20 · Delegate multi-step coding work from Home** — Partially implemented / Confirmed
+  - **Remaining:** Existing Activity sequence supports 2–6 independent pinned steps, one review and shared deadline. Integrate natural-language objective into same workflow; make dependencies explicit; expand project-relevant handoffs beyond keyword-only summaries where measured useful. No generated artifact implicitly passed to next run.
+  - **Dependencies/blockers:** P1-01/13/19; existing coding seals.
+  - **Acceptance:** Home prepares ordered reviewed sequence with pinned base/model and bounded context; matching report advances next step; failure/cancellation halts safely; reports ready distinct from code integrated.
+  - **Refs:** [`backend/home.go`](backend/home.go), [`backend/coding.go`](backend/coding.go), [`backend/workflows.go`](backend/workflows.go), [`frontend/app/personal-actions.tsx`](frontend/app/personal-actions.tsx)
+
+- [ ] **P1-21 · Verified coding artifact handoff and patch integration** — Not started / Confirmed
+  - **Remaining:** Define artifact manifest with digest, source run/base, size and validation; allow reviewed downstream consumption. Independently verify tests/diff, review changes and apply only to approved target checkout with conflict checks; write verified outcome into Memory. Existing receipt patch downloads remain.
+  - **Dependencies/blockers:** P0-06, P1-20.
+  - **Acceptance:** Tampered/oversized artifacts refused or explicitly omitted; downstream sealed input matches approved digest; base drift/conflict blocks apply; original repo unchanged until explicit integration; verified receipt links tests and memory.
+  - **Refs:** [`backend/coding.go`](backend/coding.go), [`backend/workflow_execution.go`](backend/workflow_execution.go), [`runner/host.mjs`](runner/host.mjs), [`docs/execution/PHASE_9.md`](docs/execution/PHASE_9.md)
+
+
+- [ ] **P1-22 · Browser automation as a first-class Home tool** — Not started / Confirmed (vision gap)
+  - **Remaining:** Add bounded browser sessions with structured DOM/accessibility actions (navigate, search, inspect, extract, fill, preview, approved submit), scoped to authorized sites. Start with isolated local browser/Playwright-style adapter; keep visual fallback optional. Register capabilities in Home and reuse durable workflows, approvals, budgets and receipts; prefer direct API when available. Support user takeover for login/MFA/CAPTCHA without bypassing access controls.
+  - **Dependencies/blockers:** P0-08, P1-01/05/18; browser runtime and authorized test sites.
+  - **Acceptance:** One Home request reads a site, prepares a form and executes only an approved submission on a disposable destination; receipts verify actual resulting state; unavailable/ambiguous controls ask or abstain; no unauthorized navigation or silent duplicate submission.
+  - **Refs:** `docs/PRODUCT_VISION.md` §13 (broader computer capabilities), `backend/home.go`, `backend/workflow_execution.go`, `frontend/tests` (test infrastructure only).
+
+- [ ] **P1-23 · Unified delegation and capability selection beyond coding** — Partially implemented / Proposed
+  - **Remaining:** Extend existing Home planner/tool registry with explicit capability descriptors, permission requirements, input/output schemas, cost, availability and verification methods for API, browser, desktop and specialized agents. Pass minimal evidence and validated results between steps; use deterministic routes first, then bounded agent planning; no second orchestrator.
+  - **Dependencies/blockers:** P1-01/05/20/22; P0-08 for computer-use tools.
+  - **Acceptance:** Mixed API/browser/coding workflow from one prompt uses appropriate tools, pauses only at meaningful approval/ambiguity boundaries, carries verified outputs, and reports partial failure without fabricated success.
+  - **Refs:** `backend/home.go`, `backend/workflows.go`, `backend/workflow_execution.go`, `backend/coding.go`.
+
+- [ ] **P1-24 · Owner-defined recurring tasks and conditional automations** — Not started / Proposed
+  - **Remaining:** Extend durable worker/monitoring to user-created one-time reminders, recurring schedules and event/condition-triggered workflows from Home; support timezone/DST, missed-run policy, dedupe, expiry, pause/edit/delete and delivery via existing briefing/activity. Separate private preparation from approved side effects; narrowly scoped unattended execution belongs to P3-01.
+  - **Dependencies/blockers:** P0-03/04, P1-06/08; reuse existing jobs and monitoring rather than a separate scheduler.
+  - **Acceptance:** User can create/edit/pause a recurring check in chat, backend runs while UI closed, retries do not duplicate delivery, missed runs follow documented policy, and revoked permissions stop future effects.
+  - **Refs:** `backend/worker.go`, `backend/proactive.go`, `backend/home.go`, `docs/PRODUCT_VISION.md` §5.
+
+- [ ] **P1-25 · Personal knowledge capture and conversation-to-memory** — Partially implemented / Proposed
+  - **Remaining:** Verify whether persisted Home turns, authored notes and explicit remember/forget requests enter the existing evidence pipeline; add missing capture, selective promotion, review and correction controls. Avoid treating assistant text as confirmed fact; distinguish user statements, inferred preferences and verified outcomes. Reuse file/note and memory source identities.
+  - **Dependencies/blockers:** P0-05, P1-03/12/16.
+  - **Acceptance:** Explicitly remembered fact or note survives restart, is searchable and cited with origin; user can correct/remove it; conversation clearing and retention semantics are explicit; unsupported assistant claims do not become truth.
+  - **Refs:** `backend/home.go`, `backend/memory.go`, `backend/import_extract.go`, `backend/retention.go`, `docs/PRODUCT_VISION.md` §3.
+
+## P2 — Technical refinements and operational quality
+
+- [ ] **P2-01 · Parallel coding dependency graph and overlap protection** — Not started / Confirmed
+  - **Remaining:** Extend linear workflow only after artifact contract. Model bounded DAG, ready-step scheduling, failure propagation, checkout/branch isolation and merge conflicts. Existing independent two-checkout concurrency and duplicate-objective guard are retained.
+  - **Dependencies/blockers:** P1-20/21.
+  - **Acceptance:** Cycle rejected; independent nodes run concurrently within limits; dependency failure blocks descendants; cancellation stops active children; no overlapping patch integration.
+  - **Refs:** [`backend/coding.go`](backend/coding.go), [`backend/workflow_execution.go`](backend/workflow_execution.go), [`runner/host.mjs`](runner/host.mjs)
+
+- [ ] **P2-02 · Provider session resume and cancellation diagnostics** — Partially implemented / Confirmed
+  - **Remaining:** Persist provider session identity where supported; resume only with valid scoped authorization, pinned context and fresh approval if changed. Surface structured lifecycle events, confirmed cancellation and crash cleanup. Reuse receipt-only reconciliation.
+  - **Dependencies/blockers:** P1-19; provider-specific capabilities.
+  - **Acceptance:** Resume avoids unnecessary replay without cross-session leakage; cancellation and crash tests cover running/uncertain states; UI distinguishes requested vs confirmed stop.
+  - **Refs:** [`runner/agent.ts`](runner/agent.ts), [`runner/cli.mjs`](runner/cli.mjs), [`backend/coding.go`](backend/coding.go), [`backend/activity.go`](backend/activity.go)
+
+- [ ] **P2-03 · Unified inference and coding resource budgets** — Partially implemented / Confirmed
+  - **Remaining:** Build on existing cloud per-call reservation, runner limits and usage receipts. Add per-owner time/token/cost windows, concurrency reservation, context accounting and actual quota signals only when verifiable. Keep unknown distinct from zero; avoid redundant calls, use cache-aware accounting.
+  - **Dependencies/blockers:** P1-18/19.
+  - **Acceptance:** Concurrent requests cannot exceed configured budget; usage reconciles once; cache tokens not double-counted; unknown quota cannot masquerade as availability; benchmark call count and cost.
+  - **Refs:** [`backend/models.go`](backend/models.go), [`backend/coding_routing.go`](backend/coding_routing.go), [`runner/gateway.mjs`](runner/gateway.mjs)
+
+- [ ] **P2-04 · Retrieval and ingestion performance at owner scale** — Partially implemented / Proposed
+  - **Remaining:** Profile PostgreSQL query plans, pgvector recall/latency, pagination, changed-file hashing, import queues and embedding rebuilds using realistic datasets. Add indexes/caches only from measurements; invalidate by owner/source revision.
+  - **Dependencies/blockers:** P1-10; representative data.
+  - **Acceptance:** Publish p50/p95, memory/CPU and DB growth at representative sizes; unchanged scans avoid unnecessary embeddings; no stale retrieval or isolation regression.
+  - **Refs:** [`backend/files.go`](backend/files.go), [`backend/memory.go`](backend/memory.go), [`backend/models.go`](backend/models.go), [`backend/import_worker.go`](backend/import_worker.go)
+
+- [ ] **P2-05 · Background sync and monitoring operational efficiency** — Partially implemented / Confirmed
+  - **Remaining:** Measure sustained worker/DB CPU, memory, queue lag, network and provider request tails; validate backoff, jitter, pagination, conditional GET and fair scheduling. Add bounded background inference only with separate owner budget and demonstrated benefit.
+  - **Dependencies/blockers:** P0-07, P1-06.
+  - **Acceptance:** 24h+ representative run reports resource usage and lag; retry storms absent; caps enforced; disconnected providers recover without duplicate jobs or runaway costs.
+  - **Refs:** [`backend/worker.go`](backend/worker.go), [`backend/connections.go`](backend/connections.go), [`backend/proactive.go`](backend/proactive.go), [`backend/diagnostics.go`](backend/diagnostics.go)
+
+- [ ] **P2-06 · Improve source/vault indexing and sync fidelity** — Partially implemented / Proposed
+  - **Remaining:** Validate host folder watcher/polling, renames/deletions, per-folder mounts, links/backlinks, ambiguous filenames, attachments, PDF citations and large files. Preserve original Markdown and incremental metadata updates; no global backfill by default.
+  - **Dependencies/blockers:** P0-06, P1-14.
+  - **Acceptance:** Only approved paths indexed; changed/removed files reconcile; ambiguous links unresolved rather than guessed; unchanged files not reprocessed unnecessarily.
+  - **Refs:** [`backend/files.go`](backend/files.go), [`backend/file_notes.go`](backend/file_notes.go), [`backend/file_note_links.go`](backend/file_note_links.go)
+
+- [ ] **P2-07 · Portable memory and workspace restoration contract** — Not started / Confirmed
+  - **Remaining:** Existing JSON/Markdown reference export excludes raw bodies, credentials, approvals and execution history. Define versioned import/restore, ID mapping, conflicts, provenance integrity and dry-run preview; separate full backup from portable memory.
+  - **Dependencies/blockers:** P1-12/16; owner decision on scope.
+  - **Acceptance:** Round-trip supported records preserves links and provenance; duplicates/conflicts previewed; no credentials or executable approvals restored; unsupported fields clearly documented.
+  - **Refs:** [`backend/project_export.go`](backend/project_export.go), [`docs/execution/PHASE_7B.md`](docs/execution/PHASE_7B.md)
+
+- [ ] **P2-08 · Testing matrix and CI stabilization** — Partially implemented / Confirmed
+  - **Remaining:** Extend existing Go race/vet, TypeScript, browser, runner and Python tests to new Home policy, agenda-first, deletion and host CLI paths. Review split E2E batches, fixture reuse/login-cap issues; clearly separate real provider, fixture and model evaluation evidence.
+  - **Dependencies/blockers:** P0-01; fixtures.
+  - **Acceptance:** Clean and upgraded DB CI green; deterministic isolated browser runs; release report links test outputs and marks skipped/live-only cases; known failure cannot be hidden by rerun.
+  - **December 9 evidence:** Added standalone read-back and approval provenance to the plain-language browser spec, included it in the second CI batch, and fixed ambiguous folder-dialog selectors in `56be34d`. All 20 Chromium scenarios passed across disposable runs. Hosted CI for these changes is pending.
+  - **Refs:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`frontend/tests`](frontend/tests), `backend/*_test.go`, `runner/*test.mjs`
+
+- [ ] **P2-09 · Operational diagnostics and backup hygiene** — Partially implemented / Proposed
+  - **Remaining:** Expose concise health for migrations, sync age, queues, runner registry, model readiness, storage and last verified backup. Provide safe diagnostic bundle without tokens/content; document upgrade/recovery and rotation.
+  - **Dependencies/blockers:** P0-01/05.
+  - **Acceptance:** Operator can identify blocked subsystem from UI/logs; restore drill preserves data; secrets redacted; health distinguishes warnings from errors.
+  - **Refs:** [`backend/diagnostics.go`](backend/diagnostics.go), [`backend/dependencies.go`](backend/dependencies.go), [`compose.yaml`](compose.yaml), [`README.md`](README.md)
+
+- [ ] **P2-10 · Dependency and supply-chain maintenance** — Partially implemented / Confirmed
+  - **Remaining:** Review reported cross-spawn 7.0.6 advisory and actual installed lockfiles/platform exposure; upgrade compatible patched versions, audit Go/npm/Python/container dependencies and pin verified CLI binaries. Do not claim exploitable Linux vulnerability without evidence.
+  - **Dependencies/blockers:** Runner compatibility tests.
+  - **Acceptance:** Current advisories triaged by reachable surface; patched dependencies or documented mitigation; lockfile/build reproducible; sandbox tests pass.
+  - **Refs:** [`runner/package-lock.json`](runner/package-lock.json), [`backend/go.mod`](backend/go.mod), [`frontend/package-lock.json`](frontend/package-lock.json), [`docs/execution/PHASE_9.md`](docs/execution/PHASE_9.md)
+
+- [ ] **P2-11 · Reconcile documentation and API contracts** — Partially implemented / Confirmed
+  - **Remaining:** Historical STATUS/ROADMAP retain outdated worktree and schema references. Keep historical reports labeled; update README, OpenAPI, tool capability matrix and current release status to actual Home, policy, Calendar deletion, coding providers and migrations.
+  - **Dependencies/blockers:** P0-01, P1-05.
+  - **Acceptance:** Docs match tested HEAD and installed revision separately; every exposed tool has accurate permission and verification contract; backlog links acceptance artifacts.
+  - **December 9 evidence:** Updated Memory disclosure, standalone reconciliation, persistent MCP launcher defaults, Cursor grant support and Home retention documentation for this slice. Historical installation reports are still tagged by their dated evidence.
+  - **Refs:** [`docs/execution/STATUS.md`](docs/execution/STATUS.md), [`docs/execution/ROADMAP.md`](docs/execution/ROADMAP.md), [`docs/openapi.yaml`](docs/openapi.yaml), [`README.md`](README.md)
+
+- [ ] **P2-12 · Local model and embedding lifecycle** — Partially implemented / Proposed
+  - **Remaining:** Test model discovery, unavailable models, embedding model changes and reindex progress; preserve versioned identity and avoid mixing incompatible dimensions; support predictable model selection without cloud proxy. Measure hardware memory and throughput.
+  - **Dependencies/blockers:** P1-18.
+  - **Acceptance:** Switch/rebuild recovers safely; retrieval remains usable or explicitly degraded; no silent remote inference; benchmark memory/latency documented.
+  - **Refs:** [`backend/models.go`](backend/models.go), [`backend/memory_context.go`](backend/memory_context.go), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx)
+
+
+- [ ] **P2-13 · General desktop computer use** — Not started / Confirmed (vision gap)
+  - **Remaining:** Introduce opt-in host-side adapter for native apps using accessibility APIs first and screenshots/vision plus keyboard/mouse when necessary. Start with one supported OS and disposable workspace; scope windows/apps, mask sensitive content, prevent focus drift, avoid elevated system controls and enforce stop/takeover. Keep screenshots local unless exact cloud disclosure is approved.
+  - **Dependencies/blockers:** P0-08, P1-22/23, host OS accessibility/screen permissions and local model capability.
+  - **Acceptance:** Complete a bounded native-app task with verified result and scoped permission; wrong window, lock screen, revoked grant or unexpected modal stops safely; owner can interrupt immediately; no secret screenshots in durable logs.
+  - **Refs:** `docs/PRODUCT_VISION.md` §13, `backend/workflow_execution.go`, `runner/host.mjs` (reuse boundaries where applicable).
+
+- [ ] **P2-14 · Persistent browser sessions and computer-use recovery** — Not started / Proposed
+  - **Remaining:** Manage dedicated encrypted/protected session profiles, expiry, logout/revocation and user-assisted authentication; never export raw cookies or credentials to the planner. Add bounded checkpoints, semantic page-state checks, navigation and dialog recovery, artifact quarantine, lost-response reconciliation, and safe handoff to user.
+  - **Dependencies/blockers:** P0-08, P1-22; P2-13 for desktop-specific recovery.
+  - **Acceptance:** Authorized session survives restart without exposing credentials; expired session prompts reauth; crash after submission verifies original action without re-submitting; changed page or destination forces new review; session revoke clears access.
+  - **Refs:** `backend/connections.go`, `backend/workflow_execution.go`, `backend/runs.go` (existing recovery patterns).
+
+- [ ] **P2-15 · Personal agent outcome metrics and regression suite** — Partially implemented / Proposed
+  - **Remaining:** Complement retrieval and provider metrics with end-to-end success, intervention count, approval count, time saved, repeated work avoided, preparation acceptance, false-positive suggestions and failures; evaluate browser/desktop on representative tasks once available. Keep telemetry local and content-minimal by default.
+  - **Dependencies/blockers:** P1-01/06/10/18, P2-08; owner-rated tasks.
+  - **Acceptance:** Versioned task suite and before/after comparison report independently verified outcomes, interventions and resources; synthetic vs live results clearly distinguished; no raw personal content in metrics.
+  - **Refs:** `docs/PRODUCT_VISION.md` §14–15, `docs/execution/EVALUATION.md`, `backend/diagnostics.go`.
+
+- [ ] **P2-16 · Notifications and low-interruption attention management** — Not started / Proposed
+  - **Remaining:** Audit existing briefing/inbox delivery; add optional local notifications or digest for time-sensitive deadlines, completed/failed runs and pending approvals; configurable quiet hours, batching, urgency, snooze and deep links. Do not create a second inbox or transmit private excerpts by default.
+  - **Dependencies/blockers:** P1-06/07/17/24; platform notification permissions.
+  - **Acceptance:** Important events delivered once, quiet hours respected across timezone/DST, dismissals synchronized, notifications reveal minimal content and route to exact review; opt-out stops delivery.
+  - **Refs:** `docs/PRODUCT_VISION.md` §5/10, `backend/proactive.go`, `backend/activity.go`, `frontend/app/assistant.tsx`.
+
+- [ ] **P2-17 · Untrusted content and agent-output security across all tools** — Partially implemented / Proposed hardening
+  - **Remaining:** Audit indirect prompt injection in Gmail, GitHub, imported chats, files, MCP responses and retrieved memories, including cross-agent contamination and malicious artifact links. Separate trusted instructions from evidence, constrain tool calls with server-side validation, enforce least privilege and test poisoned memory retrieval. P0-08 owns browser-specific release gating.
+  - **Dependencies/blockers:** P0-05/06, P1-13/18; adversarial fixture corpus.
+  - **Acceptance:** Injected instructions cannot broaden scope, trigger unintended writes or disclose unrelated sources; untrusted claims remain attributed; malicious artifact paths/URLs rejected; failures are auditable without storing secrets.
+  - **Refs:** `docs/PRODUCT_VISION.md` §8/12, `backend/home.go`, `backend/agent_memory.go`, `scripts/continuum_mcp.py`.
+
+## P3 — Longer-term expansion and architecture decisions
+
+- [ ] **P3-01 · Broader autonomous personal work** — Not started / Proposed
+  - **Remaining:** Define recurring goals, bounded delegated research/preparation and user-configurable autonomy beyond current monitoring and Prepare. Evaluate permission tiers, budgets, stopping conditions and review frequency before adding tools.
+  - **Dependencies/blockers:** P0 gates, P1-06–09.
+  - **Acceptance:** Pilot completes approved bounded tasks with auditable actions, stop controls and owner-rated usefulness; no blanket unattended authority.
+  - **Refs:** [`docs/PRODUCT_VISION.md`](docs/PRODUCT_VISION.md), [`backend/proactive.go`](backend/proactive.go)
+
+- [ ] **P3-02 · Additional knowledge and action integrations** — Not started / Proposed
+  - **Remaining:** Prioritize sources by real owner need (e.g. additional calendars, messaging, task systems, repositories); reuse connector contract and scoped incremental sync rather than bespoke pipelines. Evaluate direct authorized access versus local imports.
+  - **Dependencies/blockers:** P1-14, P2-05.
+  - **Acceptance:** Each selected connector has scope, incremental sync, revocation, privacy, source provenance and action verification contract; onboarding remains simple.
+  - **Refs:** [`backend/connections.go`](backend/connections.go), [`docs/architecture.md`](docs/architecture.md)
+
+- [ ] **P3-03 · Richer knowledge exploration and personal learning** — Not started / Proposed
+  - **Remaining:** Consider cross-project knowledge navigation, routines, relationship signals and long-term goal tracking after measured retrieval/feedback gains. Avoid decorative graph frameworks or opaque consolidation/decay.
+  - **Dependencies/blockers:** P1-09–12/16.
+  - **Acceptance:** Owner-rated tasks improve against baseline; inferred relationships clearly labeled and reversible; source facts retain provenance.
+  - **Refs:** [`docs/PRODUCT_VISION.md`](docs/PRODUCT_VISION.md), [`backend/memory.go`](backend/memory.go)
+
+- [ ] **P3-04 · Multi-device and remote local-first operation** — Not started / Proposed
+  - **Remaining:** Decide remote access, trusted devices, encryption/key management, backup and sync conflict semantics before building. Preserve local control, minimize infrastructure and distinguish optional cloud inference from data hosting.
+  - **Dependencies/blockers:** P0-05, P2-07/09.
+  - **Acceptance:** Documented threat model and chosen architecture; pilot with device revocation, conflict recovery and no unintended data transfer.
+  - **Refs:** [`docs/privacy.md`](docs/privacy.md), [`docs/architecture.md`](docs/architecture.md)
+
+- [ ] **P3-05 · Advanced model/provider optimization** — Not started / Proposed
+  - **Remaining:** Evaluate task-specific model routing, local hardware acceleration, smaller extraction models, cache-aware context compression and optional provider diversity only against measured quality/cost. No automatic provider swapping after a side effect.
+  - **Dependencies/blockers:** P1-18/19, P2-03/12.
+  - **Acceptance:** Controlled comparison beats fixed baseline at comparable correctness; explicit privacy and quota handling; manual override remains.
+  - **Refs:** [`backend/models.go`](backend/models.go), [`backend/coding_routing.go`](backend/coding_routing.go), [`docs/execution/PHASE_9.md`](docs/execution/PHASE_9.md)
+
+- [ ] **P3-06 · Trusted remote computer and browser workers** — Not started / Proposed
+  - **Remaining:** Extend P3-04 device trust to remote execution, device availability and capability discovery, encrypted job/receipt transport, per-device permissions, session isolation, remote stop and offline recovery. Evaluate isolated remote browser versus owner-operated PC; no default cloud hosting of personal data.
+  - **Dependencies/blockers:** P3-04, P0-08, P1-22, P2-13/14.
+  - **Acceptance:** An approved task routes to an explicitly paired device; disconnect/revoke halts further access; receipts reconcile once; no implicit screen, filesystem or credential sharing across devices.
+  - **Refs:** `docs/architecture.md`, `docs/privacy.md`, `runner/host.mjs`.
+
+- [ ] **P3-07 · Extensible tools and external agents beyond bundled providers** — Not started / Proposed
+  - **Remaining:** Evaluate user-configured MCP clients/tool servers and reusable workflow recipes, distinct from existing MCP server for shared memory. Require typed capability manifests, explicit install/revoke, per-tool scopes, version pinning, secret isolation and verification contracts; avoid arbitrary plugin execution inside backend.
+  - **Dependencies/blockers:** P1-23, P2-17, P0-06/08 for relevant capabilities.
+  - **Acceptance:** A scoped third-party tool can be discovered, invoked, verified and revoked from Home; malformed or overprivileged tools fail closed; existing tools need no rewrite.
+  - **Refs:** `scripts/continuum_mcp.py`, `backend/home.go`, `docs/PRODUCT_VISION.md` §4/7/9.
+
+- [ ] **P3-08 · Optional multimodal knowledge and voice interaction** — Not started / Proposed
+  - **Remaining:** Evaluate local OCR/image understanding, audio transcription, voice input/output and screenshot-based capture against owner needs. Preserve source coordinates/timestamps, confidence, local-first processing and explicit recording/capture consent; do not enable ambient recording by default. Separate computer-use screenshots from durable memory capture.
+  - **Dependencies/blockers:** P0-02/05, P1-10/18/25; supported local models and hardware.
+  - **Acceptance:** Opt-in pilot produces searchable cited multimodal evidence or useful voice-driven task; source can be deleted; no silent recording or hosted disclosure; accuracy and resource costs measured.
+  - **Refs:** `backend/files.go`, `backend/models.go`, `docs/PRODUCT_VISION.md` §3/11.
+
+## Execution order and phase coverage
+
+| Phase | Remaining closure IDs |
+|---|---|
+| 1 · foundation/privacy | P0-01–06, P2-09 |
+| 2 · ingestion/imports | P1-14/15, P2-04/06 |
+| 3 · retrieval/decisions | P1-10–12, P2-04/12 |
+| 4 · Personal Actions | P0-03/04/07, P1-01/04/05 |
+| 5 · proactive/shared memory | P1-06–09/13, P2-05 |
+| 6 · Home and 6A–D | P1-01–03/06–09/18 |
+| 7A–C · integrations/memory/UI | P1-14–17, P2-06/07 |
+| 8 · personalization | P1-09, P3-03 |
+| 9 · coding | P0-06, P1-13/19–21, P2-01–03 |
+| Cross-cutting · computer use/delegation | P0-08, P1-22/23, P2-13/14/17, P3-06/07 |
+| Cross-cutting · personal agent completeness | P1-24/25, P2-15/16, P3-08 |
+
+**Roadmap sequence beyond the active cycle:** (1) verify installed state, CI and safety gates; (2) parallelize Home, connection/onboarding, memory evaluation and shared-agent acceptance against disposable environments; (3) collect real observation feedback while independent work proceeds; (4) close Prepare/personalization and live provider acceptance; (5) integrate artifact-aware coding delegation, then DAG/session refinements. No need to freeze all development while the trial runs; do not alter the trial baseline without approval. (6) after existing Home/action reliability is established, implement scoped browser automation with P0-08 gating real use; follow with computer-use recovery and desktop automation. Recurring tasks, knowledge capture, outcome metrics and notifications can advance independently after their dependencies. P3 requires explicit prioritization, not blanket implementation.
+
+**Deferred decisions:** scope and semantics of memory restoration; safe settings/action automation policy; portable versus full backup format; reviewed coding artifact/patch contracts and parallel dependencies; provider session portability and quota reporting; hosted disclosure and model routing boundaries; device/remote synchronization; browser runtime/profile and desktop OS trust model; API-first tool selection; recurring schedule semantics; third-party tool sandbox; multimodal capture and retention. Resolve at the relevant task rather than preemptively redesigning working components.
+
+## December 9 repository reconciliation
+
+Reconciled against local `main` and its local `origin/main` ref at `b26dbc3`, migrations 001–026, repository acceptance reports, and the implementation paths below. The December 2–3 provider, model, and owner-trial observations are historical. Candidate branch names and installed schema 019 in execution reports describe older environments.
+
+| ID | Baseline implementation and outstanding dependency at `b26dbc3` |
+|---|---|
+| P0-01 | CI definitions and 026 exist. Compare the exact hosted run and isolated clean/upgrade tests; installed-schema restore, rollback and rollout still require operator access and approval. |
+| P0-02 | Home and Memory accept broad consent booleans, and Home appends fresh tool output on subsequent hosted calls. Local model/alias checks exist. Contain broad disclosure first; exact review and re-consent can be developed against intercepted calls. |
+| P0-03 | `a2894c8` added the policy and owner-locked enqueue, but settings are loaded before the lock. The 25/day cap counts a grouped workflow as one even when it contains several external actions. `4b28201` seals Calendar deletion and has provider fixtures. Live owner matrix follows fixture coverage. |
+| P0-04 | `worker.go`, `runs.go` and workflow execution already persist write intent and reconcile expired leases. Standalone uncertain actions lack the workflow's explicit read-back path. Independent of cloud inference. |
+| P0-05 | Agent grants, provenance, retention, and revocation exist. Audit exposed projections and replayed contribution state first. Cached Home chat and derived consumer coverage still need separate acceptance. |
+| P0-06 | `f7fdca2` and `685a57f` added host CLI and mounts alongside the isolated runner. Runner fixtures can run independently; real host equivalence and provider auth remain open. |
+| P0-07 | Google/GitHub connector and file paths are implemented. Historical DecisionCore is a single journey. Fresh release matrix requires named disposable destinations and OAuth approval. |
+| P0-08 | The planner and runner provide existing trust boundaries. Shared browser/desktop policy is future work and gates P1-22/P2-13 only. |
+| P1-01 | `home.go` composes bounded tools, `baa41b6` handles checklist and revision, and `b26dbc3` adds agenda-first and duplicates checks. Verify one-prompt fixtures and verified receipt UX after P0-02–04. |
+| P1-02 | Home exposes approval control and settings navigation; `models.go` validates typed Settings. Conversational review and read-back of permissible setting changes depend on P0-03. |
+| P1-03 | `026.sql` and Home API/UI persist, bound and clear owner turns. Retry, project isolation and revoked evidence need P0-05 plus a continuity matrix. |
+| P1-04 | Workflow receipts and linked task changes exist. Actual task achievement, resync and memory propagation remain distinct; depend on P0-04 and P1-01. |
+| P1-05 | Home tool registry, run handlers and workflow allowlist exist separately; Calendar deletion now spans all three. Build capability inventory from them before owner-prioritized additions; provider acceptance depends on P0-07. |
+| P1-06 | Observation instrumentation and feedback exist. Historical trial totals measure activity. Labels, owner feedback and healthy installed sync are the gate. |
+| P1-07 | Existing source-level dedupe and shadow scoring give a baseline. Cross-source rules need P1-06 labels with trial order held fixed. |
+| P1-08 | Prepare already uses workflow review and now checks multiple calendars. Live end-to-end Prepare and new preparations depend on P0-07/P1-06. |
+| P1-09 | Opt-in ranking, reversal and trial holdout exist. Owner-labeled chronological comparison follows P1-06/07. |
+| P1-10 | Synthetic retrieval and grounded answer harness exist, with historical 70/70 recall. Expanded owner-approved corpus depends on P0-05. |
+| P1-11 | Explicit/recent project resolution and import associations exist. Use P1-10 ambiguity labels before adding evidence-backed relation types. |
+| P1-12 | Reversible resolution in 022 already reaches parts of project review, evidence, exports and agent context. Verify all consumers after P0-05/P1-10. |
+| P1-13 | `057b31b` shipped stdio MCP and owner review; `685a57f` added Cursor/Grok grant support. December 2 authenticated Codex handoff used synthetic data and predates the current MCP path. Independent fixture client replay and isolation first; other live agents depend on provider auth and P0-05/06. |
+| P1-14 | Settings Connections, recovery and host folder selection exist. Fresh onboarding and upstream revoke depend on P0-07. |
+| P1-15 | Import parsers and malformed-format fixtures exist; actual variants require owner-selected local archives. |
+| P1-16 | Graph, timeline, paging and export exist. Owner-scale navigation and better scope validation follow P1-10/11. |
+| P1-17 | `aa05c02` simplified the Home review layout. Whole-product usability needs P1-01/14/16 and an owner walkthrough. |
+| P1-18 | Structured local plan and answer requests plus historical Ollama results exist. Benchmark updated journeys after P0-02 with appropriate local models and tasks. |
+| P1-19 | Routing, overlap protection and provider adapters exist. Authenticated runs and matched quality/cost need P0-06 and named disposable repos. |
+| P1-20 | Existing Activity sequence runs pinned steps under one review. Home coverage and dependency semantics follow P1-01/13/19. |
+| P1-21 | Runner emits reports and patch downloads. Verified downstream artifact use and reviewed integration remain open after P0-06/P1-20. |
+| P1-22 | Playwright infrastructure tests the product. Home has no general browser action provider; P0-08 and P1-01/05/18 gate implementation. |
+| P1-23 | Home planner, per-tool schemas and workflow engine are the starting point. Mixed capability execution depends on P1-01/05/20/22. |
+| P1-24 | Durable jobs and monitoring exist. User-authored schedules depend on P0-03/04 and P1-06/08. |
+| P1-25 | Home turns and authored sources coexist. Explicit selective capture and retention semantics depend on P0-05/P1-03/12/16. |
+| P2-01 | Runner supports separate checkouts and workflow order. DAG and overlap rules need P1-20/21 artifact semantics. |
+| P2-02 | Runner markers and terminal receipts exist. Session resumption and cancellation diagnostics depend on P1-19 provider behavior. |
+| P2-03 | Per-call reservations, runner limits and token receipts exist. Owner windows and quota signals need P1-18/19 measurements. |
+| P2-04 | Incremental index paths and historical file benchmarks exist. Representative retrieval profiling depends on P1-10 data. |
+| P2-05 | Conditional/delta sync and retry backoff exist. Representative 24-hour evidence needs P0-07/P1-06. |
+| P2-06 | Host folder sync and note links exist. Isolated mount and indexing fidelity checks follow P0-06/P1-14. |
+| P2-07 | Project reference export exists. Restoration scope requires a decision after P1-12/16. |
+| P2-08 | CI has a pgvector service and split Chromium batches. Current fixtures run independently of a release; stable matrix and upgrade coverage remain after P0-01. |
+| P2-09 | Readiness, diagnostics and sync status exist. Last verified backup and safe diagnostic export depend on P0-01/05. |
+| P2-10 | Existing lockfiles and runner tests establish a baseline. The runner still resolves cross-spawn 7.0.6. [Current advisory metadata](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) lists 7.1.0 as fixed on the 7.x line. Historical platform analysis applies to Windows batch-file execution. Broader dependency triage and compatibility checks remain. |
+| P2-11 | Several execution reports describe older branches and migrations. Update current API contracts alongside code; release-status and capability matrix follow P0-01/P1-05. |
+| P2-12 | Ollama discovery and embedding identity exist. Model-switch and reindex lifecycle benchmarks depend on P1-18. |
+| P2-13 | Host runner handles coding only. Desktop access requires P0-08/P1-22/23 and OS permissions. |
+| P2-14 | API recovery is a reusable pattern. Browser sessions and recovery depend on P0-08/P1-22, with desktop separately gated by P2-13. |
+| P2-15 | Retrieval metrics, provider receipts and fixture journeys exist. Outcome scoring depends on P1-01/06/10/18 and P2-08. |
+| P2-16 | Home briefing and Activity already aggregate events. Optional notifications depend on P1-06/07/17/24 and platform permissions. |
+| P2-17 | Planner instructions label retrieved content untrusted and server-side tools validate typed payloads. Broader fixture testing depends on P0-05/06/P1-13/18. |
+| P3-01 | Observe and Prepare are the current autonomy modes. Expansion needs P0 gates and P1-06–09 plus owner prioritization. |
+| P3-02 | Reuse the existing connector and cursor contracts after fresh onboarding and sustained sync evidence, P1-14/P2-05. |
+| P3-03 | Graph and reversible feedback form the baseline. Richer exploration depends on owner evidence from P1-09–12/16. |
+| P3-04 | Trusted localhost is the documented deployment boundary. Device, encryption and conflict semantics require decisions after P0-05/P2-07/09. |
+| P3-05 | Existing coding routing and Ollama checks form the comparison baseline. Optimize after P1-18/19/P2-03/12 measurements. |
+| P3-06 | No paired remote computer worker. Depends on P3-04, P0-08, P1-22, and P2-13/14. |
+| P3-07 | Existing MCP is a project memory server. Third-party tool execution requires P1-23, P2-17, and relevant P0-06/08 gates. |
+| P3-08 | Existing document extraction is text-oriented. Multimodal capture needs product scope, model/hardware fit and P0-02/05/P1-10/18/25. |
+
+**Active order.** Establish disposable baseline and CI evidence. Independently address hosted disclosure, exact approval limits, standalone recovery and scoped agent-memory privacy. Then run Home and Codex fixture journeys on the combined tree, including process separation. Live OAuth, release and owner-corpus checks remain separate gates. Lower-priority work outside the two cycle deliverables follows the dependency rows above in later cycles.
+
+**Continuation at `36e439c`.** Local `main` and the local `origin/main` ref are `b26dbc3`. The current branch already includes the P0 hardening, browser fixture and synthetic release rehearsal recorded below. Migrations still end at 026. P0-01 needs owner-data restore and release authorization. P0-02 is the first unblocked implementation item and its Memory source-dispatch subtask is verified in the disposable fixture. Keep the existing Home planner, Personal Actions engine and scoped Codex MCP. Owner/provider acceptance and the proposed P3 architecture evaluations remain outside this change.
+
+## Evidence and maintenance
+
+### December 9 verification ledger
+
+Implementation commit `4729168` and browser fixture follow-up `56be34d` on `codex/continuum-backlog-p0`. The release-wide checkboxes stay open. The local suite ran with PostgreSQL 17 and pgvector against a clean disposable database. Go race testing passed 207 named tests and subtests in 158.8 seconds, with seven opt-in tests skipped in that run. Five skipped Ollama tests passed in the separate local-model run. Two observation shadow checks still require a deliberately selected corpus. Go vet, frontend and runner TypeScript, the production Next standalone build and loopback smoke, 11 Python launcher/MCP tests, 21 Node runner tests and the isolated Docker runner smoke passed. All 20 Chromium scenarios passed across the two local batches and dedicated import and mount runs. The writable-file browser case ran the actual disposable worker, and a separate file read confirmed the exact approved content.
+
+| ID | Date | Revision | Environment and result | Remaining blocker |
+|---|---|---|---|---|
+| P0-01 | 2026-12-09 | `b26dbc3`, `4729168` | [Baseline CI](https://github.com/rokohli/continuum/actions/runs/47789593969) green. Installed schema 026 and API readiness confirmed. Installed image ID prefixes: API `f38a1b2c59f5`, worker `5676a9bc1a47`, web `bcc4e0e22bfd`. Disposable clean migration and an independent 023 dump restore to 026 passed. | Installed source revisions and runner readiness, owner-data restore, release and rollback approval. |
+| P0-02 | 2026-12-09 | `4729168` | [Intercepted provider request](backend/memory_answer_test.go) matched the reviewed bytes. Old consent, endpoint drift, source revocation and token replay failed closed. [Browser review](frontend/tests/assistant.spec.ts) tested re-consent when excerpts changed. | Hosted Home iteration and live hosted acceptance. |
+| P0-03 | 2026-12-09 | `4729168` | [PostgreSQL and provider fixtures](backend/personal_actions_test.go) covered exact Calendar deletion, default policy gates, per-step reservations, competing final-slot requests and downgrade before provider contact. | Live disposable Calendar and retention edge cases for the cap. |
+| P0-04 | 2026-12-09 | `4729168` | [Same-run Gmail fixture](backend/continuum_test.go) recorded one provider write across a lost response, four inconclusive reads and a successful manual check. Original hash, account, destination, grant and replay gates exercised. [Browser](frontend/tests/plain-language.spec.ts) sent the original hash and showed the verified receipt. | Live provider matrix and older unpinned history. |
+| P0-05 | 2026-12-09 | `4729168`, `56be34d` | [Agent fixtures](backend/agent_memory_test.go) tested owner/project scope, suppression and owner-reviewed replay. Separate MCP processes verified revocation and redacted auditing across restart. [Mounted-file browser test](frontend/tests/files.spec.ts) verified index removal and search exclusion. | Full derived/cache revocation coverage and retention semantics. |
+| P0-06 | 2026-12-09 | `4729168` | [Runner adapter, CLI and service fixtures](runner/cli.test.mjs) and [isolated Docker smoke](runner/sandbox-test.mjs) passed. | Host-mode and live-provider trust boundaries remain unverified. |
+| P1-01 | 2026-12-09 | `4729168` | [Home integration](backend/home_test.go) preserved named project scope through a shortened query and verified a file and draft after approval. Local Qwen3 4B produced an exact file and 25-minute Calendar plan from one prompt in one call (1,679 tokens, 8.2 s); disposable worker verified the file and provider fixture receipt. | Owner-task suite and live provider read-back. |
+| P1-10/18 | 2026-12-09 | `4729168` | [Synthetic evaluation](backend/memory_evaluation_test.go) with installed all-minilm and Qwen3 4B returned scoped recall@5 of 70/70 at 33.7 ms p95. Answer evaluation passed 30/30 supported, 15/15 abstention and 5/5 conflict cases. | Owner-reviewed tasks and corpus. |
+| P1-13 | 2026-12-09 | `4729168`, isolated changes `bbe5477` | [MCP contract](docs/execution/AGENT_MEMORY.md) exercised through independent real stdio writer and reader processes, a local API restart and a durable pgvector fixture. The reader recovered a unique marker absent from its input. Project and grant boundaries, persistence and reviewed replay checked. | Fresh authenticated Codex and other supported model sessions. |
+| P2-08/11 | 2026-12-09 | `4729168`, `56be34d` | Browser, Go, Node, Python and typed contract checks above. API and privacy docs match this implementation slice. | New hosted CI and complete release capability matrix. |
+
+### December 9 release acceptance follow-up
+
+| Check | Revision and environment | Result |
+|---|---|---|
+| Hosted CI | Public main `b26dbc3` | [Exact CI run](https://github.com/rokohli/continuum/actions/runs/47789593969) green. Candidate `f52e94a` is local and has no hosted result. |
+| Installed provenance and readiness | Installed local stack, read-only | API and worker binary hash matched a clean `b26dbc3` rebuild. All nine static web chunks matched the same revision. Schema 026, API readiness, web route and local runner heartbeat passed. Runner source revision was unavailable. |
+| Candidate production artifacts | Exact Git archive of `f52e94a` | API/worker image `9baee7c378eb` and web image `23aa524a231b` built and ran in an internal-only fixture network. |
+| Backup restore and rollback | Synthetic 026 data, isolated PostgreSQL | Fresh install applied all 26 migrations. A checksum-verified 026 backup restored successfully. Home history, scoped grants, sessions and observation configuration survived candidate startup and the installed API-image rollback. The worker verified an exactly approved synthetic task. The receipt survived rollback. The only sentinel field changed by normal startup was the worker's retention-check timestamp. |
+| Live integration gate | Installed local stack, read-only | Gmail and both connected Calendar records need reauthorization. One file connection has a missing mount or account binding. GitHub and the other file connection synced recently. The runner registry heartbeat was fresh. Provider write acceptance and authenticated Codex handoff remain open. |
+
+The candidate adds no migrations relative to `b26dbc3`, so the tested rollback reused the restored 026 database. For a future incompatible migration, stop workers and writes, retain the failed volume for inspection, and restore the verified pre-release snapshot into a separate volume before starting the prior images. Owner-data restore, rollout, and live provider acceptance remain separate gates.
+
+### December 9 Memory dispatch verification
+
+| ID | Revision | Environment and result | Remaining limitation |
+|---|---|---|---|
+| P0-02a | `36e439c` plus working-tree changes | Disposable PostgreSQL 17 with pgvector and an intercepted HTTPS transport. [Dispatch regression](backend/memory_answer_test.go) verified zero sends when source suppression commits before the dispatch lock. The exact-byte fixture still sends once after approval and rejects endpoint drift and token replay. | Live hosted provider, hosted Home consent and concurrent changes to derived facts or project links remain in P0-02. |
+| P1-01/13 | Same working tree | Go race suite passed 208 tests and subtests, including the Home workflow and scoped agent-memory fixtures. Go vet, frontend and runner TypeScript, all five Home/Memory Chromium scenarios and 11 Python launcher/MCP tests passed. | Five local-model and two observation-corpus opt-ins were skipped in this run. Browser fixtures and local tests do not establish authenticated provider or Codex-session acceptance. |
+
+### December 9 hosted Home and Memory follow-up
+
+Published on `codex/continuum-backlog-p0` at [`787701c`](https://github.com/rokohli/continuum/commit/787701cbd8caa29707fd0934b01686d90fe27810). The backend and web jobs passed on that revision. [Hosted CI](https://github.com/rokohli/continuum/actions/runs/48466182016).
+
+| ID | Revision | Environment and result | Remaining limitation |
+|---|---|---|---|
+| P0-02b | `36e439c` plus working-tree changes | Disposable PostgreSQL 17 with pgvector. Concurrent correction, project unlink and source suppression each led to zero intercepted model requests and zero reserved cost after rejection. | Live hosted-provider acceptance. |
+| P0-02c | Same working tree | The hosted Home fixture covered exact bytes, fresh consent after search output changed, replay, and a separately approved and verified demo draft under full approval policy. Six Chromium scenarios passed, including the check for consecutive hosted reviews and local fallback. Go race suite passed 212 tests and subtests with seven opt-ins skipped. The final disclosure fixtures, Go vet, and both TypeScript checks passed. | Hosted reads cover indexed Memory search and calculation. Live provider testing and rollout require authorization. |
+
+Primary repository sources: [product vision](docs/PRODUCT_VISION.md), [acceptance matrix](docs/execution/ACCEPTANCE.md), [completion audit](docs/execution/COMPLETION.md), [status](docs/execution/STATUS.md), [roadmap](docs/execution/ROADMAP.md), [decisions](docs/execution/DECISIONS.md), [handoff](docs/execution/HANDOFF.md), [Home](docs/execution/HOME.md), [agent memory](docs/execution/AGENT_MEMORY.md), [Phase 6C](docs/execution/PHASE_6C.md), [Phase 7B](docs/execution/PHASE_7B.md), [Phase 8](docs/execution/PHASE_8.md), [Phase 9](docs/execution/PHASE_9.md). Prior owner discussions establish the local-first second-brain, simplified UI, prompt-to-settings, optional cloud and token/quota-efficiency goals. They are intent evidence, not proof of implementation.
+
+For each closure append: `ID | date | commit | environment (fixture/live) | evidence link | remaining limitation`. Update status in place; keep completed IDs in history. If an item is already satisfied at a newer revision, record the evidence rather than implementing again. Add newly discovered gaps under a fresh stable ID. Keep production enablement and feature implementation distinct.

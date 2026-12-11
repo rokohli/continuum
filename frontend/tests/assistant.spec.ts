@@ -277,28 +277,110 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   expect(approved).toBe(1);
 });
 
-test("Cloud authorization is explicit and resets after each Home message",async ({page})=>{
+test("Memory displays the exact cloud request before consenting",async ({page})=>{
   await page.goto("/");
-  await page.getByLabel("Email address").fill("home-policy-"+Date.now()+"@example.test");
+  await page.getByLabel("Email address").fill("memory-consent-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("Synthetic inference policy passphrase");
-  await page.route("**/api/settings",route=>route.fulfill({json:{inference:"cloud"}}));
   await page.getByRole("button",{name:"Create account",exact:true}).click();
-  const consent=page.getByRole("checkbox",{name:/Allow the cloud model/});
-  const ask=page.getByLabel("Ask Continuum");
-  const requests:boolean[]=[];
-  await page.route("**/api/assistant/turn",route=>{
-    requests.push(route.request().postDataJSON().cloudConsent);
-    return route.fulfill({json:{answer:"Which survey location should I use?",question:true}});
+  await page.getByRole("button",{name:"Memory",exact:true}).click();
+  const question="What is the survey launch plan?";
+  const local={answer:"Saved local evidence",status:"supported",citations:[],results:[],context:{}};
+  const requests:(string|undefined)[]=[];
+  await page.route("**/api/memory/search",route=>{
+    const {cloudApproval,question:asked}=route.request().postDataJSON();
+    expect(asked).toBe(question);
+    requests.push(cloudApproval);
+    if(cloudApproval==="updated-review")return route.fulfill({json:{...local,answer:"Reviewed synthesis"}});
+    return route.fulfill({json:{...local,cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:cloudApproval?"Revised survey date":"Original survey date",
+      token:cloudApproval?"updated-review":"first-review",
+    }}});
   });
-  await expect(consent).not.toBeChecked();
-  await consent.check();
-  await ask.fill("Make a survey plan");
-  await ask.press("Enter");
-  await expect(page.getByText("Which survey location should I use?")).toBeVisible();
-  await expect(consent).not.toBeChecked();
-  await ask.fill("Use the east bank.");
-  await ask.press("Enter");
-  await expect.poll(()=>requests).toEqual([true,false]);
+  await page.getByLabel("Ask your memory").fill(question);
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  const review=page.getByRole("region",{name:"Cloud disclosure review"});
+  await expect(review.getByText("Original survey date")).toBeVisible();
+  expect(requests).toEqual([undefined]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(review.getByText("Revised survey date")).toBeVisible();
+  expect(requests).toEqual([undefined,"first-review"]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(page.getByText("Reviewed synthesis")).toBeVisible();
+  await expect(review).toHaveCount(0);
+  expect(requests).toEqual([undefined,"first-review","updated-review"]);
+});
+
+test("Memory drops delayed cloud previews after changing projects",async ({page})=>{
+  const first="11111111-1111-4111-8111-111111111111",second="22222222-2222-4222-8222-222222222222";
+  const projects=[{id:first,name:"First fixture"},{id:second,name:"Second fixture"}];
+  await page.route(/\/api\/projects(?:\?.*)?$/,route=>route.fulfill({json:projects}));
+  await page.route(/\/api\/projects\/[a-f0-9-]+(?:\?.*)?$/,route=>route.fulfill({json:{
+    name:route.request().url().includes(second)?"Second fixture":"First fixture",events:[],tasks:[],relationships:[],decisions:[],activities:[],
+  }}));
+  let release!:()=>void;
+  const delayed=new Promise<void>(resolve=>{release=resolve;});
+  await page.route("**/api/memory/search",async route=>{
+    await delayed;
+    await route.fulfill({json:{answer:"Old project answer",status:"supported",context:{},citations:[],results:[],cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:"Old project excerpts",token:"old-review",
+    }}});
+  });
+  await page.goto("/?view=memory&project="+first);
+  await page.getByLabel("Email address").fill("memory-switch-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic project switch passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  await expect(page.getByText("Searching First fixture")).toBeVisible();
+  await page.getByLabel("Ask your memory").fill("What is the launch plan?");
+  const request=page.waitForRequest("**/api/memory/search");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await request;
+  await page.getByRole("button",{name:"Change project"}).click();
+  await page.getByRole("button",{name:"Second fixture",exact:true}).click();
+  await expect(page.getByText("Searching Second fixture")).toBeVisible();
+  const response=page.waitForResponse("**/api/memory/search");
+  release();
+  await (await response).finished();
+  await expect(page.getByLabel("Ask your memory")).toHaveValue("What is the launch plan?");
+  await expect(page.getByRole("region",{name:"Cloud disclosure review"})).toHaveCount(0);
+  await expect(page.getByText("Old project answer")).toHaveCount(0);
+});
+
+test("Home asks before each hosted call and allows local continuation",async ({page})=>{
+  await page.route("**/api/settings",async route=>{
+    const response=await route.fetch();
+    if(!response.ok()) return route.fulfill({response});
+    return route.fulfill({response,json:{...await response.json(),inference:"cloud"}});
+  });
+  const requests:{hosted:boolean;cloudApproval?:string;continuation?:string}[]=[];
+  await page.route("**/api/assistant/turn",route=>{
+    const request=route.request().postDataJSON();
+    requests.push(request);
+    if(!request.hosted) return route.fulfill({json:{answer:"Local answer"}});
+    const next=request.cloudApproval==="first";
+    return route.fulfill({json:{continuation:next?"second-state":"first-state",cloudDisclosure:{
+      endpoint:"https://fixture.example.test/chat",payload:next?"Fresh observation":"Original Home request",token:next?"second":"first",
+    }}});
+  });
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("home-cloud-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic hosted Home passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const hosted=page.getByRole("checkbox",{name:"Use hosted reasoning for this request"});
+  await expect(hosted).not.toBeChecked();
+  await hosted.check();
+  await page.getByLabel("Ask Continuum").fill("Find the current observation.");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  const review=page.getByRole("region",{name:"Home cloud disclosure review"});
+  await expect(review.getByText("Original Home request",{exact:true})).toBeVisible();
+  await expect(review).toBeFocused();
+  expect(requests.map(r=>r.cloudApproval)).toEqual([undefined]);
+  await review.getByRole("button",{name:"Approve this request"}).click();
+  await expect(review.getByText("Fresh observation",{exact:true})).toBeVisible();
+  expect(requests.map(r=>r.continuation)).toEqual([undefined,"first-state"]);
+  await review.getByRole("button",{name:"Continue locally"}).click();
+  await expect(page.getByText("Local answer",{exact:true})).toBeVisible();
+  expect(requests.map(r=>[r.hosted,r.cloudApproval])).toEqual([[true,undefined],[true,"first"],[false,undefined]]);
+  await expect(hosted).not.toBeChecked();
 });
 
 test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{

@@ -166,6 +166,35 @@ func TestCodingLegacyApprovalAndUncertainCancellation(t *testing.T) {
 	}
 }
 
+func TestCodingDispatchRechecksApprovalBeforePublishing(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	r := runRecord{Owner: user.owner, Tool: "coding.run", Payload: action{Minutes: 10}, Automatic: true}
+	if err := a.db.QueryRow(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'coding.run','{}','fixture','executing',now()) RETURNING id`, r.Owner).Scan(&r.ID); err != nil {
+		t.Fatal(err)
+	}
+	var j job
+	if err := a.db.QueryRow(ctx, `INSERT INTO jobs(owner,kind,target,lease_token,lease_until)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '1 minute') RETURNING id,lease_token`, r.Owner, r.ID).Scan(&j.id, &j.lease); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "request.json")
+	if _, _, err := a.dispatchCoding(ctx, j, r, path); !errors.Is(err, errAutomaticApprovalChanged) {
+		t.Fatalf("expected the current Ask policy to prevent dispatch, got %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a runner request was published under Ask: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("already published"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, state, err := a.dispatchCoding(ctx, j, r, path); err != nil || state != "executing" {
+		t.Fatalf("already dispatched work could not be read back: state=%s error=%v", state, err)
+	}
+}
+
 func TestCodingCancellationReceiptAfterWorkerFailure(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)

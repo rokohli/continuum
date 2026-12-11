@@ -275,17 +275,17 @@ func TestFilesAndDraftApproval(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM source_events WHERE owner=$1`, c.owner).Scan(&events); err != nil || events != 1 {
 		t.Fatalf("unchanged file should not be ingested again: %d %v", events, err)
 	}
-	search := func(question string, consent bool) []searchResult {
+	search := func(question string) []searchResult {
 		t.Helper()
 		var result struct{ Citations []searchResult }
-		c.call("POST", "memory/search", map[string]any{"question": question, "provider": "files", "cloudConsent": consent}, 200, &result)
+		c.call("POST", "memory/search", map[string]any{"question": question, "provider": "files"}, 200, &result)
 		return result.Citations
 	}
-	if results := search("green stage lighting", false); len(results) != 1 || results[0].Title != "studio.md" || results[0].URL != "/?view=memory&source="+results[0].ID {
+	if results := search("green stage lighting"); len(results) != 1 || results[0].Title != "studio.md" || results[0].URL != "/?view=memory&source="+results[0].ID {
 		t.Fatalf("expected file evidence: %+v", results)
 	}
 	for _, question := range []string{"Sequestered rhinoceros", "Concealed diplodocus"} {
-		if results := search(question, false); len(results) != 0 {
+		if results := search(question); len(results) != 0 {
 			t.Fatalf("unexpected evidence: %+v", results)
 		}
 	}
@@ -309,21 +309,31 @@ func TestFilesAndDraftApproval(t *testing.T) {
 		}
 		return respond(200, `{"choices":[{"message":{"content":"{\"answer_status\":\"supported\",\"claim_order\":[\"E1_1\",\"E2_1\"]}"}}]}`), nil
 	})
-	_ = search("What do the sources say about green stage lighting?", false)
-	if cloudCalls != 0 {
-		t.Fatalf("cloud request without consent: %d", cloudCalls)
+	searchInput := map[string]any{"question": "What do the sources say about green stage lighting?", "provider": "files"}
+	review := func() string {
+		t.Helper()
+		delete(searchInput, "cloudApproval")
+		var out struct{ CloudDisclosure *memoryDisclosure }
+		c.call("POST", "memory/search", searchInput, 200, &out)
+		if out.CloudDisclosure == nil {
+			t.Fatal("expected exact cloud review for the retrieved files")
+		}
+		return out.CloudDisclosure.Token
 	}
-	_ = search("What do the sources say about green stage lighting?", true)
+	searchInput["cloudApproval"] = review()
+	if cloudCalls != 0 {
+		t.Fatalf("cloud request without approval: %d", cloudCalls)
+	}
+	c.call("POST", "memory/search", searchInput, 200, nil)
 	if cloudCalls != 1 {
-		t.Fatalf("expected one consented cloud request, got %d", cloudCalls)
+		t.Fatalf("expected one approved cloud request, got %d", cloudCalls)
 	}
 	var fallback struct {
 		searchEvidence
 		Reason string `json:"fallback_reason"`
 	}
-	c.call("POST", "memory/search", map[string]any{
-		"question": "What do the sources say about green stage lighting?", "provider": "files", "cloudConsent": true,
-	}, 200, &fallback)
+	searchInput["cloudApproval"] = review()
+	c.call("POST", "memory/search", searchInput, 200, &fallback)
 	if cloudCalls != 2 || fallback.Reason != "unknown_evidence_id" || len(fallback.Citations) != 2 ||
 		!strings.Contains(fallback.Answer, "confirmed at rehearsal") || strings.Contains(fallback.Answer, "E99") {
 		t.Fatalf("unknown evidence ID did not fall back to the assessed excerpts: %+v", fallback)
@@ -406,11 +416,11 @@ func TestFilesAndDraftApproval(t *testing.T) {
 	write(note, strings.Replace(first, "green", "blue", 1))
 	sync()
 	c.call("POST", "runs/"+stale.ID+"/approve", map[string]string{"hash": stale.Hash}, 409, nil)
-	if results := search("blue stage lighting", false); len(results) != 1 || !strings.Contains(results[0].Body, "blue") || strings.Contains(results[0].Body, "green") {
+	if results := search("blue stage lighting"); len(results) != 1 || !strings.Contains(results[0].Body, "blue") || strings.Contains(results[0].Body, "green") {
 		t.Fatalf("updated file: %+v", results)
 	}
 	c.call("DELETE", "connections/"+conn, map[string]bool{"deleteData": true}, 200, nil)
-	if results := search("blue stage lighting", false); len(results) != 0 {
+	if results := search("blue stage lighting"); len(results) != 0 {
 		t.Fatalf("revoked file data remained: %+v", results)
 	}
 }

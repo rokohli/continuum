@@ -89,6 +89,7 @@ class ContinuumMCPTest(unittest.TestCase):
             "memory_contribute",
         ])
 
+    @patch.dict(os.environ, {}, clear=True)
     def test_workspace_project_name_resolution_and_handoff(self):
         client, calls = self.make_client(scope="all-projects")
         ctx_res = handle_message(client, {

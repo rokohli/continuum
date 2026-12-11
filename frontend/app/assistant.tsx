@@ -15,7 +15,10 @@ type Work = {title:string; task?:string; repository?:string; intent?:string; url
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
   items?:{title:string; detail?:string; url?:string; task?:string}[];
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
-type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string};
+type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string;
+  cloudDisclosure?:{endpoint:string;payload:string;token:string}; continuation?:string};
+type HomeRequest = {message:string;history:{question:string;answer:string}[];recentEntity?:string;workflow?:string;hosted:boolean;
+  continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
   connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
@@ -133,18 +136,24 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   const [savingPolicy,setSavingPolicy] = useState(false);
   const [problem,setProblem] = useState("");
   const [composerHint,setComposerHint] = useState("");
-  const [cloudConsent,setCloudConsent] = useState(false);
+  const [hosted,setHosted] = useState(false);
+  const [cloudReview,setCloudReview] = useState<{request:HomeRequest; disclosure:NonNullable<HomeReply["cloudDisclosure"]>}>();
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const policy = settings?.approvalPolicy ?? "ask";
   const preparing = useRef(false);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const messageArea = useRef<HTMLDivElement>(null);
   const latestTurn = useRef<HTMLLIElement>(null);
+  const reviewSection = useRef<HTMLElement>(null);
   useEffect(()=>{
     const area=messageArea.current;
     const turn=latestTurn.current;
     if (area&&turn) area.scrollTop=turn.offsetHeight>area.clientHeight-40 ? turn.offsetTop-20 : area.scrollHeight;
   },[turns,busy,problem]);
+
+  useEffect(()=>{
+    if (cloudReview) reviewSection.current?.focus();
+  },[cloudReview]);
 
 
   const append = (turn:Turn) => setTurns(previous=>[...previous,turn].slice(-10));
@@ -188,13 +197,9 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   async function ask(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = question.trim();
-    if (!prompt || preparing.current) return;
-    preparing.current = true;
-    setBusy(true);
-    setProblem("");
+    if (!prompt || preparing.current || cloudReview) return;
     setComposerHint("");
     setQuestion("");
-    setCloudConsent(false);
     append({question:prompt});
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
     const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
@@ -203,10 +208,22 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     const history = turns.slice(-8).map(turn=>({
       question:bounded(turn.question),answer:bounded(turn.text||turn.answer?.answer||""),
     }));
+    setHosted(false);
+    await submitHome({message:prompt,history,recentEntity,workflow,hosted:hosted&&settings?.inference==="cloud"});
+  }
+
+  async function submitHome(request:HomeRequest) {
+    if (preparing.current) return;
+    preparing.current = true;
+    setBusy(true);
+    setProblem("");
+    setCloudReview(undefined);
     try {
-      const reply = await api<HomeReply>("assistant/turn","POST",{
-        message:prompt,history,recentEntity,workflow,cloudConsent:settings?.inference==="cloud"&&cloudConsent,
-      });
+      const reply = await api<HomeReply>("assistant/turn","POST",request);
+      if (reply.cloudDisclosure && reply.continuation) {
+        setCloudReview({request:{...request,continuation:reply.continuation},disclosure:reply.cloudDisclosure});
+        return;
+      }
       if (reply.workflow || reply.run) {
         void client.invalidateQueries({queryKey:[reply.workflow?"workflows":"runs"]});
         void client.invalidateQueries({queryKey:["overview"]});
@@ -261,6 +278,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   async function clearConversation() {
     if (preparing.current) return;
     setProblem("");
+    setCloudReview(undefined);
     try {
       if (onClear) await onClear();
       else setTurns([]);
@@ -346,6 +364,15 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
           </div>}
         </li>;
       })}</ol>}
+      {cloudReview&&<section className="answer stack" aria-label="Home cloud disclosure review" ref={reviewSection} tabIndex={-1}>
+        <h2>Review hosted request</h2>
+        <p>Home will send the payload below to {cloudReview.disclosure.endpoint} for one model call.</p>
+        <pre className="preline max-h-64 overflow-auto" tabIndex={0} aria-label="Exact hosted payload">{cloudReview.disclosure.payload}</pre>
+        <div className="inline">
+          <Button type="button" disabled={busy} onClick={()=>void submitHome({...cloudReview.request,cloudApproval:cloudReview.disclosure.token})}>Approve this request</Button>
+          <Button type="button" disabled={busy} variant="ghost" onClick={()=>void submitHome({...cloudReview.request,hosted:false,continuation:undefined,cloudApproval:undefined})}>Continue locally</Button>
+        </div>
+      </section>}
       {busy&&<p role="status" className="conversation-progress muted"><span aria-hidden="true"/> Working on your request…</p>}
       {problem&&<p role="alert" className="conversation-progress form-error">{problem}</p>}
     </div>
@@ -355,7 +382,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
         <div className="assistant-input"><Textarea ref={composerRef} id="assistant-question" value={question} maxLength={3000}
           onChange={event=>setQuestion(event.target.value)} placeholder={composerHint||(turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…")} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
-          <Button className="composer-send" type="submit" disabled={busy||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
+          <Button className="composer-send" type="submit" disabled={busy||!!cloudReview||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
         <div className="composer-meta">
           <label className="composer-policy">
             <span>Approval</span>
@@ -366,12 +393,9 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
               <option value="full">Full approval (include external)</option>
             </select>
           </label>
+          {settings?.inference==="cloud"&&<label className="inline"><input type="checkbox" checked={hosted} disabled={busy||!!cloudReview} onChange={event=>setHosted(event.target.checked)}/> Use hosted reasoning for this request</label>}
           {policy==="full"&&<span className="composer-policy-note">Runs requested writes automatically (25/day external limit). Proactive Prepare stays gated.</span>}
         </div>
-        {settings?.inference==="cloud"&&<label className="check">
-          <input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
-          Allow the cloud model to use this message, recent conversation, and related excerpts
-        </label>}
       </form>
 
     </div>

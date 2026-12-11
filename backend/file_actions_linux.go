@@ -186,11 +186,16 @@ func (ex *fileExecution) stageFile(r runRecord) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fileIdentity(stat), unix.Fsync(ex.from)
+	ref := fileIdentity(stat)
+	if p.Expected != "" {
+		ref += "/" + current.identity
+	}
+	return ref, unix.Fsync(ex.from)
 }
 
 func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 	p := r.Payload.File
+	resultID, originalID, _ := strings.Cut(r.Ref, "/")
 	isMove := r.Tool == "file.move" || r.Tool == "file.rename"
 	isDirectory := r.Tool == "file.mkdir"
 	targetFD, target := ex.from, ex.target
@@ -204,14 +209,14 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		}
 		if !isDirectory {
 			current, err := readActionFile(targetFD, target)
-			if err != nil || current.identity != r.Ref || isMove && current.version != p.Expected || !isMove && current.body != r.Payload.Body {
+			if err != nil || current.identity != resultID || isMove && current.version != p.Expected || !isMove && current.body != r.Payload.Body {
 				return fileError("uncertain", "The resulting document changed before verification")
 			}
 			receipt["version"], receipt["contentHash"] = current.version, digest([]byte(current.body))
 		} else {
 			receipt["indexState"] = "no searchable content"
 			current, err := actionEntry(targetFD, target)
-			if err != nil || current.Mode&unix.S_IFMT != unix.S_IFDIR || fileIdentity(current) != r.Ref {
+			if err != nil || current.Mode&unix.S_IFMT != unix.S_IFDIR || fileIdentity(current) != resultID {
 				return fileError("uncertain", "The resulting directory could not be verified")
 			}
 		}
@@ -226,21 +231,26 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		return effect{ref: r.Ref, result: receipt}, "verified"
 	}
 	confirmReplace := func() (effect, string) {
-		displaced, err := readActionFile(ex.from, ex.stage)
-		if err == nil && displaced.version == p.Expected {
+		displaced, readErr := readActionFile(ex.from, ex.stage)
+		if readErr == nil && displaced.version == p.Expected {
 			return done()
 		}
-		// Keep both versions if we cannot safely reverse the exchange.
+		// Roll back the existing exchange by identity, even if the host edit exceeds the text-edit limit.
 		replacement, err := readActionFile(ex.from, ex.target)
-		if err == nil && replacement.identity == r.Ref && replacement.body == r.Payload.Body {
-			if _, err = actionEntry(ex.from, ex.stage); err == nil && unix.Renameat2(ex.from, ex.stage, ex.from, ex.target, unix.RENAME_EXCHANGE) == nil {
+		if err == nil && replacement.identity == resultID && replacement.body == r.Payload.Body {
+			if staged, err := actionEntry(ex.from, ex.stage); err == nil && staged.Mode&unix.S_IFMT == unix.S_IFREG && staged.Nlink == 1 && fileIdentity(staged) == originalID &&
+				unix.Renameat2(ex.from, ex.stage, ex.from, ex.target, unix.RENAME_EXCHANGE) == nil {
+				restored, err := actionEntry(ex.from, ex.target)
+				if err != nil || fileIdentity(restored) != fileIdentity(staged) || restored.Mode&unix.S_IFMT != unix.S_IFREG || unix.Fsync(ex.from) != nil {
+					return fileError("uncertain", "Could not confirm the displaced file was safely restored")
+				}
 				return fileError("failed", "The file changed during replacement. Its changed version was put back.")
 			}
 		}
 		return fileError("uncertain", "The file changed during replacement. Inspect the target and retained staging file.")
 	}
 	stat, statErr := actionEntry(targetFD, target)
-	if statErr == nil && fileIdentity(stat) == r.Ref {
+	if statErr == nil && fileIdentity(stat) == resultID {
 		if isDirectory {
 			if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
 				return fileError("uncertain", "The resulting directory identity changed")
@@ -267,7 +277,7 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		return fileError("failed", "File changed after review. Prepare a new proposal.")
 	}
 	if isMove {
-		if current.identity != r.Ref {
+		if current.identity != resultID {
 			return fileError("failed", "Source changed after review")
 		}
 		err = unix.Renameat2(ex.from, ex.target, ex.to, ex.dest, unix.RENAME_NOREPLACE)
@@ -283,17 +293,20 @@ func (ex *fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
 		}
 	} else {
 		staged, checkErr := actionEntry(ex.from, ex.stage)
-		if checkErr != nil || fileIdentity(staged) != r.Ref {
+		if checkErr != nil || fileIdentity(staged) != resultID {
 			return fileError("uncertain", "The staged filesystem operation could not be identified")
 		}
 		if !isDirectory {
 			data, checkErr := readActionFile(ex.from, ex.stage)
-			if checkErr != nil || data.identity != r.Ref || data.body != r.Payload.Body {
+			if checkErr != nil || data.identity != resultID || data.body != r.Payload.Body {
 				return fileError("failed", "Staged document changed before application")
 			}
 		}
 		flag := uint(unix.RENAME_NOREPLACE)
 		if p.Expected != "" {
+			if originalID == "" {
+				return fileError("failed", "Prepare a fresh file proposal before resuming this older replacement")
+			}
 			flag = unix.RENAME_EXCHANGE
 		}
 		err = unix.Renameat2(ex.from, ex.stage, ex.from, ex.target, flag)
@@ -317,14 +330,15 @@ func (ex *fileExecution) cleanup(r runRecord, state string) {
 	if state == "uncertain" || r.Tool == "file.rename" || r.Tool == "file.move" {
 		return
 	}
+	resultID, _, _ := strings.Cut(r.Ref, "/")
 	if r.Tool == "file.mkdir" {
-		if staged, err := actionEntry(ex.from, ex.stage); err == nil && fileIdentity(staged) == r.Ref {
+		if staged, err := actionEntry(ex.from, ex.stage); err == nil && fileIdentity(staged) == resultID {
 			_ = unix.Unlinkat(ex.from, ex.stage, unix.AT_REMOVEDIR)
 		}
 		return
 	}
 	if staged, err := readActionFile(ex.from, ex.stage); err == nil &&
-		(staged.identity == r.Ref && staged.body == r.Payload.Body || state == "verified" && staged.version != "" && staged.version == r.Payload.File.Expected) {
+		(staged.identity == resultID && staged.body == r.Payload.Body || state == "verified" && staged.version != "" && staged.version == r.Payload.File.Expected) {
 		_ = unix.Unlinkat(ex.from, ex.stage, 0)
 	}
 }

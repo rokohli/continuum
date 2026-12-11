@@ -1,16 +1,19 @@
 "use client";
 
-import {useEffect, useState, type FormEvent} from "react";
+import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "react";
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
-import {api, date, pretty, safeLink, type Memory, type Settings, type Source} from "./api";
+import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
 import {ImportedConversation, ProjectTimelines} from "./imports";
 import "./memory.css";
 
 const views=["Graph","Timeline","Browse"] as const;
 type MemoryViewName=(typeof views)[number];
+type MemoryQuery={question:string;provider:string;entity:string;recentEntity?:string;from?:string;to?:string};
+type CloudDisclosure={endpoint:string;payload:string;token:string};
 type SearchAnswer={
   answer:string; citations:Source[]; results:Source[]; status:string; warning:string;
+  cloudDisclosure?:CloudDisclosure;
   context:{ambiguous?:boolean;projects?:{id:string;name:string}[]};
 };
 
@@ -46,56 +49,79 @@ export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id
 function MemorySearch({project}:{project:string}) {
   const [question,setQuestion]=useState(""),[filters,setFilters]=useState(false);
   const [provider,setProvider]=useState(""),[entity,setEntity]=useState(project),[from,setFrom]=useState(""),[to,setTo]=useState("");
-  const [cloudConsent,setCloudConsent]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
+  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
+  const [review,setReview]=useState<{input:MemoryQuery;disclosure:CloudDisclosure}>();
   const [answer,setAnswer]=useState<SearchAnswer>();
   const [showResults,setShowResults]=useState(false);
-  const settings=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const projects=useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects"),enabled:filters||!!entity});
   const scopedProject=projects.data?.find(item=>item.id===entity);
   const filterCount=Number(!!provider)+Number(!!entity)+Number(!!from)+Number(!!to);
-  useEffect(()=>{
+  const searchGeneration=useRef(0);
+  useLayoutEffect(()=>{
+    searchGeneration.current++;
     setEntity(project);
     setAnswer(undefined);
-    setCloudConsent(false);
+    setReview(undefined);
+    setError(undefined);
+    setBusy(false);
   },[project]);
-  async function search(event:FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function search(input:MemoryQuery, cloudApproval?:string) {
+    if (busy) return;
+    const generation=++searchGeneration.current;
     setBusy(true);
     setError(undefined);
+    setReview(undefined);
     try {
-      const result=await api<SearchAnswer>("memory/search","POST",{
-        question,provider,entity,
-        recentEntity:!answer?.context.ambiguous&&answer?.context.projects?.length===1?answer.context.projects[0].id:undefined,
-        from:from?new Date(from+"T00:00:00").toISOString():undefined,
-        to:to?new Date(to+"T00:00:00").toISOString():undefined,cloudConsent,
-      });
+      const result=await api<SearchAnswer>("memory/search","POST",{...input,cloudApproval});
+      if (generation!==searchGeneration.current) return;
       setAnswer(result);
       setShowResults(result.status==="sources");
-    } catch(error) {setError(error);} finally {setBusy(false);setCloudConsent(false);}
+      if(result.cloudDisclosure) setReview({input,disclosure:result.cloudDisclosure});
+    } catch(error) {
+      if (generation===searchGeneration.current) setError(error);
+    } finally {
+      if (generation===searchGeneration.current) setBusy(false);
+    }
+  }
+  function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void search({
+      question,provider,entity,
+      recentEntity:!answer?.context.ambiguous&&answer?.context.projects?.length===1?answer.context.projects[0].id:undefined,
+      from:from?new Date(from+"T00:00:00").toISOString():undefined,
+      to:to?new Date(to+"T00:00:00").toISOString():undefined,
+    });
   }
   return <section className="stack" aria-label="Search memory">
-    <form className="stack" onSubmit={search}>
+    <form className="stack" onSubmit={submit}>
       <div className="search-form">
-        <Input type="search" aria-label="Ask your memory" value={question} onChange={event=>{setQuestion(event.target.value);setCloudConsent(false);}}
+        <Input type="search" aria-label="Ask your memory" disabled={busy} value={question} onChange={event=>{setQuestion(event.target.value);setReview(undefined);}}
           placeholder="Search decisions, projects, and conversations" required maxLength={1000}/>
         <Button disabled={busy} type="submit">{busy?"Searching…":"Search"}</Button>
         <Button variant="ghost" type="button" aria-expanded={filters} onClick={()=>setFilters(!filters)}>Search filters{filterCount>0?" ("+filterCount+")":""}</Button>
       </div>
       {scopedProject&&!filters&&<p className="muted">Searching {scopedProject.name}</p>}
       {filters&&<div className="inline memory-filters">
-        <label className="field">Source<select value={provider} onChange={event=>{setProvider(event.target.value);setCloudConsent(false);}}>
+        <label className="field">Source<select disabled={busy} value={provider} onChange={event=>{setProvider(event.target.value);setReview(undefined);}}>
           <option value="">All sources</option>{Object.entries(providers).map(([id,name])=><option key={id} value={id}>{name}</option>)}
         </select></label>
-        {!!projects.data?.length&&<label className="field">Project<select value={entity} onChange={event=>{setEntity(event.target.value);setCloudConsent(false);}}>
+        {!!projects.data?.length&&<label className="field">Project<select disabled={busy} value={entity} onChange={event=>{setEntity(event.target.value);setReview(undefined);}}>
           <option value="">All projects</option>{projects.data.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>}
-        <label className="field">From<Input type="date" value={from} onChange={event=>{setFrom(event.target.value);setCloudConsent(false);}}/></label>
-        <label className="field">Before<Input type="date" value={to} onChange={event=>{setTo(event.target.value);setCloudConsent(false);}}/></label>
+        <label className="field">From<Input type="date" disabled={busy} value={from} onChange={event=>{setFrom(event.target.value);setReview(undefined);}}/></label>
+        <label className="field">Before<Input type="date" disabled={busy} value={to} onChange={event=>{setTo(event.target.value);setReview(undefined);}}/></label>
         <Problem error={projects.error}/>
       </div>}
-      {settings.data?.inference==="cloud"&&<label className="check"><input type="checkbox" checked={cloudConsent} onChange={event=>setCloudConsent(event.target.checked)}/>
-        Allow the cloud model to use this question and matching excerpts for this search</label>}
     </form>
+    {review&&<section className="answer stack" aria-label="Cloud disclosure review">
+      <h2>Review cloud synthesis</h2>
+      <p>This request will send the question and the passages below to {review.disclosure.endpoint} to order the supporting evidence.</p>
+      <pre className="preline break-words">{review.disclosure.payload}</pre>
+      <div className="inline">
+        <Button type="button" onClick={()=>void search(review.input,review.disclosure.token)}>Approve this request</Button>
+        <Button type="button" variant="ghost" onClick={()=>setReview(undefined)}>Keep local excerpts</Button>
+      </div>
+    </section>}
     <Problem error={error}/>
     {busy&&<p role="status" className="muted">Searching your memory…</p>}
     {answer&&<div className="answer stack" aria-live="polite">

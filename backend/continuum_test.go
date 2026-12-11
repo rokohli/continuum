@@ -410,6 +410,7 @@ func TestUncertainWriteRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
+	var run struct{ ID, Hash string }
 	var writes, reads int
 	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		mu.Lock()
@@ -420,7 +421,10 @@ func TestUncertainWriteRecovery(t *testing.T) {
 			return nil, fmt.Errorf("simulated network drop after provider accepted the send")
 		case strings.HasSuffix(r.URL.Path, "/messages"):
 			reads++
-			if reads == 1 {
+			if r.Method != http.MethodGet || !strings.Contains(r.URL.Query().Get("q"), "rfc822msgid:"+strings.Trim(mailKey(run.ID), "<>")) {
+				t.Fatalf("reconciliation did not search for the original sent message: %s %s", r.Method, r.URL)
+			}
+			if reads <= 4 {
 				return respond(200, "{}"), nil
 			}
 			return respond(200, `{"messages":[{"id":"provider-id"}]}`), nil
@@ -429,24 +433,57 @@ func TestUncertainWriteRecovery(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
 	})
-	var r struct{ ID, Hash string }
-	c.call("POST", "runs", map[string]any{"Tool": "email.send", "Connection": id, "Payload": action{To: "recipient@example.test", Subject: "Follow up", Body: "Hello"}}, 201, &r)
-	c.call("POST", "runs/"+r.ID+"/approve", map[string]string{"Hash": r.Hash}, 200, nil)
-	if err := a.workOne(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.db.Exec(ctx, `UPDATE jobs SET available_at=now(),lease_until=now()-interval '1 second' WHERE owner=$1 AND target=$2`, c.owner, r.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.workOne(ctx); err != nil {
-		t.Fatal(err)
+	c.call("POST", "runs", map[string]any{"Tool": "email.send", "Connection": id, "Payload": action{To: "recipient@example.test", Subject: "Follow up", Body: "Hello"}}, 201, &run)
+	c.call("POST", "runs/"+run.ID+"/approve", map[string]string{"Hash": run.Hash}, 200, nil)
+	for range 4 {
+		if err := a.workOne(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec(ctx, `UPDATE jobs SET available_at=now() WHERE owner=$1 AND target=$2 AND active`, c.owner, run.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var result struct {
-		State       string
-		ProviderRef string `json:"provider_ref"`
+		State        string
+		ProviderRef  string `json:"provider_ref"`
+		CanReconcile bool   `json:"can_reconcile"`
 	}
-	c.call("GET", "runs/"+r.ID, nil, 200, &result)
-	if writes != 1 || reads != 2 || result.State != "verified" || result.ProviderRef != "provider-id" {
+	path := "runs/" + run.ID
+	c.call("GET", path, nil, 200, &result)
+	if result.State != "uncertain" || !result.CanReconcile || writes != 1 || reads != 4 {
+		t.Fatalf("writes %d reads %d result %+v", writes, reads, result)
+	}
+
+	check := map[string]string{"Hash": run.Hash}
+	c.call("POST", path+"/reconcile", map[string]string{"Hash": strings.Repeat("0", 64)}, 409, nil)
+	other := register(t, a)
+	other.call("POST", path+"/reconcile", check, 404, nil)
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET scopes=$3 WHERE owner=$1 AND id=$2`, c.owner, id, gmailRead); err != nil {
+		t.Fatal(err)
+	}
+	c.call("GET", path, nil, 200, &result)
+	if result.CanReconcile {
+		t.Fatal("a revoked action scope should hide outcome recovery")
+	}
+	c.call("POST", path+"/reconcile", check, 409, nil)
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET scopes=$3,account='other@example.test' WHERE owner=$1 AND id=$2`, c.owner, id, gmailRead+" "+gmailSend); err != nil {
+		t.Fatal(err)
+	}
+	c.call("POST", path+"/reconcile", check, 409, nil)
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET account='owner@example.test' WHERE owner=$1 AND id=$2`, c.owner, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE runs SET execute_until=now()-interval '1 minute' WHERE owner=$1 AND id=$2`, c.owner, run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	c.call("POST", path+"/reconcile", check, 200, nil)
+	c.call("POST", path+"/reconcile", check, 409, nil)
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.call("GET", path, nil, 200, &result)
+	if writes != 1 || reads != 5 || result.State != "verified" || result.ProviderRef != "provider-id" || result.CanReconcile {
 		t.Fatalf("writes %d reads %d result %+v", writes, reads, result)
 	}
 }
@@ -563,7 +600,7 @@ func TestOllamaRemoteAliasRejectsPrivateContent(t *testing.T) {
 	if _, err := a.localModelIdentity(t.Context(), "remote-alias"); err == nil {
 		t.Fatal("remote alias accepted for embedding")
 	}
-	if _, err := a.answer(t.Context(), "", settings{Inference: "ollama", Model: "remote-alias"}, "What is in the file?", "supported", []answerEvidence{{Passage: "Private file fixture"}}, new(modelAnswerMetrics)); err == nil {
+	if _, err := a.answer(t.Context(), "", settings{Inference: "ollama", Model: "remote-alias"}, "What is in the file?", "supported", []answerEvidence{{Passage: "Private file fixture"}}, new(modelAnswerMetrics), "", new(*memoryDisclosure)); err == nil {
 		t.Fatal("remote alias accepted for file answers")
 	}
 	if calls != 2 {

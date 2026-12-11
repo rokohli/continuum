@@ -126,11 +126,12 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 }
 
 type workflowPreparation struct {
-	started      time.Time
-	readVersions map[string]string
-	project      string
-	calls        int
-	tokens       *int
+	started        time.Time
+	readVersions   map[string]string
+	project        string
+	calls          int
+	tokens         *int
+	manualApproval bool
 }
 
 func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {
@@ -305,6 +306,12 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		internal(w, err)
 		return
 	}
+	requestedPolicy := cfg.ApprovalPolicy
+	cfg.ApprovalPolicy, err = currentApprovalPolicy(ctx, tx, owner)
+	if err != nil {
+		internal(w, err)
+		return
+	}
 	plan := workflowPlan{Goal: req.Goal, Task: req.Task, TaskVersion: evidence.taskVersion, Source: evidence.evidence.ID, SourceHash: evidence.sourceHash, Version: 1, Completion: completion, Replaces: req.Replaces}
 	if req.ProjectReview {
 		// The file step seals the current checklist version. Its own write may refresh the index before Calendar runs.
@@ -383,16 +390,14 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	}
 	autoApproved := false
 	state := "awaiting_approval"
-	if err == nil && req.Suggestion == "" && policyAllowsWorkflow(cfg.ApprovalPolicy, steps) && len(plan.Steps) > 0 {
-		hasExternal := slices.ContainsFunc(steps, func(s preparedWorkflowStep) bool { return !isLocalPolicyTool(s.spec.Tool) })
-		allowed := true
-		if hasExternal && cfg.ApprovalPolicy == "full" {
-			var capped bool
-			capped, err = autoExternalCapReached(ctx, tx, owner)
-			if err == nil && capped {
-				allowed = false
+	if err == nil && !origin.manualApproval && req.Suggestion == "" && policyAllowsWorkflow(requestedPolicy, steps) && policyAllowsWorkflow(cfg.ApprovalPolicy, steps) {
+		externalActions := 0
+		for _, step := range steps {
+			if !isLocalPolicyTool(step.spec.Tool) {
+				externalActions++
 			}
 		}
+		allowed := true
 		if err == nil && allowed && coding {
 			var overlaps bool
 			overlaps, err = codingApprovalOverlaps(ctx, tx, owner, plan.ID, true)
@@ -405,9 +410,12 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				allowed = false
 			}
 		}
+		if err == nil && allowed && externalActions > 0 {
+			allowed, err = reserveAutomaticExternalActions(ctx, tx, owner, externalActions)
+		}
 		if err == nil && allowed {
 			policyTag := "local"
-			if hasExternal {
+			if externalActions > 0 {
 				policyTag = cfg.ApprovalPolicy
 			}
 			_, err = tx.Exec(ctx, `UPDATE workflows SET approved_hash=plan_hash,approved_at=now(),expires_at=least(expires_at,now()+interval '30 minutes') WHERE owner=$1 AND id=$2`, owner, plan.ID)

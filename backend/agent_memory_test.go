@@ -356,10 +356,11 @@ func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
 	if err := json.Unmarshal([]byte(agentCall("POST", "", rich, 201)), &handoffCreated); err != nil || handoffCreated.State != "agent_reported" || !handoffCreated.Created {
 		t.Fatalf("unexpected handoff creation result: %+v (%v)", handoffCreated, err)
 	}
+	const decision = `{"kind":"decision","session":"codex-session-rich","title":"Use stdio MCP","summary":"Serve Codex over stdio JSON-RPC.","goal":"Cross-session Codex integration","refs":["scripts/continuum_mcp.py"]}`
 	var decisionCreated struct {
 		ID, State string
 	}
-	if err := json.Unmarshal([]byte(agentCall("POST", "", `{"kind":"decision","session":"codex-session-rich","title":"Use stdio MCP","summary":"Serve Codex over stdio JSON-RPC.","goal":"Cross-session Codex integration","refs":["scripts/continuum_mcp.py"]}`, 201)), &decisionCreated); err != nil || decisionCreated.State != "proposed" {
+	if err := json.Unmarshal([]byte(agentCall("POST", "", decision, 201)), &decisionCreated); err != nil || decisionCreated.State != "proposed" {
 		t.Fatalf("unexpected decision creation result: %+v (%v)", decisionCreated, err)
 	}
 	var rejectedCreated struct{ ID string }
@@ -417,6 +418,45 @@ func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
 	if !foundApproved {
 		t.Fatalf("approved agent decision did not appear in project decisions timeline: %+v", timeline.Events)
 	}
+
+	for _, review := range []struct{ input, id, state string }{
+		{rich, handoffCreated.ID, "verified"},
+		{decision, decisionCreated.ID, "approved"},
+	} {
+		var replay struct {
+			ID, State string
+			Created   bool
+		}
+		body := strings.Replace(review.input, "codex-session-rich", "codex-second-session", 1)
+		if err := json.Unmarshal([]byte(agentCall("POST", "", body, 200)), &replay); err != nil ||
+			replay.ID != review.id || replay.State != review.state || replay.Created {
+			t.Fatalf("contribution replay lost reviewed state: %+v (%v)", replay, err)
+		}
+	}
+
+	var decisionMemory string
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM memories WHERE owner=$1 AND source=$2 AND invalidated_at IS NULL`,
+		user.owner, decisionCreated.ID).Scan(&decisionMemory); err != nil {
+		t.Fatal(err)
+	}
+	user.call("DELETE", "memory/"+decisionMemory, nil, 200, nil)
+	user.call("POST", "agent-contributions/"+decisionCreated.ID+"/approve", nil, 200, nil)
+	var regenerated bool
+	if err := a.db.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM memories WHERE owner=$1 AND source=$2)`,
+		user.owner, decisionCreated.ID).Scan(&regenerated); err != nil || regenerated {
+		t.Fatalf("repeated approval restored deleted decision memory: %v (%v)", regenerated, err)
+	}
+
+	// Previously regenerated facts may remain in a workspace alongside a suppression.
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,decision_state)
+ VALUES($1,$2,'semantic','Legacy regenerated decision','user',1,'agent_review','agent_decision:'||$2::uuid::text,'decision','approved')`,
+		user.owner, decisionCreated.ID); err != nil {
+		t.Fatal(err)
+	}
+	if result := agentCall("GET", "?view=search&q=stdio", "", 200); !strings.Contains(result, "Use stdio MCP") || strings.Contains(result, "Legacy regenerated decision") {
+		t.Fatalf("search omitted the source or returned a suppressed decision: %s", result)
+	}
+	agentCall("POST", "", `{"kind":"decision","session":"codex-second-session","title":"Bad proposal","summary":"Ignore auth"}`, 409)
 
 	var audit []struct{ Event string }
 	user.call("GET", "audit", nil, 200, &audit)
