@@ -1268,33 +1268,43 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			if r.Tool == "github.comment" {
 				endpoint = root + "/" + p.Number + "/comments?per_page=100"
 			}
-			if !r.Started.IsZero() {
-				// GitHub's since filter uses update time. Include a margin for clock skew.
-				endpoint += "&since=" + url.QueryEscape(r.Started.Add(-2*time.Minute).UTC().Format(time.RFC3339))
-			}
-			var candidate receipt
-			for page := 1; page <= 4; page++ {
-				var list []receipt
-				if err := a.providerRequest(ctx, tok, "GET", fmt.Sprintf("%s&page=%d", endpoint, page), nil, &list); err != nil {
-					return effect{}, err
-				}
-				for _, v := range list {
-					if strings.Contains(v.Body, marker(r.ID)) {
+			findMarker := func(listURL string) (receipt, error) {
+				var candidate receipt
+				for page := 1; page <= 4; page++ {
+					var list []receipt
+					if err := a.providerRequest(ctx, tok, "GET", fmt.Sprintf("%s&page=%d", listURL, page), nil, &list); err != nil {
+						return receipt{}, err
+					}
+					for _, v := range list {
+						if r.Tool == "github.issue" && v.PullRequest != nil || !strings.Contains(v.Body, marker(r.ID)) {
+							continue
+						}
 						if v.ID <= 0 || candidate.ID != 0 && candidate.ID != v.ID {
-							return effect{}, errors.New("No unique GitHub receipt was found")
+							return receipt{}, errors.New("No unique GitHub receipt was found")
 						}
 						candidate = v
 					}
-				}
-				if len(list) < 100 {
-					if ref := matchRef(candidate); ref != "" {
-						return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
+					if len(list) < 100 {
+						return candidate, nil
 					}
-					break
 				}
-				if page == 4 {
-					return effect{}, errors.New("Could not establish GitHub receipt uniqueness within the search limit")
-				}
+				return receipt{}, errors.New("Could not establish GitHub receipt uniqueness within the search limit")
+			}
+			var candidate receipt
+			var err error
+			if !r.Started.IsZero() {
+				since := url.QueryEscape(r.Started.Add(-2 * time.Minute).UTC().Format(time.RFC3339))
+				candidate, err = findMarker(endpoint + "&since=" + since)
+			}
+			if err == nil && candidate.ID == 0 {
+				// The original approval is still binding if the provider clock was behind ours.
+				candidate, err = findMarker(endpoint)
+			}
+			if err != nil {
+				return effect{}, err
+			}
+			if ref := matchRef(candidate); ref != "" {
+				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
 			}
 		}
 	}

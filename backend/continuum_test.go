@@ -519,7 +519,7 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			var run struct{ ID, Hash string }
-			writes, readbacks := 0, 0
+			writes, readbacks, unfiltered := 0, 0, 0
 			a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(r.URL.Path, "/freeBusy") {
 					return respond(200, `{"calendars":{"owner@example.test":{"busy":[]}}}`), nil
@@ -539,7 +539,11 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 					}
 					return nil, errors.New("simulated response lost after write")
 				}
-				readbacks++
+				if provider == "github" && !r.URL.Query().Has("since") {
+					unfiltered++
+				} else {
+					readbacks++
+				}
 				if readbacks == 1 {
 					return respond(404, "{}"), nil
 				}
@@ -608,13 +612,17 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 			}
 			c.call("GET", "runs/"+run.ID, nil, 200, &result)
 			ref := "42"
+			wantUnfiltered := 0
 			switch tool {
 			case "calendar.create":
 				ref = calendarID(run.ID)
+			case "github.issue":
+				wantUnfiltered = 1
 			case "github.comment":
 				ref = "77"
 			}
-			if writes != 1 || readbacks != 5 || result.State != "verified" || result.ProviderRef != ref || len(result.Events) < 3 {
+			if writes != 1 || readbacks != 5 || unfiltered != wantUnfiltered ||
+				result.State != "verified" || result.ProviderRef != ref || len(result.Events) < 3 {
 				t.Fatalf("recovery result: writes=%d readbacks=%d %+v", writes, readbacks, result)
 			}
 		})
@@ -652,6 +660,31 @@ func TestGitHubRecoveryRequiresUniqueReceiptAcrossPages(t *testing.T) {
 		if calls != 2 || duplicate && err == nil || !duplicate && (err != nil || result.ref != "1") {
 			t.Fatalf("unexpected paginated reconciliation: duplicate=%v calls=%d ref=%s err=%v", duplicate, calls, result.ref, err)
 		}
+	}
+}
+
+func TestGitHubRecoveryIgnoresPullRequestsAndHandlesClockSkew(t *testing.T) {
+	run := runRecord{ID: "fixture", Tool: "github.issue", Started: time.Now(),
+		Payload: action{Repository: "org/repo", Title: "Approved", Body: "Body"}}
+	calls := 0
+	a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 && req.URL.Query().Has("since") {
+			return respond(200, `[]`), nil
+		}
+		if calls != 2 || req.URL.Query().Has("since") {
+			t.Fatalf("expected one bounded fallback without the provider timestamp filter: %s", req.URL)
+		}
+		body := run.Payload.Body + "\n\n" + marker(run.ID)
+		data, _ := json.Marshal([]map[string]any{
+			{"id": 1, "number": 1, "title": run.Payload.Title, "body": body},
+			{"id": 2, "number": 2, "title": run.Payload.Title, "body": body, "pull_request": map[string]any{}},
+		})
+		return respond(200, string(data)), nil
+	})}}
+	result, err := a.reconcile(t.Context(), connection{}, "fixture", run)
+	if calls != 2 || err != nil || result.ref != "1" {
+		t.Fatalf("unexpected recovery after an empty filtered result: calls=%d ref=%s err=%v", calls, result.ref, err)
 	}
 }
 
