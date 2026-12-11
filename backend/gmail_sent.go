@@ -52,7 +52,7 @@ func matchesSentMail(m gmailMessage, r runRecord) bool {
 	for _, h := range part.Headers {
 		key := strings.ToLower(h.Name)
 		switch key {
-		case "to", "cc", "bcc", "subject", "message-id", "in-reply-to":
+		case "to", "cc", "bcc", "subject", "message-id", "in-reply-to", "references":
 			if _, duplicate := headers[key]; duplicate {
 				return false
 			}
@@ -62,6 +62,6 @@ func matchesSentMail(m gmailMessage, r runRecord) bool {
 	subject, err := new(mime.WordDecoder).DecodeHeader(headers["subject"])
 	// A known create receipt identifies the message even if Gmail rewrote the Message-ID.
 	return err == nil && subject == p.Subject && strings.EqualFold(headers["to"], p.To) &&
-		headers["cc"] == "" && headers["bcc"] == "" && headers["in-reply-to"] == p.ReplyTo &&
+		headers["cc"] == "" && headers["bcc"] == "" && headers["in-reply-to"] == p.ReplyTo && headers["references"] == p.ReplyTo &&
 		(r.Ref != "" || headers["message-id"] == mailKey(r.ID)) && (p.Thread == "" || m.ThreadId == p.Thread)
 }

@@ -22,7 +22,7 @@ func sentMailFixture(r runRecord) gmailMessage {
 		{"To", r.Payload.To}, {"Subject", mime.QEncoding.Encode("utf-8", r.Payload.Subject)}, {"Message-ID", mailKey(r.ID)},
 	}}
 	if r.Payload.ReplyTo != "" {
-		m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"In-Reply-To", r.Payload.ReplyTo})
+		m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"In-Reply-To", r.Payload.ReplyTo}, gmailHeader{"References", r.Payload.ReplyTo})
 	}
 	m.Payload.Body.Data = base64.RawURLEncoding.EncodeToString([]byte(r.Payload.Body))
 	return m
@@ -42,6 +42,7 @@ func TestGmailSentChecksApprovedFields(t *testing.T) {
 		{"subject", func(m *gmailMessage) { m.Payload.Headers[1].Value = "Changed subject" }},
 		{"message identity", func(m *gmailMessage) { m.Payload.Headers[2].Value = "<different@example.test>" }},
 		{"reply target", func(m *gmailMessage) { m.Payload.Headers[3].Value = "<different@example.test>" }},
+		{"references", func(m *gmailMessage) { m.Payload.Headers[4].Value = "<different@example.test>" }},
 		{"extra recipient", func(m *gmailMessage) {
 			m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"Bcc", "someone@example.test"})
 		}},

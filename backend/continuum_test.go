@@ -622,18 +622,23 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 }
 
 func TestGitHubRecoveryRequiresUniqueReceiptAcrossPages(t *testing.T) {
-	run := runRecord{ID: "fixture", Tool: "github.issue", Payload: action{Repository: "org/repo", Title: "Approved", Body: "Body"}}
+	run := runRecord{ID: "fixture", Tool: "github.issue", Started: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC),
+		Payload: action{Repository: "org/repo", Title: "Approved", Body: "Body"}}
 	for _, duplicate := range []bool{false, true} {
 		calls := 0
 		a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
 			calls++
-			if req.Method != http.MethodGet || req.URL.Query().Get("page") != fmt.Sprint(calls) {
+			if req.Method != http.MethodGet || req.URL.Query().Get("page") != fmt.Sprint(calls) ||
+				req.URL.Query().Get("since") != "2026-12-10T09:58:00Z" {
 				t.Fatalf("unexpected GitHub recovery request %s %s", req.Method, req.URL)
 			}
 			if calls == 2 && !duplicate {
 				return respond(200, `[]`), nil
 			}
 			row := map[string]any{"id": calls, "number": calls, "title": run.Payload.Title, "body": run.Payload.Body + "\n\n" + marker(run.ID)}
+			if calls == 2 {
+				row["body"] = "Edited body\n\n" + marker(run.ID)
+			}
 			size := 1
 			if calls == 1 {
 				size = 100

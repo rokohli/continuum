@@ -50,7 +50,7 @@ type action struct {
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
 	Payload                                             action
-	Expires                                             time.Time
+	Expires, Started                                    time.Time
 	Workflow, ReviewedAccount                           string
 	CheckCodingReceipt, Automatic                       bool
 }
@@ -1266,25 +1266,29 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
 			if r.Tool == "github.comment" {
-				endpoint = root + "/" + p.Number + "/comments?per_page=100&sort=created&direction=desc"
+				endpoint = root + "/" + p.Number + "/comments?per_page=100"
 			}
-			var recovered effect
+			if !r.Started.IsZero() {
+				// GitHub's since filter uses update time. Include a margin for clock skew.
+				endpoint += "&since=" + url.QueryEscape(r.Started.Add(-2*time.Minute).UTC().Format(time.RFC3339))
+			}
+			var candidate receipt
 			for page := 1; page <= 4; page++ {
 				var list []receipt
 				if err := a.providerRequest(ctx, tok, "GET", fmt.Sprintf("%s&page=%d", endpoint, page), nil, &list); err != nil {
 					return effect{}, err
 				}
 				for _, v := range list {
-					if ref := matchRef(v); ref != "" {
-						if recovered.ref != "" {
+					if strings.Contains(v.Body, marker(r.ID)) {
+						if v.ID <= 0 || candidate.ID != 0 && candidate.ID != v.ID {
 							return effect{}, errors.New("No unique GitHub receipt was found")
 						}
-						recovered = effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": v.HTMLURL}}
+						candidate = v
 					}
 				}
 				if len(list) < 100 {
-					if recovered.ref != "" {
-						return recovered, nil
+					if ref := matchRef(candidate); ref != "" {
+						return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
 					}
 					break
 				}

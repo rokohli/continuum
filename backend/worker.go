@@ -332,15 +332,19 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,coalesce(workflow::text,''),reviewed_account,tool='coding.run' AND workflow_retries>0
+	var started *time.Time
+	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,started_at,coalesce(workflow::text,''),reviewed_account,tool='coding.run' AND workflow_retries>0
  FROM runs WHERE owner=$1 AND id=$2 AND EXISTS (
  SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()
- ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &r.Workflow, &r.ReviewedAccount, &r.CheckCodingReceipt)
+ ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &started, &r.Workflow, &r.ReviewedAccount, &r.CheckCodingReceipt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if started != nil {
+		r.Started = *started
 	}
 	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && r.Tool == "coding.run") {
 		return nil
@@ -395,7 +399,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 			}
 			return tx.Commit(ctx)
 		}
-		if _, err = tx.Exec(ctx, `UPDATE runs SET state='executing',started_at=now() WHERE owner=$1 AND id=$2`, r.Owner, r.ID); err != nil {
+		if err = tx.QueryRow(ctx, `UPDATE runs SET state='executing',started_at=now() WHERE owner=$1 AND id=$2 RETURNING started_at`, r.Owner, r.ID).Scan(&r.Started); err != nil {
 			return err
 		}
 		if err = event(ctx, tx, r.Owner, r.ID, "executing", map[string]string{"tool": r.Tool}); err != nil {
