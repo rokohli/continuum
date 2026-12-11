@@ -355,7 +355,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	project := scope.Projects[0]
 	rows, err := a.db.Query(ctx, `SELECT DISTINCT ON (s.metadata->>'FilePath') s.id,s.title,s.url,s.metadata->>'FilePath'
  FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
+ WHERE x.owner=$1 AND x.entity=$2 AND NOT s.suppressed AND `+activeRelationship+`
  AND s.kind='local_file' AND s.metadata->>'FilePath' ~* '(^|/)checklist\.(md|txt)$'
  ORDER BY s.metadata->>'FilePath',s.id LIMIT 8`, owner, project.ID)
 	if err != nil {
@@ -410,7 +410,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
  WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
- AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
+ AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND `+activeRelationship+`)
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3
  ORDER BY row_number() OVER (PARTITION BY CASE WHEN s.kind IN('ai_conversation','ai_summary') THEN 'discussion' ELSE s.kind END
  ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s

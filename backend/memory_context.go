@@ -34,12 +34,12 @@ func (a *app) resolveSearchContext(ctx context.Context, owner, question, selecte
  FROM entities e
  LEFT JOIN LATERAL (
  SELECT s.body,s.id::text AS source FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (x.owner,x.entity)=(e.owner,e.id) AND x.relationship<>'excluded' AND NOT s.suppressed
+ WHERE (x.owner,x.entity)=(e.owner,e.id) AND NOT s.suppressed AND `+activeRelationship+`
  AND (x.relationship='confirmed' OR s.metadata->>'Role'='user') AND s.body ~* '(^|\n)[[:blank:]]*(alias|formerly):'
  ORDER BY s.id LIMIT 20) aliases ON true
  WHERE e.owner=$1 AND (e.id::text=$2 OR e.kind IN ('project','repository') AND EXISTS(
  SELECT 1 FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (x.owner,x.entity)=(e.owner,e.id) AND x.relationship<>'excluded' AND NOT s.suppressed))
+ WHERE (x.owner,x.entity)=(e.owner,e.id) AND NOT s.suppressed AND `+activeRelationship+`))
  ORDER BY e.id,aliases.source`, owner, selected)
 	if err != nil {
 		return searchContext{}, err

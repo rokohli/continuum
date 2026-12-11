@@ -63,6 +63,14 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
  VALUES($1,$2,$3,$4,$3,$5,'',now(),'{}','fixture-evidence') RETURNING id`, f.user.owner, f.files, item.title, item.kind, item.body).Scan(&id))
 		f.check(linkImportProject(ctx, tx, f.user.owner, id, "Atlas", "confirmed"))
 	}
+	_, err = tx.Exec(ctx, `WITH notes AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES ($1,$2,'old-checklist','local_file','Revoked checklist','Unlinked checklist contents','',now(),'{"FilePath":"old/checklist.md"}','revoked-checklist'),
+ ($1,$2,'old-notes','local_file','Revoked notes','Unlinked notes contents','',now(),'{}','revoked-notes') RETURNING owner,id
+ ) INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT n.owner,n.id,e.id,r.relationship FROM notes n JOIN entities e ON e.owner=n.owner AND e.identifier='atlas'
+ CROSS JOIN (VALUES ('import'),('excluded')) r(relationship)`, f.user.owner, f.files)
+	f.check(err)
 	_, err = tx.Exec(ctx, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
  SELECT s.owner,s.id,'semantic',v.statement,'observed_statement',.75,'fixture',v.statement,'decision','database','atlas','approved',v.fact_at::date
  FROM sources s JOIN (VALUES ('Atlas discussion','We decided to use MySQL for the database.','2026-10-01'),
@@ -118,8 +126,8 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 				t.Fatalf("project context did not contain %q", text)
 			}
 		}
-		if strings.Contains(string(raw), "Unrelated private task") {
-			t.Fatal("unrelated project reached the planner")
+		if strings.Contains(string(raw), "Unrelated private task") || strings.Contains(string(raw), "Unlinked notes contents") {
+			t.Fatal("unrelated or revoked project evidence reached the planner")
 		}
 		if strings.Contains(string(raw), "We decided to use MySQL for the database.") == superseded {
 			t.Fatal("decision resolution was not reflected in the planner evidence")

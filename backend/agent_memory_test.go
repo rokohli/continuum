@@ -297,6 +297,65 @@ func TestPlanningEvidenceOmitsPersonalMail(t *testing.T) {
 	}
 }
 
+func TestProjectPlanningAndSearchHonorRevokedEvidence(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	at := time.Now().UTC()
+	evidenceCorpus(t, a, user, []evidenceFixture{
+		{"Atlas", "Scanner current", "The scanner passes calibration.", "user", "files", at},
+		{"Atlas", "Scanner unlinked", "Formerly: Abandoned Atlas Alias\nThe scanner uses the removed prism.", "user", "files", at},
+		{"Atlas", "Scanner suppressed", "The scanner needs a secret replacement.", "user", "files", at},
+	})
+	_, err := a.db.Exec(ctx, `WITH stale_link AS (
+ UPDATE source_entities x SET relationship='import' FROM sources s
+ WHERE (x.owner,x.source)=(s.owner,s.id) AND s.owner=$1 AND s.title='Scanner unlinked' RETURNING x.*
+ ), revoked AS (
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT owner,source,entity,'excluded' FROM stale_link
+ ), suppressed AS (
+ UPDATE sources SET suppressed=true WHERE owner=$1 AND title='Scanner suppressed'
+ ), tasks_for_sources AS (
+ INSERT INTO tasks(owner,title,project,status,origin)
+ SELECT owner,title||' task','Atlas','open','files' FROM sources WHERE owner=$1 RETURNING owner,id,title
+ ) INSERT INTO task_evidence(owner,task,source)
+ SELECT t.owner,t.id,s.id FROM tasks_for_sources t JOIN sources s ON (s.owner,s.title||' task')=(t.owner,t.title)`, user.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := a.resolveSearchContext(ctx, user.owner, "Atlas", "", "")
+	if err != nil || len(project.Projects) != 1 {
+		t.Fatalf("expected the project with current evidence: %+v (%v)", project, err)
+	}
+	oldAlias, err := a.resolveSearchContext(ctx, user.owner, "Abandoned Atlas Alias", "", "")
+	if err != nil || oldAlias.Method == "documented_alias" {
+		t.Fatalf("a revoked source still supplies a project alias: %+v (%v)", oldAlias, err)
+	}
+	var results json.RawMessage
+	user.call("POST", "memory/search", map[string]string{"question": "scanner calibration", "entity": project.Projects[0].ID}, 200, &results)
+	plan, err := a.planningEvidence(ctx, user.owner, "Update the Atlas scanner notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range map[string]json.RawMessage{"scoped search": results, "planning evidence": plan} {
+		if !strings.Contains(string(raw), "Scanner current") || strings.Contains(string(raw), "Scanner unlinked") ||
+			strings.Contains(string(raw), "Scanner suppressed") {
+			t.Fatalf("%s returned the wrong project evidence: %s", name, raw)
+		}
+	}
+	if !strings.Contains(string(plan), "Scanner current task") {
+		t.Fatalf("a task with current evidence was omitted: %s", plan)
+	}
+	var unlinked string
+	if err := a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND title='Scanner unlinked'`, user.owner).Scan(&unlinked); err != nil {
+		t.Fatal(err)
+	}
+	user.call("PATCH", "sources/"+unlinked+"/project", map[string]string{"project": "Atlas"}, 200, nil)
+	plan, err = a.planningEvidence(ctx, user.owner, "Update the Atlas scanner notes")
+	if err != nil || !strings.Contains(string(plan), "Scanner unlinked task") {
+		t.Fatalf("explicit project confirmation did not restore evidence: %s (%v)", plan, err)
+	}
+}
+
 func TestAgentMemoryHardeningAndPromotion(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)

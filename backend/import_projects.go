@@ -11,7 +11,7 @@ func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
  min(s.occurred_at) FILTER(WHERE s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL) first_discussed
  FROM entities e JOIN source_entities x ON (x.owner,x.entity)=(e.owner,e.id)
  JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE e.owner=$1 AND e.kind IN ('repository','project') AND NOT s.suppressed AND x.relationship<>'excluded'
+ WHERE e.owner=$1 AND e.kind IN ('repository','project') AND NOT s.suppressed AND `+activeRelationship+`
  GROUP BY e.id ORDER BY e.name,e.id LIMIT 100 OFFSET $2)p`, uid(r), queryOffset(r))
 }
 
