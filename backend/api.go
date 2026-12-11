@@ -335,13 +335,14 @@ func (a *app) updateTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid task fields")
 		return
 	}
-	a.query(w, r, `WITH old AS(SELECT id,status FROM tasks WHERE owner=$1 AND id=$2 AND (status<>'historical_candidate' OR $3 IN('','open','dismissed')) FOR UPDATE),
+	a.query(w, r, `WITH old AS(SELECT id,status,project FROM tasks WHERE owner=$1 AND id=$2 AND (status<>'historical_candidate' OR $3 IN('','open','dismissed')) FOR UPDATE),
  t AS(UPDATE tasks SET status=coalesce(nullif($3,''),tasks.status), title=coalesce(nullif($4,''),title),
- description=CASE WHEN $4='' THEN description ELSE $5 END, project=CASE WHEN $4='' THEN project ELSE $6 END,
+ description=CASE WHEN $4='' THEN description ELSE $5 END, project=CASE WHEN $4='' THEN tasks.project ELSE $6 END,
  kind=coalesce(nullif($7,''),kind),priority=coalesce(nullif($8,0),priority),due_at=CASE WHEN $4='' THEN due_at ELSE $9 END,updated_at=now() 
- FROM old WHERE tasks.id=old.id RETURNING tasks.*, old.status AS prior),
- event AS(INSERT INTO task_events(owner,task,status,reason) SELECT owner,id,status,'Updated by user' FROM t WHERE prior<>status)
- SELECT to_jsonb(t)-'owner'-'prior'-'mail_actionable' FROM t`, uid(r), sqlID(r), p.Status, p.Title, p.Description, p.Project, p.Kind, p.Priority, p.DueAt)
+ FROM old WHERE tasks.id=old.id RETURNING tasks.*, old.status AS prior, old.project<>tasks.project AS project_changed),
+ event AS(INSERT INTO task_events(owner,task,status,reason) SELECT owner,id,status,'Updated by user' FROM t WHERE prior<>status),
+ assignment AS(INSERT INTO task_events(owner,task,status,reason) SELECT owner,id,status,'Project assigned by owner' FROM t WHERE project_changed)
+ SELECT to_jsonb(t)-'owner'-'prior'-'project_changed'-'mail_actionable' FROM t`, uid(r), sqlID(r), p.Status, p.Title, p.Description, p.Project, p.Kind, p.Priority, p.DueAt)
 }
 func (a *app) taskDetail(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT to_jsonb(t)-'owner'-'dedup_key'-'mail_actionable'||jsonb_build_object(

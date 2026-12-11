@@ -750,18 +750,21 @@ func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.Ra
 	}
 	project := scope.Projects[0]
 	var raw json.RawMessage
-	err = a.db.QueryRow(ctx, `SELECT jsonb_build_object(
+	err = a.db.QueryRow(ctx, `WITH p AS (SELECT lower(identifier) AS identifier FROM entities WHERE owner=$1 AND id=$2)
+ SELECT jsonb_build_object(
  'project',$3::text,
  'tasks',(SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
- SELECT title,status FROM tasks task
+ SELECT title,status FROM tasks task CROSS JOIN p
  WHERE task.owner=$1 AND task.origin NOT IN('demo','gmail','calendar') AND task.status NOT IN('dismissed','historical_candidate','suggested')
- AND ((task.origin='manual' AND lower(task.project)=(SELECT lower(identifier) FROM entities WHERE owner=$1 AND id=$2))
- OR EXISTS(SELECT 1 FROM task_evidence te JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
- JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
- WHERE (te.owner,te.task)=(task.owner,task.id) AND x.entity=$2 AND NOT s.suppressed
+ AND ((lower(task.project)=p.identifier AND (task.origin='manual' OR EXISTS(
+ SELECT 1 FROM task_events ev WHERE (ev.owner,ev.task)=(task.owner,task.id) AND ev.reason='Project assigned by owner')))
+ OR EXISTS(SELECT 1 FROM task_evidence te JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
+ WHERE (te.owner,te.task)=(task.owner,task.id) AND NOT s.suppressed
  AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
- AND `+activeRelationship+`))
+ AND (EXISTS (SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$2) AND `+activeRelationship+`)
+ OR (lower(task.project)=p.identifier AND NOT EXISTS (SELECT 1 FROM source_entities x
+ WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$2) AND x.relationship='excluded')))))
  ORDER BY (status='completed'),task.updated_at DESC,task.id LIMIT 6)t),
  'sources',(SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.kind,s.title,left(s.body,400) AS excerpt,coalesce(s.metadata->>'State','') AS state
