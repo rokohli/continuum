@@ -669,8 +669,8 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  coalesce(s.metadata->>'State','') state, linked.ids projects, s.body raw_body,
  coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id, s.xmin::text version
  FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
- LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT se.entity::text ORDER BY se.entity::text),'{}') ids
- FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id) AND se.relationship<>'excluded') linked ON true
+ LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text),'{}') ids
+ FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND `+activeRelationship+`) linked ON true
  LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user' ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
  LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,max(m.fact_at) fact_at,
  jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)

@@ -753,17 +753,14 @@ func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.Ra
 	err = a.db.QueryRow(ctx, `SELECT jsonb_build_object(
  'project',$3::text,
  'tasks',(SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
- SELECT title,status FROM tasks task
- WHERE task.owner=$1 AND task.origin<>'demo' AND task.status NOT IN('dismissed','historical_candidate','suggested')
- AND (lower(task.project)=(SELECT lower(identifier) FROM entities WHERE owner=$1 AND id=$2)
- OR EXISTS(SELECT 1 FROM task_evidence te JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
- WHERE (te.owner,te.task)=(task.owner,task.id) AND x.entity=$2 AND x.relationship<>'excluded'))
- ORDER BY (status='completed'),task.updated_at DESC,task.id LIMIT 6)t),
+ SELECT t.title,t.status FROM tasks t JOIN entities e ON (t.owner,e.id)=(e.owner,$2)
+ WHERE e.owner=$1 AND `+projectReviewTaskScope+`
+ ORDER BY (t.status='completed'),t.updated_at DESC,t.id LIMIT 6)t),
  'sources',(SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.kind,s.title,left(s.body,400) AS excerpt,coalesce(s.metadata->>'State','') AS state
  FROM sources s WHERE s.owner=$1 AND NOT s.suppressed
  AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision')
- AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=$2 AND x.relationship<>'excluded')
+ AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=$2 AND `+activeRelationship+`)
  ORDER BY s.occurred_at DESC,s.id LIMIT 6)s))`, owner, project.ID, project.Name).Scan(&raw)
 	return raw, err
 }

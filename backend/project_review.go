@@ -110,14 +110,20 @@ type reviewRecord struct {
 type reviewTask struct{ ID, Title, Status, Hash string }
 
 // Both preparation and execution require the task to belong to this project.
-const projectReviewTaskScope = `t.owner=e.owner AND t.origin<>'demo'
+const projectReviewTaskScope = `t.owner=e.owner AND t.origin NOT IN('demo','gmail','calendar')
  AND t.status NOT IN('dismissed','historical_candidate','suggested')
- AND (lower(t.project)=e.identifier OR EXISTS(SELECT 1 FROM task_evidence te
+ AND ((lower(t.project)=lower(e.identifier) AND (t.origin='manual' OR EXISTS(
+ SELECT 1 FROM task_events ev WHERE (ev.owner,ev.task)=(t.owner,t.id) AND ev.reason='Task title edited by owner')))
+ OR EXISTS(SELECT 1 FROM task_evidence te
  JOIN source_entities x ON (x.owner,x.source)=(te.owner,te.source)
  JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND x.entity=e.id AND x.relationship<>'excluded' AND NOT s.suppressed
- AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))))`
+ JOIN entities linked_project ON (linked_project.owner,linked_project.id)=(x.owner,x.entity)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND linked_project.kind IN('project','repository')
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
+ AND ` + activeRelationship + `
+ AND (x.entity=e.id OR (lower(t.project)=lower(e.identifier) AND NOT EXISTS (SELECT 1 FROM source_entities excluded
+ WHERE (excluded.owner,excluded.source,excluded.entity)=(s.owner,s.id,e.id) AND excluded.relationship='excluded')))))`
 
 const projectReviewTaskHash = `encode(sha256(convert_to(jsonb_build_array(t.title,t.status,t.updated_at AT TIME ZONE 'UTC')::text,'UTF8')),'hex')`
 
@@ -355,7 +361,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	project := scope.Projects[0]
 	rows, err := a.db.Query(ctx, `SELECT DISTINCT ON (s.metadata->>'FilePath') s.id,s.title,s.url,s.metadata->>'FilePath'
  FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE x.owner=$1 AND x.entity=$2 AND x.relationship<>'excluded' AND NOT s.suppressed
+ WHERE x.owner=$1 AND x.entity=$2 AND NOT s.suppressed AND `+activeRelationship+`
  AND s.kind='local_file' AND s.metadata->>'FilePath' ~* '(^|/)checklist\.(md|txt)$'
  ORDER BY s.metadata->>'FilePath',s.id LIMIT 8`, owner, project.ID)
 	if err != nil {
@@ -410,7 +416,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
  WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
- AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND x.relationship<>'excluded')
+ AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND `+activeRelationship+`)
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3
  ORDER BY row_number() OVER (PARTITION BY CASE WHEN s.kind IN('ai_conversation','ai_summary') THEN 'discussion' ELSE s.kind END
  ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s
