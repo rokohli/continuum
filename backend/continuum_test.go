@@ -519,7 +519,7 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			var run struct{ ID, Hash string }
-			writes, readbacks, unfiltered := 0, 0, 0
+			writes, readbacks, fallbackReads := 0, 0, 0
 			a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(r.URL.Path, "/freeBusy") {
 					return respond(200, `{"calendars":{"owner@example.test":{"busy":[]}}}`), nil
@@ -539,8 +539,9 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 					}
 					return nil, errors.New("simulated response lost after write")
 				}
-				if provider == "github" && !r.URL.Query().Has("since") {
-					unfiltered++
+				since, _ := time.Parse(time.RFC3339, r.URL.Query().Get("since"))
+				if provider == "github" && since.Before(time.Now().Add(-time.Hour)) {
+					fallbackReads++
 				} else {
 					readbacks++
 				}
@@ -612,16 +613,16 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 			}
 			c.call("GET", "runs/"+run.ID, nil, 200, &result)
 			ref := "42"
-			wantUnfiltered := 0
+			wantFallbackReads := 0
 			switch tool {
 			case "calendar.create":
 				ref = calendarID(run.ID)
 			case "github.issue":
-				wantUnfiltered = 1
+				wantFallbackReads = 1
 			case "github.comment":
 				ref = "77"
 			}
-			if writes != 1 || readbacks != 5 || unfiltered != wantUnfiltered ||
+			if writes != 1 || readbacks != 5 || fallbackReads != wantFallbackReads ||
 				result.State != "verified" || result.ProviderRef != ref || len(result.Events) < 3 {
 				t.Fatalf("recovery result: writes=%d readbacks=%d %+v", writes, readbacks, result)
 			}
@@ -664,16 +665,16 @@ func TestGitHubRecoveryRequiresUniqueReceiptAcrossPages(t *testing.T) {
 }
 
 func TestGitHubRecoveryIgnoresPullRequestsAndHandlesClockSkew(t *testing.T) {
-	run := runRecord{ID: "fixture", Tool: "github.issue", Started: time.Now(),
+	run := runRecord{ID: "fixture", Tool: "github.issue", Started: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC),
 		Payload: action{Repository: "org/repo", Title: "Approved", Body: "Body"}}
 	calls := 0
 	a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
 		calls++
-		if calls == 1 && req.URL.Query().Has("since") {
+		if calls == 1 && req.URL.Query().Get("since") == "2026-12-10T09:58:00Z" {
 			return respond(200, `[]`), nil
 		}
-		if calls != 2 || req.URL.Query().Has("since") {
-			t.Fatalf("expected one bounded fallback without the provider timestamp filter: %s", req.URL)
+		if calls != 2 || req.URL.Query().Get("since") != "2026-12-09T10:00:00Z" {
+			t.Fatalf("expected one bounded fallback with a wider timestamp filter: %s", req.URL)
 		}
 		body := run.Payload.Body + "\n\n" + marker(run.ID)
 		data, _ := json.Marshal([]map[string]any{

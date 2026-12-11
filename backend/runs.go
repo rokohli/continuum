@@ -1290,15 +1290,18 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				}
 				return receipt{}, errors.New("Could not establish GitHub receipt uniqueness within the search limit")
 			}
-			var candidate receipt
-			var err error
-			if !r.Started.IsZero() {
-				since := url.QueryEscape(r.Started.Add(-2 * time.Minute).UTC().Format(time.RFC3339))
-				candidate, err = findMarker(endpoint + "&since=" + since)
+			scanURL := func(skew time.Duration) string {
+				since := url.QueryEscape(r.Started.Add(-skew).UTC().Format(time.RFC3339))
+				return endpoint + "&since=" + since
 			}
-			if err == nil && candidate.ID == 0 {
-				// The original approval is still binding if the provider clock was behind ours.
-				candidate, err = findMarker(endpoint)
+			lookup := endpoint
+			if !r.Started.IsZero() {
+				lookup = scanURL(2 * time.Minute)
+			}
+			candidate, err := findMarker(lookup)
+			if !r.Started.IsZero() && err == nil && candidate.ID == 0 {
+				// Keep unrelated history out of the fallback for a skewed provider clock.
+				candidate, err = findMarker(scanURL(24 * time.Hour))
 			}
 			if err != nil {
 				return effect{}, err
