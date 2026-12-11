@@ -429,7 +429,13 @@ func TestUncertainWriteRecovery(t *testing.T) {
 			}
 			return respond(200, `{"messages":[{"id":"provider-id"}]}`), nil
 		case strings.HasSuffix(r.URL.Path, "/messages/provider-id"):
-			return respond(200, `{"id":"provider-id","threadId":"t","labelIds":["SENT"]}`), nil
+			if r.URL.Query().Get("format") != "full" {
+				t.Fatal("expected full Gmail Sent fields")
+			}
+			body, _ := json.Marshal(sentMailFixture(runRecord{ID: run.ID, Payload: action{
+				To: "recipient@example.test", Subject: "Follow up", Body: "Hello",
+			}}))
+			return respond(200, string(body)), nil
 		}
 		return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
 	})
@@ -489,18 +495,21 @@ func TestUncertainWriteRecovery(t *testing.T) {
 }
 
 func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
-	for _, provider := range []string{"calendar", "github"} {
-		t.Run(provider, func(t *testing.T) {
+	for _, tool := range []string{"calendar.create", "github.issue", "github.comment"} {
+		t.Run(tool, func(t *testing.T) {
 			a := fixtureApp(t)
 			c := register(t, a)
 			ctx := t.Context()
-			tool, scopes, selected := "github.issue", "", "org/repo"
+			provider, scopes, selected := "github", "", "org/repo"
 			start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 			p := action{Repository: "org/repo", Title: "Approved title", Body: "Approved body"}
-			if provider == "calendar" {
-				tool, scopes, selected = "calendar.create", calendarWrite, "primary"
+			switch tool {
+			case "calendar.create":
+				provider, scopes, selected = "calendar", calendarWrite, "primary"
 				p.Repository, p.Calendar, p.Timezone = "", selected, "UTC"
 				p.Start, p.End = start.Format(time.RFC3339), start.Add(time.Hour).Format(time.RFC3339)
+			case "github.comment":
+				p.Number, p.Title = "42", ""
 			}
 			credential, _ := json.Marshal(token{Access: "fixture"})
 			config, _ := json.Marshal(connectionConfig{Selected: []string{selected}})
@@ -535,9 +544,40 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 					return respond(404, "{}"), nil
 				}
 				if provider == "calendar" {
-					return respond(200, fmt.Sprintf(`{"id":%q,"status":"confirmed","extendedProperties":{"private":{"continuum":%q}}}`, calendarID(run.ID), run.ID)), nil
+					body, end := p.Body, p.End
+					attendees := []map[string]string{}
+					switch readbacks {
+					case 2:
+						body = "Changed description"
+					case 3:
+						end = start.Add(30 * time.Minute).Format(time.RFC3339)
+					case 4:
+						attendees = append(attendees, map[string]string{"email": "unapproved@example.test"})
+					}
+					result, _ := json.Marshal(map[string]any{
+						"id": calendarID(run.ID), "status": "confirmed", "summary": p.Title, "description": body,
+						"start": map[string]string{"dateTime": p.Start}, "end": map[string]string{"dateTime": end},
+						"attendees": attendees, "extendedProperties": map[string]any{"private": map[string]string{"continuum": run.ID}},
+					})
+					return respond(200, string(result)), nil
 				}
-				return respond(200, fmt.Sprintf(`[{"id":77,"number":42,"body":%q}]`, p.Body+"\n\n"+marker(run.ID))), nil
+				body := p.Body + "\n\n" + marker(run.ID)
+				row := map[string]any{"id": 77, "number": 42, "title": p.Title, "body": body, "issue_url": ghBase + "/repos/org/repo/issues/42"}
+				list := []map[string]any{row}
+				switch readbacks {
+				case 2:
+					row["body"] = "Changed body\n\n" + marker(run.ID)
+				case 3:
+					list = append(list, map[string]any{"id": 78, "number": 43, "title": p.Title, "body": body, "issue_url": row["issue_url"]})
+				case 4:
+					if tool == "github.comment" {
+						row["issue_url"] = ghBase + "/repos/org/repo/issues/43"
+					} else {
+						row["pull_request"] = map[string]string{"url": ghBase + "/repos/org/repo/pulls/42"}
+					}
+				}
+				result, _ := json.Marshal(list)
+				return respond(200, string(result)), nil
 			})
 			c.call("POST", "runs", map[string]any{"tool": tool, "connection": conn, "payload": p}, 201, &run)
 			c.call("POST", "runs/"+run.ID+"/approve", map[string]string{"hash": strings.Repeat("0", 64)}, 409, nil)
@@ -545,14 +585,13 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 				t.Fatalf("unapproved write: %d %v", writes, err)
 			}
 			c.call("POST", "runs/"+run.ID+"/approve", map[string]string{"hash": run.Hash}, 200, nil)
-			if err := a.workOne(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := a.db.Exec(ctx, `UPDATE jobs SET available_at=now() WHERE owner=$1 AND target=$2`, c.owner, run.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.workOne(ctx); err != nil {
-				t.Fatal(err)
+			for range 4 {
+				if err := a.workOne(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.db.Exec(ctx, `UPDATE jobs SET available_at=now() WHERE owner=$1 AND target=$2 AND active`, c.owner, run.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var result struct {
 				State       string
@@ -560,14 +599,68 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 				Events      []struct{ Stage string }
 			}
 			c.call("GET", "runs/"+run.ID, nil, 200, &result)
-			ref := "42"
-			if provider == "calendar" {
-				ref = calendarID(run.ID)
+			if result.State != "uncertain" || writes != 1 || readbacks != 4 {
+				t.Fatalf("mismatched receipt must stay uncertain: writes=%d readbacks=%d %+v", writes, readbacks, result)
 			}
-			if writes != 1 || readbacks != 2 || result.State != "verified" || result.ProviderRef != ref || len(result.Events) < 3 {
+			c.call("POST", "runs/"+run.ID+"/reconcile", map[string]string{"hash": run.Hash}, 200, nil)
+			if err := a.workOne(ctx); err != nil {
+				t.Fatal(err)
+			}
+			c.call("GET", "runs/"+run.ID, nil, 200, &result)
+			ref := "42"
+			switch tool {
+			case "calendar.create":
+				ref = calendarID(run.ID)
+			case "github.comment":
+				ref = "77"
+			}
+			if writes != 1 || readbacks != 5 || result.State != "verified" || result.ProviderRef != ref || len(result.Events) < 3 {
 				t.Fatalf("recovery result: writes=%d readbacks=%d %+v", writes, readbacks, result)
 			}
 		})
+	}
+}
+
+func TestGitHubRecoveryRequiresUniqueReceiptAcrossPages(t *testing.T) {
+	run := runRecord{ID: "fixture", Tool: "github.issue", Payload: action{Repository: "org/repo", Title: "Approved", Body: "Body"}}
+	for _, duplicate := range []bool{false, true} {
+		calls := 0
+		a := &app{client: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.Method != http.MethodGet || req.URL.Query().Get("page") != fmt.Sprint(calls) {
+				t.Fatalf("unexpected GitHub recovery request %s %s", req.Method, req.URL)
+			}
+			if calls == 2 && !duplicate {
+				return respond(200, `[]`), nil
+			}
+			row := map[string]any{"id": calls, "number": calls, "title": run.Payload.Title, "body": run.Payload.Body + "\n\n" + marker(run.ID)}
+			size := 1
+			if calls == 1 {
+				size = 100
+			}
+			list := make([]map[string]any, size)
+			list[0] = row
+			raw, _ := json.Marshal(list)
+			return respond(200, string(raw)), nil
+		})}}
+		result, err := a.reconcile(t.Context(), connection{}, "fixture", run)
+		if calls != 2 || duplicate && err == nil || !duplicate && (err != nil || result.ref != "1") {
+			t.Fatalf("unexpected paginated reconciliation: duplicate=%v calls=%d ref=%s err=%v", duplicate, calls, result.ref, err)
+		}
+	}
+}
+
+func TestCalendarDeleteRequiresTheCancelledEventID(t *testing.T) {
+	a := &app{client: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/events/approved-event") {
+			t.Fatalf("unexpected reconciliation request %s %s", r.Method, r.URL)
+		}
+		return respond(200, `{"id":"different-event","status":"cancelled"}`), nil
+	})}}
+	if _, err := a.reconcile(t.Context(), connection{}, "fixture", runRecord{
+		Tool: "calendar.delete", Payload: action{Calendar: "primary", EventID: "approved-event"},
+	}); err == nil {
+		t.Fatal("a different cancelled event verified the reviewed deletion")
 	}
 }
 
