@@ -50,7 +50,7 @@ type action struct {
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
 	Payload                                             action
-	Expires                                             time.Time
+	Expires, Started                                    time.Time
 	Workflow, ReviewedAccount                           string
 	CheckCodingReceipt, Automatic                       bool
 }
@@ -1173,27 +1173,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 	case "email.draft":
 		return a.verifyGmailDraft(ctx, c.Account, tok, r)
 	case "email.send":
-		ref := r.Ref
-		if ref == "" {
-			var results struct{ Messages []struct{ ID string } }
-			err := a.providerRequest(ctx, tok, "GET", gmailBase+"/messages?"+url.Values{"q": {"in:sent rfc822msgid:" + strings.Trim(mailKey(r.ID), "<>")}, "maxResults": {"2"}}.Encode(), nil, &results)
-			if err != nil {
-				return effect{}, err
-			}
-			if len(results.Messages) != 1 {
-				return effect{}, errors.New("No unique Gmail message receipt yet")
-			}
-			ref = results.Messages[0].ID
-		}
-		var m gmailMessage
-		err := a.providerRequest(ctx, tok, "GET", gmailBase+"/messages/"+url.PathEscape(ref)+"?format=metadata", nil, &m)
-		if err != nil {
-			return effect{}, err
-		}
-		if m.Id != ref || !containsFold(m.LabelIds, "SENT") {
-			return effect{}, errors.New("Message receipt was not confirmed in Sent")
-		}
-		return effect{ref: ref, result: map[string]any{"verification": "Message is in Gmail Sent", "url": "https://mail.google.com/mail/u/0/#all/" + url.PathEscape(m.ThreadId)}}, nil
+		return a.verifyGmailSent(ctx, c.Account, tok, r)
 	case "calendar.create":
 		var v struct {
 			ID, Status, HTMLLink string
@@ -1209,22 +1189,21 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		if v.ID != calendarID(r.ID) || v.Status == "cancelled" || v.ExtendedProperties.Private["continuum"] != r.ID {
 			return effect{}, errors.New("Calendar event identity could not be verified")
 		}
-		if r.Workflow != "" {
-			start, _ := time.Parse(time.RFC3339, p.Start)
-			end, _ := time.Parse(time.RFC3339, p.End)
-			actual := make([]string, 0, len(v.Attendees))
-			approved := make([]string, 0, len(p.Attendees))
-			for _, attendee := range v.Attendees {
-				actual = append(actual, strings.ToLower(attendee.Email))
-			}
-			for _, addr := range p.Attendees {
-				approved = append(approved, strings.ToLower(addr))
-			}
-			slices.Sort(actual)
-			slices.Sort(approved)
-			if v.Summary != p.Title || v.Description != p.Body || !start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
-				return effect{}, errors.New("Calendar event fields differ from the approved payload")
-			}
+		start, startErr := time.Parse(time.RFC3339, p.Start)
+		end, endErr := time.Parse(time.RFC3339, p.End)
+		actual := make([]string, 0, len(v.Attendees))
+		approved := make([]string, 0, len(p.Attendees))
+		for _, attendee := range v.Attendees {
+			actual = append(actual, strings.ToLower(attendee.Email))
+		}
+		for _, addr := range p.Attendees {
+			approved = append(approved, strings.ToLower(addr))
+		}
+		slices.Sort(actual)
+		slices.Sort(approved)
+		if startErr != nil || endErr != nil || v.Summary != p.Title || v.Description != p.Body ||
+			!start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
+			return effect{}, errors.New("Calendar event fields differ from the approved payload")
 		}
 		return effect{ref: v.ID, result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink}}, nil
 	case "calendar.delete":
@@ -1244,7 +1223,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		if err != nil {
 			return effect{}, err
 		}
-		if v.Status == "cancelled" {
+		if v.ID == p.EventID && v.Status == "cancelled" {
 			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink}}, nil
 		}
 		return effect{}, errors.New("Calendar event still exists")
@@ -1254,13 +1233,22 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			ID          int64
 			Number      int
 			Body, Title string
-			HTMLURL     string `json:"html_url"`
+			HTMLURL     string    `json:"html_url"`
+			IssueURL    string    `json:"issue_url"`
+			PullRequest *struct{} `json:"pull_request"`
 		}
-		matches := func(v receipt) bool {
-			if r.Workflow != "" {
-				return v.Number > 0 && v.Title == p.Title && v.Body == p.Body+"\n\n"+marker(r.ID)
+		matchRef := func(v receipt) string {
+			if v.ID <= 0 || v.Body != p.Body+"\n\n"+marker(r.ID) {
+				return ""
 			}
-			return strings.Contains(v.Body, marker(r.ID))
+			if r.Tool == "github.comment" {
+				if strings.EqualFold(v.IssueURL, root+"/"+p.Number) {
+					return fmt.Sprint(v.ID)
+				}
+			} else if v.Number > 0 && v.PullRequest == nil && v.Title == p.Title {
+				return fmt.Sprint(v.Number)
+			}
+			return ""
 		}
 		if r.Ref != "" {
 			endpoint := root + "/" + r.Ref
@@ -1272,26 +1260,54 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			if e != nil {
 				return effect{}, e
 			}
-			if matches(v) {
-				return effect{r.Ref, map[string]any{"verification": "GitHub object contains the approved action marker", "url": v.HTMLURL}}, nil
+			if matchRef(v) == r.Ref {
+				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}}, nil
 			}
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
 			if r.Tool == "github.comment" {
-				endpoint = root + "/" + p.Number + "/comments?per_page=100&sort=created&direction=desc"
+				endpoint = root + "/" + p.Number + "/comments?per_page=100"
 			}
-			var list []receipt
-			if e := a.providerRequest(ctx, tok, "GET", endpoint, nil, &list); e != nil {
-				return effect{}, e
-			}
-			for _, v := range list {
-				if matches(v) {
-					ref := fmt.Sprint(v.ID)
-					if r.Tool == "github.issue" {
-						ref = fmt.Sprint(v.Number)
+			findMarker := func(listURL string) (receipt, error) {
+				var candidate receipt
+				for page := 1; page <= 4; page++ {
+					var list []receipt
+					if err := a.providerRequest(ctx, tok, "GET", fmt.Sprintf("%s&page=%d", listURL, page), nil, &list); err != nil {
+						return receipt{}, err
 					}
-					return effect{ref, map[string]any{"verification": "Recovered the GitHub action by its unique marker", "url": v.HTMLURL}}, nil
+					for _, v := range list {
+						if r.Tool == "github.issue" && v.PullRequest != nil || !strings.Contains(v.Body, marker(r.ID)) {
+							continue
+						}
+						if v.ID <= 0 || candidate.ID != 0 && candidate.ID != v.ID {
+							return receipt{}, errors.New("No unique GitHub receipt was found")
+						}
+						candidate = v
+					}
+					if len(list) < 100 {
+						return candidate, nil
+					}
 				}
+				return receipt{}, errors.New("Could not establish GitHub receipt uniqueness within the search limit")
+			}
+			scanURL := func(skew time.Duration) string {
+				since := url.QueryEscape(r.Started.Add(-skew).UTC().Format(time.RFC3339))
+				return endpoint + "&since=" + since
+			}
+			lookup := endpoint
+			if !r.Started.IsZero() {
+				lookup = scanURL(2 * time.Minute)
+			}
+			candidate, err := findMarker(lookup)
+			if !r.Started.IsZero() && err == nil && candidate.ID == 0 {
+				// Keep unrelated history out of the fallback for a skewed provider clock.
+				candidate, err = findMarker(scanURL(24 * time.Hour))
+			}
+			if err != nil {
+				return effect{}, err
+			}
+			if ref := matchRef(candidate); ref != "" {
+				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
 			}
 		}
 	}
