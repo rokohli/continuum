@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, providers []string, trial bool) error {
+func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, trial bool) error {
 	_, err := tx.Exec(ctx, `WITH signals AS (
  SELECT t.id,t.due_at,CASE WHEN t.status='blocked' OR EXISTS(
  SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
@@ -20,13 +20,14 @@ func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, provider
  WHEN t.due_at<=now()+interval '7 days' THEN 'task_due'
  WHEN t.updated_at<=now()-interval '7 days' THEN 'task_stalled'
  WHEN t.priority=1 THEN 'task_priority' END AS reason
- FROM proactive_confirmed_tasks t WHERE t.owner=$1 AND (t.origin='manual' OR t.origin=ANY($2))
+ FROM proactive_confirmed_tasks t JOIN proactive_live_tasks live USING(owner,id) WHERE t.owner=$1
  )
  INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,observation_trial)
- SELECT $1,(CASE WHEN $3 THEN 'trial:' ELSE '' END)||'task:'||id,'tasks',id,reason,100,due_at,now(),$3 FROM signals WHERE reason IS NOT NULL
- ON CONFLICT(owner,key) DO UPDATE SET reason=excluded.reason,due_at=excluded.due_at,observed_at=excluded.observed_at
+ SELECT $1,(CASE WHEN $2 THEN 'trial:' ELSE '' END)||'task:'||id,'tasks',id,reason,100,due_at,now(),$2 FROM signals WHERE reason IS NOT NULL
+ ON CONFLICT(owner,key) DO UPDATE SET reason=excluded.reason,due_at=excluded.due_at,observed_at=excluded.observed_at,
+ trial_feedback_stale=proactive_suggestions.trial_feedback<>''
  WHERE proactive_suggestions.dismissed_at IS NULL AND
- (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, providers, trial)
+ (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, trial)
 	return err
 }
 
@@ -176,8 +177,10 @@ func personalizeBriefing(response, history json.RawMessage) (json.RawMessage, er
 
 func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rating.shown_at DESC,rating.id),'[]') FROM (
- SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,coalesce(s.title,t.title,'') AS title
+ SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,
+ CASE WHEN live.id IS NOT NULL AND NOT p.trial_feedback_stale THEN coalesce(s.title,t.title,'') ELSE '' END AS title
  FROM proactive_suggestions p
+ LEFT JOIN proactive_live_evidence live USING(owner,id)
  LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source) AND NOT s.suppressed AND s.content_hash=p.source_hash
  LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
  WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL AND p.trial_feedback<>''
@@ -219,6 +222,7 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
  AND (visible.id IS NOT NULL OR (p.observation_trial AND p.trial_feedback<>''))
  )
  UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN CASE WHEN $3='clear' THEN '' ELSE $3 END ELSE p.trial_feedback END,
+ trial_feedback_stale=CASE WHEN p.observation_trial AND $3='clear' THEN false ELSE p.trial_feedback_stale END,
  trial_feedback_at=CASE WHEN NOT p.observation_trial THEN p.trial_feedback_at WHEN $3='clear' THEN NULL
  WHEN p.trial_feedback<>$3 OR p.trial_feedback_at IS NULL THEN clock_timestamp() ELSE p.trial_feedback_at END,
  accepted_at=CASE WHEN NOT p.observation_trial AND $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,

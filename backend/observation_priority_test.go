@@ -224,6 +224,16 @@ func TestHomeFeedbackRankingIsOptInAndPreservesTrial(t *testing.T) {
 	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,trial_feedback,trial_feedback_at)
  SELECT owner,title,'tasks',id,'task_stalled',100,now()-interval '9 days',now()-interval '9 days',true,'useful',now()-interval '8 days'
  FROM tasks WHERE (owner=$1 AND title LIKE 'Rated %') OR (owner=$2 AND title='Other owner rating')`, user.owner, other.owner)
+	exec(`WITH c AS (
+ INSERT INTO connections(owner,provider,account) VALUES($1,'files','fixture') RETURNING owner,id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT owner,id,'rated.md','local_file','Rated evidence','','',now(),'{}','revision' FROM c RETURNING owner,id
+ ), t AS (
+ UPDATE tasks SET origin='files' WHERE owner=$1 AND title='Rated one' RETURNING owner,id
+ ) INSERT INTO task_evidence(owner,task,source) SELECT t.owner,t.id,s.id FROM t JOIN s USING(owner)`, user.owner)
+	p.Sources = []string{"tasks", "files"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
 	read := func(want []string, rank int) {
 		t.Helper()
 		var briefing struct {
@@ -253,6 +263,10 @@ func TestHomeFeedbackRankingIsOptInAndPreservesTrial(t *testing.T) {
 	read(baseline, 0)
 	p.PersonalizeHome = true
 	user.call("PUT", "proactive/settings", p, 200, nil)
+	read([]string{"Deadline", "Supported by feedback", "Usual first"}, 2)
+	exec(`UPDATE connections SET status='disconnected' WHERE owner=$1 AND provider='files'`, user.owner)
+	read(baseline, 0)
+	exec(`UPDATE connections SET status='connected' WHERE owner=$1 AND provider='files'`, user.owner)
 	read([]string{"Deadline", "Supported by feedback", "Usual first"}, 2)
 
 	var ratingID string
@@ -328,5 +342,70 @@ func TestObservationFeedbackExcludesRevokedEvidence(t *testing.T) {
 	user.call("GET", "proactive/feedback", nil, 200, &history)
 	if len(history) != 1 || history[0].Rating != "useful" {
 		t.Fatalf("revoking the source should preserve editable rating metadata: %+v", history)
+	}
+}
+
+func TestRecommendationAndRankingRequireEveryEvidenceSource(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	p := defaultProactive()
+	p.Enabled, p.Sources = true, []string{"calendar", "tasks"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := a.db.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO connections(owner,provider,account) VALUES ($1,'calendar','fixture')`, user.owner)
+	exec(`INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT owner,id,calendar,'event',calendar,'','',now(),'{}','original-'||calendar FROM connections
+ CROSS JOIN (VALUES ('primary'),('secondary')) AS fixture(calendar) WHERE owner=$1`, user.owner)
+	exec(`INSERT INTO tasks(owner,title,origin,status,priority) VALUES($1,'Derived priority','calendar','open',1),($1,'Manual priority','manual','open',1)`, user.owner)
+	exec(`INSERT INTO task_evidence(owner,task,source)
+ SELECT t.owner,t.id,s.id FROM tasks t JOIN sources s ON s.owner=t.owner AND s.remote_id='secondary'
+ WHERE t.owner=$1 AND t.title='Derived priority'`, user.owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,source,related,source_hash,related_hash,reason,confidence,due_at,observed_at,shown_at,observation_trial,trial_feedback,trial_feedback_at)
+ SELECT s.owner,'conflict','calendar',s.id,r.id,s.content_hash,r.content_hash,'calendar_conflict',95,now()+interval '1 hour',
+ now()-interval '2 days',now()-interval '2 days',true,'useful',now()-interval '1 day'
+ FROM sources s JOIN sources r ON r.owner=s.owner AND r.remote_id='secondary'
+ WHERE s.owner=$1 AND s.remote_id='primary'`, user.owner)
+	exec(`INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,observed_at,shown_at,observation_trial,trial_feedback,trial_feedback_at)
+ SELECT owner,title,'tasks',id,'task_priority',100,now()-interval '2 days',now()-interval '2 days',true,'useful',now()-interval '1 day'
+ FROM tasks WHERE owner=$1`, user.owner)
+	p.ObservationTrial = true
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	check := func(wantCards, wantRatings int) {
+		t.Helper()
+		var briefing struct{ Suggestions []struct{ Title string } }
+		user.call("GET", "proactive/briefing", nil, 200, &briefing)
+		var ratings int
+		err := a.db.QueryRow(ctx, "SELECT count(*) FROM ("+observationRatingRows+") evidence", user.owner).Scan(&ratings)
+		if err != nil || len(briefing.Suggestions) != wantCards || ratings != wantRatings {
+			t.Fatalf("cards=%+v (%d wanted), ratings=%d (%d wanted): %v", briefing.Suggestions, wantCards, ratings, wantRatings, err)
+		}
+		if wantCards == 1 && briefing.Suggestions[0].Title != "Manual priority" {
+			t.Fatalf("independent manual recommendation was lost: %+v", briefing.Suggestions)
+		}
+	}
+	check(3, 3)
+	exec(`UPDATE sources SET content_hash='changed' WHERE owner=$1 AND remote_id='secondary'`, user.owner)
+	check(2, 2)
+	exec(`UPDATE sources SET content_hash='original-secondary' WHERE owner=$1 AND remote_id='secondary'`, user.owner)
+	exec(`UPDATE connections SET status='disconnected' WHERE owner=$1 AND provider='calendar'`, user.owner)
+	check(1, 1)
+	exec(`UPDATE connections SET status='connected' WHERE owner=$1 AND provider='calendar'`, user.owner)
+	check(3, 3)
+	var secondary string
+	if err := a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND remote_id='secondary'`, user.owner).Scan(&secondary); err != nil {
+		t.Fatal(err)
+	}
+	user.call("DELETE", "sources/"+secondary, nil, 200, nil)
+	check(1, 1)
+	var history []struct{ ID string }
+	user.call("GET", "proactive/feedback", nil, 200, &history)
+	if len(history) != 3 {
+		t.Fatalf("feedback audit was lost: %+v", history)
 	}
 }

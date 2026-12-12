@@ -272,3 +272,52 @@ func TestObservationCalendarResetKeepsCurrentEvidence(t *testing.T) {
 		t.Fatalf("calendar reset repeated or lost current evidence: %d reads, before %+v, after %+v", calendar, initial, items)
 	}
 }
+
+func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx, c := t.Context(), f.user
+	f.deferProviderSync()
+	p := defaultProactive()
+	p.Enabled, p.ObservationTrial, p.QuietStart, p.QuietEnd = true, true, "", ""
+	p.Sources = []string{"calendar"}
+	c.call("PUT", "proactive/settings", p, 200, nil)
+	start := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	event := source{ID: "primary:revise", Kind: "event", Title: "Deadline: original", At: start,
+		Meta: metadata{Calendar: "primary", State: "confirmed", Start: start.Format(time.RFC3339), End: start.Add(time.Hour).Format(time.RFC3339)}}
+	f.proactiveIngest("calendar", event)
+	f.proactiveScan()
+	before := proactiveRead(c).Suggestions
+	if len(before) != 1 {
+		t.Fatalf("expected one original observation: %+v", before)
+	}
+	path := "proactive/suggestions/" + before[0].ID
+	c.call("POST", path, map[string]string{"decision": "irrelevant"}, 200, nil)
+	assertRatings := func(want int) {
+		t.Helper()
+		var n int
+		f.check(f.a.db.QueryRow(ctx, "SELECT count(*) FROM ("+observationRatingRows+") ratings", c.owner).Scan(&n))
+		if n != want {
+			t.Fatalf("ratings=%d, want=%d", n, want)
+		}
+	}
+	assertRatings(1)
+	event.Title = "Deadline: revised"
+	f.proactiveIngest("calendar", event)
+	f.proactiveScan()
+	after := proactiveRead(c).Suggestions
+	if len(after) != 1 || after[0].ID != before[0].ID {
+		t.Fatalf("the old label filtered the revised observation or changed its position key: %+v", after)
+	}
+	assertRatings(0)
+	var history []struct {
+		Rating string `json:"trial_feedback"`
+		Title  string
+	}
+	c.call("GET", "proactive/feedback", nil, 200, &history)
+	if len(history) != 1 || history[0].Rating != "irrelevant" || history[0].Title != "" {
+		t.Fatalf("expected historical feedback without attaching it to the new title: %+v", history)
+	}
+	c.call("POST", path, map[string]string{"decision": "clear"}, 200, nil)
+	c.call("POST", path, map[string]string{"decision": "useful"}, 200, nil)
+	assertRatings(1)
+}

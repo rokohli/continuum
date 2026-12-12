@@ -233,7 +233,7 @@ func (a *app) scanProactive(ctx context.Context, j job) error {
  VALUES($1,$2,$3,$4,nullif($5,'')::uuid,nullif($6,'')::uuid,$7,$8,$9,$10,$11,$12,$13,$14)
  ON CONFLICT(owner,key) DO UPDATE SET source=excluded.source,related=excluded.related,task=excluded.task,source_hash=excluded.source_hash,
  related_hash=excluded.related_hash,reason=excluded.reason,confidence=excluded.confidence,due_at=excluded.due_at,
- observed_at=excluded.observed_at,expires_at=excluded.expires_at
+ observed_at=excluded.observed_at,expires_at=excluded.expires_at,trial_feedback_stale=proactive_suggestions.trial_feedback<>''
  WHERE proactive_suggestions.dismissed_at IS NULL AND (excluded.observation_trial OR proactive_suggestions.accepted_at IS NULL)
  AND (excluded.observed_at,excluded.source)>=(proactive_suggestions.observed_at,coalesce(proactive_suggestions.source,excluded.source))
  AND (proactive_suggestions.source,proactive_suggestions.related,proactive_suggestions.source_hash,proactive_suggestions.related_hash,proactive_suggestions.reason,proactive_suggestions.task)
@@ -249,7 +249,7 @@ func (a *app) scanProactive(ctx context.Context, j job) error {
 		}
 	}
 	if slices.Contains(p.Sources, "tasks") {
-		if err = recordProactiveTasks(ctx, tx, j.owner, p.Sources, p.ObservationTrial); err != nil {
+		if err = recordProactiveTasks(ctx, tx, j.owner, p.ObservationTrial); err != nil {
 			return err
 		}
 	}

@@ -145,15 +145,9 @@ type observationRating struct {
 }
 
 const observationRatingRows = `SELECT p.id,p.provider,p.reason,coalesce(p.task,p.source)::text AS subject,p.trial_feedback AS decision,p.trial_feedback_at AS rated_at
- FROM proactive_suggestions p JOIN proactive_monitor m ON m.owner=p.owner
- LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
- LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source)
- LEFT JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ FROM proactive_suggestions p JOIN proactive_live_evidence live USING(owner,id)
  WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL AND p.trial_feedback_at>=now()-interval '60 days'
- AND p.trial_feedback IN('useful','irrelevant') AND m.config->'sources' ? p.provider
- AND (p.source IS NULL AND p.source_hash='' AND p.provider='tasks'
-      AND (t.origin='manual' OR m.config->'sources' ? t.origin)
-      OR c.status='connected' AND NOT s.suppressed)
+ AND p.trial_feedback IN('useful','irrelevant') AND NOT p.trial_feedback_stale
  ORDER BY p.trial_feedback_at DESC,p.id LIMIT 500`
 
 type observationPriorityComparison struct {
