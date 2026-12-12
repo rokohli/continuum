@@ -19,7 +19,7 @@ type Suggestion = {
   id: string; title: string; provider: Provider; reason: keyof typeof reasons; classification: "confirmed" | "likely" | "informational";
   confidence: number; due_at?: string; task?: string; task_status?: string; accepted_at?: string;
   source?: string; related?: string; workflow?: string; project: string; file_path?: string;
-  observation_trial?: boolean; trial_feedback?: string; prior_schedule?: string;
+  observation_trial?: boolean; trial_feedback?: string; prior_schedule?: string; feedback_revision?: string | null;
   ranking_reason?: string; baseline_rank?: number;
 };
 export type Briefing = {
@@ -86,14 +86,15 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
   const client = useQueryClient();
   const [busy, setBusy] = useState("");
   const [feedbackError, setFeedbackError] = useState("");
-  async function feedback(id: string, decision: string) {
+  async function feedback(id: string, decision: string, revision?: string | null) {
     setBusy(id);
     setFeedbackError("");
     try {
-      await api("proactive/suggestions/" + id, "POST", { decision });
+      await api("proactive/suggestions/" + id, "POST", { decision, revision: revision ?? undefined });
       await client.invalidateQueries();
     } catch (e) {
       setFeedbackError(errorMessage(e));
+      if (revision) void client.invalidateQueries({queryKey:["briefing"]});
     } finally {
       setBusy("");
     }
@@ -124,10 +125,10 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
             </div>
             {plan && !informational && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
             {item.observation_trial ? <div className="inline" aria-label="Observation feedback">
-              {item.trial_feedback==="useful" ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "useful")}>Useful</Button>}
-              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "irrelevant")}>Irrelevant</Button>
-              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "false_positive")}>Incorrect</Button>
-              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "resolved")}>Already resolved</Button>
+              {item.trial_feedback==="useful" ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "useful", item.feedback_revision)}>Useful</Button>}
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "irrelevant", item.feedback_revision)}>Irrelevant</Button>
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "false_positive", item.feedback_revision)}>Incorrect</Button>
+              <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "resolved", item.feedback_revision)}>Already resolved</Button>
             </div> : <div className="inline">
               {item.accepted_at ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "accept")}>
                 {item.classification === "likely" && item.task ? "Confirm commitment" : "Mark useful"}</Button>}
@@ -174,14 +175,17 @@ const metricLabels: Record<string, string> = {
 function ObservationRatings() {
   const client=useQueryClient();
   const [open,setOpen]=useState(false),[page,setPage]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null};
+  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null;rating_revision:string};
   const ratings=useQuery({queryKey:["observation-feedback",page],queryFn:()=>api<Rating[]>("proactive/feedback?offset="+page*50),enabled:open});
-  async function rate(id:string,decision:string) {
+  async function rate(item:Rating,decision:string) {
     setBusy(true);setError("");
     try {
-      await api("proactive/suggestions/"+id,"POST",{decision});
+      await api("proactive/suggestions/"+item.id,"POST",{decision,ratingRevision:item.rating_revision});
       await Promise.all(["observation-feedback","observation-priority-preview","proactive-metrics","briefing"].map(key=>client.invalidateQueries({queryKey:[key]})));
-    } catch (e) {setError(errorMessage(e));}
+    } catch (e) {
+      setError(errorMessage(e));
+      void client.invalidateQueries({queryKey:["observation-feedback"]});
+    }
     finally {setBusy(false);}
   }
   return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Observation ratings</summary>
@@ -190,7 +194,7 @@ function ObservationRatings() {
     <ul className="history">{ratings.data?.map(item=><li key={item.id}><label className="field">
       <span>{item.title||providers[item.provider]+" observation"}</span>
       <small>Shown {date(item.shown_at,true)} · {item.trial_feedback_at?"Rated "+date(item.trial_feedback_at,true):"Rating date unavailable"}</small>
-      <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item.id,event.target.value)}>
+      <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item,event.target.value)}>
         <option value="useful">Useful</option><option value="irrelevant">Irrelevant</option>
         <option value="false_positive">Incorrect</option><option value="resolved">Already resolved</option>
         <option value="clear">Clear rating</option>

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -145,17 +146,27 @@ func TestObservationTrialEvaluation(t *testing.T) {
 	if !slices.ContainsFunc(b.Suggestions, func(item itemView) bool { return item.Reason == "calendar_moved" && item.ID == ids["calendar_moved"] }) {
 		t.Fatal("schedule change lost identity after a cosmetic edit")
 	}
+	moveID := ids["calendar_moved"]
+	oldMove := observationTestCardRevision(c, moveID)
+	detour := moved
+	detour.At = moved.At.Add(time.Hour)
+	detour.Meta.Start, detour.Meta.End = detour.At.Format(time.RFC3339), detour.At.Add(time.Hour).Format(time.RFC3339)
+	f.proactiveIngest("calendar", detour, moved)
+	if observationTestCardRevision(c, moveID) == oldMove {
+		t.Fatal("returning to the same start did not invalidate the earlier move card")
+	}
+	c.call("POST", "proactive/suggestions/"+moveID, map[string]string{"decision": "false_positive", "revision": oldMove}, 409, nil)
 
 	c.call("POST", "proactive/suggestions/"+ids["mail_commitment"], map[string]string{"decision": "accept"}, 409, nil)
-	c.call("POST", "proactive/suggestions/"+ids["mail_commitment"], map[string]string{"decision": "useful"}, 200, nil)
-	c.call("POST", "proactive/suggestions/"+ids["mail_followup"], map[string]string{"decision": "resolved"}, 200, nil)
+	c.call("POST", "proactive/suggestions/"+ids["mail_commitment"], map[string]string{"decision": "useful", "revision": observationTestCardRevision(c, ids["mail_commitment"])}, 200, nil)
+	c.call("POST", "proactive/suggestions/"+ids["mail_followup"], map[string]string{"decision": "resolved", "revision": observationTestCardRevision(c, ids["mail_followup"])}, 200, nil)
 	var status string
 	f.check(f.a.db.QueryRow(ctx, "SELECT status FROM tasks WHERE owner=$1 AND dedup_key='mail:sent'", c.owner).Scan(&status))
 	if status != "waiting" {
 		t.Fatalf("trial feedback modified the Open Loop: %s", status)
 	}
-	c.call("POST", "proactive/suggestions/"+ids["calendar_moved"], map[string]string{"decision": "false_positive"}, 200, nil)
-	c.call("POST", "proactive/suggestions/"+ids["calendar_deadline"], map[string]string{"decision": "irrelevant"}, 200, nil)
+	c.call("POST", "proactive/suggestions/"+ids["calendar_moved"], map[string]string{"decision": "false_positive", "revision": observationTestCardRevision(c, ids["calendar_moved"])}, 200, nil)
+	c.call("POST", "proactive/suggestions/"+ids["calendar_deadline"], map[string]string{"decision": "irrelevant", "revision": observationTestCardRevision(c, ids["calendar_deadline"])}, 200, nil)
 	_, err = f.a.db.Exec(ctx, "UPDATE proactive_suggestions SET expires_at=now()-interval '1 second' WHERE owner=$1 AND reason='file_blocker'", c.owner)
 	f.check(err)
 	if remaining := proactiveRead(c).Suggestions; len(remaining) != 1 || remaining[0].Reason != "mail_commitment" {
@@ -192,14 +203,14 @@ func TestObservationTrialEvaluation(t *testing.T) {
 	}
 	path := "proactive/suggestions/" + followup
 	other.call("POST", path, map[string]string{"decision": "clear"}, 409, nil)
-	c.call("POST", path, map[string]string{"decision": "useful"}, 200, nil)
+	c.call("POST", path, map[string]string{"decision": "useful", "ratingRevision": observationTestRatingRevision(c, followup)}, 200, nil)
 	c.call("GET", "proactive/feedback", nil, 200, &ratings)
 	if !slices.ContainsFunc(ratings, func(r rating) bool {
 		return r.ID == followup && r.Decision == "useful" && r.ShownAt.Equal(originalShownAt)
 	}) {
 		t.Fatalf("correction lost the original observation: %+v", ratings)
 	}
-	c.call("POST", path, map[string]string{"decision": "clear"}, 200, nil)
+	c.call("POST", path, map[string]string{"decision": "clear", "ratingRevision": observationTestRatingRevision(c, followup)}, 200, nil)
 	c.call("GET", "proactive/feedback", nil, 200, &ratings)
 	if len(ratings) != 3 || slices.ContainsFunc(ratings, func(r rating) bool { return r.ID == followup }) {
 		t.Fatalf("cleared rating remained visible: %+v", ratings)
@@ -207,7 +218,7 @@ func TestObservationTrialEvaluation(t *testing.T) {
 	deadline := ids["calendar_deadline"]
 	_, err = f.a.db.Exec(ctx, "UPDATE proactive_suggestions SET expires_at=now() WHERE owner=$1 AND id=$2", c.owner, deadline)
 	f.check(err)
-	c.call("POST", "proactive/suggestions/"+deadline, map[string]string{"decision": "clear"}, 200, nil)
+	c.call("POST", "proactive/suggestions/"+deadline, map[string]string{"decision": "clear", "ratingRevision": observationTestRatingRevision(c, deadline)}, 200, nil)
 	var want, got []string
 	for _, item := range b.Suggestions {
 		if item.ID == followup || item.Reason == "mail_commitment" {
@@ -271,4 +282,76 @@ func TestObservationCalendarResetKeepsCurrentEvidence(t *testing.T) {
 	}) {
 		t.Fatalf("calendar reset repeated or lost current evidence: %d reads, before %+v, after %+v", calendar, initial, items)
 	}
+}
+
+func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx, c := t.Context(), f.user
+	f.deferProviderSync()
+	p := defaultProactive()
+	p.Enabled, p.ObservationTrial, p.QuietStart, p.QuietEnd = true, true, "", ""
+	p.Sources = []string{"calendar"}
+	c.call("PUT", "proactive/settings", p, 200, nil)
+	start := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	event := source{ID: "primary:revise", Kind: "event", Title: "Deadline: original", At: start,
+		Meta: metadata{Calendar: "primary", State: "confirmed", Start: start.Format(time.RFC3339), End: start.Add(time.Hour).Format(time.RFC3339)}}
+	f.proactiveIngest("calendar", event)
+	f.proactiveScan()
+	read := func() []struct {
+		ID       string
+		Revision string `json:"feedback_revision"`
+	} {
+		var briefing struct {
+			Suggestions []struct {
+				ID       string
+				Revision string `json:"feedback_revision"`
+			}
+		}
+		c.call("GET", "proactive/briefing", nil, 200, &briefing)
+		return briefing.Suggestions
+	}
+	before := read()
+	if len(before) != 1 {
+		t.Fatalf("expected one original observation: %+v", before)
+	}
+	path := "proactive/suggestions/" + before[0].ID
+	c.call("POST", path, map[string]string{"decision": "irrelevant", "revision": before[0].Revision}, 200, nil)
+	assertRatings := func(want int) {
+		t.Helper()
+		var n int
+		f.check(f.a.db.QueryRow(ctx, "SELECT count(*) FROM ("+observationRatingRows+") ratings", c.owner).Scan(&n))
+		if n != want {
+			t.Fatalf("ratings=%d, want=%d", n, want)
+		}
+	}
+	assertRatings(1)
+	event.Title = "Deadline: revised"
+	f.proactiveIngest("calendar", event)
+	f.proactiveScan()
+	after := read()
+	if len(after) != 1 || after[0].ID != before[0].ID || after[0].Revision == "" || after[0].Revision == before[0].Revision {
+		t.Fatalf("the old label filtered the revised observation or changed its position key: %+v", after)
+	}
+	assertRatings(0)
+	var history []struct {
+		Rating string `json:"trial_feedback"`
+		Title  string
+	}
+	c.call("GET", "proactive/feedback", nil, 200, &history)
+	if len(history) != 1 || history[0].Rating != "irrelevant" || history[0].Title != "" {
+		t.Fatalf("expected historical feedback without attaching it to the new title: %+v", history)
+	}
+	c.call("POST", path, map[string]string{"decision": "useful", "revision": before[0].Revision}, 409, nil)
+	var refresh struct{ Error string }
+	c.call("POST", path, map[string]string{"decision": "useful"}, 409, &refresh)
+	if !strings.Contains(refresh.Error, "Reload") {
+		t.Fatalf("missing revision did not explain how to recover: %+v", refresh)
+	}
+	c.call("POST", path, map[string]string{"decision": "useful", "ratingRevision": observationTestRatingRevision(c, before[0].ID)}, 200, nil)
+	oldRating := observationTestRatingRevision(c, before[0].ID)
+	assertRatings(0) // Editing historical feedback doesn't turn it into a current rating.
+	c.call("POST", path, map[string]string{"decision": "useful", "revision": after[0].Revision}, 200, nil)
+	assertRatings(1)
+	c.call("POST", path, map[string]string{"decision": "irrelevant", "ratingRevision": oldRating}, 409, nil)
+	assertRatings(1)
 }

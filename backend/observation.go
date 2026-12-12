@@ -43,6 +43,7 @@ func trialSourceSignals(ctx context.Context, tx pgx.Tx, owner string, s proactiv
 				var closed bool
 				err := tx.QueryRow(ctx, `SELECT coalesce((SELECT id::text FROM tasks WHERE owner=$1 AND dedup_key=$2),''),
  EXISTS(SELECT 1 FROM sources issue JOIN connections c ON (c.owner,c.id)=(issue.owner,issue.connection)
+ JOIN proactive_monitor m ON m.owner=issue.owner AND m.config->'sources' ? c.provider
  WHERE issue.owner=$1 AND c.status='connected' AND c.provider='github' AND NOT issue.suppressed AND issue.kind IN('issue','pull')
  AND lower(issue.metadata->>'Repository')=$3 AND issue.metadata->>'Number'=$4 AND issue.metadata->>'State'='closed')`,
 					owner, "github:"+repo+"#"+number, repo, number).Scan(&signal.task, &closed)

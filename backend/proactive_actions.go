@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, providers []string, trial bool) error {
+func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, trial bool) error {
 	_, err := tx.Exec(ctx, `WITH signals AS (
  SELECT t.id,t.due_at,CASE WHEN t.status='blocked' OR EXISTS(
  SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
@@ -20,13 +20,14 @@ func recordProactiveTasks(ctx context.Context, tx pgx.Tx, owner string, provider
  WHEN t.due_at<=now()+interval '7 days' THEN 'task_due'
  WHEN t.updated_at<=now()-interval '7 days' THEN 'task_stalled'
  WHEN t.priority=1 THEN 'task_priority' END AS reason
- FROM proactive_confirmed_tasks t WHERE t.owner=$1 AND (t.origin='manual' OR t.origin=ANY($2))
+ FROM proactive_confirmed_tasks t JOIN proactive_live_tasks live USING(owner,id) WHERE t.owner=$1
  )
  INSERT INTO proactive_suggestions(owner,key,provider,task,reason,confidence,due_at,observed_at,observation_trial)
- SELECT $1,(CASE WHEN $3 THEN 'trial:' ELSE '' END)||'task:'||id,'tasks',id,reason,100,due_at,now(),$3 FROM signals WHERE reason IS NOT NULL
- ON CONFLICT(owner,key) DO UPDATE SET reason=excluded.reason,due_at=excluded.due_at,observed_at=excluded.observed_at
+ SELECT $1,(CASE WHEN $2 THEN 'trial:' ELSE '' END)||'task:'||id,'tasks',id,reason,100,due_at,now(),$2 FROM signals WHERE reason IS NOT NULL
+ ON CONFLICT(owner,key) DO UPDATE SET reason=excluded.reason,due_at=excluded.due_at,observed_at=excluded.observed_at,
+ trial_feedback_stale=proactive_suggestions.trial_feedback<>''
  WHERE proactive_suggestions.dismissed_at IS NULL AND
- (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, providers, trial)
+ (proactive_suggestions.reason,proactive_suggestions.due_at) IS DISTINCT FROM (excluded.reason,excluded.due_at)`, owner, trial)
 	return err
 }
 
@@ -46,6 +47,13 @@ func promoteProactive(ctx context.Context, tx pgx.Tx, owner string, midnight tim
 	return err
 }
 
+const observationFeedbackRevision = `encode(sha256(convert_to(jsonb_build_array(
+ p.id,p.observed_at AT TIME ZONE 'UTC',p.source,p.source_hash,p.related,p.related_hash,p.task,p.reason,
+ p.due_at AT TIME ZONE 'UTC',p.title,p.project,p.task_status,p.prior_schedule)::text,'UTF8')),'hex')`
+
+const observationRatingRevision = `encode(sha256(convert_to(jsonb_build_array(
+ p.id,p.trial_feedback,p.trial_feedback_at AT TIME ZONE 'UTC',p.trial_feedback_stale)::text,'UTF8')),'hex')`
+
 func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
 	var response, ratings json.RawMessage
 	err := a.db.QueryRow(r.Context(), `WITH ranking AS (
@@ -55,6 +63,7 @@ func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
  ), listed AS (
  SELECT DISTINCT ON (coalesce(p.task,p.id)) p.id,p.title,p.reason,p.provider,p.classification,p.confidence,p.due_at,p.source,p.related,
  p.task,p.task_status,p.accepted_at,p.project,p.observation_trial,p.trial_feedback,p.prior_schedule,p.shown_at,
+ CASE WHEN p.observation_trial THEN `+observationFeedbackRevision+` END AS feedback_revision,
  CASE WHEN (SELECT active FROM ranking) THEN (p.due_at IS NULL AND p.workflow IS NULL AND p.accepted_at IS NULL AND NOT p.observation_trial
  AND p.reason IN('mail_reply','mail_followup','github_attention','file_note','task_stalled','task_priority')
  AND NOT EXISTS(SELECT 1 FROM tasks t WHERE (t.owner,t.id)=(p.owner,p.task)
@@ -176,8 +185,11 @@ func personalizeBriefing(response, history json.RawMessage) (json.RawMessage, er
 
 func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rating.shown_at DESC,rating.id),'[]') FROM (
- SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,coalesce(s.title,t.title,'') AS title
+ SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,
+ `+observationRatingRevision+` AS rating_revision,
+ CASE WHEN live.id IS NOT NULL AND NOT p.trial_feedback_stale THEN coalesce(s.title,t.title,'') ELSE '' END AS title
  FROM proactive_suggestions p
+ LEFT JOIN proactive_live_evidence live USING(owner,id)
  LEFT JOIN sources s ON (s.owner,s.id)=(p.owner,p.source) AND NOT s.suppressed AND s.content_hash=p.source_hash
  LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
  WHERE p.owner=$1 AND p.observation_trial AND p.shown_at IS NOT NULL AND p.trial_feedback<>''
@@ -186,7 +198,7 @@ func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 	ctx, owner, id := r.Context(), uid(r), sqlID(r)
-	var input struct{ Decision string }
+	var input struct{ Decision, Revision, RatingRevision string }
 	if !decode(w, r, &input) {
 		return
 	}
@@ -214,24 +226,43 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 	var likely, trial bool
 	err = tx.QueryRow(ctx, `WITH candidate AS MATERIALIZED (
  SELECT p.owner,p.id,coalesce(visible.classification='likely',false) AS likely
- FROM proactive_suggestions p LEFT JOIN proactive_current visible ON (visible.owner,visible.id)=(p.owner,p.id)
+ FROM proactive_suggestions p LEFT JOIN (
+  SELECT p.owner,p.id,p.classification,p.observation_trial,`+observationFeedbackRevision+` AS revision
+  FROM proactive_current p WHERE p.owner=$1 AND p.id=$2
+ ) visible ON (visible.owner,visible.id)=(p.owner,p.id)
  WHERE p.owner=$1 AND p.id=$2 AND p.shown_at IS NOT NULL
- AND (visible.id IS NOT NULL OR (p.observation_trial AND p.trial_feedback<>''))
+ AND (CASE WHEN $4<>'' AND $5='' THEN visible.observation_trial AND visible.revision=$4
+ WHEN $5<>'' AND $4='' THEN p.observation_trial AND p.trial_feedback<>'' AND `+observationRatingRevision+`=$5
+ ELSE $4='' AND $5='' AND NOT p.observation_trial AND visible.id IS NOT NULL END)
  )
  UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN CASE WHEN $3='clear' THEN '' ELSE $3 END ELSE p.trial_feedback END,
+ trial_feedback_stale=CASE WHEN p.observation_trial AND ($3='clear' OR $4<>'') THEN false ELSE p.trial_feedback_stale END,
  trial_feedback_at=CASE WHEN NOT p.observation_trial THEN p.trial_feedback_at WHEN $3='clear' THEN NULL
- WHEN p.trial_feedback<>$3 OR p.trial_feedback_at IS NULL THEN clock_timestamp() ELSE p.trial_feedback_at END,
+ WHEN p.trial_feedback<>$3 OR p.trial_feedback_at IS NULL OR p.trial_feedback_stale AND $4<>'' THEN clock_timestamp() ELSE p.trial_feedback_at END,
  accepted_at=CASE WHEN NOT p.observation_trial AND $3='accept' THEN coalesce(accepted_at,now()) ELSE accepted_at END,
  dismissed_at=CASE WHEN NOT p.observation_trial AND $3 IN('dismiss','false_positive','completed') THEN now() ELSE dismissed_at END,
  false_positive=NOT p.observation_trial AND $3='false_positive',
  snoozed_until=CASE WHEN p.observation_trial THEN snoozed_until WHEN $3='snooze' THEN now()+interval '24 hours' WHEN $3='irrelevant' THEN now()+interval '7 days' ELSE snoozed_until END
  FROM candidate WHERE (p.owner,p.id)=(candidate.owner,candidate.id)
- AND (p.observation_trial AND ($3 IN('useful','irrelevant','false_positive','resolved') OR $3='clear' AND p.trial_feedback<>'')
+ AND (p.observation_trial AND ($3 IN('useful','irrelevant','false_positive','resolved') OR $3='clear' AND $5<>'')
  OR NOT p.observation_trial AND $3 NOT IN('useful','resolved','clear'))
  RETURNING p.task,candidate.likely,p.observation_trial`,
-		owner, id, input.Decision).Scan(&task, &likely, &trial)
+		owner, id, input.Decision, input.Revision, input.RatingRevision).Scan(&task, &likely, &trial)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 409, "Suggestion changed or is no longer available")
+		if input.Revision == "" && input.RatingRevision == "" {
+			var requiresRevision bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM proactive_suggestions
+ WHERE owner=$1 AND id=$2 AND observation_trial AND shown_at IS NOT NULL)`, owner, id).Scan(&requiresRevision)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if requiresRevision {
+				fail(w, 409, "Reload Home or Settings before rating this observation.")
+				return
+			}
+		}
+		fail(w, 409, "Suggestion or rating changed. Refresh and try again.")
 		return
 	}
 	if err == nil && !trial && input.Decision == "accept" && task != nil && likely {
