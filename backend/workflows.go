@@ -57,6 +57,7 @@ type workflowContext struct {
 	projectID          string
 	checklistVersion   string
 	readVersions       map[string]string
+	homeReplay         map[string]string
 }
 
 func workflowAllowed(tool string) bool {
@@ -132,6 +133,7 @@ type workflowPreparation struct {
 	calls          int
 	tokens         *int
 	manualApproval bool
+	homeReplay     map[string]string
 }
 
 func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {
@@ -161,6 +163,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		fail(w, 409, err.Error())
 		return
 	}
+	evidence.homeReplay = origin.homeReplay
 	if req.Goal == "" {
 		req.Goal = evidence.task.Title
 	}
@@ -455,6 +458,9 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 // storeWorkflow persists a private approval record. Only the approval handler can queue its steps.
 func storeWorkflow(ctx context.Context, tx pgx.Tx, owner string, plan *workflowPlan, evidence workflowContext, steps []preparedWorkflowStep, elapsed time.Duration, calls int, tokens *int) (string, error) {
 	details := map[string]any{"outcome": plan.Goal, "reason": evidence.reason}
+	if evidence.homeReplay != nil {
+		details["homeReplay"] = evidence.homeReplay
+	}
 	if evidence.task.Project != "" {
 		details["project"] = evidence.task.Project
 	}
