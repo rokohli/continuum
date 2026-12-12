@@ -280,6 +280,7 @@ func TestHomeDoesNotReplaySavedEvidence(t *testing.T) {
 		`{"use":"answer","text":"` + excerpt + `"}`,
 		`{"use":"clarify","text":"` + clarification + `"}`,
 		`{"use":"answer","text":"I can work with that specimen."}`,
+		`{"use":"plan","steps":[{"tool":"email.draft","payload":{"to":"recipient@example.test","subject":"Specimen","body":"Inherited project context"}}]}`,
 		`{"use":"answer","text":"Please identify the project again."}`,
 		`{"use":"answer","text":"A new conversation."}`,
 	}
@@ -320,16 +321,24 @@ func TestHomeDoesNotReplaySavedEvidence(t *testing.T) {
 	if !strings.Contains(prompts[3], clarification) || !strings.Contains(prompts[3], "Explain scanner calibration") {
 		t.Fatal("a plain clarification or owner prompt was lost")
 	}
+	draft := f.home(homeInput{Message: "Prepare the draft."})
+	if draft.Workflow == "" {
+		t.Fatalf("expected a draft proposal: %+v", draft)
+	}
+	proposal, _, err := f.a.homeProposal(ctx, f.user.owner, draft.Workflow)
+	if err != nil || strings.Contains(string(proposal), "Inherited project context") || !strings.Contains(string(proposal), "email.draft") {
+		t.Fatalf("proposal made from inherited context should have summary only: %s (%v)", proposal, err)
+	}
 	var atlas string
 	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND title='Atlas notes'`, f.user.owner).Scan(&atlas))
 	f.user.call("PATCH", "sources/"+atlas+"/project", map[string]string{"project": ""}, 200, nil)
 	f.home(homeInput{Message: "Continue the previous request"})
-	if strings.Contains(prompts[4], clarification) || strings.Contains(prompts[4], "I can work with that specimen.") {
+	if strings.Contains(prompts[5], clarification) || strings.Contains(prompts[5], "I can work with that specimen.") {
 		t.Fatal("revoked project context was replayed directly or through a follow-up")
 	}
 	f.user.call("DELETE", "assistant/turns", nil, 200, nil)
 	f.home(homeInput{Message: "Start a new conversation"})
-	if strings.Contains(prompts[5], clarification) || strings.Contains(prompts[5], "Explain scanner calibration") {
+	if strings.Contains(prompts[6], clarification) || strings.Contains(prompts[6], "Explain scanner calibration") {
 		t.Fatal("cleared history was replayed")
 	}
 }
@@ -345,6 +354,9 @@ func TestHomeDoesNotReuseStalePendingWorkflow(t *testing.T) {
 	p := f.request(workflowInput{Goal: "Draft a follow-up", Source: source, Steps: []workflowStepInput{
 		{Tool: "email.draft", Payload: action{To: "recipient@example.test", Subject: "Status", Body: "Private fixture text"}},
 	}})
+	_, err := f.a.db.Exec(ctx, `UPDATE workflows SET evidence=evidence||jsonb_build_object('homeReplay',jsonb_build_object($3::text,'legacy-version'))
+ WHERE owner=$1 AND id=$2`, f.user.owner, p.ID, source)
+	f.check(err)
 	proposal, _, err := f.a.homeProposal(ctx, f.user.owner, p.ID)
 	if err != nil || strings.Contains(string(proposal), "Private fixture text") || !strings.Contains(string(proposal), "email.draft") {
 		t.Fatalf("legacy proposal should expose only its step types: %s (%v)", proposal, err)
@@ -356,7 +368,7 @@ func TestHomeDoesNotReuseStalePendingWorkflow(t *testing.T) {
 	if scope.Method != "documented_alias" {
 		t.Fatalf("expected the saved alias to resolve: %+v", scope)
 	}
-	replay := workflowHomeReplay{Scope: homeHistoryScope(nil, scope), Question: earlierQuestion}
+	replay := workflowHomeReplay{Versions: map[string]string{}, Scope: homeHistoryScope(nil, scope), Question: earlierQuestion}
 	_, err = f.a.db.Exec(ctx, `UPDATE workflows SET evidence=evidence||jsonb_build_object('homeReplay',$3::jsonb) WHERE owner=$1 AND id=$2`, f.user.owner, p.ID, replay)
 	f.check(err)
 	proposal, _, err = f.a.homeProposal(ctx, f.user.owner, p.ID)
@@ -407,7 +419,7 @@ func TestHomeChecklistFollowupDoesNotRenumberAfterUnlink(t *testing.T) {
 	f := newPersonalFixture(t)
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
 	ctx := t.Context()
-	var revoked string
+	var revoked, remaining string
 	tx, err := f.a.db.Begin(ctx)
 	f.check(err)
 	defer tx.Rollback(ctx)
@@ -423,6 +435,8 @@ func TestHomeChecklistFollowupDoesNotRenumberAfterUnlink(t *testing.T) {
 		f.check(linkImportProject(ctx, tx, f.user.owner, id, "Atlas", "confirmed"))
 		if revoked == "" {
 			revoked = id
+		} else {
+			remaining = id
 		}
 	}
 	f.check(tx.Commit(ctx))
@@ -458,6 +472,11 @@ func TestHomeChecklistFollowupDoesNotRenumberAfterUnlink(t *testing.T) {
 	if modelCalls != 1 || !second.Question || second.Workflow != "" ||
 		!strings.Contains(second.Answer, "1. work/b/checklist.md") || strings.Contains(second.Answer, "work/a/checklist.md") {
 		t.Fatalf("the original choice was not revalidated: %+v, model calls=%d", second, modelCalls)
+	}
+	f.user.call("PATCH", "sources/"+remaining+"/project", map[string]string{"project": ""}, 200, nil)
+	third := f.home(homeInput{Message: "1", ReplyTo: second.TurnID})
+	if modelCalls != 1 || !third.Question || third.Workflow != "" || !strings.Contains(third.Answer, "context for that checklist choice changed") {
+		t.Fatalf("a model-derived goal survived revocation: %+v, model calls=%d", third, modelCalls)
 	}
 }
 

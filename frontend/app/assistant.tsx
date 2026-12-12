@@ -204,7 +204,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
     const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
     const workflow = turns.findLast(turn=>turn.workflow)?.workflow;
-    const previous = turns.at(-1);
+    const previous = turns.findLast(turn=>turn.turnId!==undefined);
     const replyTo = previous?.clarification ? previous.turnId : undefined;
     setHosted(false);
     await submitHome({message:prompt,recentEntity,workflow,replyTo,hosted:hosted&&settings?.inference==="cloud"});

@@ -46,8 +46,10 @@ type homeReply struct {
 	checklist    *homeChecklistFollowup
 }
 type homeChecklistFollowup struct {
-	Request workflowInput
-	Paths   []string
+	Request  workflowInput
+	Paths    []string
+	Replay   *workflowHomeReplay
+	UserGoal string
 }
 
 type homeChoice struct {
@@ -162,11 +164,12 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		// Reuse assistant text only when all its persistent model inputs can be reproduced.
 		state, _ := json.Marshal([]any{registry, preferences})
 		historyScope = homeHistoryScope(state, scope)
-		history, inherited, err := a.homeModelHistory(ctx, owner, state, scope)
-		if err != nil {
-			internal(w, err)
+		history, usesEarlierScope, historyErr := a.homeModelHistory(ctx, owner, state, scope)
+		if historyErr != nil {
+			internal(w, historyErr)
 			return
 		}
+		inherited = usesEarlierScope
 		input["history"] = history
 		if inherited || len(proposal) != 0 && string(proposal) != "null" {
 			historyScope = ""
@@ -276,7 +279,22 @@ func (a *app) homeChecklistReply(r *http.Request, replyTo int64, message string,
 		return nil, nil
 	}
 	selection.Request.Checklist = file.path
-	_, reply, problem := a.prepareHomeProjectReview(r, selection.Request, scope, workflowPreparation{started: started})
+	owner, ctx := uid(r), r.Context()
+	if selection.Request.Goal != selection.UserGoal || selection.Request.CalendarTiming != "" {
+		tx, err := a.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, err
+		}
+		current, err := currentHomeReplay(ctx, tx, owner, selection.Replay)
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !current {
+			return &homeReply{assistantReply: assistantReply{Answer: "The context for that checklist choice changed. Please restate what you want updated and when to schedule it."}, Question: true}, nil
+		}
+	}
+	_, reply, problem := a.prepareHomeProjectReview(r, selection.Request, scope, workflowPreparation{started: started, homeReplay: selection.Replay}, selection.UserGoal)
 	if reply == nil {
 		reply = &homeReply{assistantReply: assistantReply{Answer: problem}}
 	}
@@ -512,26 +530,33 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
 		if err != nil || !current {
 			return nil, nil, err
 		}
-		if replay == nil {
+		if replay == nil || replay.Scope == "" || replay.Versions == nil {
 			proposal = summary
 		} else {
-			if replay.Scope != "" {
-				prior, err := resolveSearchContext(ctx, tx, owner, replay.Question, "", replay.RecentEntity)
-				if err != nil || replay.Scope != homeHistoryScope(nil, prior) {
-					return nil, nil, err
-				}
-			}
-			err = tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM jsonb_each_text($2::jsonb) evidence WHERE
- NOT EXISTS (SELECT 1 FROM sources s WHERE (s.owner,s.id)=($1,evidence.key::uuid) AND NOT s.suppressed
- AND s.xmin::text||':'||`+memoryProjectionVersion+`=evidence.value)
- AND NOT EXISTS (SELECT 1 FROM memories m WHERE (m.owner,m.id)=($1,evidence.key::uuid)
- AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND m.xmin::text=evidence.value))`, owner, replay.Versions).Scan(&current)
+			current, err := currentHomeReplay(ctx, tx, owner, replay)
 			if err != nil || !current {
 				return nil, nil, err
 			}
 		}
 	}
 	return proposal, status, err
+}
+
+func currentHomeReplay(ctx context.Context, tx pgx.Tx, owner string, replay *workflowHomeReplay) (bool, error) {
+	if replay == nil || replay.Scope == "" || replay.Versions == nil {
+		return false, nil
+	}
+	prior, err := resolveSearchContext(ctx, tx, owner, replay.Question, "", replay.RecentEntity)
+	if err != nil || replay.Scope != homeHistoryScope(nil, prior) {
+		return false, err
+	}
+	var current bool
+	err = tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM jsonb_each_text($2::jsonb) evidence WHERE
+ NOT EXISTS (SELECT 1 FROM sources s WHERE (s.owner,s.id)=($1,evidence.key::uuid) AND NOT s.suppressed
+ AND s.xmin::text||':'||`+memoryProjectionVersion+`=evidence.value)
+ AND NOT EXISTS (SELECT 1 FROM memories m WHERE (m.owner,m.id)=($1,evidence.key::uuid)
+ AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND m.xmin::text=evidence.value))`, owner, replay.Versions).Scan(&current)
+	return current, err
 }
 
 func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json.RawMessage, c homeChoice, observations []homeObservation, evidence map[string]searchResult, lastContext **searchContext, origin workflowPreparation) (any, *homeReply, string) {
@@ -642,7 +667,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			Project:        c.Project,
 			Checklist:      c.Checklist,
 			CalendarTiming: c.CalendarTiming,
-		}, *lastContext, origin)
+		}, *lastContext, origin, in.Message)
 	case "calculate":
 		result, err := homeCalculate(c.Operation, c.Left, c.Right)
 		if err != nil {
@@ -860,7 +885,7 @@ type homeCapture struct {
 	checklistPaths   []string
 }
 
-func (a *app) prepareHomeProjectReview(r *http.Request, req workflowInput, scope *searchContext, origin workflowPreparation) (any, *homeReply, string) {
+func (a *app) prepareHomeProjectReview(r *http.Request, req workflowInput, scope *searchContext, origin workflowPreparation, userGoal string) (any, *homeReply, string) {
 	var response homeCapture
 	a.prepareWorkflowInput(&response, r, req, origin)
 	result, prepared, problem := response.prepared(false)
@@ -868,7 +893,7 @@ func (a *app) prepareHomeProjectReview(r *http.Request, req workflowInput, scope
 		reply := &homeReply{assistantReply: assistantReply{Answer: problem, Context: scope}, Question: true}
 		if len(response.checklistPaths) > 0 {
 			req.Project = response.checklistProject
-			reply.checklist = &homeChecklistFollowup{Request: req, Paths: response.checklistPaths}
+			reply.checklist = &homeChecklistFollowup{Request: req, Paths: response.checklistPaths, Replay: origin.homeReplay, UserGoal: userGoal}
 		}
 		return nil, reply, ""
 	}
