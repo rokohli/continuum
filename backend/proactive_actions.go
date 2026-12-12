@@ -48,8 +48,11 @@ func promoteProactive(ctx context.Context, tx pgx.Tx, owner string, midnight tim
 }
 
 const observationFeedbackRevision = `encode(sha256(convert_to(jsonb_build_array(
- p.observed_at AT TIME ZONE 'UTC',p.source,p.source_hash,p.related,p.related_hash,p.task,p.reason,
- p.due_at AT TIME ZONE 'UTC',p.title,p.project,p.task_status)::text,'UTF8')),'hex')`
+ p.id,p.observed_at AT TIME ZONE 'UTC',p.source,p.source_hash,p.related,p.related_hash,p.task,p.reason,
+ p.due_at AT TIME ZONE 'UTC',p.title,p.project,p.task_status,p.prior_schedule)::text,'UTF8')),'hex')`
+
+const observationRatingRevision = `encode(sha256(convert_to(jsonb_build_array(
+ p.id,p.trial_feedback,p.trial_feedback_at AT TIME ZONE 'UTC',p.trial_feedback_stale)::text,'UTF8')),'hex')`
 
 func (a *app) proactiveBriefing(w http.ResponseWriter, r *http.Request) {
 	var response, ratings json.RawMessage
@@ -183,6 +186,7 @@ func personalizeBriefing(response, history json.RawMessage) (json.RawMessage, er
 func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(rating) ORDER BY rating.shown_at DESC,rating.id),'[]') FROM (
  SELECT p.id,p.provider,p.reason,p.trial_feedback,p.trial_feedback_at,p.shown_at,
+ `+observationRatingRevision+` AS rating_revision,
  CASE WHEN live.id IS NOT NULL AND NOT p.trial_feedback_stale THEN coalesce(s.title,t.title,'') ELSE '' END AS title
  FROM proactive_suggestions p
  LEFT JOIN proactive_live_evidence live USING(owner,id)
@@ -194,7 +198,7 @@ func (a *app) proactiveFeedbackHistory(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
 	ctx, owner, id := r.Context(), uid(r), sqlID(r)
-	var input struct{ Decision, Revision string }
+	var input struct{ Decision, Revision, RatingRevision string }
 	if !decode(w, r, &input) {
 		return
 	}
@@ -227,8 +231,9 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
   FROM proactive_current p WHERE p.owner=$1 AND p.id=$2
  ) visible ON (visible.owner,visible.id)=(p.owner,p.id)
  WHERE p.owner=$1 AND p.id=$2 AND p.shown_at IS NOT NULL
- AND (CASE WHEN $4<>'' THEN visible.observation_trial AND visible.revision=$4
- ELSE visible.id IS NOT NULL OR (p.observation_trial AND p.trial_feedback<>'') END)
+ AND (CASE WHEN $4<>'' AND $5='' THEN visible.observation_trial AND visible.revision=$4
+ WHEN $5<>'' AND $4='' THEN p.observation_trial AND p.trial_feedback<>'' AND `+observationRatingRevision+`=$5
+ ELSE $4='' AND $5='' AND NOT p.observation_trial AND visible.id IS NOT NULL END)
  )
  UPDATE proactive_suggestions p SET trial_feedback=CASE WHEN p.observation_trial THEN CASE WHEN $3='clear' THEN '' ELSE $3 END ELSE p.trial_feedback END,
  trial_feedback_stale=CASE WHEN p.observation_trial AND ($3='clear' OR $4<>'') THEN false ELSE p.trial_feedback_stale END,
@@ -239,10 +244,10 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
  false_positive=NOT p.observation_trial AND $3='false_positive',
  snoozed_until=CASE WHEN p.observation_trial THEN snoozed_until WHEN $3='snooze' THEN now()+interval '24 hours' WHEN $3='irrelevant' THEN now()+interval '7 days' ELSE snoozed_until END
  FROM candidate WHERE (p.owner,p.id)=(candidate.owner,candidate.id)
- AND (p.observation_trial AND ($3 IN('useful','irrelevant','false_positive','resolved') OR $3='clear' AND p.trial_feedback<>'')
+ AND (p.observation_trial AND ($3 IN('useful','irrelevant','false_positive','resolved') OR $3='clear' AND $5<>'')
  OR NOT p.observation_trial AND $3 NOT IN('useful','resolved','clear'))
  RETURNING p.task,candidate.likely,p.observation_trial`,
-		owner, id, input.Decision, input.Revision).Scan(&task, &likely, &trial)
+		owner, id, input.Decision, input.Revision, input.RatingRevision).Scan(&task, &likely, &trial)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 409, "Suggestion changed or is no longer available")
 		return

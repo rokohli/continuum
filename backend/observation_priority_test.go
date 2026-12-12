@@ -11,6 +11,38 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func observationTestRatingRevision(user *testClient, id string) string {
+	var ratings []struct {
+		ID       string
+		Revision string `json:"rating_revision"`
+	}
+	user.call("GET", "proactive/feedback", nil, 200, &ratings)
+	for _, rating := range ratings {
+		if rating.ID == id {
+			return rating.Revision
+		}
+	}
+	user.t.Fatalf("rating %s was not found", id)
+	return ""
+}
+
+func observationTestCardRevision(user *testClient, id string) string {
+	var briefing struct {
+		Suggestions []struct {
+			ID       string
+			Revision string `json:"feedback_revision"`
+		}
+	}
+	user.call("GET", "proactive/briefing", nil, 200, &briefing)
+	for _, suggestion := range briefing.Suggestions {
+		if suggestion.ID == id {
+			return suggestion.Revision
+		}
+	}
+	user.t.Fatalf("suggestion %s was not found", id)
+	return ""
+}
+
 func TestObservationPriorityReadOnlyShadow(t *testing.T) {
 	dsn, owner := os.Getenv("CONTINUUM_OBSERVATION_SHADOW_DSN"), os.Getenv("CONTINUUM_OBSERVATION_SHADOW_OWNER")
 	if dsn == "" || !uuidRE.MatchString(owner) {
@@ -179,14 +211,14 @@ func TestObservationPrioritySnapshot(t *testing.T) {
 		}
 	}
 	checkAdjustment(5)
-	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "irrelevant"}, 200, nil)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "irrelevant", "ratingRevision": observationTestRatingRevision(user, ratingID)}, 200, nil)
 	checkAdjustment(0)
 	// Advance the fixture's publication cutoff to compare the same candidates with later information.
 	exec(`UPDATE proactive_suggestions SET shown_at=clock_timestamp() WHERE owner=$1 AND id=$2`, owner, ranked[1].candidate.id)
 	checkAdjustment(0)
-	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "useful"}, 200, nil)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "useful", "ratingRevision": observationTestRatingRevision(user, ratingID)}, 200, nil)
 	checkAdjustment(1)
-	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear"}, 200, nil)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear", "ratingRevision": observationTestRatingRevision(user, ratingID)}, 200, nil)
 	checkAdjustment(1)
 }
 
@@ -273,7 +305,7 @@ func TestHomeFeedbackRankingIsOptInAndPreservesTrial(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT id FROM proactive_suggestions WHERE owner=$1 AND key='Rated one'`, user.owner).Scan(&ratingID); err != nil {
 		t.Fatal(err)
 	}
-	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear"}, 200, nil)
+	user.call("POST", "proactive/suggestions/"+ratingID, map[string]string{"decision": "clear", "ratingRevision": observationTestRatingRevision(user, ratingID)}, 200, nil)
 	read(baseline, 0) // Two ratings plus the other owner's rating do not qualify.
 	exec(`UPDATE proactive_suggestions SET trial_feedback='useful',trial_feedback_at=now() WHERE id=$1`, ratingID)
 	read(baseline, 0) // A later rating does not influence an earlier suggestion.

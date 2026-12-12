@@ -175,14 +175,17 @@ const metricLabels: Record<string, string> = {
 function ObservationRatings() {
   const client=useQueryClient();
   const [open,setOpen]=useState(false),[page,setPage]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null};
+  type Rating = {id:string;title:string;provider:Provider;shown_at:string;trial_feedback:string;trial_feedback_at:string|null;rating_revision:string};
   const ratings=useQuery({queryKey:["observation-feedback",page],queryFn:()=>api<Rating[]>("proactive/feedback?offset="+page*50),enabled:open});
-  async function rate(id:string,decision:string) {
+  async function rate(item:Rating,decision:string) {
     setBusy(true);setError("");
     try {
-      await api("proactive/suggestions/"+id,"POST",{decision});
+      await api("proactive/suggestions/"+item.id,"POST",{decision,ratingRevision:item.rating_revision});
       await Promise.all(["observation-feedback","observation-priority-preview","proactive-metrics","briefing"].map(key=>client.invalidateQueries({queryKey:[key]})));
-    } catch (e) {setError(errorMessage(e));}
+    } catch (e) {
+      setError(errorMessage(e));
+      void client.invalidateQueries({queryKey:["observation-feedback"]});
+    }
     finally {setBusy(false);}
   }
   return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>Observation ratings</summary>
@@ -191,7 +194,7 @@ function ObservationRatings() {
     <ul className="history">{ratings.data?.map(item=><li key={item.id}><label className="field">
       <span>{item.title||providers[item.provider]+" observation"}</span>
       <small>Shown {date(item.shown_at,true)} · {item.trial_feedback_at?"Rated "+date(item.trial_feedback_at,true):"Rating date unavailable"}</small>
-      <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item.id,event.target.value)}>
+      <select value={item.trial_feedback} disabled={busy} onChange={event=>void rate(item,event.target.value)}>
         <option value="useful">Useful</option><option value="irrelevant">Irrelevant</option>
         <option value="false_positive">Incorrect</option><option value="resolved">Already resolved</option>
         <option value="clear">Clear rating</option>

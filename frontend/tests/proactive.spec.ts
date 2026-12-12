@@ -119,7 +119,10 @@ test("the observation trial records feedback without completing the commitment",
     await advanced.getByText("Observation ratings", {exact: true}).click();
     const rating = advanced.getByRole("combobox", {name: new RegExp(title)});
     await expect(rating).toHaveValue("resolved");
+    const historyRequest = page.waitForRequest(request =>
+      request.method() === "POST" && new URL(request.url()).pathname.startsWith("/api/proactive/suggestions/"));
     await rating.selectOption("clear");
+    expect((await historyRequest).postDataJSON()).toMatchObject({decision: "clear", ratingRevision: expect.stringMatching(/^[a-f0-9]{64}$/)});
     await expect(rating).toHaveCount(0);
     await advanced.getByText("Preview observation ranking", {exact: true}).click();
     const comparison=advanced.locator("details").filter({has:page.getByText("Preview observation ranking", {exact: true})});
