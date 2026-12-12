@@ -286,12 +286,25 @@ func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
 		Meta: metadata{Calendar: "primary", State: "confirmed", Start: start.Format(time.RFC3339), End: start.Add(time.Hour).Format(time.RFC3339)}}
 	f.proactiveIngest("calendar", event)
 	f.proactiveScan()
-	before := proactiveRead(c).Suggestions
+	read := func() []struct {
+		ID       string
+		Revision string `json:"feedback_revision"`
+	} {
+		var briefing struct {
+			Suggestions []struct {
+				ID       string
+				Revision string `json:"feedback_revision"`
+			}
+		}
+		c.call("GET", "proactive/briefing", nil, 200, &briefing)
+		return briefing.Suggestions
+	}
+	before := read()
 	if len(before) != 1 {
 		t.Fatalf("expected one original observation: %+v", before)
 	}
 	path := "proactive/suggestions/" + before[0].ID
-	c.call("POST", path, map[string]string{"decision": "irrelevant"}, 200, nil)
+	c.call("POST", path, map[string]string{"decision": "irrelevant", "revision": before[0].Revision}, 200, nil)
 	assertRatings := func(want int) {
 		t.Helper()
 		var n int
@@ -304,8 +317,8 @@ func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
 	event.Title = "Deadline: revised"
 	f.proactiveIngest("calendar", event)
 	f.proactiveScan()
-	after := proactiveRead(c).Suggestions
-	if len(after) != 1 || after[0].ID != before[0].ID {
+	after := read()
+	if len(after) != 1 || after[0].ID != before[0].ID || after[0].Revision == "" || after[0].Revision == before[0].Revision {
 		t.Fatalf("the old label filtered the revised observation or changed its position key: %+v", after)
 	}
 	assertRatings(0)
@@ -317,7 +330,9 @@ func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
 	if len(history) != 1 || history[0].Rating != "irrelevant" || history[0].Title != "" {
 		t.Fatalf("expected historical feedback without attaching it to the new title: %+v", history)
 	}
-	c.call("POST", path, map[string]string{"decision": "clear"}, 200, nil)
+	c.call("POST", path, map[string]string{"decision": "useful", "revision": before[0].Revision}, 409, nil)
 	c.call("POST", path, map[string]string{"decision": "useful"}, 200, nil)
+	assertRatings(0) // Editing historical feedback doesn't turn it into a current rating.
+	c.call("POST", path, map[string]string{"decision": "useful", "revision": after[0].Revision}, 200, nil)
 	assertRatings(1)
 }

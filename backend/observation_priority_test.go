@@ -409,3 +409,44 @@ func TestRecommendationAndRankingRequireEveryEvidenceSource(t *testing.T) {
 		t.Fatalf("feedback audit was lost: %+v", history)
 	}
 }
+
+func TestRecommendationIgnoresDisconnectedClosure(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	p := defaultProactive()
+	p.Enabled, p.Sources = true, []string{"gmail", "github"}
+	user.call("PUT", "proactive/settings", p, 200, nil)
+	ctx := t.Context()
+	_, err := a.db.Exec(ctx, `WITH connections_fixture AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'gmail'),($1,'github') RETURNING owner,id,provider
+ ), sources_fixture AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT owner,id,provider,CASE WHEN provider='gmail' THEN 'mail' ELSE 'issue' END,
+ provider,'','',now(),'{"State":"closed"}','fixture' FROM connections_fixture RETURNING owner,id,remote_id
+ ), task_fixture AS (
+ INSERT INTO tasks(owner,title,status) VALUES($1,'Review request','open') RETURNING owner,id
+ ), links AS (
+ INSERT INTO task_evidence(owner,task,source) SELECT t.owner,t.id,s.id FROM task_fixture t
+ JOIN sources_fixture s USING(owner) WHERE s.remote_id='github'
+ )
+ INSERT INTO proactive_suggestions(owner,key,provider,source,task,source_hash,reason,confidence,observed_at,shown_at)
+ SELECT t.owner,'mail','gmail',s.id,t.id,'fixture','mail_reply',100,now(),now() FROM task_fixture t
+ JOIN sources_fixture s USING(owner) WHERE s.remote_id='gmail'`, user.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func(want int) {
+		t.Helper()
+		var briefing struct{ Suggestions []struct{ Title string } }
+		user.call("GET", "proactive/briefing", nil, 200, &briefing)
+		if len(briefing.Suggestions) != want {
+			t.Fatalf("recommendations: %+v, want %d", briefing.Suggestions, want)
+		}
+	}
+	count(0)
+	_, err = a.db.Exec(ctx, `UPDATE connections SET status='disconnected' WHERE owner=$1 AND provider='github'`, user.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count(1)
+}

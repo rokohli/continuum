@@ -82,6 +82,8 @@ CREATE OR REPLACE VIEW proactive_current AS
  ))
  AND (p.provider<>'gmail' AND NOT p.observation_trial OR NOT EXISTS(
    SELECT 1 FROM task_evidence e JOIN sources issue ON (issue.owner,issue.id)=(e.owner,e.source)
+   JOIN connections g ON (g.owner,g.id)=(issue.owner,issue.connection)
    WHERE (e.owner,e.task)=(p.owner,p.task) AND NOT issue.suppressed
-   AND (NOT p.observation_trial OR EXISTS(SELECT 1 FROM connections g WHERE (g.owner,g.id)=(issue.owner,issue.connection) AND g.status='connected')) AND issue.kind IN('issue','pull') AND issue.metadata->>'State'='closed'
+   AND g.status='connected' AND m.config->'sources' ? g.provider
+   AND issue.kind IN('issue','pull') AND issue.metadata->>'State'='closed'
  ));

@@ -104,7 +104,10 @@ test("the observation trial records feedback without completing the commitment",
     await expect(briefing.getByText(title, {exact: true})).toBeVisible({timeout: 30000});
     await briefing.getByText(title, {exact: true}).click();
     await expect(briefing.getByRole("button", {name: "Plan next action"})).toHaveCount(0);
+    const ratingRequest = page.waitForRequest(request =>
+      request.method() === "POST" && new URL(request.url()).pathname.startsWith("/api/proactive/suggestions/"));
     await briefing.getByRole("button", {name: "Useful", exact: true}).click();
+    expect((await ratingRequest).postDataJSON()).toMatchObject({decision: "useful", revision: expect.stringMatching(/^[a-f0-9]{64}$/)});
     await expect(briefing.getByText("Marked useful", {exact: true})).toBeVisible();
     await briefing.getByRole("button", {name: "Already resolved"}).click();
     await expect(briefing.getByText(title, {exact: true})).toHaveCount(0);
