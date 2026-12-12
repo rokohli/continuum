@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type homeInput struct {
@@ -38,6 +40,7 @@ type homeReply struct {
 	Replaces     string            `json:"replaces,omitempty"`
 	Disclosure   *memoryDisclosure `json:"cloudDisclosure,omitempty"`
 	Continuation string            `json:"continuation,omitempty"`
+	historyScope string
 }
 
 type homeChoice struct {
@@ -121,18 +124,35 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	input := map[string]any{"message": in.Message, "history": in.History, "projectContext": scope,
-		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": map[string]any{
-			"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours, "approvalPolicy": cfg.ApprovalPolicy},
+	if len(workflowStatus) == 0 || string(workflowStatus) == "null" {
+		in.Workflow = ""
+	}
+	preferences := map[string]any{"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours, "approvalPolicy": cfg.ApprovalPolicy}
+	input := map[string]any{"message": in.Message, "projectContext": scope,
+		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": preferences,
 		"now": time.Now().In(homeLocation(cfg.Timezone)).Format(time.RFC3339)}
+	var historyScope string
 	if hosted != nil {
-		for _, key := range []string{"history", "pendingWorkflow", "workflowStatus", "projectContext"} {
+		for _, key := range []string{"pendingWorkflow", "workflowStatus", "projectContext"} {
 			delete(input, key)
 		}
 		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "connectedSelections", "filesAccess"} {
 			delete(registry, key)
 		}
 		input["now"] = hosted.Started.In(homeLocation(cfg.Timezone)).Format(time.RFC3339)
+	} else {
+		// Reuse assistant text only when all its persistent model inputs can be reproduced.
+		if in.Workflow == "" {
+			if raw, err := json.Marshal([]any{scope, registry, preferences}); err == nil {
+				historyScope = digest(raw)
+			}
+		}
+		history, err := a.homeModelHistory(ctx, owner, historyScope)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		input["history"] = history
 	}
 	observations := []homeObservation{}
 	versions := map[string]string{}
@@ -175,9 +195,15 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		previousChoice = string(key)
+		switch choice.Use {
+		case "answer", "clarify", "calculate":
+		default:
+			historyScope = ""
+		}
 		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
 			started: started, readVersions: versions, calls: calls, tokens: tokens, manualApproval: hosted != nil})
 		if reply != nil {
+			reply.historyScope = historyScope
 			a.finishHomeTurn(w, ctx, owner, in.Message, *reply)
 			return
 		}
@@ -197,13 +223,36 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner, question string, reply homeReply) {
-	raw, err := json.Marshal(reply)
+	raw, err := json.Marshal(struct {
+		homeReply
+		HistoryScope string `json:"history_scope,omitempty"`
+	}{reply, reply.historyScope})
 	if err == nil {
 		if _, dbErr := a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,$2,$3::jsonb)`, owner, question, raw); dbErr == nil {
 			_, _ = a.db.Exec(ctx, `DELETE FROM home_turns WHERE owner=$1 AND id NOT IN (SELECT id FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 30)`, owner)
 		}
 	}
 	encode(w, 200, reply)
+}
+
+func (a *app) homeModelHistory(ctx context.Context, owner, scope string) ([]homeExchange, error) {
+	rows, err := a.db.Query(ctx, `SELECT question,
+ CASE WHEN $2<>'' AND reply->>'history_scope'=$2 THEN coalesce(reply->>'answer','') ELSE '' END
+ FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner, scope)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	history := []homeExchange{}
+	for rows.Next() {
+		var item homeExchange
+		if err := rows.Scan(&item.Question, &item.Answer); err != nil {
+			return nil, err
+		}
+		item.Answer = truncate(item.Answer, 750)
+		history = append(history, item)
+	}
+	return history, rows.Err()
 }
 
 func (a *app) homeTurns(w http.ResponseWriter, r *http.Request) {
@@ -354,8 +403,13 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
 	if id == "" {
 		return nil, nil, nil
 	}
+	tx, err := a.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback(ctx)
 	var proposal, status json.RawMessage
-	err := a.db.QueryRow(ctx, `SELECT
+	err = tx.QueryRow(ctx, `SELECT
  (SELECT jsonb_build_object('goal',w.goal,'steps',(
   SELECT jsonb_agg(jsonb_build_object('tool',r.tool,'payload',r.payload-'file' ||
   CASE WHEN r.payload ? 'file' THEN jsonb_build_object('file',jsonb_strip_nulls(jsonb_build_object(
@@ -372,6 +426,16 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
   WHEN NOT EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state NOT IN('verified','observed')) THEN 'completed'
   ELSE 'running' END)
   FROM workflows w WHERE w.owner=$1 AND w.id=$2)`, owner, id).Scan(&proposal, &status)
+	if err == nil && len(proposal) != 0 && string(proposal) != "null" {
+		plan, err := loadWorkflowPlan(ctx, tx, owner, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		current, err := workflowEvidenceCurrent(ctx, tx, owner, plan)
+		if err != nil || !current {
+			return nil, nil, err
+		}
+	}
 	return proposal, status, err
 }
 

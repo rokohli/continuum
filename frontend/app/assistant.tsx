@@ -17,7 +17,7 @@ type Answer = {answer:string; status?:string; citations?:Source[]; results?:Sour
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
 type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string;
   cloudDisclosure?:{endpoint:string;payload:string;token:string}; continuation?:string};
-type HomeRequest = {message:string;history:{question:string;answer:string}[];recentEntity?:string;workflow?:string;hosted:boolean;
+type HomeRequest = {message:string;recentEntity?:string;workflow?:string;hosted:boolean;
   continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
@@ -204,12 +204,8 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
     const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
     const workflow = turns.findLast(turn=>turn.workflow)?.workflow;
-    const bounded = (value:string) => new TextDecoder().decode(new TextEncoder().encode(value).slice(0,2996));
-    const history = turns.slice(-8).map(turn=>({
-      question:bounded(turn.question),answer:bounded(turn.text||turn.answer?.answer||""),
-    }));
     setHosted(false);
-    await submitHome({message:prompt,history,recentEntity,workflow,hosted:hosted&&settings?.inference==="cloud"});
+    await submitHome({message:prompt,recentEntity,workflow,hosted:hosted&&settings?.inference==="cloud"});
   }
 
   async function submitHome(request:HomeRequest) {

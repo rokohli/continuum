@@ -231,12 +231,12 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   await page.route("**/api/assistant/turn",route=>{
     const body=route.request().postDataJSON();
     if(body.message===initial) {
-      expect(body.history).toEqual([]);
+      expect(body.history).toBeUndefined();
       return route.fulfill({json:{workflow:first,answer:"I prepared this for your review."}});
     }
     expect(body.message).toBe(correction);
     expect(body.workflow).toBe(first);
-    expect(body.history).toEqual([{question:initial,answer:"I prepared this for your review."}]);
+    expect(body.history).toBeUndefined();
     return route.fulfill({json:{workflow:revised,replaces:first,answer:"I prepared this for your review."}});
   });
   for (const [id,version,count] of [[first,1,12],[revised,2,14]] as const) {

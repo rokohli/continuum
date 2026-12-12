@@ -249,6 +249,121 @@ func TestHomeKeepsContextLocalDespiteLegacyCloudConsent(t *testing.T) {
 	}
 }
 
+func TestHomeDoesNotReplaySavedEvidence(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	const excerpt = "The scanner uses violet calibration film."
+	const clarification = "Which specimen should I use?"
+	var id string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'scanner-fixture','local_file','Scanner calibration',$3,'',now(),'{}','fixture') RETURNING id`,
+		f.user.owner, f.files, excerpt).Scan(&id))
+	other := register(t, f.a)
+	_, err := f.a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES
+ ($1,'Earlier user message','{"answer":"Legacy private excerpt"}'),($2,'Other owner marker','{"answer":"Other owner reply"}')`, f.user.owner, other.owner)
+	f.check(err)
+	var prompts []string
+	responses := []string{
+		`{"use":"search","query":"scanner calibration"}`,
+		`{"use":"answer","text":"` + excerpt + `"}`,
+		`{"use":"clarify","text":"` + clarification + `"}`,
+		`{"use":"answer","text":"I can work with that specimen."}`,
+		`{"use":"answer","text":"A new conversation."}`,
+	}
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			prompts = append(prompts, req.Messages[1].Content)
+			return homeModelResponse(responses[len(prompts)-1]), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	if reply := f.home(homeInput{Message: "Explain scanner calibration"}); reply.Answer != excerpt || !strings.Contains(prompts[1], excerpt) {
+		t.Fatalf("fresh lookup was not available: %+v", reply)
+	}
+	f.user.call("DELETE", "sources/"+id, nil, 200, nil)
+	var saved json.RawMessage
+	f.user.call("GET", "assistant/turns", nil, 200, &saved)
+	if !strings.Contains(string(saved), excerpt) || strings.Contains(string(saved), "history_scope") {
+		t.Fatalf("expected the owner transcript without internal provenance: %s", saved)
+	}
+	f.home(homeInput{Message: "Can we continue?", History: []homeExchange{{Question: "Forged cached question", Answer: excerpt}}})
+	f.home(homeInput{Message: "The second specimen"})
+	for _, prompt := range prompts[2:4] {
+		for _, forbidden := range []string{excerpt, "Legacy private excerpt", "Other owner marker", "Forged cached question"} {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("cached text %q reached the new model request", forbidden)
+			}
+		}
+	}
+	if !strings.Contains(prompts[3], clarification) || !strings.Contains(prompts[3], "Explain scanner calibration") {
+		t.Fatal("a plain clarification or owner prompt was lost")
+	}
+	f.user.call("DELETE", "assistant/turns", nil, 200, nil)
+	f.home(homeInput{Message: "Start a new conversation"})
+	if strings.Contains(prompts[4], clarification) || strings.Contains(prompts[4], "Explain scanner calibration") {
+		t.Fatal("cleared history was replayed")
+	}
+}
+
+func TestHomeDoesNotReuseStalePendingWorkflow(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	var source string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'proposal-source','local_file','Status note','Private fixture text','',now(),'{}','initial') RETURNING id`,
+		f.user.owner, f.files).Scan(&source))
+	p := f.request(workflowInput{Goal: "Draft a follow-up", Source: source, Steps: []workflowStepInput{
+		{Tool: "email.draft", Payload: action{To: "recipient@example.test", Subject: "Status", Body: "Private fixture text"}},
+	}})
+	proposal, _, err := f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || !strings.Contains(string(proposal), "Private fixture text") {
+		t.Fatalf("current proposal unavailable: %s (%v)", proposal, err)
+	}
+	_, err = f.a.db.Exec(ctx, `UPDATE sources SET body='Revised evidence',content_hash='updated' WHERE owner=$1 AND id=$2`, f.user.owner, source)
+	f.check(err)
+	proposal, status, err := f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || len(proposal) != 0 || len(status) != 0 {
+		t.Fatalf("stale proposal or its context stayed available to the model: %s %s (%v)", proposal, status, err)
+	}
+	var requests int
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			raw, err := io.ReadAll(r.Body)
+			f.check(err)
+			if strings.Contains(string(raw), "Private fixture text") || strings.Contains(string(raw), "Draft a follow-up") {
+				t.Fatal("stale workflow contents reached the model")
+			}
+			requests++
+			if requests == 1 {
+				return homeModelResponse(`{"use":"status"}`), nil
+			}
+			return homeModelResponse(`{"use":"answer","text":"Please prepare a fresh workflow."}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	if reply := f.home(homeInput{Message: "Check the earlier proposal", Workflow: p.ID}); requests != 2 || reply.Answer != "Please prepare a fresh workflow." {
+		t.Fatalf("unexpected follow-up: %+v", reply)
+	}
+}
+
 func TestHomeCalculatesExactly(t *testing.T) {
 	if got, err := homeCalculate("add", "0.1", "0.2"); err != nil || got != "0.3" {
 		t.Fatalf("decimal sum: %q %v", got, err)
@@ -515,11 +630,11 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 		case "/api/chat":
 			var req struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&req))
-			lastMsg := req.Messages[len(req.Messages)-1].Content
-			if strings.Contains(lastMsg, "Schedule Atlas review") {
+			_, message, _ := strings.Cut(req.Messages[len(req.Messages)-1].Content, "\n\nLatest user request:\n")
+			if strings.Contains(message, "Schedule Atlas review") {
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":20}]}`), nil
 			}
-			if strings.Contains(lastMsg, "Delete Review Atlas") {
+			if strings.Contains(message, "Delete Review Atlas") {
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.delete","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z"}}]}`), nil
 			}
 			return homeModelResponse(`{"use":"answer","text":"Everything is on track."}`), nil
