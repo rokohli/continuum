@@ -44,7 +44,12 @@ Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID
 
 Automatic approvals use the policy in effect during preparation and again when the action is queued. Before execution starts, queued actions check the current policy. Full-mode actions reserve one slot per external step across workflows and standalone runs for a rolling 24-hour limit. The local tier includes saving Gmail drafts. Approval provenance is recorded in the queued event.
 
-An observation rating can be corrected or cleared with the existing `POST /api/proactive/suggestions/{id}` endpoint. Clearing uses `{"decision":"clear"}`. A cleared observation can appear in Home while its evidence remains current.
+Send observation feedback to `POST /api/proactive/suggestions/{id}` with the version from the surface that displayed it.
+
+- To rate a Home card, send `{"decision":"useful","revision":"<feedback_revision>"}` using the card's `feedback_revision` from `GET /api/proactive/briefing`.
+- To correct or clear a saved rating, send its `rating_revision` from `GET /api/proactive/feedback` as `ratingRevision`. For example, send `{"decision":"clear","ratingRevision":"<rating_revision>"}`.
+
+Missing or outdated observation versions return HTTP 409. Reload the page or fetch the current record before trying again. A cleared observation can appear in Home while its evidence remains current.
 
 A project export preserves source, memory, provenance and relationship references within its scope. Markdown includes the same structured snapshot. Its limits are 1,000 combined records and 1 MiB. Oversized exports return HTTP 413 and contain no partial download. Continuum does not restore workspaces from these snapshots.
 

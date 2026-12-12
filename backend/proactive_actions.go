@@ -249,7 +249,20 @@ func (a *app) proactiveFeedback(w http.ResponseWriter, r *http.Request) {
  RETURNING p.task,candidate.likely,p.observation_trial`,
 		owner, id, input.Decision, input.Revision, input.RatingRevision).Scan(&task, &likely, &trial)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 409, "Suggestion changed or is no longer available")
+		if input.Revision == "" && input.RatingRevision == "" {
+			var requiresRevision bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM proactive_suggestions
+ WHERE owner=$1 AND id=$2 AND observation_trial AND shown_at IS NOT NULL)`, owner, id).Scan(&requiresRevision)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if requiresRevision {
+				fail(w, 409, "Reload Home or Settings before rating this observation.")
+				return
+			}
+		}
+		fail(w, 409, "Suggestion or rating changed. Refresh and try again.")
 		return
 	}
 	if err == nil && !trial && input.Decision == "accept" && task != nil && likely {

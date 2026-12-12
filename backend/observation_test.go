@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -341,7 +342,11 @@ func TestObservationRevisionDoesNotReusePriorFeedback(t *testing.T) {
 		t.Fatalf("expected historical feedback without attaching it to the new title: %+v", history)
 	}
 	c.call("POST", path, map[string]string{"decision": "useful", "revision": before[0].Revision}, 409, nil)
-	c.call("POST", path, map[string]string{"decision": "useful"}, 409, nil)
+	var refresh struct{ Error string }
+	c.call("POST", path, map[string]string{"decision": "useful"}, 409, &refresh)
+	if !strings.Contains(refresh.Error, "Reload") {
+		t.Fatalf("missing revision did not explain how to recover: %+v", refresh)
+	}
 	c.call("POST", path, map[string]string{"decision": "useful", "ratingRevision": observationTestRatingRevision(c, before[0].ID)}, 200, nil)
 	oldRating := observationTestRatingRevision(c, before[0].ID)
 	assertRatings(0) // Editing historical feedback doesn't turn it into a current rating.
