@@ -30,7 +30,13 @@ type entityAlias struct {
 }
 
 func (a *app) resolveSearchContext(ctx context.Context, owner, question, selected, recent string) (searchContext, error) {
-	rows, err := a.db.Query(ctx, `SELECT e.id::text,e.name,e.identifier,e.kind,aliases.body,aliases.source
+	return resolveSearchContext(ctx, a.db, owner, question, selected, recent)
+}
+
+func resolveSearchContext(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, owner, question, selected, recent string) (searchContext, error) {
+	rows, err := db.Query(ctx, `SELECT e.id::text,e.name,e.identifier,e.kind,aliases.body,aliases.source
  FROM entities e
  LEFT JOIN LATERAL (
  SELECT s.body,s.id::text AS source FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)

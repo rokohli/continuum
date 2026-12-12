@@ -57,7 +57,12 @@ type workflowContext struct {
 	projectID          string
 	checklistVersion   string
 	readVersions       map[string]string
-	homeReplay         map[string]string
+	homeReplay         *workflowHomeReplay
+}
+
+type workflowHomeReplay struct {
+	Versions                      map[string]string
+	Scope, Question, RecentEntity string
 }
 
 func workflowAllowed(tool string) bool {
@@ -133,7 +138,7 @@ type workflowPreparation struct {
 	calls          int
 	tokens         *int
 	manualApproval bool
-	homeReplay     map[string]string
+	homeReplay     *workflowHomeReplay
 }
 
 func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {

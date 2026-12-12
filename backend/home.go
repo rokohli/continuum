@@ -21,6 +21,7 @@ import (
 type homeInput struct {
 	Message, RecentEntity, Workflow string
 	History                         []homeExchange
+	ReplyTo                         int64
 	CloudConsent                    bool
 	Hosted                          bool
 	CloudApproval, Continuation     string
@@ -40,6 +41,7 @@ type homeReply struct {
 	Replaces     string            `json:"replaces,omitempty"`
 	Disclosure   *memoryDisclosure `json:"cloudDisclosure,omitempty"`
 	Continuation string            `json:"continuation,omitempty"`
+	TurnID       int64             `json:"turnId,omitempty"`
 	historyScope string
 	checklist    *homeChecklistFollowup
 }
@@ -125,8 +127,8 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	if hosted == nil {
-		if reply, err := a.homeChecklistReply(r, in.Message, &scope, started); err != nil {
+	if hosted == nil && in.ReplyTo > 0 {
+		if reply, err := a.homeChecklistReply(r, in.ReplyTo, in.Message, &scope, started); err != nil {
 			internal(w, err)
 			return
 		} else if reply != nil {
@@ -147,6 +149,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": preferences,
 		"now": time.Now().In(homeLocation(cfg.Timezone)).Format(time.RFC3339)}
 	var historyScope string
+	var inherited bool
 	if hosted != nil {
 		for _, key := range []string{"pendingWorkflow", "workflowStatus", "projectContext"} {
 			delete(input, key)
@@ -159,13 +162,13 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		// Reuse assistant text only when all its persistent model inputs can be reproduced.
 		state, _ := json.Marshal([]any{registry, preferences})
 		historyScope = homeHistoryScope(state, scope)
-		history, err := a.homeModelHistory(ctx, owner, state, scope)
+		history, inherited, err := a.homeModelHistory(ctx, owner, state, scope)
 		if err != nil {
 			internal(w, err)
 			return
 		}
 		input["history"] = history
-		if len(proposal) != 0 && string(proposal) != "null" {
+		if inherited || len(proposal) != 0 && string(proposal) != "null" {
 			historyScope = ""
 		}
 	}
@@ -215,11 +218,11 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		default:
 			historyScope = ""
 		}
-		replay := in.disclosureVersions
-		if in.Workflow != "" || slices.ContainsFunc(observations, func(o homeObservation) bool {
+		var replay *workflowHomeReplay
+		if !inherited && in.Workflow == "" && !slices.ContainsFunc(observations, func(o homeObservation) bool {
 			return o.Capability != "calculate" && o.Capability != "search"
 		}) {
-			replay = nil
+			replay = &workflowHomeReplay{Versions: in.disclosureVersions, Scope: homeHistoryScope(nil, scope), Question: in.Message, RecentEntity: in.RecentEntity}
 		}
 		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
 			started: started, readVersions: versions, calls: calls, tokens: tokens, manualApproval: hosted != nil, homeReplay: replay})
@@ -250,17 +253,17 @@ func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner, 
 		Checklist    *homeChecklistFollowup `json:"checklist_followup,omitempty"`
 	}{reply, reply.historyScope, reply.checklist})
 	if err == nil {
-		if _, dbErr := a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,$2,$3::jsonb)`, owner, question, raw); dbErr == nil {
+		if dbErr := a.db.QueryRow(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,$2,$3::jsonb) RETURNING id`, owner, question, raw).Scan(&reply.TurnID); dbErr == nil {
 			_, _ = a.db.Exec(ctx, `DELETE FROM home_turns WHERE owner=$1 AND id NOT IN (SELECT id FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 30)`, owner)
 		}
 	}
 	encode(w, 200, reply)
 }
 
-func (a *app) homeChecklistReply(r *http.Request, message string, scope *searchContext, started time.Time) (*homeReply, error) {
+func (a *app) homeChecklistReply(r *http.Request, replyTo int64, message string, scope *searchContext, started time.Time) (*homeReply, error) {
 	var selection *homeChecklistFollowup
 	err := a.db.QueryRow(r.Context(), `SELECT (SELECT reply->'checklist_followup' FROM home_turns
- WHERE owner=$1 ORDER BY id DESC LIMIT 1)`, uid(r)).Scan(&selection)
+ WHERE owner=$1 AND id=$2)`, uid(r), replyTo).Scan(&selection)
 	if err != nil || selection == nil {
 		return nil, err
 	}
@@ -285,7 +288,7 @@ func homeHistoryScope(state []byte, scope searchContext) string {
 	return digest(append(bytes.Clone(state), project...))
 }
 
-func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, current searchContext) ([]homeExchange, error) {
+func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, current searchContext) ([]homeExchange, bool, error) {
 	type savedExchange struct {
 		homeExchange
 		scope string
@@ -293,7 +296,7 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, 
 	rows, err := a.db.Query(ctx, `SELECT question,coalesce(reply->>'answer',''),coalesce(reply->>'history_scope','')
  FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	saved, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (savedExchange, error) {
 		var item savedExchange
@@ -301,25 +304,28 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, 
 		return item, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	history := []homeExchange{}
+	var inherited bool
+	currentScope := homeHistoryScope(state, current)
 	for _, item := range saved {
 		answer := ""
 		if item.scope != "" {
 			prior, err := a.resolveSearchContext(ctx, owner, item.Question, "", "")
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			// Short follow-ups can inherit a verified prior context. An explicit switch cannot.
 			if item.scope == homeHistoryScope(state, prior) &&
 				(len(current.Projects) == 0 || slices.Equal(current.ids(), prior.ids())) {
 				answer = truncate(item.Answer, 750)
+				inherited = inherited || item.scope != currentScope
 			}
 		}
 		history = append(history, homeExchange{Question: item.Question, Answer: answer})
 	}
-	return history, nil
+	return history, inherited, nil
 }
 
 func (a *app) homeTurns(w http.ResponseWriter, r *http.Request) {
@@ -476,7 +482,7 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
 	}
 	defer tx.Rollback(ctx)
 	var proposal, summary, status json.RawMessage
-	var versions map[string]string
+	var replay *workflowHomeReplay
 	err = tx.QueryRow(ctx, `SELECT
  (SELECT jsonb_build_object('goal',w.goal,'steps',(
   SELECT jsonb_agg(jsonb_build_object('tool',r.tool,'payload',r.payload-'file' ||
@@ -496,7 +502,7 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
   WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state IN('queued','executing')) THEN 'running'
   WHEN NOT EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state NOT IN('verified','observed')) THEN 'completed'
   ELSE 'running' END)
-  FROM workflows w WHERE w.owner=$1 AND w.id=$2)`, owner, id).Scan(&proposal, &summary, &versions, &status)
+  FROM workflows w WHERE w.owner=$1 AND w.id=$2)`, owner, id).Scan(&proposal, &summary, &replay, &status)
 	if err == nil && len(proposal) != 0 && string(proposal) != "null" {
 		plan, err := loadWorkflowPlan(ctx, tx, owner, id)
 		if err != nil {
@@ -506,14 +512,20 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
 		if err != nil || !current {
 			return nil, nil, err
 		}
-		if versions == nil {
+		if replay == nil {
 			proposal = summary
 		} else {
+			if replay.Scope != "" {
+				prior, err := resolveSearchContext(ctx, tx, owner, replay.Question, "", replay.RecentEntity)
+				if err != nil || replay.Scope != homeHistoryScope(nil, prior) {
+					return nil, nil, err
+				}
+			}
 			err = tx.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM jsonb_each_text($2::jsonb) evidence WHERE
  NOT EXISTS (SELECT 1 FROM sources s WHERE (s.owner,s.id)=($1,evidence.key::uuid) AND NOT s.suppressed
  AND s.xmin::text||':'||`+memoryProjectionVersion+`=evidence.value)
  AND NOT EXISTS (SELECT 1 FROM memories m WHERE (m.owner,m.id)=($1,evidence.key::uuid)
- AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND m.xmin::text=evidence.value))`, owner, versions).Scan(&current)
+ AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND m.xmin::text=evidence.value))`, owner, replay.Versions).Scan(&current)
 			if err != nil || !current {
 				return nil, nil, err
 			}
@@ -624,17 +636,13 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if goal == "" {
 			goal = in.Message
 		}
-		result, reply, problem := a.prepareHomeProjectReview(r, workflowInput{
+		return a.prepareHomeProjectReview(r, workflowInput{
 			ProjectReview:  true,
 			Goal:           goal,
 			Project:        c.Project,
 			Checklist:      c.Checklist,
 			CalendarTiming: c.CalendarTiming,
 		}, *lastContext, origin)
-		if reply != nil && reply.checklist != nil {
-			reply.checklist.Request.Goal = in.Message
-		}
-		return result, reply, problem
 	case "calculate":
 		result, err := homeCalculate(c.Operation, c.Left, c.Right)
 		if err != nil {
