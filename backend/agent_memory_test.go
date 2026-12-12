@@ -99,7 +99,7 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor)
- SELECT $1,s.id,'semantic','The invoice PIN is 9999','extractor',1,'mail' FROM sources s WHERE s.owner=$1 AND s.remote_id='private-mail'`, user.owner); err != nil {
+ SELECT $1,s.id,'semantic','The invoice code is invoice-private-9999','extractor',1,'mail' FROM sources s WHERE s.owner=$1 AND s.remote_id='private-mail'`, user.owner); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = a.db.Exec(t.Context(), `INSERT INTO tasks(owner,title,project,status) VALUES($1,'Finish pagination','atlas','open')`, user.owner); err != nil {
@@ -122,13 +122,13 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 			t.Fatalf("project context missing %q: %s", want, contextView)
 		}
 	}
-	if strings.Contains(contextView, "Private mail") || strings.Contains(contextView, "9999") || strings.Contains(contextView, "Quartz invoice") {
+	if strings.Contains(contextView, "Private mail") || strings.Contains(contextView, "invoice-private-9999") || strings.Contains(contextView, "Quartz invoice") {
 		t.Fatalf("project context exposed personal mail: %s", contextView)
 	}
 	if strings.Contains(contextView, "Private calendar") || strings.Contains(contextView, "private evidence") {
 		t.Fatalf("project context exposed tasks from private sources: %s", contextView)
 	}
-	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "9999") || strings.Contains(searched, "Private mail") {
+	if searched := call("GET", "?view=search&q=pagination", keyA, "", 200); !strings.Contains(searched, "Atlas status") || strings.Contains(searched, "invoice-private-9999") || strings.Contains(searched, "Private mail") {
 		t.Fatalf("project search leaked or missed evidence: %s", searched)
 	}
 	var logged bool
@@ -172,7 +172,7 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 		t.Fatalf("repeated decision was duplicated: %s", repeat)
 	}
 	contextView = call("GET", "?view=context", claudeKey, "", 200)
-	if !strings.Contains(contextView, "Use pgvector") || !strings.Contains(contextView, "proposed") || strings.Contains(contextView, "9999") {
+	if !strings.Contains(contextView, "Use pgvector") || !strings.Contains(contextView, "proposed") || strings.Contains(contextView, "invoice-private-9999") {
 		t.Fatalf("cross-session decision read failed: %s", contextView)
 	}
 	if handoffs := call("GET", "?q=pgvector", keyA, "", 200); strings.Contains(handoffs, "Use pgvector") {
@@ -256,7 +256,7 @@ func TestAgentMemoryProjectHandoff(t *testing.T) {
 	call("GET", "?view=context", universal.Token, "", 400)
 	call("GET", "?view=context&project="+future, pairToken, "", 403)
 	scoped := call("GET", "?view=context&project="+future, universal.Token, "", 200)
-	if !strings.Contains(scoped, "Pagination follow-up") || strings.Contains(scoped, "Finish pagination") || strings.Contains(scoped, "9999") {
+	if !strings.Contains(scoped, "Pagination follow-up") || strings.Contains(scoped, "Finish pagination") || strings.Contains(scoped, "invoice-private-9999") {
 		t.Fatalf("workspace context was not limited to the requested project: %s", scoped)
 	}
 	user.call("DELETE", "agent-grants/codex", nil, 200, nil)
@@ -283,13 +283,13 @@ func TestPlanningEvidenceOmitsPersonalMail(t *testing.T) {
  SELECT $1,c.id,'status-doc','local_file','Atlas status','Pagination is still open.','',now(),'{}','status-doc' FROM c RETURNING id
  ), mail AS (
  INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
- SELECT $1,c.id,'private-mail','mail','Quartz invoice','The invoice PIN is 9999','',now(),'{}','private-mail' FROM c RETURNING id
+ SELECT $1,c.id,'private-mail','mail','Quartz invoice','The invoice code is invoice-private-9999','',now(),'{}','private-mail' FROM c RETURNING id
  ) INSERT INTO source_entities(owner,source,entity,relationship)
  SELECT $1,note.id,$2::uuid,'confirmed' FROM note UNION ALL SELECT $1,mail.id,$2::uuid,'confirmed' FROM mail`, user.owner, project); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := a.planningEvidence(t.Context(), user.owner, "Update the Atlas status document")
-	if err != nil || !strings.Contains(string(raw), "Pagination is still open.") || strings.Contains(string(raw), "9999") || strings.Contains(string(raw), "Quartz invoice") {
+	if err != nil || !strings.Contains(string(raw), "Pagination is still open.") || strings.Contains(string(raw), "invoice-private-9999") || strings.Contains(string(raw), "Quartz invoice") {
 		t.Fatalf("planner evidence leaked or missed project context: %s (%v)", raw, err)
 	}
 	if other, err := a.planningEvidence(t.Context(), user.owner, "Update the status document"); err != nil || other != nil {
