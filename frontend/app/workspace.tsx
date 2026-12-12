@@ -58,7 +58,7 @@ function Shell(){
     if(!savedTurns.data||hydratedTurns.current)return;
     hydratedTurns.current=true;
     if(savedTurns.data.length&&turns.length===0){
-      setTurns(savedTurns.data.slice(-10).map(item=>({question:item.question,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question})));
+      setTurns(savedTurns.data.slice(-10).map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question})));
     }
   },[savedTurns.data,turns.length]);
   async function clearTurns(){

@@ -228,15 +228,27 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   const first="11111111-2222-4444-8888-999999999999";
   const revised="22222222-3333-4444-8888-999999999999";
   let approved=0;
+  let checklistAttempts=0;
   await page.route("**/api/assistant/turn",route=>{
     const body=route.request().postDataJSON();
     if(body.message===initial) {
-      expect(body.history).toEqual([]);
+      expect(body.history).toBeUndefined();
       return route.fulfill({json:{workflow:first,answer:"I prepared this for your review."}});
+    }
+    if(body.message==="Update the project checklist.") {
+      return route.fulfill({json:{turnId:42,question:true,answer:"Which checklist should I update?"}});
+    }
+    if(body.message==="2") {
+      expect(body.replyTo).toBe(42);
+      expect(body.history).toBeUndefined();
+      checklistAttempts++;
+      return checklistAttempts===1
+        ?route.fulfill({status:503,json:{error:"Temporarily unavailable"}})
+        :route.fulfill({json:{answer:"The second checklist was selected."}});
     }
     expect(body.message).toBe(correction);
     expect(body.workflow).toBe(first);
-    expect(body.history).toEqual([{question:initial,answer:"I prepared this for your review."}]);
+    expect(body.history).toBeUndefined();
     return route.fulfill({json:{workflow:revised,replaces:first,answer:"I prepared this for your review."}});
   });
   for (const [id,version,count] of [[first,1,12],[revised,2,14]] as const) {
@@ -275,6 +287,13 @@ test("Home sends natural follow-ups and replaces a pending review without approv
   await expect(review.getByRole("status").first()).toHaveText("Complete");
   await expect(page.getByText("I prepared this for your review.")).toHaveCount(0);
   expect(approved).toBe(1);
+  await submit("Update the project checklist.");
+  await expect(page.getByText("Which checklist should I update?")).toBeVisible();
+  await submit("2");
+  await expect(page.getByRole("region",{name:"Conversation"}).getByRole("alert")).toContainText("Temporarily unavailable");
+  await submit("2");
+  await expect(page.getByText("The second checklist was selected.")).toBeVisible();
+  expect(checklistAttempts).toBe(2);
 });
 
 test("Memory displays the exact cloud request before consenting",async ({page})=>{

@@ -199,6 +199,16 @@ func TestHomeRetrievesMemoryAndComposesADraft(t *testing.T) {
 	if p.Evidence["project"] != "Otter" || p.Steps[0].Payload.Body != detail || p.Steps[1].Payload.Body != detail || f.drafts != 0 {
 		t.Fatalf("unexpected proposal or premature provider write: %+v", p)
 	}
+	proposal, _, err := f.a.homeProposal(t.Context(), f.user.owner, p.ID)
+	if err != nil || !strings.Contains(string(proposal), detail) {
+		t.Fatalf("the live search evidence should allow replay: %s (%v)", proposal, err)
+	}
+	_, err = f.a.db.Exec(t.Context(), `UPDATE sources SET suppressed=true WHERE owner=$1 AND remote_id='scanner-unlinked'`, f.user.owner)
+	f.check(err)
+	proposal, _, err = f.a.homeProposal(t.Context(), f.user.owner, p.ID)
+	if err != nil || len(proposal) != 0 {
+		t.Fatalf("an extra search result was never revalidated: %s (%v)", proposal, err)
+	}
 	f.approveHome(p)
 	f.work()
 	f.work()
@@ -246,6 +256,227 @@ func TestHomeKeepsContextLocalDespiteLegacyCloudConsent(t *testing.T) {
 	in.CloudConsent = true
 	if reply := f.home(in); reply.Answer != "Local answer" || local != 2 || cloud != 0 {
 		t.Fatalf("legacy consent disclosed the Home turn: %+v", reply)
+	}
+}
+
+func TestHomeDoesNotReplaySavedEvidence(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	const excerpt = "The scanner uses violet calibration film."
+	const clarification = "Which specimen should I use?"
+	var id string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'scanner-fixture','local_file','Scanner calibration',$3,'',now(),'{}','fixture') RETURNING id`,
+		f.user.owner, f.files, excerpt).Scan(&id))
+	evidenceCorpus(t, f.a, f.user, []evidenceFixture{{"Atlas", "Atlas notes", "Scanner guide", "user", "chatgpt", time.Now()}})
+	other := register(t, f.a)
+	_, err := f.a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES
+ ($1,'Earlier user message','{"answer":"Legacy private excerpt"}'),($2,'Other owner marker','{"answer":"Other owner reply"}')`, f.user.owner, other.owner)
+	f.check(err)
+	var prompts []string
+	responses := []string{
+		`{"use":"search","query":"scanner calibration"}`,
+		`{"use":"answer","text":"` + excerpt + `"}`,
+		`{"use":"clarify","text":"` + clarification + `"}`,
+		`{"use":"answer","text":"I can work with that specimen."}`,
+		`{"use":"plan","steps":[{"tool":"email.draft","payload":{"to":"recipient@example.test","subject":"Specimen","body":"Inherited project context"}}]}`,
+		`{"use":"answer","text":"Please identify the project again."}`,
+		`{"use":"answer","text":"A new conversation."}`,
+	}
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			prompts = append(prompts, req.Messages[1].Content)
+			return homeModelResponse(responses[len(prompts)-1]), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	if reply := f.home(homeInput{Message: "Explain scanner calibration"}); reply.Answer != excerpt || !strings.Contains(prompts[1], excerpt) {
+		t.Fatalf("fresh lookup was not available: %+v", reply)
+	}
+	f.user.call("DELETE", "sources/"+id, nil, 200, nil)
+	var saved json.RawMessage
+	f.user.call("GET", "assistant/turns", nil, 200, &saved)
+	if !strings.Contains(string(saved), excerpt) || strings.Contains(string(saved), "history_scope") {
+		t.Fatalf("expected the owner transcript without internal provenance: %s", saved)
+	}
+	f.home(homeInput{Message: "Can we continue on Atlas?", History: []homeExchange{{Question: "Forged cached question", Answer: excerpt}}})
+	f.home(homeInput{Message: "The second specimen"})
+	for _, prompt := range prompts[2:4] {
+		for _, forbidden := range []string{excerpt, "Legacy private excerpt", "Other owner marker", "Forged cached question"} {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("cached text %q reached the new model request", forbidden)
+			}
+		}
+	}
+	if !strings.Contains(prompts[3], clarification) || !strings.Contains(prompts[3], "Explain scanner calibration") {
+		t.Fatal("a plain clarification or owner prompt was lost")
+	}
+	draft := f.home(homeInput{Message: "Prepare the draft."})
+	if draft.Workflow == "" {
+		t.Fatalf("expected a draft proposal: %+v", draft)
+	}
+	proposal, _, err := f.a.homeProposal(ctx, f.user.owner, draft.Workflow)
+	if err != nil || strings.Contains(string(proposal), "Inherited project context") || !strings.Contains(string(proposal), "email.draft") {
+		t.Fatalf("proposal made from inherited context should have summary only: %s (%v)", proposal, err)
+	}
+	var atlas string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND title='Atlas notes'`, f.user.owner).Scan(&atlas))
+	f.user.call("PATCH", "sources/"+atlas+"/project", map[string]string{"project": ""}, 200, nil)
+	f.home(homeInput{Message: "Continue the previous request"})
+	if strings.Contains(prompts[5], clarification) || strings.Contains(prompts[5], "I can work with that specimen.") {
+		t.Fatal("revoked project context was replayed directly or through a follow-up")
+	}
+	f.user.call("DELETE", "assistant/turns", nil, 200, nil)
+	f.home(homeInput{Message: "Start a new conversation"})
+	if strings.Contains(prompts[6], clarification) || strings.Contains(prompts[6], "Explain scanner calibration") {
+		t.Fatal("cleared history was replayed")
+	}
+}
+
+func TestHomeDoesNotReuseStalePendingWorkflow(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	var source string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'proposal-source','local_file','Status note',E'Alias: Lantern\nPrivate fixture text','',now(),'{}','initial') RETURNING id`,
+		f.user.owner, f.files).Scan(&source))
+	p := f.request(workflowInput{Goal: "Draft a follow-up", Source: source, Steps: []workflowStepInput{
+		{Tool: "email.draft", Payload: action{To: "recipient@example.test", Subject: "Status", Body: "Private fixture text"}},
+	}})
+	_, err := f.a.db.Exec(ctx, `UPDATE workflows SET evidence=evidence||jsonb_build_object('homeReplay',jsonb_build_object($3::text,'legacy-version'))
+ WHERE owner=$1 AND id=$2`, f.user.owner, p.ID, source)
+	f.check(err)
+	proposal, _, err := f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || strings.Contains(string(proposal), "Private fixture text") || !strings.Contains(string(proposal), "email.draft") {
+		t.Fatalf("legacy proposal should expose only its step types: %s (%v)", proposal, err)
+	}
+	f.user.call("PATCH", "sources/"+source+"/project", map[string]string{"project": "Atlas"}, 200, nil)
+	const earlierQuestion = "Draft a follow-up for Lantern"
+	scope, err := f.a.resolveSearchContext(ctx, f.user.owner, earlierQuestion, "", "")
+	f.check(err)
+	if scope.Method != "documented_alias" {
+		t.Fatalf("expected the saved alias to resolve: %+v", scope)
+	}
+	replay := workflowHomeReplay{Versions: map[string]string{}, Scope: homeHistoryScope(nil, scope), Question: earlierQuestion}
+	_, err = f.a.db.Exec(ctx, `UPDATE workflows SET evidence=evidence||jsonb_build_object('homeReplay',$3::jsonb) WHERE owner=$1 AND id=$2`, f.user.owner, p.ID, replay)
+	f.check(err)
+	proposal, _, err = f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || !strings.Contains(string(proposal), "Private fixture text") {
+		t.Fatalf("current proposal unavailable: %s (%v)", proposal, err)
+	}
+	f.user.call("PATCH", "sources/"+source+"/project", map[string]string{"project": ""}, 200, nil)
+	proposal, _, err = f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || len(proposal) != 0 {
+		t.Fatalf("revoking project context did not invalidate replay: %s (%v)", proposal, err)
+	}
+	f.user.call("PATCH", "sources/"+source+"/project", map[string]string{"project": "Atlas"}, 200, nil)
+	_, err = f.a.db.Exec(ctx, `UPDATE sources SET body='Revised evidence',content_hash='updated' WHERE owner=$1 AND id=$2`, f.user.owner, source)
+	f.check(err)
+	proposal, status, err := f.a.homeProposal(ctx, f.user.owner, p.ID)
+	if err != nil || len(proposal) != 0 || len(status) != 0 {
+		t.Fatalf("stale proposal or its context stayed available to the model: %s %s (%v)", proposal, status, err)
+	}
+	var requests int
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			raw, err := io.ReadAll(r.Body)
+			f.check(err)
+			if strings.Contains(string(raw), "Private fixture text") || strings.Contains(string(raw), "Draft a follow-up") {
+				t.Fatal("stale workflow contents reached the model")
+			}
+			requests++
+			if requests == 1 {
+				return homeModelResponse(`{"use":"status"}`), nil
+			}
+			return homeModelResponse(`{"use":"answer","text":"Please prepare a fresh workflow."}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	if reply := f.home(homeInput{Message: "Check the earlier proposal", Workflow: p.ID}); requests != 2 || reply.Answer != "Please prepare a fresh workflow." {
+		t.Fatalf("unexpected follow-up: %+v", reply)
+	}
+}
+
+func TestHomeChecklistFollowupDoesNotRenumberAfterUnlink(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	var revoked, remaining string
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	for _, dir := range []string{"a", "b"} {
+		dir = "work/" + dir
+		path := dir + "/checklist.md"
+		f.check(os.MkdirAll(filepath.Join(f.root, dir), 0700))
+		f.check(os.WriteFile(filepath.Join(f.root, path), []byte("# Checklist\n"), 0600))
+		var id string
+		f.check(tx.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,$3,'local_file','Checklist','# Checklist','',now(),jsonb_build_object('FilePath',$3::text),$3) RETURNING id`,
+			f.user.owner, f.files, path).Scan(&id))
+		f.check(linkImportProject(ctx, tx, f.user.owner, id, "Atlas", "confirmed"))
+		if revoked == "" {
+			revoked = id
+		} else {
+			remaining = id
+		}
+	}
+	f.check(tx.Commit(ctx))
+	var modelCalls int
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			modelCalls++
+			return homeModelResponse(`{"use":"project_review","project":"Atlas","text":"Review Atlas and hold a 60-minute work block."}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	first := f.home(homeInput{Message: "Review Atlas and update its checklist."})
+	if !first.Question || first.TurnID == 0 || !strings.Contains(first.Answer, "1. work/a/checklist.md") || !strings.Contains(first.Answer, "2. work/b/checklist.md") {
+		t.Fatalf("unexpected checklist choices: %+v", first)
+	}
+	var continuation homeChecklistFollowup
+	f.check(f.a.db.QueryRow(ctx, `SELECT reply->'checklist_followup' FROM home_turns WHERE owner=$1 AND id=$2`,
+		f.user.owner, first.TurnID).Scan(&continuation))
+	if !strings.Contains(continuation.Request.Goal, "60-minute") {
+		t.Fatalf("checklist choice lost the intended work duration: %+v", continuation.Request)
+	}
+	f.user.call("PATCH", "sources/"+revoked+"/project", map[string]string{"project": ""}, 200, nil)
+	_, err = f.a.db.Exec(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,'Other tab','{"answer":"Other tab reply"}')`, f.user.owner)
+	f.check(err)
+	second := f.home(homeInput{Message: "1", ReplyTo: first.TurnID})
+	if modelCalls != 1 || !second.Question || second.Workflow != "" ||
+		!strings.Contains(second.Answer, "1. work/b/checklist.md") || strings.Contains(second.Answer, "work/a/checklist.md") {
+		t.Fatalf("the original choice was not revalidated: %+v, model calls=%d", second, modelCalls)
+	}
+	f.user.call("PATCH", "sources/"+remaining+"/project", map[string]string{"project": ""}, 200, nil)
+	third := f.home(homeInput{Message: "1", ReplyTo: second.TurnID})
+	if modelCalls != 1 || !third.Question || third.Workflow != "" || !strings.Contains(third.Answer, "context for that checklist choice changed") {
+		t.Fatalf("a model-derived goal survived revocation: %+v, model calls=%d", third, modelCalls)
 	}
 }
 
@@ -515,11 +746,11 @@ func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 		case "/api/chat":
 			var req struct{ Messages []struct{ Content string } }
 			f.check(json.NewDecoder(r.Body).Decode(&req))
-			lastMsg := req.Messages[len(req.Messages)-1].Content
-			if strings.Contains(lastMsg, "Schedule Atlas review") {
+			_, message, _ := strings.Cut(req.Messages[len(req.Messages)-1].Content, "\n\nLatest user request:\n")
+			if strings.Contains(message, "Schedule Atlas review") {
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":20}]}`), nil
 			}
-			if strings.Contains(lastMsg, "Delete Review Atlas") {
+			if strings.Contains(message, "Delete Review Atlas") {
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.delete","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z"}}]}`), nil
 			}
 			return homeModelResponse(`{"use":"answer","text":"Everything is on track."}`), nil

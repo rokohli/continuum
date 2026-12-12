@@ -391,6 +391,12 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	file, ok := chooseChecklist(checklists, req.Checklist)
 	// Home resolves numbered replies against the choices it showed and sends the exact path.
 	if !ok || req.Checklist != "" && req.Checklist != file.path {
+		if home, ok := w.(*homeCapture); ok {
+			home.checklistProject = project.Name
+			for _, file := range checklists {
+				home.checklistPaths = append(home.checklistPaths, file.path)
+			}
+		}
 		fail(w, 422, checklistChoices(project.Name, checklists))
 		return false
 	}

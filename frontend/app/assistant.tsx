@@ -15,15 +15,15 @@ type Work = {title:string; task?:string; repository?:string; intent?:string; url
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
   items?:{title:string; detail?:string; url?:string; task?:string}[];
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
-type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string;
+type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string; turnId?:number;
   cloudDisclosure?:{endpoint:string;payload:string;token:string}; continuation?:string};
-type HomeRequest = {message:string;history:{question:string;answer:string}[];recentEntity?:string;workflow?:string;hosted:boolean;
+type HomeRequest = {message:string;recentEntity?:string;workflow?:string;replyTo?:number;hosted:boolean;
   continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
   connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
 };
-export type Turn = {question:string; text?:string; answer?:Answer; workflow?:string; workflowState?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
+export type Turn = {question:string; turnId?:number; text?:string; answer?:Answer; workflow?:string; workflowState?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
 
 function useWork() {
   const workflows = useQuery({queryKey:["workflows"],queryFn:()=>api<Workflow[]>("workflows"),
@@ -204,12 +204,10 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
     const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
     const workflow = turns.findLast(turn=>turn.workflow)?.workflow;
-    const bounded = (value:string) => new TextDecoder().decode(new TextEncoder().encode(value).slice(0,2996));
-    const history = turns.slice(-8).map(turn=>({
-      question:bounded(turn.question),answer:bounded(turn.text||turn.answer?.answer||""),
-    }));
+    const previous = turns.findLast(turn=>turn.turnId!==undefined);
+    const replyTo = previous?.clarification ? previous.turnId : undefined;
     setHosted(false);
-    await submitHome({message:prompt,history,recentEntity,workflow,hosted:hosted&&settings?.inference==="cloud"});
+    await submitHome({message:prompt,recentEntity,workflow,replyTo,hosted:hosted&&settings?.inference==="cloud"});
   }
 
   async function submitHome(request:HomeRequest) {
@@ -252,7 +250,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
         const work = reply.work;
         action = {label:"Prepare this work",run:()=>prepareWork(work)};
       }
-      say({answer:reply,workflow:reply.workflow,run:reply.run,clarification:reply.question,action});
+      say({answer:reply,turnId:reply.turnId,workflow:reply.workflow,run:reply.run,clarification:reply.question,action});
     } catch (e) {
       setProblem(e instanceof Error?e.message:"The request could not be completed.");
     } finally {
