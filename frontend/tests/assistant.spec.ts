@@ -18,7 +18,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await expect(nav.getByRole("button")).toHaveText(["Home","Threads","Memory","Agents"]);
   expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Dismiss notification"}).click();
@@ -207,7 +207,7 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await attention.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"}).click();
   await dialog.getByRole("button",{name:"Check calendar outcome"}).click();
   await expect(dialog.getByRole("status")).toHaveText("Complete");
-  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
+  await page.getByRole("button",{name:/Back to Runs/}).click();
   await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Reserve time and prepare a reply for Atlas").first()).toBeVisible();
   expect(recoveries).toBe(1);
   if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"activity.png"),fullPage:true,animations:"disabled"});

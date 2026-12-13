@@ -35,8 +35,8 @@ function useWork() {
   return {workflows,runs,suggested,humanReview};
 }
 
-export function ActionInbox({openTask,activity=false,data,error,prepare,select}:{
-  openTask:(id:string)=>void; activity?:boolean; data?:Briefing; error?:unknown; prepare?:(plan:BriefingPlan)=>void;
+export function ActionInbox({openTask,activity=false,historyOnly=false,data,error,prepare,select}:{
+  openTask:(id:string)=>void; activity?:boolean; historyOnly?:boolean; data?:Briefing; error?:unknown; prepare?:(plan:BriefingPlan)=>void;
   select:(value:Selection)=>void;
 }) {
   const {workflows,runs,suggested,humanReview}=useWork();
@@ -68,7 +68,7 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,select}:
     {items.map(item=><li className="activity-row" key={item.kind+item.id}>
       <div className="activity-row-main">
         <div><strong>{item.title}</strong><small>{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small></div>
-        <Button variant={review?"default":"ghost"} aria-label={(review?"Review ":"View ")+item.title} aria-haspopup="dialog" onClick={()=>{
+        <Button variant={review?"default":"ghost"} aria-label={(review?"Review ":"View ")+item.title} aria-haspopup={!activity||item.kind==="task"?"dialog":undefined} onClick={()=>{
           if(item.kind==="task")openTask(item.id);
           else select({kind:item.kind,id:item.id});
         }}>{review?"Review":"View"}<ChevronRight size={14}/></Button>
@@ -77,6 +77,11 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,select}:
   </ul>;
   const queryError=workflows.error||runs.error||suggested.error||humanReview.error||taskHistory.error;
   const pending=workflows.isPending||runs.isPending;
+  if(historyOnly)return <section className="stack" aria-label="Run history">
+    <h2>History</h2>
+    {queryError&&<p role="alert" className="form-error">{queryError.message}</p>}
+    {list(history)||(!queryError&&<p className="muted">{pending||taskHistory.isPending?"Loading history…":"No action history yet."}</p>)}
+  </section>;
   return <div className="assistant-today">
     {queryError&&<p role="alert" className="form-error">{queryError.message}</p>}
     <section className="stack home-group" id="review-inbox" tabIndex={-1} aria-label="Needs your approval">
@@ -115,14 +120,15 @@ function activityGroup(state:string, unavailable?:boolean):ActivityGroup {
   return "history";
 }
 
-export function Assistant({children,thread,openTask,navigate,turns,setTurns,onClear,openApprovals,renderRun,offline,historyPending,historyError,retryHistory}:{
-  children?:ReactNode; thread:boolean; offline:boolean; historyPending:boolean; historyError?:string; retryHistory:()=>void;
+export function Assistant({children,thread,openTask,navigate,turns,setTurns,onClear,openApprovals,renderRun,offline,historyPending,historyError,retryHistory,initialQuestion="",projectScope}:{
+  initialQuestion?:string; projectScope?:string; children?:ReactNode; thread:boolean; offline:boolean; historyPending:boolean; historyError?:string; retryHistory:()=>void;
   openTask:(id:string)=>void; openApprovals:()=>void; renderRun:(id:string)=>ReactNode;
   navigate:(view:View,project?:string)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
   onClear?:()=>Promise<void>|void;
 }) {
   const client = useQueryClient();
-  const [question,setQuestion] = useState("");
+  const [question,setQuestion] = useState(initialQuestion);
+  const startingProject = useRef(projectScope);
 
   const [busy,setBusy] = useState(false);
   const [savingPolicy,setSavingPolicy] = useState(false);
@@ -196,10 +202,12 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     setQuestion("");
     append({question:prompt});
     const recent = turns.findLast(turn=>turn.answer?.context)?.answer?.context;
-    const recentEntity = !recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined;
-    const workflow = turns.findLast(turn=>turn.workflow)?.workflow;
+    const project=startingProject.current;
+    startingProject.current=undefined;
+    const recentEntity = project||(!recent?.ambiguous && recent?.projects?.length===1?recent.projects[0].id:undefined);
+    const workflow = project?undefined:turns.findLast(turn=>turn.workflow)?.workflow;
     const previous = turns.findLast(turn=>turn.turnId!==undefined);
-    const replyTo = previous?.clarification ? previous.turnId : undefined;
+    const replyTo = !project&&previous?.clarification ? previous.turnId : undefined;
     setHosted(false);
     await submitHome({message:prompt,recentEntity,workflow,replyTo,hosted:hosted&&settings?.inference==="cloud"});
   }

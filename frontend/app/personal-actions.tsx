@@ -24,7 +24,7 @@ function Field({title,children}:{title:string;children:ReactNode}) {
   return <label className="field"><span>{title}</span>{children}</label>;
 }
 
-export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange,chat=false}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void;chat?:boolean}) {
+export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange,chat=false,standalone=false}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void;chat?:boolean;standalone?:boolean}) {
   const client=useQueryClient();
   const [task,setTask]=useState(briefingPlan?.task??initialTask), [source,setSource]=useState(briefingPlan?.source??"");
   const [goal,setGoal]=useState(briefingPlan?.goal??""), [steps,setSteps]=useState<InputStep[]>(briefingPlan?.tool?[{key:1,tool:briefingPlan.tool,initial:briefingPlan.payload}]:codingOnly?[{key:1,tool:"coding.run"},{key:2,tool:"coding.run"}]:[]), [nextKey,setNextKey]=useState(briefingPlan?.tool?2:codingOnly?3:1);
@@ -109,7 +109,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     {error&&<p role="alert" className="form-error">{error}</p>}
     {/^(?:Connect |Authorize |Select the (?:calendar|repository))/.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
     {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
-    {review&&<ActionReview title={review.goal} state={review.state} version={review.version} steps={review.steps.map(step=>step.tool==="coding.run"&&step.state==="cancelled"?{...step,state:runState(step)}:step)}
+    {review&&<ActionReview standalone={standalone} title={review.goal} state={review.state} version={review.version} steps={review.steps.map(step=>step.tool==="coding.run"&&step.state==="cancelled"?{...step,state:runState(step)}:step)}
       expires={review.expires_at} unavailable={review.unavailable} chat={chat}
       body={<>
         {!chat&&review.evidence?.project&&<p className="project-context">Project · <strong>{review.evidence.project}</strong></p>}

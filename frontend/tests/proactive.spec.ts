@@ -16,6 +16,7 @@ test("opt in, review evidence, and dismiss a confirmed task suggestion", async (
     });
     expect(task.ok()).toBeTruthy();
     await page.getByRole("button", {name: "Settings",exact:true}).click();
+    await settings(page).getByRole("link",{name:"Assistance"}).click();
     const controls = page.getByRole("region", {name: "Proactive assistance"});
     const power=controls.getByRole("switch",{name:"Proactive assistance"});
     const personalization=controls.getByLabel("Use my ratings to rank routine Home suggestions");
@@ -54,6 +55,7 @@ test("opt in, review evidence, and dismiss a confirmed task suggestion", async (
     await briefing.getByRole("button", {name: "Don’t suggest again", exact: true}).click();
     await expect(briefing.getByText("Review the fixture project",{exact:true})).toHaveCount(0);
     await page.getByRole("button", {name: "Settings",exact:true}).click();
+    await settings(page).getByRole("link",{name:"Assistance"}).click();
     await controls.getByRole("radio",{name:"Surface updates and prepare actions for my review"}).check();
     await expect(controls.getByRole("status")).toHaveText("Assistance settings updated.");
     await controls.getByRole("radio",{name:"Surface important updates"}).check();
@@ -87,7 +89,7 @@ test("the observation trial records feedback without completing the commitment",
     expect(task.ok()).toBeTruthy();
     const {id} = await task.json();
     await page.getByRole("button", {name: "Settings",exact:true}).click();
-    await settings(page).getByRole("link",{name:"Connections and data"}).click();
+    await settings(page).getByRole("link",{name:"Sources"}).click();
     await page.getByRole("checkbox",{name:"Allow proactive assistance for confirmed commitments"}).check();
     await expect(page.getByText("Source permission updated.")).toBeVisible();
     await settings(page).getByRole("link",{name:"Advanced"}).click();

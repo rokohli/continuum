@@ -11,7 +11,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByLabel("Password").fill(password!);
   await page.getByRole("button",{name:"Sign in",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Choose folders",exact:true}).click();
   await page.getByRole("checkbox",{name:"approved",exact:true}).check();
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
@@ -43,7 +43,8 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByText("Note properties and relationships",{exact:true}).click();
   await expect(page.getByText("calibration, fixture",{exact:true})).toBeVisible();
   await expect(page.getByText("attachments/reference.png",{exact:true})).toBeVisible();
-  await page.getByRole("button",{name:"Timeline",exact:true}).click();
+  await page.getByRole("button",{name:"Projects",exact:true}).click();
+  await page.getByRole("button",{name:"Work and agents",exact:true}).click();
   await expect(page.getByRole("region",{name:"Project memory"}).getByText("Verify the calibration before instrument review.")).toBeVisible();
   await page.screenshot({path:test.info().outputPath("vault-evidence.png")});
   await page.getByRole("link",{name:"approved/vault-context.md",exact:true}).first().click();
@@ -52,7 +53,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await expect(page.getByRole("link",{name:"approved/notes.md",exact:true}).last()).toBeVisible();
 
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Revoke access"}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();

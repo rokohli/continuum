@@ -6,7 +6,7 @@ test.beforeEach(async ({page})=>{
   await page.getByLabel("Password").fill("A synthetic local passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
 });
@@ -27,7 +27,7 @@ test("Google Connect requests write scopes on the first authorization", async ({
   });
   await page.route("**/api/connections/*/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   for(const [provider,name] of providers){
     const request=page.waitForRequest("**/api/connections/"+provider+"/start");
     await page.getByRole("button",{name:"Connect "+name,exact:true}).click();
@@ -81,7 +81,7 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
   });
   await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage Gmail",exact:true}).click();
   await expect(page.getByText("Waiting for the first update")).toBeVisible();
   await expect(page.getByText(/Trying again/)).toBeVisible();
@@ -102,7 +102,7 @@ test("GitHub connection explains retry and provider-side revocation", async ({pa
   });
   await page.route("**/api/connections/github/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage GitHub",exact:true}).click();
   const github=page.getByRole("region",{name:"GitHub details"});
   await expect(github.getByText("Reconnect GitHub to resume updates.")).toBeVisible();
@@ -195,7 +195,7 @@ test("availability and interchangeable coding provider previews", async ({page})
     await page.getByRole("button",{name:"Close",exact:true}).click();
   }
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage Sample data",exact:true}).click();
   await page.getByRole("button",{name:"Disconnect",exact:true}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();

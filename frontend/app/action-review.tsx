@@ -85,9 +85,9 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   </li>;
 }
 
-export function ActionReview({title,state,steps,version,expires,body,controls,unavailable,chat=false}:{
+export function ActionReview({title,state,steps,version,expires,body,controls,unavailable,chat=false,standalone=false}:{
   title:string;state:string;steps:ReviewedStep[];version:number;expires?:string;body?:ReactNode;
-  controls?:ReactNode;unavailable?:boolean;chat?:boolean;
+  controls?:ReactNode;unavailable?:boolean;chat?:boolean;standalone?:boolean;
 }) {
   const approval = state==="approval"||state==="awaiting_approval";
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
@@ -107,19 +107,22 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
       {controls && <div className="inline chat-decisions">{controls}</div>}
     </article>;
   }
-  return <article className="panel stack workflow-review" aria-label="Action review">
+  return <article className={"panel stack workflow-review"+(standalone?" run-review-page":"")} aria-label="Action review">
     <div className="review-heading"><div><h3>{title}</h3>{(version>1||approval&&expires)&&<small>
       {version>1&&"Version "+version}{approval&&expires&&(version>1?" · ":"")+"Approve by "+date(expires,true)}
     </small>}</div>
       <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
     </div>
     {approvedBy && <p className="muted">{approvedBy}</p>}
-    {body}
-    {steps.length>1&&<div className="review-order">
+    {standalone&&["waiting","uncertain","failed","partially_completed"].includes(state)&&<p className="run-recovery-note" role="note">
+      {state==="waiting"||state==="uncertain"?"The outcome still needs verification. Check the original result before repeating an action.":"Inspect the failed steps and verified results before continuing."}
+    </p>}
+    {body&&<div className="review-context">{body}</div>}
+    {(standalone||steps.length>1)&&<div className="review-order">
       <h4>{coding?"Coding steps":"Changes in order"}</h4>
       <ol>{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{stepStatus(step)}</strong></>}</li>)}</ol>
     </div>}
-    <div className="stack">{steps.map(step=><details key={step.id} open={approval||steps.length===1||["uncertain","failed"].includes(step.state)||undefined} className="review-step">
+    <div className="stack review-payload">{standalone&&<h4>{approval?"Approval checkpoint":"Step details"}</h4>}{steps.map(step=><details key={step.id} open={approval||steps.length===1||["uncertain","failed"].includes(step.state)||undefined} className="review-step">
       <summary>{actionLabel(step.tool)}{!approval&&step.state&&" · "+stepStatus(step)}</summary>
       <div className="stack">
         {step.account&&<p className="muted">Account · {step.account}</p>}
@@ -194,7 +197,7 @@ function CodingPatch({run}:{run:Run}) {
   </details>;
 }
 
-export function RunReview({id,publish,chat=false}:{id:string;publish?:()=>void;chat?:boolean}) {
+export function RunReview({id,publish,chat=false,standalone=false}:{id:string;publish?:()=>void;chat?:boolean;standalone?:boolean}) {
   const [error,setError]=useState(""),[busy,setBusy]=useState(false);
   const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
   const client=useQueryClient();
@@ -209,7 +212,7 @@ export function RunReview({id,publish,chat=false}:{id:string;publish?:()=>void;c
   return <div className="stack">
     {q.isPending&&<p role="status">Loading action…</p>}
     {(error||q.error)&&<p role="alert" className="form-error">{error||q.error?.message}</p>}
-    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[{...run,state}]} version={1} expires={run.execute_until} chat={chat}
+    {run&&<ActionReview title={run.payload.subject||run.payload.title||actionLabel(run.tool)} state={state} steps={[{...run,state}]} version={1} expires={run.execute_until} chat={chat} standalone={standalone}
       body={run.provider==="demo"&&<span className="pill demo-pill">Simulation</span>}
       controls={<>
         {state==="approval"&&<>

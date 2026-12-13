@@ -86,6 +86,7 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
   const client = useQueryClient();
   const [busy, setBusy] = useState("");
   const [feedbackError, setFeedbackError] = useState("");
+  const [selected,setSelected]=useState("");
   async function feedback(id: string, decision: string, revision?: string | null) {
     setBusy(id);
     setFeedbackError("");
@@ -108,11 +109,9 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
     seen.add(key);
     return true;
   });
-  const list = (informational:boolean) => <ul className="briefing-list stack">{items.filter(item=>(item.classification==="informational")===informational).slice(0,compact?3:undefined).map(item => {
-      const plan = item.observation_trial||item.workflow ? undefined : prepareFrom(item);
-      return <li key={item.id} className="stack">
-        <details>
-          <summary><strong>{item.title}</strong>{item.due_at && <small> · {item.reason === "calendar_conflict" ? "Overlap " : "Due "}{date(item.due_at, true)}</small>}</summary>
+  function details(item:Suggestion) {
+    const plan=item.observation_trial||item.workflow||item.classification==="informational"?undefined:prepareFrom(item);
+    return (
           <div className="stack">
             <p>{reasons[item.reason]}</p>
             {item.ranking_reason && <p>{item.ranking_reason}. Usual briefing position {item.baseline_rank}.</p>}
@@ -124,7 +123,7 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
               {item.task && <Button variant="ghost" onClick={() => openTask(item.task!)}>View commitment</Button>}
             </div>
             {reviewWorkflow&&item.workflow&&<div><Button variant="outline" onClick={()=>reviewWorkflow(item.workflow!)}>Review prepared work</Button></div>}
-            {plan && !informational && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
+            {plan && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
             {item.observation_trial ? <div className="inline" aria-label="Observation feedback">
               {item.trial_feedback==="useful" ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "useful", item.feedback_revision)}>Useful</Button>}
               <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "irrelevant", item.feedback_revision)}>Irrelevant</Button>
@@ -140,11 +139,21 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
               {item.task && <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "completed")}>Already completed</Button>}
             </div>}
           </div>
-        </details>
-      </li>;
-    })}</ul>;
-  return <>
-    <section className="stack home-group" id="daily-briefing" tabIndex={-1} aria-label="You might want to act">
+    );
+  }
+  const selectedItem=items.find(item=>item.id===selected);
+  const rowTitle=(item:Suggestion)=><>
+    <strong>{item.title}</strong>{item.due_at&&<small> · {item.reason==="calendar_conflict"?"Overlap ":"Due "}{date(item.due_at,true)}</small>}
+  </>;
+  const list=(informational:boolean)=><ul className="briefing-list stack">
+    {items.filter(item=>(item.classification==="informational")===informational).slice(0,compact?3:undefined).map(item=><li key={item.id}>
+      {compact?<details><summary>{rowTitle(item)}</summary>{details(item)}</details>:
+        <button type="button" className="memory-item" aria-pressed={selected===item.id} onClick={()=>setSelected(item.id)}>
+          {rowTitle(item)}<small>{providers[item.provider]}</small>
+        </button>}
+    </li>)}
+  </ul>;
+  const groups=<>    <section className="stack home-group" id="daily-briefing" tabIndex={-1} aria-label="You might want to act">
       <h2>{compact?"Noticed":"You might want to act"}</h2>
       {(error||feedbackError)&&<p className="form-error" role="alert">{feedbackError||errorMessage(error)}</p>}
       {extra}{list(false)}
@@ -156,6 +165,15 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
       {!items.some(item=>item.classification==="informational")&&<p className="muted">No updates right now.</p>}
     </section>
   </>;
+  return compact?groups:<div className="project-overview prepare-overview">
+    <div className="stack">{groups}</div>
+    <aside className="project-aside stack" aria-label="Finding details">
+      {selectedItem?<><div>
+        <p className="eyebrow">{providers[selectedItem.provider]}</p>
+        <h2>{selectedItem.title}</h2>
+      </div>{details(selectedItem)}</>:<p className="muted">Select a finding to see its evidence and available actions.</p>}
+    </aside>
+  </div>;
 }
 
 const metricLabels: Record<string, string> = {
@@ -249,7 +267,7 @@ export function useMonitoringSettings() {
   return {config:updating??config.data,busy,error:error||(config.error&&errorMessage(config.error)),saved,update};
 }
 
-export function ProactiveSettings() {
+export function ProactiveSettings({embedded=false}:{embedded?:boolean}) {
   const {config:p,busy,error,saved,update}=useMonitoringSettings();
   return <section className="settings-section stack" id="monitoring" aria-label="Proactive assistance">
     <h2>Proactive assistance</h2>
@@ -257,7 +275,7 @@ export function ProactiveSettings() {
     {p&&<>
       <label className="check"><input type="checkbox" role="switch" checked={p.enabled} disabled={busy||!p.sources.length}
         onChange={event=>void update({...p,enabled:event.target.checked})}/> Proactive assistance</label>
-      <p className="muted">{p.sources.length?"Continuum can check sources you’ve allowed while the app is closed.":"Allow at least one source before turning on proactive assistance."} <a href="#connections">Manage sources</a></p>
+      <p className="muted">{p.sources.length?"Continuum can check sources you’ve allowed while the app is closed.":"Allow at least one source before turning on proactive assistance."} <a href={embedded?"/?view=settings#connections":"#connections"}>Manage sources</a></p>
       <fieldset className="stack" disabled={busy}>
         <legend>What Continuum can do</legend>
         <label className="check"><input type="radio" name="proactive-mode" checked={p.mode==="observe"&&!p.prepare&&!p.observationTrial}
@@ -268,7 +286,7 @@ export function ProactiveSettings() {
       <p className="muted">Actions still require your approval before they run.</p>
       <label className="check"><input type="checkbox" checked={!!p.personalizeHome} disabled={busy}
         onChange={event=>void update({...p,personalizeHome:event.target.checked})}/> Use my ratings to rank routine Home suggestions</label>
-      {p.observationTrial&&<p>Your observation trial is selected. <a href="#advanced">Manage it in Advanced</a>.</p>}
+      {p.observationTrial&&<p>Your observation trial is selected. <a href={embedded?"/?view=settings#advanced":"#advanced"}>Manage it in Advanced</a>.</p>}
       {p.prepare&&<p>Your earlier setting allows Gmail acknowledgment drafts. Choose an option above to change it.</p>}
       {saved&&<p role="status">Assistance settings updated.</p>}
     </>}

@@ -14,7 +14,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await page.getByRole("button", { name: "Create account", exact: true }).click();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
 
   // Sample data shows an explicit Connected status once loaded.
   await page.getByRole("button", { name: "Load demo workspace", exact: true }).click();
@@ -50,7 +50,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await page.getByRole("link", { name: "Advanced", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Agent memory audit", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Connect coding agents", exact: true })).toHaveCount(0);
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
 
   // GitHub connected with 0 selected repos shows inline guidance and quick Choose repositories button.
   await page.route("**/api/connections", async route => {
@@ -74,7 +74,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   });
   await page.reload();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
   const githubRow = page.locator(".settings-list > li").filter({ hasText: "GitHub" });
   await expect(githubRow.getByText("Connected · Choose repositories to get started")).toBeVisible();
   await expect(githubRow.getByRole("button", { name: "Choose repositories", exact: true })).toBeVisible();
@@ -87,7 +87,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
   await page.getByRole("button", { name: "Create account", exact: true }).click();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
   await page.getByRole("button", { name: "Load demo workspace", exact: true }).click();
   await expect(page.getByText("Demo workspace", { exact: true })).toBeVisible();
 

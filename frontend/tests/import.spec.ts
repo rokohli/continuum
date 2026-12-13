@@ -12,7 +12,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await page.getByLabel("Password").fill("A synthetic local passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Import data",exact:true}).click();
   const form=page.getByRole("form",{name:"Preview an AI import"});
   const conversations=JSON.parse(await readFile(resolve(process.cwd(),"../backend/testdata/import/chatgpt.json"),"utf8"));
@@ -145,7 +145,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.getByRole("dialog").locator(".state-open")).toBeVisible();
   await page.getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.locator(".history li").filter({hasText:"Claude · memory.txt"}).getByRole("button",{name:"View import"}).click();
   await page.getByRole("button",{name:"Delete import",exact:true}).click();
   await page.getByRole("button",{name:"Confirm deletion"}).click();
