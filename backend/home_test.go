@@ -798,23 +798,25 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	f := newPersonalFixture(t)
 	f.deferProviderSync()
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	startOfWeek, _ := agendaWindow(time.Now().In(homeLocation(defaults().Timezone)), "this week")
+	eventStart := startOfWeek.AddDate(0, 0, 3).Add(12 * time.Hour)
+	eventEnd := eventStart.Add(30 * time.Minute)
 	var calConn string
 	f.check(f.a.db.QueryRow(t.Context(), `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
 	_, err := f.a.db.Exec(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
- VALUES($1,$2,'primary:evt-week','event','Existing sync','','https://calendar.google.com/event?eid=week',now() + interval '1 day',
- jsonb_build_object('Start',(now() + interval '1 day')::text,'End',(now() + interval '1 day 30 minutes')::text,'Calendar','primary'),'week-hash')`, f.user.owner, calConn)
+ VALUES($1,$2,'primary:evt-week','event','Existing sync','','https://calendar.google.com/event?eid=week',$3::timestamptz,
+ jsonb_build_object('Start',$3::timestamptz::text,'End',$4::timestamptz::text,'Calendar','primary'),'week-hash')`, f.user.owner, calConn, eventStart, eventEnd)
 	f.check(err)
 
 	calls := 0
 	var seenAgendaErr, seenDupErr bool
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
-			at := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Minute)
 			raw, _ := json.Marshal(map[string]any{"items": []map[string]any{{
 				"id": "evt-week", "status": "confirmed", "summary": "Existing sync",
 				"htmlLink": "https://calendar.google.com/event?eid=week",
-				"start":    map[string]string{"dateTime": at.Format(time.RFC3339), "timeZone": "UTC"},
-				"end":      map[string]string{"dateTime": at.Add(30 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+				"start":    map[string]string{"dateTime": eventStart.UTC().Format(time.RFC3339), "timeZone": "UTC"},
+				"end":      map[string]string{"dateTime": eventEnd.UTC().Format(time.RFC3339), "timeZone": "UTC"},
 			}}})
 			return respond(200, string(raw)), nil
 		}
