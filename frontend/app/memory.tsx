@@ -4,10 +4,10 @@ import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "reac
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
-import {ImportedConversation, ProjectTimelines} from "./imports";
+import {ImportedConversation, ProjectTimelines, RetrievalLog} from "./imports";
 import "./memory.css";
 
-const views=["Graph","Timeline","Browse"] as const;
+const views=["Browse","Graph","Timeline","Agent memory"] as const;
 type MemoryViewName=(typeof views)[number];
 type MemoryQuery={question:string;provider:string;entity:string;recentEntity?:string;from?:string;to?:string};
 type CloudDisclosure={endpoint:string;payload:string;token:string};
@@ -24,7 +24,7 @@ function Problem({error}:{error:unknown}) {
   return error?<p role="alert" className="form-error">{error instanceof Error?error.message:"Memory is unavailable"}</p>:null;
 }
 
-export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id:string)=>void}) {
+export function MemoryView({notify,open,initialQuery}:{notify:(message:string)=>void;open:(id:string)=>void;initialQuery:string}) {
   const [location,setLocation]=useState({source:"",conversation:"",project:""});
   const [view,setView]=useState<MemoryViewName>("Browse");
   const [project,setProject]=useState("");
@@ -37,17 +37,23 @@ export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id
     if(project){setProject(project);setView("Timeline");}
   },[]);
   return <div className="memory-explorer stack">
-    <MemorySearch key={memoryRevision} project={project}/>
-    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
     <div className="tabs memory-views" role="group" aria-label="Memory views">{views.map(name=><Button key={name}
       aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>setView(name)}>{name}</Button>)}</div>
-    {view==="Browse"?<MemoryRecords notify={notify} onMutation={()=>setMemoryRevision(revision=>revision+1)}/>:
-      <ProjectTimelines open={open} project={project} onProject={setProject} view={view} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
+    {view==="Agent memory"?<section className="stack" aria-label="Agent memory">
+      <p>See when a connected agent retrieved your context. Review its contributions in the project timeline.</p>
+      <div className="inline"><Button variant="outline" onClick={()=>setView("Timeline")}>Project timeline</Button><a href="/?view=settings#connections">Manage agent access</a></div>
+      <RetrievalLog/>
+    </section>:<>
+      <MemorySearch key={memoryRevision} project={project} initialQuery={initialQuery}/>
+      {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
+      {view==="Browse"?<MemoryRecords notify={notify} onMutation={()=>setMemoryRevision(revision=>revision+1)}/>:
+        <ProjectTimelines open={open} project={project} onProject={setProject} view={view} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
+    </>}
   </div>;
 }
 
-function MemorySearch({project}:{project:string}) {
-  const [question,setQuestion]=useState(""),[filters,setFilters]=useState(false);
+function MemorySearch({project,initialQuery}:{project:string;initialQuery:string}) {
+  const [question,setQuestion]=useState(initialQuery),[filters,setFilters]=useState(false);
   const [provider,setProvider]=useState(""),[entity,setEntity]=useState(project),[from,setFrom]=useState(""),[to,setTo]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
   const [review,setReview]=useState<{input:MemoryQuery;disclosure:CloudDisclosure}>();
@@ -158,6 +164,11 @@ function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMuta
     queryKey:["entities"],queryFn:()=>api<{id:string;kind:string;name:string;evidence_count:number}[]>("entities"),enabled:category==="entities",
   });
   const current=records.data?.find(memory=>memory.id===selected);
+  const inspector=useRef<HTMLElement>(null);
+  const selectionTrigger=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    if(selected)inspector.current?.focus();
+  },[selected]);
   function select(id:string) {
     setSelected(id);
     setMode(undefined);
@@ -221,29 +232,38 @@ function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMuta
     </>:<>
       {records.isPending&&<p role="status">Loading memory…</p>}
       {records.data?.length===0&&<p className="muted">No memories match this view.</p>}
-      <ul className="memory-items">{records.data?.map(memory=><li key={memory.id}>
-        <button type="button" className="memory-item" aria-expanded={selected===memory.id} disabled={busy}
-          onClick={()=>select(selected===memory.id?"":memory.id)}>
-          <span>{memory.statement}</span>
-          <small>{pretty(memory.category)} · {date(memory.occurred_at??memory.created_at)}{memory.invalidated_at?" · Historical":""}</small>
-        </button>
-        {selected===memory.id&&<div className="memory-detail stack" role="region" aria-label="Selected memory">
-          <p className="preline">{memory.statement}</p>
-          {memory.source_title&&<p className="muted">{memory.source_title}</p>}
+      <div className="memory-browse">
+        <ul className="memory-items">{records.data?.map(memory=><li key={memory.id}>
+          <button type="button" className="memory-item" aria-expanded={selected===memory.id} aria-controls={selected===memory.id?"memory-inspector":undefined} disabled={busy}
+            onClick={event=>{
+              selectionTrigger.current=event.currentTarget;
+              select(selected===memory.id?"":memory.id);
+            }}>
+            <span>{memory.statement}</span>
+            <small>{pretty(memory.category)} · {date(memory.occurred_at??memory.created_at)}{memory.invalidated_at?" · Historical":""}</small>
+          </button>
+        </li>)}</ul>
+        {current&&<aside className="memory-inspector stack" ref={inspector} id="memory-inspector" tabIndex={-1} role="region" aria-label="Selected memory">
+          <div className="memory-project-heading">
+            <p className="eyebrow">{pretty(current.category)}{current.invalidated_at?" · Historical":""}</p>
+            <Button variant="ghost" disabled={busy} onClick={()=>{select("");selectionTrigger.current?.focus();}}>Close details</Button>
+          </div>
+          <h3 className="preline">{current.statement}</h3>
+          {current.source_title&&<p className="muted">{current.source_title}</p>}
           {mode==="correct"?statementEditor:mode==="delete"||mode==="deleteSource"?<div className="stack">
             <p>{mode==="deleteSource"?"Delete the source and its derived data from Continuum?":"Delete this memory from Continuum?"}</p>
             <div className="inline"><Button variant="danger" disabled={busy} onClick={()=>void remove()}>Confirm deletion</Button>
               <Button variant="ghost" disabled={busy} onClick={()=>setMode(undefined)}>Cancel</Button></div>
           </div>:<div className="inline">
-            {memory.source&&<Button variant="outline" aria-expanded={evidence} onClick={()=>setEvidence(!evidence)}>{evidence?"Close evidence":"View evidence"}</Button>}
-            {safeLink(memory.url)&&<a href={safeLink(memory.url)} target="_blank" rel="noreferrer">Open original</a>}
-            {!memory.invalidated_at&&<Button variant="ghost" onClick={()=>setMode("correct")}>Correct</Button>}
+            {current.source&&<Button variant="outline" aria-expanded={evidence} onClick={()=>setEvidence(!evidence)}>{evidence?"Close evidence":"View evidence"}</Button>}
+            {safeLink(current.url)&&<a href={safeLink(current.url)} target="_blank" rel="noreferrer">Open original</a>}
+            {!current.invalidated_at&&<Button variant="ghost" onClick={()=>setMode("correct")}>Correct</Button>}
             <Button variant="ghost" onClick={()=>setMode("delete")}>Delete memory</Button>
-            {memory.source&&<Button variant="ghost" onClick={()=>setMode("deleteSource")}>Delete source</Button>}
+            {current.source&&<Button variant="ghost" onClick={()=>setMode("deleteSource")}>Delete source</Button>}
           </div>}
-          {memory.source&&evidence&&<ImportedConversation key={memory.source} source={memory.source} conversation="" onChanged={onMutation}/>}
-        </div>}
-      </li>)}</ul>
+          {current.source&&evidence&&<ImportedConversation key={current.source} source={current.source} conversation="" onChanged={onMutation}/>}
+        </aside>}
+      </div>
     </>}
   </section>;
 }

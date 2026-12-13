@@ -137,8 +137,7 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await expect(page.getByRole("heading",{name:"Supporting sources"})).toHaveCount(0);
   await page.getByRole("button",{name:/^Related sources/}).click();
   await expect(page.locator(".answer .source-evidence")).toBeVisible();
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/share the latest design handoff/i}).click();
   await expect(page.getByRole("heading",{name:"Source evidence"})).toBeVisible();
@@ -149,8 +148,7 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await page.getByRole("button",{name:"Reject",exact:true}).click();
   await expect(page.getByRole("dialog").locator(".state-rejected")).toBeVisible();
   await page.getByRole("button",{name:"Close",exact:true}).click();
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/share the latest design handoff/i}).click();
   await page.getByRole("button",{name:"Prepare action"}).click();
@@ -158,15 +156,13 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await page.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(page.getByText("Demo action verified.")).toBeVisible({timeout:15_000});
   await page.getByRole("button",{name:"Close",exact:true}).click();
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await expect(page.getByRole("button",{name:/share the latest design handoff/i})).toContainText("Waiting");
 });
 
 test("availability and interchangeable coding provider previews", async ({page})=>{
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:/Schedule: Plan a Studio Relay discussion/}).click();
   await page.getByRole("button",{name:"Prepare action"}).click();
@@ -177,8 +173,7 @@ test("availability and interchangeable coding provider previews", async ({page})
   await expect(page.getByText("Demo action verified.")).toBeVisible({timeout:15_000});
   await page.getByRole("button",{name:"Close",exact:true}).click();
   for(const provider of ["codex","claude"]){
-    await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+    await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
     await page.getByRole("button",{name:/Fix delayed webhook retries/}).click();
     await page.getByRole("button",{name:"Prepare action"}).click();

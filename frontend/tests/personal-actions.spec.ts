@@ -17,8 +17,8 @@ test("reviews an exact file workflow, applies it, and reads back the result", as
   await page.getByRole("checkbox",{name:"Allow Continuum to edit these folders",exact:true}).check();
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
 
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
+  await page.getByText("Prepare work",{exact:true}).click();
   await page.getByRole("button",{name:"Plan a workflow",exact:true}).click();
   const actions=page.getByRole("dialog");
   await actions.getByLabel("Goal",{exact:true}).fill("Write my project review");

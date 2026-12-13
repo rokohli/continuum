@@ -2,12 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, ListTodo, Mail, MessageSquareText, Plus, Settings2, Sparkles, Unplug, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Home, Inbox, ListTodo, Mail, Menu, MessageSquareText, Plus, Search, Settings2, Share2, Sparkles, X } from "lucide-react";
 import { z } from "zod";
 import { Button, Input, Textarea } from "../components/ui";
 import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
-import { AdvancedMonitoring, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
+import { AdvancedMonitoring, BriefingGroups, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
 import { RunReview } from "./action-review";
 import { PersonalActions } from "./personal-actions";
@@ -15,16 +15,18 @@ import { AgentConnections, ImportSettings, RetrievalLog, macLauncher } from "./i
 import { MemoryView } from "./memory";
 
 const nav = [
-  {key:"home",name:"Home",icon:MessageSquareText}, {key:"agent",name:"Activity",icon:Activity},
-  {key:"memory",name:"Memory",icon:Database}, {key:"settings",name:"Settings",icon:Settings2},
+  {key:"home",name:"Home",icon:Home}, {key:"threads",name:"Threads",icon:MessageSquareText},
+  {key:"memory",name:"Memory",icon:Database}, {key:"agent",name:"Agents",icon:Share2},
 ] as const;
 const providerNames:Record<string,string> = {demo:"Demo",gmail:"Gmail",github:"GitHub",calendar:"Google Calendar",files:"Local files",chatgpt:"ChatGPT",claude:"Claude",manual:"Manual"};
 const codingProviders={codex:"OpenAI Codex",claude:"Claude Code",grok:"Grok Build",antigravity:"Google Antigravity"} as const;
 const labels:Record<View,{title:string; description:string}> = {
   home:{title:"Home",description:""},
+  threads:{title:"Threads",description:""},
+  prepare:{title:"Prepare",description:"Review what Continuum noticed and decide what to prepare."},
   loops:{title:"Commitments",description:"Track commitments and suggested next steps."},
   memory:{title:"Memory",description:"Find decisions, conversations, and events."},
-  agent:{title:"Activity",description:"Track what’s in progress and what needs your attention."},
+  agent:{title:"Agents",description:"Review checkpoints, follow running work, and verify outcomes."},
   coding:{title:"Coding sessions",description:"Review coding results and suggested changes."},
   connections:{title:"Connections",description:"Choose the accounts and sources Continuum can access."},
   settings:{title:"Settings",description:"Manage privacy, connections, and how Continuum helps."},
@@ -47,7 +49,13 @@ function Shell(){
   const [workflowTask,setWorkflowTask]=useState("");
   const [selection,select]=useState<{id:string;kind:"workflow"|"run"}>();
   const [planner,setPlanner]=useState(false);
-  const [activityTools,setActivityTools]=useState(false);
+  const [command,setCommand]=useState(false);
+  const [mobileNav,setMobileNav]=useState(false);
+  const [offline,setOffline]=useState(false);
+  const [memoryLocation,setMemoryLocation]=useState("");
+  const [memoryQuery,setMemoryQuery]=useState("");
+  const [focusApprovals,setFocusApprovals]=useState(false);
+  const [appearance,setAppearance]=useState<"system"|"dark"|"light">("system");
   const [briefingPlan,setBriefingPlan]=useState<BriefingPlan>();
   const [draft,setDraft]=useState<{task?:string;tool?:string;parentRun?:string}>();
   const client=useQueryClient();
@@ -68,10 +76,28 @@ function Shell(){
     setTurns([]);
   }
   const briefing=useBriefing(!!me.data);
+  const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<{id:string;name:string}[]>("projects?offset=0"),enabled:!!me.data});
+  useEffect(()=>{
+    const saved=localStorage.getItem("continuum-appearance");
+    if(saved==="dark"||saved==="light")setAppearance(saved);
+    const sync=()=>setOffline(!navigator.onLine);
+    sync();
+    window.addEventListener("online",sync);
+    window.addEventListener("offline",sync);
+    return ()=>{window.removeEventListener("online",sync);window.removeEventListener("offline",sync);};
+  },[]);
+  useEffect(()=>{document.documentElement.dataset.appearance=appearance;},[appearance]);
+  function updateAppearance(next:typeof appearance){
+    setAppearance(next);localStorage.setItem("continuum-appearance",next);
+  }
   const summary=useQuery({queryKey:["overview"],queryFn:()=>api<Summary>("overview"),enabled:!!me.data});
   useEffect(()=>{
-    setView(lowerView());
-    const callback=()=>{setView(lowerView());setActivityTools(false);select(undefined);setPlanner(false);};window.addEventListener("popstate",callback);
+    function callback(){
+      setView(lowerView());setMemoryLocation(window.location.search);setMemoryQuery("");
+      setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");
+      select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
+    }
+    callback();window.addEventListener("popstate",callback);
     const params=new URLSearchParams(window.location.search);
     const oauth=params.get("oauth");
     if(oauth){
@@ -84,17 +110,30 @@ function Shell(){
   },[]);
   useEffect(()=>{
     function command(event:KeyboardEvent){
-      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();navigate("memory");}
+      if(me.data&&(event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();if(!document.querySelector("dialog[open]"))setCommand(true);}
     }
     window.addEventListener("keydown",command);return ()=>window.removeEventListener("keydown",command);
-  },[]);
+  },[me.data]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
-  function navigate(v:View,project?:string){
-    const url=v==="home"?"/":v==="agent"?"?view=activity":v==="connections"?"?view=settings#connections":"?view="+v;
-    window.history.pushState({}, "",project?url+"&project="+encodeURIComponent(project)+"#project-memory":url);
-    if(v==="connections"&&view==="settings")window.dispatchEvent(new HashChangeEvent("hashchange"));
-    setView(v==="connections"?"settings":v);setActivityTools(false);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);
+  function navigate(v:View,project?:string,query?:string){
+    const params=new URLSearchParams();
+    if(v!=="home")params.set("view",v==="connections"?"settings":v);
+    if(project)params.set("project",project);
+    const hash=v==="connections"?"#connections":project?"#project-memory":"";
+    const url="/"+(params.size?"?"+params:"")+hash;
+    if(url!==window.location.pathname+window.location.search+window.location.hash)window.history.pushState({}, "",url);
+    if(view==="settings"&&(v==="settings"||v==="connections"))window.dispatchEvent(new HashChangeEvent("hashchange"));
+    setView(v==="connections"?"settings":v);setMemoryLocation(window.location.search);setMemoryQuery(query??"");
+    setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
+    window.scrollTo(0,0);
   }
+  useEffect(()=>{
+    if(view==="home"&&focusApprovals){
+      document.getElementById("review-inbox")?.focus();
+      setFocusApprovals(false);
+    }
+  },[view,focusApprovals]);
+  function openApprovals(){navigate("home");setFocusApprovals(true);}
   function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
   async function mutate<T>(path:string,method:string,body?:unknown){
@@ -114,77 +153,152 @@ function Shell(){
   const renderRun=(id:string,chat=false)=><RunReview key={id} id={id} chat={chat} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
   const renderReview=(value:NonNullable<typeof selection>)=>value.kind==="run"?renderRun(value.id):
     <PersonalActions key={value.id} initialWorkflow={value.id} onPrepared={id=>select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={id=>{select(undefined);setTask(id);}}/>;
+  const conversation=view==="home"||view==="threads";
+  const projectId=new URLSearchParams(memoryLocation).get("project");
+  const account=me.data.email.split("@")[0];
+  const sidebarLinks=<>
+    <nav className="nav-section" aria-label="Main navigation">
+      {nav.map(n=>{
+        const active=view===n.key||(n.key==="agent"&&["loops","coding"].includes(view));
+        return <button key={n.key} className={active?"nav active":"nav"} aria-current={active?"page":undefined} aria-label={n.name} onClick={()=>navigate(n.key)}>
+          <n.icon size={16}/><span>{n.name}</span>{n.key==="agent"&&!!summary.data?.approval&&<span className="nav-count" aria-label={summary.data.approval+" awaiting approval"}>{summary.data.approval}</span>}
+        </button>;
+      })}
+    </nav>
+    {!!projects.data?.length&&<nav className="sidebar-projects" aria-label="Projects">
+      <p className="eyebrow">Projects</p>
+      {projects.data.slice(0,5).map(project=><button key={project.id} className="nav" aria-current={view==="memory"&&projectId===project.id?"page":undefined} onClick={()=>navigate("memory",project.id)}><span className="project-dot"/><span>{project.name}</span></button>)}
+      {projects.data.length>5&&<button className="nav" onClick={()=>navigate("memory")}>All projects</button>}
+    </nav>}
+    <div className="sidebar-bottom">
+      <button className={"nav"+(view==="settings"?" active":"")} aria-current={view==="settings"?"page":undefined} onClick={()=>navigate("settings")}><Settings2 size={16}/>Settings</button>
+      <button className="profile" aria-label="Account settings" onClick={()=>navigate("settings")}><b>{account.charAt(0).toUpperCase()}</b><span><strong>{account}</strong><small>{me.data.email}</small></span></button>
+    </div>
+  </>;
   return <div className="shell">
+    <a className="skip-link" href="#main-content">Skip to content</a>
     <aside className="sidebar">
       <Brand/>
-      <nav className="nav-section" aria-label="Main navigation">
-        {nav.map(n=><button key={n.key} className={(view===n.key||(n.key==="agent"&&["loops","coding"].includes(view)))?"nav active":"nav"} aria-label={n.name} aria-current={view===n.key?"page":undefined} onClick={()=>navigate(n.key)}><n.icon size={18}/><span>{n.name}</span></button>)}
-      </nav>
-      <div className="sidebar-bottom">
-        <button className="profile" title="Account settings" onClick={()=>navigate("settings")}><b>{me.data.email.charAt(0).toUpperCase()}</b><span><strong>{me.data.email.split("@")[0]}</strong><small>{me.data.email}</small></span><ChevronRight size={14}/></button>
-      </div>
+      <button className="command-trigger" onClick={()=>setCommand(true)}><Search size={15}/><span>Search or jump to…</span><kbd>⌘K</kbd></button>
+      {sidebarLinks}
     </aside>
+    <header className="mobile-bar"><Brand/><div className="inline">
+      <Button className="icon" variant="ghost" aria-label="Search or jump to" onClick={()=>setCommand(true)}><Search size={19}/></Button>
+      <Button className="icon" variant="ghost" aria-label="Open navigation" aria-haspopup="dialog" onClick={()=>setMobileNav(true)}><Menu size={20}/></Button>
+    </div></header>
     <div className="main-area">
-      <main className={"content"+(view==="home"?" assistant-home":"")}>
-        {view!=="home"&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
+      {offline&&<p className="offline-notice" role="status">Offline · New requests and live updates are unavailable.</p>}
+      <main id="main-content" tabIndex={-1} className={"content"+(conversation?" assistant-home":view==="agent"||view==="prepare"?" briefing-page":"")}>
+        {!conversation&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
           <h1>{labels[view].title}</h1>{labels[view].description&&<p>{labels[view].description}</p>}</div>
-          {view==="agent"&&<Button variant="ghost" onClick={()=>setActivityTools(!activityTools)}>{activityTools?"Back to activity":"Activity tools"}</Button>}
           {view==="loops"&&<Button onClick={()=>setNewTask("")}><Plus size={17}/> New task</Button>}
           {view==="coding"&&<div className="inline">
             <Button variant="outline" onClick={()=>prepare()}>Plan coding workflow</Button>
             <Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>
           </div>}
         </div>}
-        {view==="home"&&<>
-          <Assistant data={briefing.data} error={briefing.error}
-            turns={turns} setTurns={setTurns} onClear={clearTurns} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}
-            approvalCount={summary.data?.approval??0}/>
-          <aside className="home-companion" aria-label="Daily briefing">
-            <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>
-            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} selection={selection} select={select} renderReview={renderReview} turns={turns}/>
+        {conversation&&<Assistant thread={view==="threads"} offline={offline} historyPending={savedTurns.isPending}
+          historyError={savedTurns.error?errorText(savedTurns.error):undefined} retryHistory={()=>void savedTurns.refetch()}
+          turns={turns} setTurns={setTurns} onClear={clearTurns} openApprovals={openApprovals} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}>
+          <div className="home-briefing">
+            <HomeGreeting account={account} data={briefing.data} summary={summary.data} openPrepare={()=>navigate("prepare")} openThread={turns.length?()=>navigate("threads"):undefined}/>
+            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} select={select}/>
             {summary.data&&!summary.data.demo&&!summary.data.hasSources&&<section className="stack home-group" aria-label="Set up your workspace">
-              <h3>Add your first source</h3>
+              <h2>Add your first source</h2>
               <p>Connect an account, choose local folders, or import past conversations so Home can use your context.</p>
               <div><Button onClick={()=>navigate("connections")}>Set up sources</Button></div>
-              <details><summary>Try sample data</summary>
-                <Button variant="outline" onClick={demo}>Load demo workspace</Button>
-              </details>
+              <details><summary>Try sample data</summary><Button variant="outline" onClick={demo}>Load demo workspace</Button></details>
             </section>}
-          </aside>
+          </div>
+        </Assistant>}
+        {view==="prepare"&&<>
+          {briefing.isPending&&<p className="muted" role="status">Loading your briefing…</p>}
+          {briefing.error&&<Button variant="outline" disabled={offline} onClick={()=>void briefing.refetch()}>Retry briefing</Button>}
+          {briefing.data&&!briefing.data.enabled&&<div className="inline prepare-settings">
+            <p className="muted">Proactive monitoring is off.</p><Button variant="outline" onClick={()=>navigate("settings")}>Set up assistance</Button>
+          </div>}
+          {(briefing.data||briefing.error)&&<BriefingGroups data={briefing.data} error={briefing.error} openTask={setTask} prepare={prepare} reviewWorkflow={reviewWorkflow} covered={[]}/>}
         </>}
         {view==="loops"&&<Loops open={setTask}/>}
-        {view==="memory"&&<MemoryView notify={setNotice} open={setTask}/>}
+        {view==="memory"&&<MemoryView key={memoryLocation+"|"+memoryQuery} initialQuery={memoryQuery} notify={setNotice} open={setTask}/>}
         {view==="agent"&&<>
-          {activityTools?<section className="stack activity-tools" aria-label="Activity tools"><div className="inline">
-            <Button variant="outline" onClick={()=>prepare()}>Plan a workflow</Button>
-            <Button variant="outline" onClick={()=>setDraft({})}>Prepare a single action</Button>
-            <Button variant="outline" onClick={()=>navigate("loops")}>Commitments</Button>
-            <Button variant="outline" onClick={()=>navigate("coding")}>Coding sessions</Button>
-          </div></section>:
-            <ActionInbox openTask={setTask} select={select} renderReview={renderReview} activity/>}
-          {selection&&<Modal title="Action details" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
+          <nav className="inline agent-destinations" aria-label="Agent work">
+            <Button variant="ghost" onClick={()=>navigate("loops")}>Commitments</Button>
+            <Button variant="ghost" onClick={()=>navigate("coding")}>Coding sessions</Button>
+            <Button variant="ghost" onClick={()=>navigate("settings")}>Assistance settings</Button>
+            <details className="agent-actions"><summary>Prepare work</summary><div className="inline">
+              <Button variant="outline" onClick={()=>prepare()}>Plan a workflow</Button>
+              <Button variant="outline" onClick={()=>setDraft({})}>Prepare a single action</Button>
+            </div></details>
+          </nav>
+          <ActionInbox openTask={setTask} select={select} activity/>
         </>}
         {view==="coding"&&<Runs coding open={setRun} openWorkflow={reviewWorkflow}/>}
         {view==="connections"&&<ConnectionsAndData demo={demo} notify={setNotice}/>}
-        {view==="settings"&&<SettingsSections accountId={me.data.id} demo={demo} logout={logout} notify={setNotice}/>}
-        {view==="coding"&&selection?.kind==="workflow"&&<Modal title="Coding workflow review" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
-        {view!=="home"&&view!=="agent"&&view!=="coding"&&selection&&<div className="stack below">
-          <div><Button variant="ghost" onClick={()=>select(undefined)}>Close review</Button></div>{renderReview(selection)}
-        </div>}
+        {view==="settings"&&<SettingsSections accountId={me.data.id} demo={demo} logout={logout} notify={setNotice} appearance={appearance} updateAppearance={updateAppearance}/>}
       </main>
     </div>
+    {mobileNav&&<Modal title="Navigation" close={()=>setMobileNav(false)}>{sidebarLinks}</Modal>}
+    {command&&<Modal title="Search or jump to" close={()=>setCommand(false)}><CommandMenu projects={projects.data??[]} navigate={navigate}/></Modal>}
+    {selection&&<Modal title="Action details" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
     {task&&<TaskSheet id={task} close={()=>setTask("")} notify={setNotice} workflow={()=>prepare(undefined,task)} openWorkflow={reviewWorkflow} plan={(tool)=>{setDraft({task,tool});setTask("");}}/>}
     {planner&&<Modal title={view==="coding"?"Plan coding workflow":"Plan a workflow"} close={()=>setPlanner(false)}><PersonalActions key={workflowTask||briefingPlan?.suggestion}
       codingOnly={view==="coding"} initialTask={workflowTask} briefingPlan={briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setPlanner(false);setTask(id);}}
       onPrepared={id=>{setPlanner(false);reviewWorkflow(id);}}/></Modal>}
     {newTask!==null&&<TaskEditor initialTitle={newTask} close={()=>setNewTask(null)} notify={setNotice}/>}
-    {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(view!=="home")navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
+    {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(!conversation)navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
     {run&&<Modal title="Action details" close={()=>setRun("")}>{renderRun(run)}</Modal>}
     {notice&&<div className="toast" role="status">{notice}<button aria-label="Dismiss notification" onClick={()=>setNotice("")}><X size={15}/></button></div>}
   </div>;
 }
 
-function Brand(){return <div className="brand"><div className="brand-mark"><Activity size={22}/></div><strong>Continuum</strong></div>;}
+function Brand(){return <div className="brand"><span className="brand-symbol" aria-hidden="true"/><strong>Continuum</strong></div>;}
+
+function HomeGreeting({account,data,summary,openPrepare,openThread}:{account:string;data?:ReturnType<typeof useBriefing>["data"];summary?:Summary;openPrepare:()=>void;openThread?:()=>void}){
+  const {data:settings}=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
+  const now=new Date();
+  const timeZone=settings?.timezone;
+  const hour=Number(new Intl.DateTimeFormat("en",{timeZone,hour:"numeric",hourCycle:"h23"}).format(now));
+  const timestamp=new Intl.DateTimeFormat("en",{timeZone,weekday:"long",month:"long",day:"numeric"}).format(now);
+  const greeting=hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";
+  const name=account.split(/[._+-]/).find(Boolean)?.replace(/^./,letter=>letter.toUpperCase())||account;
+  const firstFinding=data?.suggestions.find(item=>!item.workflow);
+  return <header className="home-intro">
+    <p className="eyebrow">{timestamp} · {new Intl.DateTimeFormat("en",{timeZone,hour:"numeric",minute:"2-digit"}).format(now)}
+      {data?.enabled&&!data.unhealthy&&<span role="status"> · {data.notify?"New briefing items":"Monitoring active"}</span>}</p>
+    <h1>{greeting}, {name}.</h1>
+    <p>{summary?.approval?summary.approval+(summary.approval===1?" change needs":" changes need")+" your approval. ":""}
+      {data?.unhealthy?"Proactive assistance needs attention.":firstFinding?<>Continuum noticed <button className="text-link" onClick={openPrepare}>{firstFinding.title}</button>.</>:data?.enabled?"Nothing new has surfaced.":summary&&!summary.hasSources?"Add a source to make this briefing yours.":"Ask about your work, recall a decision, or prepare an action."}</p>
+    <div className="home-intro-links">
+      <Button variant="ghost" onClick={openPrepare}>Full briefing <span aria-hidden="true">→</span></Button>
+      {openThread&&<Button variant="ghost" onClick={openThread}>Continue conversation</Button>}
+      {summary?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
+    </div>
+  </header>;
+}
+
+function CommandMenu({projects,navigate}:{projects:{id:string;name:string}[];navigate:(view:View,project?:string,query?:string)=>void}){
+  const [query,setQuery]=useState("");
+  const search=useRef<HTMLInputElement>(null);
+  useEffect(()=>{search.current?.focus();},[]);
+  const term=query.trim();
+  const choices=[
+    ...nav.map(item=>({name:item.name,view:item.key,project:undefined})),
+    ...(["prepare","loops","coding","settings","connections"] as const).map(view=>({name:labels[view].title,view,project:undefined})),
+    ...projects.map(project=>({name:project.name,view:"memory" as const,project:project.id})),
+  ].filter(item=>item.name.toLocaleLowerCase().includes(term.toLocaleLowerCase()));
+  return <form className="stack command-menu" onSubmit={event=>{
+    event.preventDefault();
+    if(term)navigate("memory",undefined,term);
+  }}>
+    <Input aria-label="Search commands and projects" placeholder="Search Memory, or jump to a page…" ref={search} value={query} onChange={event=>setQuery(event.target.value)}/>
+    {term&&<Button type="submit" variant="outline"><Search size={16}/> Search Memory for “{term}”</Button>}
+    <ul>{choices.slice(0,12).map(item=><li key={item.project??item.view}>
+      <button className="nav" type="button" onClick={()=>navigate(item.view,item.project)}>{item.name}<ChevronRight size={14}/></button>
+    </li>)}</ul>
+  </form>;
+}
+
 function Auth({done}:{done:()=>void}){
   const [mode,setMode]=useState("register"), [error,setError]=useState(""), [busy,setBusy]=useState(false);
   async function submit(e:FormEvent<HTMLFormElement>){
@@ -453,7 +567,10 @@ function settingsSectionFromURL():SettingsSection {
   return settingsSections.find(section=>section.id===id)?.id??"monitoring";
 }
 
-function SettingsSections({accountId,demo,logout,notify}:{accountId:string;demo:()=>void;logout:()=>void;notify:Notify}){
+function SettingsSections({accountId,demo,logout,notify,appearance,updateAppearance}:{
+  accountId:string;demo:()=>void;logout:()=>void;notify:Notify;
+  appearance:"system"|"dark"|"light";updateAppearance:(value:"system"|"dark"|"light")=>void;
+}){
   const [section,setSection]=useState(settingsSectionFromURL);
   useEffect(()=>{
     const sync=()=>setSection(settingsSectionFromURL());
@@ -468,7 +585,12 @@ function SettingsSections({accountId,demo,logout,notify}:{accountId:string;demo:
     <div className="stack settings-sections">
       {section==="monitoring"&&<ProactiveSettings/>}
       {section==="connections"&&<ConnectionsAndData demo={demo} notify={notify}/>}
-      {section==="models-privacy"&&<SettingsView accountId={accountId} logout={logout} notify={notify}/>}
+      {section==="models-privacy"&&<>
+        <section className="settings-section"><Field label="Appearance"><select value={appearance} onChange={event=>updateAppearance(event.target.value as typeof appearance)}>
+          <option value="system">Follow device</option><option value="dark">Dark</option><option value="light">Light</option>
+        </select></Field></section>
+        <SettingsView accountId={accountId} logout={logout} notify={notify}/>
+      </>}
       {section==="advanced"&&<div className="stack" id="advanced">
         <AdvancedMonitoring/>
         <SettingsView accountId={accountId} logout={logout} notify={notify} advanced/>

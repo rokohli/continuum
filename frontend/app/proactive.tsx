@@ -79,9 +79,9 @@ function prepareFrom(item: Suggestion): BriefingPlan | undefined {
   return { ...plan, goal: "Follow up on " + item.title, tool: "", payload: {} };
 }
 
-export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
+export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,covered,extra,compact=false}:{
   data?:Briefing; error:unknown; openTask:(id:string)=>void; prepare:(plan:BriefingPlan)=>void;
-  covered:{id:string;task?:string}[]; extra?:ReactNode;
+  reviewWorkflow?:(id:string)=>void; covered:{id:string;task?:string}[]; extra?:ReactNode; compact?:boolean;
 }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState("");
@@ -108,8 +108,8 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
     seen.add(key);
     return true;
   });
-  const list = (informational:boolean) => <ul className="briefing-list stack">{items.filter(item=>(item.classification==="informational")===informational).map(item => {
-      const plan = item.observation_trial ? undefined : prepareFrom(item);
+  const list = (informational:boolean) => <ul className="briefing-list stack">{items.filter(item=>(item.classification==="informational")===informational).slice(0,compact?3:undefined).map(item => {
+      const plan = item.observation_trial||item.workflow ? undefined : prepareFrom(item);
       return <li key={item.id} className="stack">
         <details>
           <summary><strong>{item.title}</strong>{item.due_at && <small> · {item.reason === "calendar_conflict" ? "Overlap " : "Due "}{date(item.due_at, true)}</small>}</summary>
@@ -123,6 +123,7 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
               {item.related && <a href={"/?view=memory&source=" + item.related}>Inspect overlapping event</a>}
               {item.task && <Button variant="ghost" onClick={() => openTask(item.task!)}>View commitment</Button>}
             </div>
+            {reviewWorkflow&&item.workflow&&<div><Button variant="outline" onClick={()=>reviewWorkflow(item.workflow!)}>Review prepared work</Button></div>}
             {plan && !informational && <div><Button variant="outline" onClick={() => prepare(plan)}>Plan next action</Button></div>}
             {item.observation_trial ? <div className="inline" aria-label="Observation feedback">
               {item.trial_feedback==="useful" ? <span>Marked useful</span> : <Button variant="ghost" disabled={!!busy} onClick={() => feedback(item.id, "useful", item.feedback_revision)}>Useful</Button>}
@@ -144,13 +145,13 @@ export function BriefingGroups({data,error,openTask,prepare,covered,extra}:{
     })}</ul>;
   return <>
     <section className="stack home-group" id="daily-briefing" tabIndex={-1} aria-label="You might want to act">
-      <h2>You might want to act</h2>
+      <h2>{compact?"Noticed":"You might want to act"}</h2>
       {(error||feedbackError)&&<p className="form-error" role="alert">{feedbackError||errorMessage(error)}</p>}
       {extra}{list(false)}
       {!extra&&!items.some(item=>item.classification!=="informational")&&<p className="muted">No suggested actions right now.</p>}
     </section>
     <section className="stack home-group" aria-label="Worth knowing">
-      <h2>Worth knowing</h2>
+      <h2>{compact?"Resurfaced":"Worth knowing"}</h2>
       {list(true)}
       {!items.some(item=>item.classification==="informational")&&<p className="muted">No updates right now.</p>}
     </section>

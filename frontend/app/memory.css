@@ -31,3 +31,15 @@
   .memory-explorer .search-form { flex-wrap: wrap; }
   .memory-explorer .search-form input { flex: 0 0 100%; }
 }
+
+.memory-browse { min-width:0; }
+.memory-browse > .memory-items { min-width:0; border-left:1px solid var(--line); padding-left:12px; }
+.memory-inspector { min-width:0; padding:14px; background:var(--sidebar); border:1px solid var(--line-soft); border-radius:12px; scroll-margin:18px; }
+.memory-inspector:focus-visible { outline:2px solid var(--focus); outline-offset:3px; }
+.memory-inspector h3 { margin:0; font-size:1.125rem; font-weight:500; }
+@media (min-width:1100px) {
+  .memory-browse:has(.memory-inspector) { display:grid; grid-template-columns:minmax(0,1fr) minmax(290px,36%); align-items:start; gap:22px; }
+}
+@media (max-width:1099px) {
+  .memory-inspector { margin-top:12px; }
+}

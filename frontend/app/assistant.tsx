@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, ChevronRight, Inbox, MessageSquareText, Sparkles } from "lucide-react";
+import { ArrowUp, ChevronRight, Sparkles } from "lucide-react";
 import { Button, Textarea } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, tools, type ActivityGroup, type Run, type Settings, type Source, type Task, type View } from "./api";
 import { BriefingGroups, type Briefing, type BriefingPlan } from "./proactive";
@@ -20,7 +20,7 @@ type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"h
 type HomeRequest = {message:string;recentEntity?:string;workflow?:string;replyTo?:number;hosted:boolean;
   continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
-  approvals:"Go to review inbox", agent:"Open Activity", coding:"Open coding sessions",
+  approvals:"Go to review inbox", agent:"Open Agents", threads:"Open Threads", prepare:"Open Prepare", coding:"Open coding sessions",
   connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
 };
 export type Turn = {question:string; turnId?:number; text?:string; answer?:Answer; workflow?:string; workflowState?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
@@ -35,9 +35,9 @@ function useWork() {
   return {workflows,runs,suggested,humanReview};
 }
 
-export function ActionInbox({openTask,activity=false,data,error,prepare,selection,select,renderReview,turns=[]}:{
+export function ActionInbox({openTask,activity=false,data,error,prepare,select}:{
   openTask:(id:string)=>void; activity?:boolean; data?:Briefing; error?:unknown; prepare?:(plan:BriefingPlan)=>void;
-  selection?:Selection; select:(value?:Selection)=>void; renderReview:(value:Selection)=>ReactNode; turns?:Turn[];
+  select:(value:Selection)=>void;
 }) {
   const {workflows,runs,suggested,humanReview}=useWork();
   const taskHistory=useQuery({queryKey:["tasks","activity-history"],queryFn:()=>api<Task[]>("tasks?activity=history"),
@@ -64,42 +64,25 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
       state:task.status,group:"history",kind:"task",at:task.updated_at})),
   ];
   history.sort((a,b)=>(b.at??"").localeCompare(a.at??""));
-  const isExpanded=(item:Entry)=>item.kind===selection?.kind&&item.id===selection.id;
   const list=(items:Entry[],review=false)=>!!items.length&&<ul className="assistant-rows">
-    {items.map(item=>{
-      const expanded=isExpanded(item);
-      const turn=turns.findIndex(turn=>turn[item.kind==="workflow"?"workflow":"run"]===item.id);
-      return <li className="activity-row" key={item.kind+item.id}>
-        <div className="activity-row-main">
-          <div><strong>{item.title}</strong><small>{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small>
-          </div>
-          <Button variant="outline" aria-label={(expanded?"Close ":review?"Review ":"View ")+item.title}
-            aria-haspopup={activity?"dialog":undefined} aria-expanded={!activity&&item.kind!=="task"&&turn<0?expanded:undefined} onClick={()=>{
-              if(item.kind==="task"){openTask(item.id);return;}
-              if(turn>=0){
-                const target=document.getElementById("conversation-turn-"+turn);
-                target?.scrollIntoView({behavior:"smooth",block:"nearest"});
-                target?.focus();
-                return;
-              }
-              select(expanded?undefined:{kind:item.kind,id:item.id});
-            }}>{expanded?"Close":review?"Review":"View"}<ChevronRight size={14}/></Button>
-        </div>
-        {expanded&&selection&&renderReview(selection)}
-      </li>;
-    })}
+    {items.map(item=><li className="activity-row" key={item.kind+item.id}>
+      <div className="activity-row-main">
+        <div><strong>{item.title}</strong><small>{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small></div>
+        <Button variant={review?"default":"ghost"} aria-label={(review?"Review ":"View ")+item.title} aria-haspopup="dialog" onClick={()=>{
+          if(item.kind==="task")openTask(item.id);
+          else select({kind:item.kind,id:item.id});
+        }}>{review?"Review":"View"}<ChevronRight size={14}/></Button>
+      </div>
+    </li>)}
   </ul>;
   const queryError=workflows.error||runs.error||suggested.error||humanReview.error||taskHistory.error;
-  const showReview=selection&&!waiting.some(isExpanded);
-  return <div className="assistant-today" data-has-items={activity||!!(showReview||queryError||error||waiting.length||tasks.length||data?.suggestions.length)}>
-    {showReview&&<div className="stack">
-      <div><Button variant="ghost" onClick={()=>select()}>Close review</Button></div>{renderReview(selection)}
-    </div>}
+  const pending=workflows.isPending||runs.isPending;
+  return <div className="assistant-today">
     {queryError&&<p role="alert" className="form-error">{queryError.message}</p>}
-    {(activity||!!waiting.length)&&<section className="stack home-group" id="review-inbox" tabIndex={-1} aria-label="Needs your approval">
-      <h2>Needs your approval</h2>
-      {waiting.length?list(waiting,true):<p className="muted">No changes are waiting for approval.</p>}
-    </section>}
+    <section className="stack home-group" id="review-inbox" tabIndex={-1} aria-label="Needs your approval">
+      <h2>{activity?"Needs your approval":"Needs you"}{!!waiting.length&&<small> · {waiting.length}</small>}</h2>
+      {list(waiting,true)||(!queryError&&<p className="muted">{pending?"Checking for approvals…":"No changes are waiting for approval."}</p>)}
+    </section>
     {activity?<>
       <section className="stack home-group" aria-label="Needs your attention">
         <h2>Needs your attention</h2>
@@ -111,8 +94,17 @@ export function ActionInbox({openTask,activity=false,data,error,prepare,selectio
       <section className="stack home-group" aria-label="Recent activity">
         <h2>Recent activity</h2>{list(history)||<p className="muted">No action history yet.</p>}
       </section>
-    </>:prepare&&<BriefingGroups data={data} error={error} covered={[...waiting,...running]}
-      openTask={openTask} prepare={prepare} extra={list(tasks)||undefined}/>}
+    </>:<>
+      {!!needsAttention.length&&<section className="stack home-group" aria-label="Needs your attention">
+        <h2>Needs your attention</h2>{list(needsAttention,true)}
+      </section>}
+      {!!running.length&&<section className="stack home-group" aria-label="In motion">
+        <h2>In motion <small>· {running.length}</small></h2>{list(running)}
+      </section>}
+      {prepare&&(data||error?<BriefingGroups data={data} error={error} covered={[...waiting,...running,...needsAttention]}
+        openTask={openTask} prepare={prepare} extra={list(tasks)||undefined} compact/>:
+        <section className="stack home-group" aria-label="Proactive findings"><h2>Noticed</h2><p role="status" className="muted">Loading findings…</p></section>)}
+    </>}
   </div>;
 }
 
@@ -123,9 +115,9 @@ function activityGroup(state:string, unavailable?:boolean):ActivityGroup {
   return "history";
 }
 
-export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,renderRun,approvalCount}:{
-  data?:Briefing; error:unknown;
-  openTask:(id:string)=>void; renderRun:(id:string)=>ReactNode; approvalCount:number;
+export function Assistant({children,thread,openTask,navigate,turns,setTurns,onClear,openApprovals,renderRun,offline,historyPending,historyError,retryHistory}:{
+  children?:ReactNode; thread:boolean; offline:boolean; historyPending:boolean; historyError?:string; retryHistory:()=>void;
+  openTask:(id:string)=>void; openApprovals:()=>void; renderRun:(id:string)=>ReactNode;
   navigate:(view:View,project?:string)=>void; turns:Turn[]; setTurns:Dispatch<SetStateAction<Turn[]>>;
   onClear?:()=>Promise<void>|void;
 }) {
@@ -137,6 +129,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   const [problem,setProblem] = useState("");
   const [composerHint,setComposerHint] = useState("");
   const [hosted,setHosted] = useState(false);
+  const [showContext,setShowContext] = useState(false);
   const [cloudReview,setCloudReview] = useState<{request:HomeRequest; disclosure:NonNullable<HomeReply["cloudDisclosure"]>}>();
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const policy = settings?.approvalPolicy ?? "ask";
@@ -148,8 +141,8 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   useEffect(()=>{
     const area=messageArea.current;
     const turn=latestTurn.current;
-    if (area&&turn) area.scrollTop=turn.offsetHeight>area.clientHeight-40 ? turn.offsetTop-20 : area.scrollHeight;
-  },[turns,busy,problem]);
+    if (thread&&area&&turn) area.scrollTop=turn.offsetHeight>area.clientHeight-40 ? turn.offsetTop-20 : area.scrollHeight;
+  },[thread,turns,busy,problem]);
 
   useEffect(()=>{
     if (cloudReview) reviewSection.current?.focus();
@@ -197,7 +190,8 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   async function ask(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const prompt = question.trim();
-    if (!prompt || preparing.current || cloudReview) return;
+    if (!prompt || offline || historyPending || historyError || preparing.current || cloudReview) return;
+    if (!thread) navigate("threads");
     setComposerHint("");
     setQuestion("");
     append({question:prompt});
@@ -211,7 +205,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
   }
 
   async function submitHome(request:HomeRequest) {
-    if (preparing.current) return;
+    if (offline||preparing.current) return;
     preparing.current = true;
     setBusy(true);
     setProblem("");
@@ -234,9 +228,7 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
       if (view) {
         action = {label:homeDestinations[view],run:()=>{
           if (view==="approvals") {
-            const inbox = document.getElementById("review-inbox");
-            if (inbox?.checkVisibility()) inbox.focus();
-            else navigate("agent");
+            openApprovals();
           } else navigate(view);
         }};
       } else if (reply.taskTitle) {
@@ -285,29 +277,32 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
     }
   }
 
-  return <section className="assistant-conversation" aria-label="Conversation">
-    <header className="conversation-header">
-      <div className="conversation-heading">
-        <span className="conversation-mark" aria-hidden="true"><MessageSquareText size={18}/></span>
-        <div>
-          <h1>Assistant</h1>
-          <div className="assistant-status">
-            {(error||data?.unhealthy||data?.enabled)&&<span className={data?.enabled&&!data.unhealthy&&!error?"monitor-on":""}>{error||data?.unhealthy?"Proactive assistance needs attention":"Monitoring active"}</span>}
-            {" "}<span role="status">{data?.notify?"New briefing items":""}</span>
-          </div>
-        </div>
-      </div>
+  const latestAnswer=turns.at(-1)?.answer;
+  const currentProject=!latestAnswer?.context?.ambiguous&&latestAnswer?.context?.projects?.length===1?latestAnswer.context.projects[0]:undefined;
+  const contextSources=(latestAnswer?.citations??[]).filter(source=>source.id&&source.title);
+  const hasContext=!!(currentProject||contextSources.length);
+  return <section className={thread?"assistant-conversation thread-view":"assistant-conversation home-view"} aria-label={thread?"Conversation":"Home briefing and composer"}>
+    {thread?<header className="conversation-header">
+      <div className="conversation-heading"><h1>Threads</h1>{currentProject?.name&&<small>{currentProject.name}</small>}</div>
       <div className="inline">
-        {turns.length>0&&<Button variant="ghost" disabled={busy} onClick={()=>void clearConversation()}>New chat</Button>}
-        {approvalCount>0&&<Button className="conversation-approvals" variant="outline" onClick={()=>document.getElementById("review-inbox")?.focus()}>
-          <Inbox size={16} aria-hidden="true"/> Approvals <span>{approvalCount}</span>
-        </Button>}
+        {hasContext&&<Button variant="ghost" aria-expanded={showContext} aria-controls="thread-context" onClick={()=>setShowContext(!showContext)}>{showContext?"Hide context":"Inspect context"}</Button>}
+        {turns.length>0&&<Button variant="ghost" disabled={busy||offline} onClick={()=>void clearConversation()}>Clear conversation</Button>}
       </div>
-    </header>
-    <div className="conversation-scroll" ref={messageArea}>
-      {!turns.length&&<div className="conversation-empty">
-        <div className="conversation-emblem" aria-hidden="true"><Sparkles size={30} strokeWidth={1.55}/></div>
+    </header>:children}
+    {historyError&&<p className="form-error" role="alert">{historyError} <Button variant="ghost" disabled={offline} onClick={retryHistory}>Retry</Button></p>}
+    {thread&&hasContext&&<aside className="thread-inspector" id="thread-context" hidden={!showContext} aria-label="Context in use">
+      <h2>Context in use</h2>
+      {currentProject?.name&&<Button variant="ghost" onClick={()=>navigate("memory",currentProject.id)}>{currentProject.name}</Button>}
+      {!!contextSources.length&&<ul>{contextSources.map(source=><li key={source.id}>
+        <a href={"/?view=memory&source="+encodeURIComponent(source.id)}>{source.title}</a>
+        {source.provider&&<small>{pretty(source.provider)}</small>}
+      </li>)}</ul>}
+    </aside>}
+    {thread&&<div className="conversation-scroll" ref={messageArea}>
+      {historyPending&&<p className="muted" role="status">Loading your conversation…</p>}
+      {!turns.length&&!historyPending&&!historyError&&<div className="conversation-empty">
         <h2>What are we working on?</h2>
+        <p className="muted">Ask about your projects, recall a decision, or prepare an action.</p>
       </div>}
       {!!turns.length&&<ol className="assistant-turns" aria-live="polite">{turns.map((turn,index)=>{
         const answer = turn.answer;
@@ -367,31 +362,36 @@ export function Assistant({data,error,openTask,navigate,turns,setTurns,onClear,r
         <p>Home will send the payload below to {cloudReview.disclosure.endpoint} for one model call.</p>
         <pre className="preline max-h-64 overflow-auto" tabIndex={0} aria-label="Exact hosted payload">{cloudReview.disclosure.payload}</pre>
         <div className="inline">
-          <Button type="button" disabled={busy} onClick={()=>void submitHome({...cloudReview.request,cloudApproval:cloudReview.disclosure.token})}>Approve this request</Button>
+          <Button type="button" disabled={offline||busy} onClick={()=>void submitHome({...cloudReview.request,cloudApproval:cloudReview.disclosure.token})}>Approve this request</Button>
           <Button type="button" disabled={busy} variant="ghost" onClick={()=>void submitHome({...cloudReview.request,hosted:false,continuation:undefined,cloudApproval:undefined})}>Continue locally</Button>
         </div>
       </section>}
       {busy&&<p role="status" className="conversation-progress muted"><span aria-hidden="true"/> Working on your request…</p>}
       {problem&&<p role="alert" className="conversation-progress form-error">{problem}</p>}
-    </div>
+    </div>}
     <div className="conversation-footer">
+      {!thread&&<div className="composer-shortcuts" aria-label="Suggested prompts">
+        {["What needs my attention?", "What’s on my calendar today?", "What should I work on next?"].map(prompt=><Button key={prompt} variant="outline" onClick={()=>{
+          setQuestion(prompt);composerRef.current?.focus();
+        }}>{prompt}</Button>)}
+      </div>}
       <form onSubmit={ask} className="assistant-composer">
         <label className="sr-only" htmlFor="assistant-question">Ask Continuum</label>
         <div className="assistant-input"><Textarea ref={composerRef} id="assistant-question" value={question} maxLength={3000}
-          onChange={event=>setQuestion(event.target.value)} placeholder={composerHint||(turns.at(-1)?.clarification?"Reply with the requested detail…":"Message Continuum…")} rows={1}
+          onChange={event=>setQuestion(event.target.value)} placeholder={composerHint||(turns.at(-1)?.clarification?"Reply with the requested detail…":thread?"Reply to Continuum…":"Ask, recall, or hand something off…")} rows={1}
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
-          <Button className="composer-send" type="submit" disabled={busy||!!cloudReview||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
+          <Button className="composer-send" type="submit" disabled={offline||historyPending||!!historyError||busy||!!cloudReview||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
         <div className="composer-meta">
           <label className="composer-policy">
             <span>Approval</span>
-            <select aria-label="Approval mode" disabled={!settings||savingPolicy} value={policy}
+            <select aria-label="Approval mode" disabled={offline||!settings||savingPolicy} value={policy}
               onChange={event=>void updatePolicy(event.target.value as "ask"|"local"|"full")}>
               <option value="ask">Ask before every action</option>
               <option value="local">Approve local &amp; drafts</option>
               <option value="full">Full approval (include external)</option>
             </select>
           </label>
-          {settings?.inference==="cloud"&&<label className="inline"><input type="checkbox" checked={hosted} disabled={busy||!!cloudReview} onChange={event=>setHosted(event.target.checked)}/> Use hosted reasoning for this request</label>}
+          {settings?.inference==="cloud"&&<label className="inline"><input type="checkbox" checked={hosted} disabled={offline||busy||!!cloudReview} onChange={event=>setHosted(event.target.checked)}/> Use hosted reasoning for this request</label>}
           {policy==="full"&&<span className="composer-policy-note">Runs requested writes automatically (25/day external limit). Proactive Prepare stays gated.</span>}
         </div>
       </form>

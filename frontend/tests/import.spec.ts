@@ -135,8 +135,7 @@ test("imports selected ChatGPT history and a Claude memory through Settings",asy
   await expect(page.getByRole("region",{name:"Conversation"}).locator(".assistant-question")).toContainText(question);
   await page.unroute("**/api/assistant/turn");
 
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
-  await page.getByRole("button",{name:"Activity tools",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
   await page.getByRole("button",{name:"Filter tasks",exact:true}).click();
   await page.getByLabel("Status",{exact:true}).selectOption("historical_candidate");

@@ -7,20 +7,25 @@ test.afterEach(async ({page, baseURL}) => {
 
 test("Home answers questions, reviews a personal task, and works by keyboard on mobile", async ({page}) => {
   await page.setViewportSize({width:390,height:844});
+  await page.emulateMedia({colorScheme:"dark"});
   await page.goto("/");
   await page.getByLabel("Email address").fill("assistant-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("A synthetic assistant passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const menu = page.getByRole("button",{name:"Open navigation"});
+  await menu.click();
   const nav = page.getByRole("navigation",{name:"Main navigation"});
-  await expect(nav.getByRole("button")).toHaveText(["Home","Activity","Memory","Settings"]);
+  await expect(nav.getByRole("button")).toHaveText(["Home","Threads","Memory","Agents"]);
+  expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Connections and data",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Dismiss notification"}).click();
+  await menu.click();
   await page.getByRole("button",{name:"Home",exact:true}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
-  const input = conversation.getByLabel("Ask Continuum");
+  const input = page.getByLabel("Ask Continuum");
   await page.route("**/api/assistant/turn",route=>{
     const {message}=route.request().postDataJSON();
     if(message==="What did I decide about my project architecture?")return route.fulfill({json:{
@@ -52,6 +57,9 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await expect(conversation.getByText(/Go modular monolith/).first()).toBeVisible();
   await conversation.getByText("Supporting sources",{exact:true}).click();
   await expect(conversation.locator("details a").first()).toBeVisible();
+  await conversation.getByRole("button",{name:"Inspect context"}).click();
+  await expect(page.getByRole("complementary",{name:"Context in use"}).getByRole("link",{name:"Architecture"})).toBeVisible();
+  await conversation.getByRole("button",{name:"Hide context"}).click();
   const taskFixture = await page.request.post("/api/tasks",{
     headers:{Origin:new URL(page.url()).origin},
     data:{title:"Review matching rules",project:"Sift"},
@@ -91,22 +99,22 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
     steps:[{id:"step",tool:"file.create",payload:{file:{displayPath:"work/mobile.md",diff:"+Fixture"}}}],
   }}));
   await page.reload();
-  await expect(page.getByRole("button",{name:"Review Review mobile fixture"})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Threads"})).toBeVisible();
   await input.fill("What have you prepared for me?");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Go to review inbox"}).click();
   const inbox = page.getByRole("region",{name:"Needs your approval"});
-  await expect(inbox).toBeFocused();
-  await conversation.getByRole("button",{name:/^Approvals/}).click();
+  const reviewButton=inbox.getByRole("button",{name:"Review Review mobile fixture"});
+  await expect(reviewButton).toBeVisible();
   await expect(inbox).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(inbox.getByRole("button").first()).toBeFocused();
+  await expect(reviewButton).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(inbox.getByRole("article",{name:"Action review"})).toBeVisible();
-  await inbox.getByRole("button",{name:/^Close /}).first().click();
-  await expect(inbox.getByRole("article",{name:"Action review"})).toHaveCount(0);
-  expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
-  expect(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor)).toBe("rgb(21, 23, 27)");
+  const reviewDialog=page.getByRole("dialog",{name:"Action details"});
+  await expect(reviewDialog.getByRole("article",{name:"Action review"})).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(inbox.getByRole("button").first()).toBeFocused();
+  expect(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor)).toBe("rgb(14, 15, 17)");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
 });
@@ -189,7 +197,8 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await dialog.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(dialog.getByRole("button",{name:"Check calendar outcome"})).toBeVisible();
   await expect(dialog.getByRole("status")).toHaveText("Awaiting check");
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   const attention=page.getByRole("region",{name:"Needs your attention"});
   await expect(attention.getByText("Draft a reply for Atlas")).toHaveCount(0);
   await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Draft a reply for Atlas")).toBeVisible();
@@ -354,7 +363,7 @@ test("Memory drops delayed cloud previews after changing projects",async ({page}
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await request;
   await page.getByRole("button",{name:"Change project"}).click();
-  await page.getByRole("button",{name:"Second fixture",exact:true}).click();
+  await page.getByRole("region",{name:"Project memory"}).getByRole("button",{name:"Second fixture",exact:true}).click();
   await expect(page.getByText("Searching Second fixture")).toBeVisible();
   const response=page.waitForResponse("**/api/memory/search");
   release();
@@ -402,7 +411,7 @@ test("Home asks before each hosted call and allows local continuation",async ({p
   await expect(hosted).not.toBeChecked();
 });
 
-test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{
+test("Approval policy picker and persisted turns survive reload and clear from Threads",async ({page})=>{
   let currentPolicy:"ask"|"local"|"full" = "ask";
   let savedTurns = [{id:1,question:"Saved prior question",reply:{answer:"Saved prior answer"}}];
   await page.route("**/api/settings",route=>route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}}));
@@ -423,6 +432,7 @@ test("Approval policy picker and persisted turns survive reload and clear on New
   await page.getByLabel("Password").fill("Synthetic persistence passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
 
+  await page.getByRole("button",{name:"Threads",exact:true}).click();
   await expect(page.getByText("Saved prior question")).toBeVisible();
   await expect(page.getByText("Saved prior answer")).toBeVisible();
   const picker = page.getByLabel("Approval mode");
@@ -431,7 +441,46 @@ test("Approval policy picker and persisted turns survive reload and clear on New
   await expect(picker).toHaveValue("full");
   await expect(page.getByText(/25\/day external limit/)).toBeVisible();
 
-  await page.getByRole("button",{name:"New chat"}).click();
+  await page.getByRole("button",{name:"Clear conversation"}).click();
   await expect(page.getByRole("heading",{name:"What are we working on?"})).toBeVisible();
   await expect(page.getByText("Saved prior answer")).toHaveCount(0);
+});
+
+
+test("Command search keeps the query out of the URL and Home explains offline mode",async ({page,context})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("commands-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic command passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  await expect(page.getByRole("button",{name:/Search or jump to/})).toBeVisible();
+  const preference=await page.request.post("/api/memory",{
+    headers:{Origin:new URL(page.url()).origin},data:{statement:"Prefer short meeting briefs"},
+  });
+  expect(preference.ok()).toBeTruthy();
+  await page.keyboard.press("Control+k");
+  const command=page.getByRole("dialog",{name:"Search or jump to"});
+  await expect(command.getByRole("textbox")).toBeFocused();
+  await command.getByRole("textbox").fill("Private launch note");
+  await command.getByRole("textbox").press("Enter");
+  await expect(page.getByRole("heading",{name:"Memory",exact:true})).toBeVisible();
+  await expect(page.getByLabel("Ask your memory")).toHaveValue("Private launch note");
+  expect(page.url()).not.toContain("Private");
+  const record=page.getByRole("button",{name:/Prefer short meeting briefs/});
+  await record.click();
+  const inspector=page.getByRole("region",{name:"Selected memory"});
+  await expect(inspector).toBeFocused();
+  await inspector.getByRole("button",{name:"Close details"}).click();
+  await expect(record).toBeFocused();
+  await page.getByRole("button",{name:"Home",exact:true}).click();
+  await expect(page.getByLabel("Approval mode")).toBeEnabled();
+  await context.setOffline(true);
+  await expect(page.getByText("Offline · New requests and live updates are unavailable.")).toBeVisible();
+  await page.getByLabel("Ask Continuum").fill("Where is the launch note?");
+  await expect(page.getByRole("button",{name:"Ask",exact:true})).toBeDisabled();
+  await context.setOffline(false);
+  await expect(page.getByRole("button",{name:"Ask",exact:true})).toBeEnabled();
+  await page.getByRole("button",{name:"Full briefing"}).click();
+  await expect(page.getByRole("heading",{name:"Prepare",exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Set up assistance"}).click();
+  await expect(page.getByRole("heading",{name:"Proactive assistance",exact:true})).toBeVisible();
 });

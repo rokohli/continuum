@@ -43,7 +43,7 @@ test("reviews the exact steps of a coding workflow before approval", async ({ pa
       await fields.getByRole("combobox", { name: "Coding provider" }).selectOption(step.payload.agent);
     }
     await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
-    const review = page.getByRole("dialog", { name: "Coding workflow review" });
+    const review = page.getByRole("dialog", { name: "Action details" });
     await expect(review.getByText("Coding steps")).toBeVisible();
     await expect(review.getByText("fixture-codex", { exact: true })).toBeVisible();
     await review.getByText("Code version", { exact: true }).nth(1).click();
