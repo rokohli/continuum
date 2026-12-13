@@ -818,9 +818,21 @@ func requestedFactTypes(question string) []string {
 }
 
 func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,d.resolution,coalesce(d.replacement,m.superseded_by) AS replacement
- FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE m.owner=$1 AND (m.invalidated_at IS NULL OR $3::boolean)
- AND ($2='' OR category=$2) ORDER BY occurred_at DESC,m.created_at DESC LIMIT 100)x`, uid(r), r.URL.Query().Get("category"), r.URL.Query().Get("history") == "true")
+	a.query(w, r, `WITH visible AS (
+ SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,d.resolution,d.owner_confirmed,coalesce(d.replacement,m.superseded_by) AS replacement
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ WHERE m.owner=$1 AND (m.invalidated_at IS NULL OR $3::boolean) AND ($2='' OR m.category=$2)
+ AND (NOT $4::boolean OR (d.resolution='needs_review' AND m.fact_project<>'' AND m.fact_topic<>''))
+ AND (NOT $5::boolean OR m.fact_type='decision')
+ ), items AS (
+ SELECT * FROM visible WHERE NOT $4::boolean UNION ALL
+ SELECT * FROM (SELECT DISTINCT ON (fact_project,fact_topic) * FROM visible WHERE $4::boolean
+ ORDER BY fact_project,fact_topic,occurred_at DESC,id) conflicts
+ )
+ SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (
+ SELECT * FROM items ORDER BY occurred_at DESC,created_at DESC,id LIMIT 100 OFFSET $6)x`, uid(r),
+		r.URL.Query().Get("category"), r.URL.Query().Get("history") == "true",
+		r.URL.Query().Get("view") == "review", r.URL.Query().Get("view") == "decisions", queryOffset(r))
 }
 func (a *app) entities(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (SELECT e.*, count(s.source) evidence_count FROM entities e JOIN source_entities s ON (s.owner,s.entity)=(e.owner,e.id) WHERE e.owner=$1 AND s.relationship<>'excluded' GROUP BY e.id ORDER BY e.kind,e.name LIMIT 100)x`, uid(r))

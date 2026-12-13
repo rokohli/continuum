@@ -83,7 +83,7 @@ func (a *app) entityRelated(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
 	view := r.URL.Query().Get("view")
-	if view != "" && view != "decisions" && view != "sources" {
+	if view != "" && view != "decisions" && view != "sources" && view != "files" && view != "agents" && view != "agent-review" {
 		fail(w, 400, "Choose a project timeline view")
 		return
 	}
@@ -109,6 +109,9 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  SELECT * FROM timeline WHERE $4='' OR ($4='decisions' AND fact_type='decision')
  UNION ALL
  SELECT * FROM (SELECT DISTINCT ON (source) * FROM timeline WHERE $4='sources'
+ OR ($4='files' AND (kind='local_file' OR kind='repository' OR agent IS NULL AND kind IN('issue','pull','commit')))
+ OR ($4='agents' AND agent IS NOT NULL)
+ OR ($4='agent-review' AND (kind,agent_state) IN(('agent_handoff','agent_reported'),('agent_decision','proposed')))
  ORDER BY source,occurred_at DESC NULLS LAST,memory) one_per_source
  ), project_status AS (
  SELECT statement,source FROM timeline WHERE statement ~* '^status:' AND occurred_at IS NOT NULL
