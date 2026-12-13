@@ -2,6 +2,7 @@
 
 import { useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Disclosure } from "../components/choices";
 import { Button } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, tools, type Run } from "./api";
 
@@ -52,6 +53,8 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   const summary = typeof step.outcome?.summary === "string" ? step.outcome.summary : "";
   const url = typeof step.outcome?.url === "string" ? safeLink(step.outcome.url) : undefined;
   const showState = !approval && step.state && step.state !== "verified";
+  const extraFields=(["agent","model","fallbackAgent","fallbackModel","projectContext","minutes","prompt"] as const)
+    .filter(field=>p[field]!==undefined);
   const target = p.file ? (p.file.displayPath ?? p.file.path) + ((p.file.displayDestination || p.file.destination) ? " → " + (p.file.displayDestination || p.file.destination) : "")
     : (step.tool === "calendar.create" || step.tool === "calendar.delete") ? p.title
     : (step.tool === "email.draft" || step.tool === "email.send") ? p.subject
@@ -60,8 +63,8 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
     : "";
   return <li className="chat-step">
     <div className="chat-step-head">
-      <strong>{actionLabel(step.tool)}</strong>
-      {target && <>{" "}<span aria-hidden="true">·</span>{" "}<span>{target}</span></>}
+      <p className="eyebrow">{actionLabel(step.tool)}{step.provider&&" · "+pretty(step.provider)}</p>
+      {target&&<strong>{target}</strong>}
       {showState && <>{" "}<small className="chat-step-state">{actionStatus(step.state)}</small></>}
     </div>
     {(step.tool === "calendar.create" || step.tool === "calendar.delete") && <p className="chat-step-meta">
@@ -71,13 +74,26 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
     </p>}
     {(step.tool === "email.draft" || step.tool === "email.send") && <p className="chat-step-meta">
       To {p.to}
-      {approval && p.body && <> · {p.body}</>}
+
     </p>}
+    {approval&&p.body&&!p.file&&step.tool!=="task.update"&&<p className="preline chat-step-body">{p.body}</p>}
     {step.tool === "task.update" && p.status && <p className="chat-step-meta">Status: {pretty(p.status)}{p.body ? " · " + p.body : ""}</p>}
     {p.file && (approval || step.state === "failed") && <>
       {p.file.diff ? <pre className="review-diff" aria-label="Proposed file changes">{p.file.diff.split("\n").map((line,i)=><span key={i} className={line.startsWith("+")?"diff-add":line.startsWith("-")?"diff-remove":undefined}>{line}{"\n"}</span>)}</pre>
         : p.body !== undefined && <pre className="review-diff">{p.body}</pre>}
     </>}
+    {approval&&(step.account||p.thread||p.eventId||p.base||p.file?.consequence||p.file?.diff&&p.body!==undefined||extraFields.length>0)&&<details className="chat-step-details">
+      <summary>Exact action details</summary>
+      <dl className="payload">
+        {step.account&&<div><dt>Account</dt><dd>{step.account}</dd></div>}
+        {p.thread&&<div><dt>Original conversation ID</dt><dd>{p.thread}</dd></div>}
+        {p.eventId&&<div><dt>Event ID</dt><dd>{p.eventId}</dd></div>}
+        {p.base&&<div><dt>Code version</dt><dd>{p.base}</dd></div>}
+        {p.file?.consequence&&<div><dt>Effect</dt><dd>{p.file.consequence}</dd></div>}
+        {p.file?.diff&&p.body!==undefined&&<div><dt>Full proposed file</dt><dd><pre className="preline">{p.body}</pre></dd></div>}
+        {extraFields.map(field=><div key={field}><dt>{fieldLabels[field]}</dt><dd className="preline">{p[field]}</dd></div>)}
+      </dl>
+    </details>}
     {summary && <p className="chat-step-meta">{summary}</p>}
     {err && <p className="form-error">{err}</p>}
     {url && <p className="chat-step-meta"><a href={url}>Open result</a></p>}
@@ -89,6 +105,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
   title:string;state:string;steps:ReviewedStep[];version:number;expires?:string;body?:ReactNode;
   controls?:ReactNode;unavailable?:boolean;chat?:boolean;standalone?:boolean;
 }) {
+  const [tab,setTab]=useState<"details"|"log"|"files">("details");
   const approval = state==="approval"||state==="awaiting_approval";
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
   const actor = steps[0]?.events?.find(event=>event.stage==="queued")?.data.actor;
@@ -104,32 +121,62 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
       </div>
       {body}
       <ul className="chat-steps">{steps.map(step=><ChatStepRow key={step.id} step={step} approval={approval}/>)}</ul>
+      {approval&&<p className="muted review-footer-note">Nothing runs without your approval.</p>}
       {controls && <div className="inline chat-decisions">{controls}</div>}
     </article>;
   }
-  return <article className={"panel stack workflow-review"+(standalone?" run-review-page":"")} aria-label="Action review">
+  const recovering=["waiting","uncertain","failed","partially_completed"].includes(state);
+  const events=steps.flatMap(step=>(step.events??[]).map(event=>({...event,step}))).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+  const fileSteps=steps.filter(step=>step.payload.file||step.tool==="coding.run");
+  return <article className={"stack workflow-review"+(standalone?" run-review-page":" flat-section")} aria-label="Action review">
+    <div className="run-overview stack">
     <div className="review-heading"><div><h3>{title}</h3>{(version>1||approval&&expires)&&<small>
       {version>1&&"Version "+version}{approval&&expires&&(version>1?" · ":"")+"Approve by "+date(expires,true)}
     </small>}</div>
       <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
     </div>
     {approvedBy && <p className="muted">{approvedBy}</p>}
-    {standalone&&["waiting","uncertain","failed","partially_completed"].includes(state)&&<p className="run-recovery-note" role="note">
-      {state==="waiting"||state==="uncertain"?"The outcome still needs verification. Check the original result before repeating an action.":"Inspect the failed steps and verified results before continuing."}
-    </p>}
+    {standalone&&recovering&&<section className="run-recovery-note stack" aria-label="Run recovery">
+      <h4>{state==="waiting"||state==="uncertain"?"Outcome needs verification":"Run needs attention"}</h4>
+      <p>{state==="waiting"||state==="uncertain"?"Check the original result before repeating an action.":"Inspect the failed steps and verified results before continuing."}</p>
+      {steps.filter(step=>["failed","uncertain","waiting"].includes(step.state)).map(step=><p key={step.id}>
+        {destination(step)}{typeof step.outcome?.error==="string"&&" · "+step.outcome.error}
+      </p>)}
+    </section>}
     {body&&<div className="review-context">{body}</div>}
     {(standalone||steps.length>1)&&<div className="review-order">
       <h4>{coding?"Coding steps":"Changes in order"}</h4>
-      <ol>{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{stepStatus(step)}</strong></>}</li>)}</ol>
+      <ol>{standalone&&<li>Plan</li>}{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{stepStatus(step)}</strong></>}</li>)}{standalone&&approval&&<li>Approval checkpoint</li>}</ol>
     </div>}
-    <div className="stack review-payload">{standalone&&<h4>{approval?"Approval checkpoint":"Step details"}</h4>}{steps.map(step=><details key={step.id} open={approval||steps.length===1||["uncertain","failed"].includes(step.state)||undefined} className="review-step">
-      <summary>{actionLabel(step.tool)}{!approval&&step.state&&" · "+stepStatus(step)}</summary>
+    </div>
+    <div className={standalone?"run-inspector stack":"stack"}>
+      {standalone&&<div className="tabs memory-views" role="group" aria-label="Run inspector">
+        <Button variant="ghost" aria-pressed={tab==="details"} onClick={()=>setTab("details")}>{approval?"Approval":"Details"}</Button>
+        <Button variant="ghost" aria-pressed={tab==="log"} onClick={()=>setTab("log")}>Log</Button>
+        <Button variant="ghost" aria-pressed={tab==="files"} onClick={()=>setTab("files")}>Files</Button>
+      </div>}
+      {standalone&&tab==="log"&&<section className="stack" aria-label="Run log">
+        {events.length?<ol className="run-event-list">{events.map(event=><li key={event.step.id+"-"+event.id}>
+          <small><time dateTime={event.created_at}>{date(event.created_at,true)}</time></small>
+          <p>{pretty(event.stage)} · {actionLabel(event.step.tool)}</p>
+          {Object.keys(event.data??{}).length>0&&<Disclosure label="Event details"><pre className="preline">{JSON.stringify(event.data,null,2)}</pre></Disclosure>}
+        </li>)}</ol>:<p className="muted">No run events recorded.</p>}
+      </section>}
+      {standalone&&tab==="files"&&<section className="stack" aria-label="Run files">
+        {fileSteps.length?fileSteps.map(step=><div className="stack" key={step.id}>
+          <h4>{destination(step)}</h4>
+          {step.payload.file?.diff&&<pre className="review-diff">{step.payload.file.diff}</pre>}
+          {step.tool==="coding.run"&&<CodingPatch run={step}/>}
+        </div>):<p className="muted">This run has no file actions.</p>}
+      </section>}
+    <div className="stack review-payload" hidden={standalone&&tab!=="details"}>{standalone&&<h4>{approval?"Approval checkpoint":"Step details"}</h4>}{steps.map(step=><section key={step.id} className="review-step stack">
+      <h4>{actionLabel(step.tool)}{!approval&&step.state&&" · "+stepStatus(step)}</h4>
       <div className="stack">
         {step.account&&<p className="muted">Account · {step.account}</p>}
         {step.payload.file&&<><p className="preline">{step.payload.file.displayPath??step.payload.file.path}{(step.payload.file.displayDestination||step.payload.file.destination)&&" → "+(step.payload.file.displayDestination||step.payload.file.destination)}</p>
           <p>{step.payload.file.consequence}</p>
           {step.payload.file.diff&&<pre className="review-diff" aria-label="Proposed file changes">{step.payload.file.diff.split("\n").map((line,i)=><span key={i} className={line.startsWith("+")?"diff-add":line.startsWith("-")?"diff-remove":undefined}>{line}{"\n"}</span>)}</pre>}
-          {step.payload.body!==undefined&&<details><summary>Full proposed file</summary><pre className="preline">{step.payload.body}</pre></details>}
+          {step.payload.body!==undefined&&<Disclosure label="Full proposed file"><pre className="preline">{step.payload.body}</pre></Disclosure>}
         </>}
         {step.tool==="email.draft"&&<p>Gmail will save this message as a draft.</p>}
         <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")).map(([key,value])=><div key={key}>
@@ -147,13 +194,14 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
           </>}
         </dl>
         {step.payload.thread&&<p>Gmail will place this message in the <a href={safeLink("https://mail.google.com/mail/u/"+encodeURIComponent(step.account||"0")+"/#all/"+encodeURIComponent(step.payload.thread))}>original conversation</a>.</p>}
-        {step.payload.base&&<details><summary>Code version</summary><code>{step.payload.base}</code></details>}
+        {step.payload.base&&<p className="preline">Code version · <code>{step.payload.base}</code></p>}
         {step.started_at&&<p>Started {date(step.started_at,true)}{step.finished_at&&" · Updated "+date(step.finished_at,true)}</p>}
         <ActionOutcome step={step}/>
         {step.tool==="coding.run"&&<CodingPatch run={step}/>}
       </div>
-    </details>)}</div>
-    {controls&&<div className="inline workflow-decisions">{controls}</div>}
+    </section>)}</div>
+    {controls&&<div className="inline workflow-decisions" hidden={standalone&&tab!=="details"}>{controls}</div>}
+    </div>
   </article>;
 }
 
@@ -187,14 +235,14 @@ function CodingPatch({run}:{run:Run}) {
   if(!diff)return null;
   // Older runners cut the string at 500,000 characters without recording completeness.
   const incomplete=diff.length>=500000;
-  return <details><summary>Suggested code changes</summary>
+  return <Disclosure label="Suggested code changes">
     <pre className="review-diff">{diff}</pre>
     {incomplete?<p className="muted">These changes may be incomplete. Try a smaller coding task to download the result.</p>:
       <Button variant="outline" onClick={()=>{
         const href=URL.createObjectURL(new Blob([diff],{type:"text/x-diff"}));
         const link=document.createElement("a");link.href=href;link.download="continuum-"+run.id+".patch";link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
       }}>Download patch</Button>}
-  </details>;
+  </Disclosure>;
 }
 
 export function RunReview({id,publish,chat=false,standalone=false}:{id:string;publish?:()=>void;chat?:boolean;standalone?:boolean}) {

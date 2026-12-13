@@ -40,13 +40,12 @@ test("reviews the exact steps of a coding workflow before approval", async ({ pa
       const fields = planner.getByRole("group", { name: new RegExp("^Step " + (i + 1) + "\\b") });
       await fields.getByRole("textbox", { name: "Repository" }).fill(step.payload.repository);
       await fields.getByRole("textbox", { name: "Coding prompt" }).fill(step.payload.prompt);
-      await fields.getByRole("combobox", { name: "Coding provider" }).selectOption(step.payload.agent);
+      await fields.getByRole("group", { name: "Coding provider" }).locator(`input[value="${step.payload.agent}"]`).check();
     }
     await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
     const review = page.getByRole("dialog", { name: "Action details" });
     await expect(review.getByText("Coding steps")).toBeVisible();
     await expect(review.getByText("fixture-codex", { exact: true })).toBeVisible();
-    await review.getByText("Code version", { exact: true }).nth(1).click();
     await expect(review.getByText("2".repeat(40), { exact: true })).toBeVisible();
     await review.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(review.getByText("Reports ready", { exact: true })).toBeVisible();

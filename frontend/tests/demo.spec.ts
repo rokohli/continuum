@@ -125,7 +125,11 @@ test("local account, source evidence, and simulated agent approvals", async ({pa
   await project.getByRole("button",{name:"Search entities",exact:true}).click();
   const related=project.getByRole("group",{name:"Project entities that share evidence"});
   await expect(related.getByRole("button",{name:"Explore devon@example.test",exact:true})).toBeVisible();
-  await expect(related.getByRole("link",{name:"Architecture decision for Studio Relay"})).toHaveCount(1);
+  await related.getByRole("button",{name:"Explore devon@example.test",exact:true}).press("Enter");
+  const entity=related.getByRole("complementary",{name:"Entity Inspector"});
+  await expect(entity.getByRole("link",{name:"Architecture decision for Studio Relay"})).toBeVisible();
+  await related.getByRole("button",{name:"List view",exact:true}).click();
+  await expect(related.getByRole("button",{name:/devon@example.test/})).toBeVisible();
   await page.getByRole("searchbox",{name:"Ask your memory"}).fill("What did I decide about my project architecture?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByRole("heading",{name:"Answer",exact:true})).toBeVisible();
@@ -177,7 +181,7 @@ test("availability and interchangeable coding provider previews", async ({page})
   await page.getByRole("button",{name:"Commitments",exact:true}).click();
     await page.getByRole("button",{name:/Fix delayed webhook retries/}).click();
     await page.getByRole("button",{name:"Prepare action"}).click();
-    await page.getByRole("combobox",{name:"Provider",exact:true}).selectOption(provider);
+    await page.getByRole("group",{name:"Provider",exact:true}).locator(`input[value="${provider}"]`).check();
     await page.getByRole("button",{name:"Request approval"}).click();
     await expect(page.getByRole("dialog").getByText(provider,{exact:true})).toBeVisible();
     await page.getByRole("button",{name:"Approve",exact:true}).click();

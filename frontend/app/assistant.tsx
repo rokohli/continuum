@@ -2,14 +2,14 @@
 
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, ChevronRight, Sparkles } from "lucide-react";
+import { ArrowUp, ChevronRight } from "lucide-react";
 import { Button, Textarea } from "../components/ui";
-import { actionStatus, api, date, pretty, runState, safeLink, tools, type ActivityGroup, type Run, type Settings, type Source, type Task, type View } from "./api";
+import { actionStatus, api, date, pretty, runState, safeLink, tools, type ActivityGroup, type Connection, type Run, type Settings, type Source, type Task, type View } from "./api";
 import { BriefingGroups, type Briefing, type BriefingPlan } from "./proactive";
 import { PersonalActions } from "./personal-actions";
 
 type Workflow = {id:string; title?:string; activity_group?:ActivityGroup; goal:string; state:string; created_at:string; completed_at?:string; task?:string; automatic?:boolean; unavailable?:boolean};
-type Entry = {id:string;title:string;state:string;group:ActivityGroup;kind:"workflow"|"run"|"task";task?:string;at?:string;unavailable?:boolean};
+type Entry = {id:string;title:string;state:string;group:ActivityGroup;kind:"workflow"|"run"|"task";task?:string;at?:string;unavailable?:boolean;subtitle?:string};
 type Selection = {id:string;kind:"workflow"|"run"};
 type Work = {title:string; task?:string; repository?:string; intent?:string; url?:string};
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
@@ -35,20 +35,21 @@ function useWork() {
   return {workflows,runs,suggested,humanReview};
 }
 
-export function ActionInbox({openTask,activity=false,historyOnly=false,data,error,prepare,select}:{
+export function ActionInbox({openTask,activity=false,historyOnly=false,data,error,prepare,select,navigate,reviewWorkflow}:{
   openTask:(id:string)=>void; activity?:boolean; historyOnly?:boolean; data?:Briefing; error?:unknown; prepare?:(plan:BriefingPlan)=>void;
-  select:(value:Selection)=>void;
+  select:(value:Selection)=>void; navigate?:(view:View,project?:string,query?:string)=>void; reviewWorkflow?:(id:string)=>void;
 }) {
+  const [expandedRuns,setExpandedRuns]=useState(false);
   const {workflows,runs,suggested,humanReview}=useWork();
   const taskHistory=useQuery({queryKey:["tasks","activity-history"],queryFn:()=>api<Task[]>("tasks?activity=history"),
     enabled:activity,refetchInterval:15000});
   const records:Entry[]=[
     ...(workflows.data??[]).map(item=>({id:item.id,title:item.title||item.goal,state:item.state,
       group:item.activity_group??activityGroup(item.state,item.unavailable),kind:"workflow" as const,task:item.task,
-      at:item.completed_at??item.created_at,unavailable:item.unavailable})),
+      at:item.completed_at??item.created_at,unavailable:item.unavailable,subtitle:"Workflow"})),
     ...(runs.data??[]).map(item=>({id:item.id,title:item.title||item.payload.subject||item.payload.title||tools[item.tool]||item.tool,
       state:runState(item),group:item.activity_group??activityGroup(runState(item)),kind:"run" as const,
-      task:item.task,at:item.completed_at??item.created_at})),
+      task:item.task,at:item.completed_at??item.created_at,subtitle:tools[item.tool]??pretty(item.tool)})),
   ];
   const waiting=records.filter(item=>item.group==="approval");
   const running=records.filter(item=>item.group==="running");
@@ -67,11 +68,11 @@ export function ActionInbox({openTask,activity=false,historyOnly=false,data,erro
   const list=(items:Entry[],review=false)=>!!items.length&&<ul className="assistant-rows">
     {items.map(item=><li className="activity-row" key={item.kind+item.id}>
       <div className="activity-row-main">
-        <div><strong>{item.title}</strong><small>{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small></div>
+        <div><strong>{item.title}</strong><small>{item.subtitle&&item.subtitle+" · "}{item.unavailable&&item.group==="attention"?"Needs attention":actionStatus(item.state)}{item.at&&" · "+date(item.at,true)}</small></div>
         <Button variant={review?"default":"ghost"} aria-label={(review?"Review ":"View ")+item.title} aria-haspopup={!activity||item.kind==="task"?"dialog":undefined} onClick={()=>{
           if(item.kind==="task")openTask(item.id);
           else select({kind:item.kind,id:item.id});
-        }}>{review?"Review":"View"}<ChevronRight size={14}/></Button>
+        }}>{review?"Review":"View"}{!activity&&<ChevronRight size={14}/>}</Button>
       </div>
     </li>)}
   </ul>;
@@ -104,10 +105,13 @@ export function ActionInbox({openTask,activity=false,historyOnly=false,data,erro
         <h2>Needs your attention</h2>{list(needsAttention,true)}
       </section>}
       {!!running.length&&<section className="stack home-group" aria-label="In motion">
-        <h2>In motion <small>· {running.length}</small></h2>{list(running)}
+        <div className="memory-project-heading"><h2>In motion <small>· {running.length}</small></h2>
+          <a href="/?view=agent">All runs →</a></div>
+        {list(expandedRuns?running:running.slice(0,3))}
+        {running.length>3&&<div><Button variant="ghost" aria-expanded={expandedRuns} onClick={()=>setExpandedRuns(!expandedRuns)}>{expandedRuns?"Show fewer":"Show "+(running.length-3)+" more"}</Button></div>}
       </section>}
       {prepare&&(data||error?<BriefingGroups data={data} error={error} covered={[...waiting,...running,...needsAttention]}
-        openTask={openTask} prepare={prepare} extra={list(tasks)||undefined} compact/>:
+        openTask={openTask} prepare={prepare} reviewWorkflow={reviewWorkflow} navigate={navigate} extra={list(tasks)||undefined} compact/>:
         <section className="stack home-group" aria-label="Proactive findings"><h2>Noticed</h2><p role="status" className="muted">Loading findings…</p></section>)}
     </>}
   </div>;
@@ -129,13 +133,29 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
   const client = useQueryClient();
   const [question,setQuestion] = useState(initialQuestion);
   const startingProject = useRef(projectScope);
+  useEffect(()=>{
+    startingProject.current=projectScope;
+    if(initialQuestion)setQuestion(initialQuestion);
+  },[initialQuestion,projectScope]);
 
   const [busy,setBusy] = useState(false);
   const [savingPolicy,setSavingPolicy] = useState(false);
+  const policyMenu=useRef<HTMLDetailsElement>(null);
   const [problem,setProblem] = useState("");
   const [composerHint,setComposerHint] = useState("");
   const [hosted,setHosted] = useState(false);
   const [showContext,setShowContext] = useState(false);
+  const [inspectedTurn,setInspectedTurn] = useState<Turn>();
+  const {data:connections}=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),enabled:thread});
+  const githubInstallation=connections?.some(item=>item.status==="connected"&&!item.needs_reconnect&&item.provider==="github"&&item.scopes==="GitHub App installation permissions");
+  const grantedTools=connections?.filter(item=>item.status==="connected"&&!item.needs_reconnect).flatMap(item=>{
+    if(item.provider==="files"&&Object.values(item.config?.writeFolders??{}).some(Boolean))return ["Local files"];
+    const scopes=(item.scopes??"").split(/[ ,]+/);
+    if(item.provider==="gmail"&&scopes.some(scope=>["https://www.googleapis.com/auth/gmail.compose","https://www.googleapis.com/auth/gmail.send"].includes(scope)))return ["Gmail"];
+    if(item.provider==="calendar"&&scopes.some(scope=>["https://www.googleapis.com/auth/calendar.events","https://www.googleapis.com/auth/calendar"].includes(scope)))return ["Google Calendar"];
+    if(item.provider==="github"&&scopes.includes("issues:write"))return ["GitHub"];
+    return [];
+  })??[];
   const [cloudReview,setCloudReview] = useState<{request:HomeRequest; disclosure:NonNullable<HomeReply["cloudDisclosure"]>}>();
   const {data:settings} = useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const policy = settings?.approvalPolicy ?? "ask";
@@ -285,27 +305,47 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     }
   }
 
-  const latestAnswer=turns.at(-1)?.answer;
+  const latestReply=turns.findLast(turn=>turn.answer||turn.text||turn.workflow||turn.run||turn.action);
+  const latestAnswer=latestReply?.answer;
   const currentProject=!latestAnswer?.context?.ambiguous&&latestAnswer?.context?.projects?.length===1?latestAnswer.context.projects[0]:undefined;
-  const contextSources=(latestAnswer?.citations??[]).filter(source=>source.id&&source.title);
-  const hasContext=!!(currentProject||contextSources.length);
+  const contextTurn=inspectedTurn&&(turns.includes(inspectedTurn)?inspectedTurn:turns.find(turn=>turn.turnId!==undefined&&turn.turnId===inspectedTurn.turnId))||latestReply;
+  const contextAnswer=contextTurn?.answer;
+  const inspectedProject=contextAnswer?.context?.projects;
+  const contextSources=contextAnswer?.citations??[];
+  const relatedSources=(contextAnswer?.results??[]).filter(source=>!contextSources.some(citation=>citation.id===source.id));
+  const hasContext=!!contextTurn&&(!!contextAnswer||!!contextTurn.text||!!contextTurn.workflow||!!contextTurn.run||!!contextTurn.action);
+  const sourceEvidence=(items:Source[])=><ul>{items.map(source=>{
+    const original=safeLink(source.url);
+    const excerpt=source.evidence?.map(span=>span.text).join("\n").trim()||source.body;
+    return <li key={source.id}><a href={"/?view=memory&source="+encodeURIComponent(source.id)}>{source.title||pretty(source.kind)}</a>
+      <small>{pretty(source.provider??"")}{source.occurred_at&&" · "+date(source.occurred_at)}</small>
+      {excerpt&&<p className="preline">{excerpt}</p>}
+      {original&&<a href={original}>Original source</a>}
+    </li>;
+  })}</ul>;
   return <section className={thread?"assistant-conversation thread-view":"assistant-conversation home-view"} aria-label={thread?"Conversation":"Home briefing and composer"}>
     {thread?<header className="conversation-header">
       <div className="conversation-heading"><h1>Threads</h1>{currentProject?.name&&<small>{currentProject.name}</small>}</div>
       <div className="inline">
-        {hasContext&&<Button variant="ghost" aria-expanded={showContext} aria-controls="thread-context" onClick={()=>setShowContext(!showContext)}>{showContext?"Hide context":"Inspect context"}</Button>}
+        {hasContext&&<Button variant="ghost" aria-expanded={showContext} aria-controls="thread-context" onClick={()=>{setInspectedTurn(undefined);setShowContext(!showContext);}}>{showContext?"Hide context":"Inspect context"}</Button>}
         {turns.length>0&&<Button variant="ghost" disabled={busy||offline} onClick={()=>void clearConversation()}>Clear conversation</Button>}
       </div>
     </header>:children}
     {historyError&&<p className="form-error" role="alert">{historyError} <Button variant="ghost" disabled={offline} onClick={retryHistory}>Retry</Button></p>}
-    {thread&&hasContext&&<aside className="thread-inspector" id="thread-context" hidden={!showContext} aria-label="Context in use">
+    {thread&&hasContext&&<aside className="thread-inspector" id="thread-context" hidden={!showContext} aria-label="Context in use">{showContext&&<>
       <h2>Context in use</h2>
-      {currentProject?.name&&<Button variant="ghost" onClick={()=>navigate("memory",currentProject.id)}>{currentProject.name}</Button>}
-      {!!contextSources.length&&<ul>{contextSources.map(source=><li key={source.id}>
-        <a href={"/?view=memory&source="+encodeURIComponent(source.id)}>{source.title}</a>
-        {source.provider&&<small>{pretty(source.provider)}</small>}
-      </li>)}</ul>}
-    </aside>}
+      <section><h3>I understood</h3><p>{contextTurn?.question}</p>
+        {contextAnswer?.context?.ambiguous&&<p>Several projects matched.</p>}
+        {inspectedProject?.map(project=><Button key={project.id} variant="ghost" onClick={()=>navigate("memory",project.id)}>{project.name}</Button>)}
+      </section>
+      <section><h3>Used</h3>{contextSources.length?sourceEvidence(contextSources):<p className="muted">No cited sources for this reply.</p>}</section>
+      {!!relatedSources.length&&<section><h3>Related / not cited</h3>{sourceEvidence(relatedSources)}</section>}
+      <section><h3>Answered by</h3><p>{settings?.inference==="cloud"?"Hosted reasoning available with per-request consent":settings?.inference==="ollama"?"Local Ollama configured":settings?"Workspace data and rules":"Model settings unavailable"}</p>
+        <small>Current workspace configuration</small></section>
+      <section><h3>Can act in</h3><p>{policy==="ask"?"Ask before every action":policy==="local"?"Local changes and drafts preapproved":"External actions may be preapproved"}</p>
+        <p>{grantedTools.length?[...new Set(grantedTools)].join(" · "):!githubInstallation&&"No connected write permissions shown."}</p>
+        {githubInstallation&&<p>GitHub actions depend on the repository’s app permissions.</p>}</section>
+    </>}</aside>}
     {thread&&<div className="conversation-scroll" ref={messageArea}>
       {historyPending&&<p className="muted" role="status">Loading your conversation…</p>}
       {!turns.length&&!historyPending&&!historyError&&<div className="conversation-empty">
@@ -322,7 +362,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
         return <li key={index} id={"conversation-turn-"+index} tabIndex={-1} ref={index===turns.length-1?latestTurn:undefined}>
           {turn.question&&<p className="assistant-question"><span className="sr-only">You: </span>{turn.question}</p>}
           {(turn.text||answer||turn.action||turn.workflow||turn.run)&&<div className="assistant-reply">
-            <span className="assistant-avatar"><Sparkles size={16} aria-hidden="true"/><span className="sr-only">Continuum: </span></span>
+            <span className="assistant-avatar"><span className="brand-symbol" aria-hidden="true"/><span className="sr-only">Continuum: </span></span>
             <div className="assistant-reply-content">
               {project?.name&&<p className="project-context">Project · <a href={"/?view=memory&project="+project.id+"#project-memory"} onClick={event=>{
                   if(!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){
@@ -342,6 +382,8 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
                 </li>;
               })}</ul>}
               {answer?.warning&&<p className="muted">{answer.warning}</p>}
+              <button type="button" className="turn-context-link" aria-label={"Inspect reply "+(index+1)+" context"} aria-controls="thread-context" aria-expanded={showContext&&contextTurn===turn}
+                onClick={()=>{setInspectedTurn(turn);setShowContext(true);}}>▸ Recalled {new Set([...(answer?.citations??[]),...(answer?.results??[])].map(item=>item.id)).size} sources · Inspect context →</button>
               {!!sources.length&&<details open={showRanked||undefined}>
                 <summary>{related?"Related sources":"Supporting sources"}</summary>
                 <ul className="stack">{sources.map(item=>{
@@ -390,15 +432,23 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
           onKeyDown={event=>{if(event.key==="Enter"&&!event.shiftKey&&!event.nativeEvent.isComposing){event.preventDefault();event.currentTarget.form?.requestSubmit();}}}/>
           <Button className="composer-send" type="submit" disabled={offline||historyPending||!!historyError||busy||!!cloudReview||!question.trim()} aria-label="Ask"><ArrowUp size={20}/></Button></div>
         <div className="composer-meta">
-          <label className="composer-policy">
-            <span>Approval</span>
-            <select aria-label="Approval mode" disabled={offline||!settings||savingPolicy} value={policy}
-              onChange={event=>void updatePolicy(event.target.value as "ask"|"local"|"full")}>
-              <option value="ask">Ask before every action</option>
-              <option value="local">Approve local &amp; drafts</option>
-              <option value="full">Full approval (include external)</option>
-            </select>
-          </label>
+          <details className="composer-policy" ref={policyMenu}>
+            <summary aria-label="Approval mode" aria-disabled={offline||!settings||savingPolicy}
+              onClick={event=>{if(offline||!settings||savingPolicy)event.preventDefault();}}>
+              <span className="muted">Approval</span> {policy==="ask"?"Ask first":policy==="local"?"Local & drafts":"Full approval"}
+            </summary>
+            <fieldset className="policy-choices" aria-label="Approval choices" disabled={offline||!settings||savingPolicy}>
+              {([
+                ["ask","Ask before every action"],["local","Approve local & drafts"],["full","Full approval (include external)"],
+              ] as const).map(([value,label])=><label className="check" key={value}>
+                <input type="radio" name="composerApproval" checked={policy===value} onChange={()=>{
+                  if(policyMenu.current)policyMenu.current.open=false;
+                  policyMenu.current?.querySelector("summary")?.focus();
+                  void updatePolicy(value);
+                }}/>{label}
+              </label>)}
+            </fieldset>
+          </details>
           {settings?.inference==="cloud"&&<label className="inline"><input type="checkbox" checked={hosted} disabled={offline||busy||!!cloudReview} onChange={event=>setHosted(event.target.checked)}/> Use hosted reasoning for this request</label>}
           {policy==="full"&&<span className="composer-policy-note">Runs requested writes automatically (25/day external limit). Proactive Prepare stays gated.</span>}
         </div>

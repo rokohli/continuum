@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionReview, actionLabel as label } from "./action-review";
 import type { BriefingPlan } from "./proactive";
+import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
 import { api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
 
@@ -120,7 +121,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
           {label(uncertain.tool)} still needs to be checked.</p>}
         {!chat&&(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
-          <details open={!!review.evidence.project||undefined}><summary>Supporting sources</summary><div className="stack">
+          <Disclosure label="Supporting sources" defaultOpen={!!review.evidence.project}>
             {review.evidence.reason&&<p>{review.evidence.reason}</p>}
             {review.evidence.taskTitle&&review.task&&<Button variant="ghost" onClick={()=>openTask(review.task!)}>{review.evidence.taskTitle}</Button>}
             {review.evidence.sourceTitle&&<p>{(review.source||review.evidence.sourceID)?
@@ -129,7 +130,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
             {!!review.evidence.projectSources?.length&&<ul>{review.evidence.projectSources.map(source=><li key={source.id}>
               <a href={"/?view=memory&source="+source.id}>{source.title||"Open source"}</a>
             </li>)}</ul>}
-          </div></details>}
+          </Disclosure>}
         {priorPlan&&<div className="stack"><strong>Changes since version {priorPlan.version}</strong>
           {changes.length?<ul>{changes.map(change=><li key={change}>{change}</li>)}</ul>:<small>The proposed actions are the same.</small>}
         </div>}
@@ -154,31 +155,30 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       </>}
     />}
     {details.error&&<p role="alert" className="form-error">{message(details.error)}</p>}
-    {!id&&<form className="panel stack workflow-editor" onSubmit={plan}>
+    {!id&&<form className="flat-section stack workflow-editor" onSubmit={plan}>
       <h3>{replacing?"Revise proposal":codingEditor?"Coding steps":"Plan a workflow"}</h3>
       {codingEditor&&<p>Each run uses its reviewed snapshot. The next run starts after a report arrives. Apply and review any suggested patches separately.</p>}
       {suggestion&&source&&<p><a href={"/?view=memory&source="+source}>Inspect source attached from the daily briefing</a></p>}
       {replacing&&<p role="status">You’ll need to approve the revised proposal.</p>}
       {task&&<div className="inline"><span>Commitment · {taskDetail.data?.title??"Loading task…"}</span><Button type="button" variant="ghost" onClick={()=>selectTask("")}>Clear task</Button></div>}
       <Field title="Goal"><Textarea value={goal} onChange={e=>setGoal(e.target.value)} required={!task} maxLength={3000} placeholder="Create a project brief and schedule a review."/></Field>
-      {taskDetail.data?.evidence.length? <Field title="Task evidence"><select value={source} onChange={e=>setSource(e.target.value)}>
-        <option value="">Use most relevant evidence</option>{taskDetail.data.evidence.map(item=><option value={item.id} key={item.id}>{item.title}</option>)}
-      </select></Field>:null}
-      {!task&&!codingEditor&&<details><summary>Attach source evidence</summary><div className="stack">
+      {!!taskDetail.data?.evidence.length&&<Choices label="Task evidence" value={source} onChange={setSource} list
+        options={[["","Use most relevant evidence"],...taskDetail.data.evidence.map(item=>[item.id,item.title] as const)]}/>}
+      {!task&&!codingEditor&&<Disclosure label="Attach source evidence">
         <Field title="Search indexed evidence"><Input value={sourceQuery} onChange={e=>setSourceQuery(e.target.value)} maxLength={1000}/></Field>
         <Button type="button" variant="outline" disabled={busy||!sourceQuery.trim()} onClick={async()=>{
           const result=await request<{results:Source[]}>("memory/search","POST",{question:sourceQuery,cloudConsent:false});
           if(result) {setMatches(result.results);setSource("");}
         }}>Find evidence</Button>
-        {!!matches.length&&<Field title="Evidence to use"><select value={source} onChange={e=>setSource(e.target.value)}>
-          <option value="">Choose a source</option>{matches.map(item=><option key={item.id} value={item.id}>{item.title}</option>)}
-        </select></Field>}
-      </div></details>}
+        {!!matches.length&&<Choices label="Evidence to use" value={source} onChange={setSource} list
+          options={[["","Choose a source"],...matches.map(item=>[item.id,item.title] as const)]}/>}
+      </Disclosure>}
       {steps.map((step,index)=><fieldset key={step.key} className="stack">
         <legend>Step {index+1}{index>0&&" · After step "+index}</legend>
-        <div className="inline">{!codingEditor&&<Field title="Action"><select value={step.tool} onChange={e=>setSteps(steps.map(item=>item.key===step.key?{...item,tool:e.target.value,initial:undefined}:item))}>
-          {workflowTools.map(tool=><option value={tool} key={tool}>{label(tool)}</option>)}
-        </select></Field>}<Button type="button" variant="ghost" onClick={()=>setSteps(steps.filter(item=>item.key!==step.key))}>Remove step {index+1}</Button></div>
+        {!codingEditor&&<Choices label="Action" value={step.tool}
+          onChange={value=>setSteps(steps.map(item=>item.key===step.key?{...item,tool:value,initial:undefined}:item))}
+          options={workflowTools.map(tool=>[tool,label(tool)])}/>}
+        <div><Button type="button" variant="ghost" onClick={()=>setSteps(steps.filter(item=>item.key!==step.key))}>Remove step {index+1}</Button></div>
         <StepFields key={step.tool} id={step.key} tool={step.tool} initial={step.initial}/>
       </fieldset>)}
       <div className="inline"><Button type="button" variant="outline" disabled={steps.length>=6} onClick={addStep}>{codingEditor?"Add coding step":"Add explicit step"}</Button>
@@ -186,7 +186,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {replacing&&<Button type="button" variant="ghost" onClick={()=>{setID(replacing);setReplacing("");}}>Cancel revision</Button>}</div>
       {!codingEditor&&!steps.length&&!task&&<p className="muted">Local Ollama can propose steps from a goal. Explicit steps also work with inference off.</p>}
     </form>}
-    {!id&&!replacing&&!codingEditor&&<details><summary>Read a local document</summary><form className="stack" onSubmit={async e=>{
+    {!id&&!replacing&&!codingEditor&&<Disclosure label="Read a local document"><form className="stack" onSubmit={async e=>{
       e.preventDefault();setDocument(undefined);
       const result=await request<{path:string;body:string}>("connections/files/document?path="+encodeURIComponent(path));
       if(result)setDocument(result);
@@ -194,13 +194,13 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       <Field title="Document path"><Input value={path} onChange={e=>setPath(e.target.value)} required placeholder="project/brief.md"/></Field>
       <Button variant="outline" type="submit" disabled={busy}>Read document</Button>
       {document&&<div><h3>{document.path}</h3><pre className="preline">{document.body}</pre></div>}
-    </form></details>}
-    {!id&&!replacing&&!codingEditor&&!!focus.data?.length&&<details><summary>Commitments to focus on</summary><ul className="history">{focus.data.map(item=><li key={item.id}>
+    </form></Disclosure>}
+    {!id&&!replacing&&!codingEditor&&!!focus.data?.length&&<Disclosure label="Commitments to focus on"><ul className="history">{focus.data.map(item=><li key={item.id}>
       <span><button type="button" className="focus-task" onClick={()=>openTask(item.id)}>{item.title}</button>
         <small>{pretty(item.status)}{item.due_at&&" · Due "+date(item.due_at)}</small>
         <small>Score {item.score} · Priority {item.priority_points} · Due date {item.due_points} · Project {item.project_points} · Recency {item.recency_points} · Blockers or waiting {item.blocker_points}</small></span>
       <Button variant="outline" disabled={item.has_dependencies||item.status==="blocked"} onClick={()=>selectTask(item.id)}>Use task</Button>
-    </li>)}</ul></details>}
+    </li>)}</ul></Disclosure>}
     {(focus.error||taskDetail.error)&&<p role="alert" className="form-error">{message(focus.error||taskDetail.error)}</p>}
   </section>;
 }
@@ -213,12 +213,11 @@ function StepFields({id,tool,initial}:{id:number;tool:string;initial?:Action}) {
   const area=(title:string)=><Field title={title}><Textarea name={id+"-body"} defaultValue={initial?.body} rows={5} maxLength={16000}/></Field>;
   if(tool==="coding.run")return <>
     {input("Repository","repository","owner/repository",true)}
-    <div className="form-grid"><Field title="Intent"><select name={id+"-intent"} defaultValue={initial?.intent??"review"}>
-      <option value="review">Review</option><option value="triage">Triage</option><option value="coding">Propose a patch</option>
-    </select></Field><Field title="Coding provider"><select name={id+"-agent"} defaultValue={initial?.agent??""}>
-      <option value="">Workspace default</option><option value="auto">Automatic with approved fallback</option><option value="codex">Codex</option>
-      <option value="claude">Claude Code</option><option value="grok">Grok Build</option><option value="antigravity">Google Antigravity</option>
-    </select></Field></div>
+    <Choices label="Intent" name={id+"-intent"} defaultValue={initial?.intent??"review"}
+      options={[["review","Review"],["triage","Triage"],["coding","Propose a patch"]]}/>
+    <Choices label="Coding provider" name={id+"-agent"} defaultValue={initial?.agent??""}
+      options={[["","Workspace default"],["auto","Automatic with approved fallback"],["codex","Codex"],
+        ["claude","Claude Code"],["grok","Grok Build"],["antigravity","Google Antigravity"]]}/>
     <Field title="Coding prompt"><Textarea name={id+"-prompt"} defaultValue={initial?.prompt} rows={4} maxLength={12000} required/></Field>
   </>;
   if(tool.startsWith("file."))return <>

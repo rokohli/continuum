@@ -26,17 +26,40 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     await views.getByRole("button",{name:"Files and repos"}).click();
     await expect(project.getByRole("heading",{name:"Linked sources"})).toBeVisible();
     await views.getByRole("button",{name:"Overview"}).click();
-    await project.getByRole("button",{name:/Ask about/}).click();
-    await expect(page.getByLabel("Ask Continuum")).toHaveValue("What should I know about "+projectName+"?");
+    const question="What sources support the current project decision?";
+    await project.getByRole("textbox",{name:"Ask about "+projectName}).fill(question);
+    await project.getByRole("button",{name:"Continue in Threads"}).click();
+    await expect(page.getByLabel("Ask Continuum")).toHaveValue(question);
     const projectId=new URL(page.url()).searchParams.get("project");
     expect(projectId).toBeTruthy();
     await page.route("**/api/assistant/turn",async route=>{
-      expect(route.request().postDataJSON().recentEntity).toBe(projectId);
+      expect(route.request().postDataJSON()).toMatchObject({recentEntity:projectId,message:question});
       await route.fulfill({json:{answer:"Fixture project context",status:"supported"}});
     });
     await page.getByRole("button",{name:"Ask",exact:true}).click();
     await expect(page.getByText("Fixture project context", {exact:true})).toBeVisible();
 
+    await page.keyboard.press("Control+k");
+    const command=page.getByRole("dialog",{name:"Search or jump to"});
+    const search=command.getByRole("combobox");
+    await expect(search).toBeFocused();
+    await search.fill("Atlas delivery");
+    await expect(command.getByRole("option",{name:/Ask Continuum/})).toHaveAttribute("aria-selected","true");
+    await search.press("ArrowDown");
+    await expect(command.getByRole("option",{name:/Search Memory for/})).toHaveAttribute("aria-selected","true");
+    await search.press("Enter");
+    await expect(page.getByRole("searchbox",{name:"Ask your memory"})).toHaveValue("Atlas delivery");
+    await page.keyboard.press("Control+k");
+    await expect(command).toBeVisible();
+    await search.press("Escape");
+    await expect(command).toHaveCount(0);
+
+    await page.getByRole("button",{name:"Agents",exact:true}).click();
+    await expect(page.getByRole("group",{name:"Prepare work"}).getByRole("button",{name:"Plan a workflow"})).toBeVisible();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
+    await page.getByRole("textbox",{name:"Hand off a task"}).fill("Plan the next project check");
+    await page.getByRole("button",{name:"Continue"}).click();
+    await expect(page.getByLabel("Ask Continuum")).toHaveValue("Plan the next project check");
     await page.getByRole("button",{name:"Agents",exact:true}).click();
     await page.getByRole("button",{name:"Automations",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Background assistance"})).toBeVisible();
@@ -45,12 +68,19 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     const settings=page.getByRole("navigation",{name:"Settings sections"});
     await expect(page.getByRole("heading",{name:"General",exact:true})).toBeVisible();
+    const theme=page.getByRole("group",{name:"Theme"});
+    await theme.getByRole("radio",{name:"Dark",exact:true}).check();
+    await expect(page.locator("html")).toHaveAttribute("data-appearance","dark");
+    await theme.getByRole("radio",{name:"Follow device"}).check();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
     await settings.getByRole("link",{name:"Sources",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Sources",exact:true})).toBeVisible();
     await settings.getByRole("link",{name:"Local files",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Local files",exact:true})).toBeVisible();
     await settings.getByRole("link",{name:"AI and models",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Usage today"})).toBeVisible();
+    await expect(page.getByRole("group",{name:"Inference"}).getByRole("radio",{name:"Local Ollama"})).toBeVisible();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
     await settings.getByRole("link",{name:"Get started",exact:true}).click();
     await expect(page.getByRole("region",{name:"Workspace setup"})).toBeVisible();
 
@@ -80,6 +110,7 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
       created_at:"2026-12-09T12:00:00Z",provenance:"observed_statement",
     }]});
     if(url.pathname==="/api/memory/first/resolution")return route.fulfill({json:[first,second]});
+    if(url.pathname==="/api/sources/fixture-two")return route.fulfill({json:{occurred_at:"2026-12-10T12:00:00Z"}});
     if(url.pathname==="/api/memory/second/resolution"){
       expect(route.request().method()).toBe("POST");
       expect(route.request().postDataJSON()).toEqual({supersede:["first"]});
@@ -89,13 +120,46 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
     return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:[]});
   });
   await page.goto("/?view=memory");
-  await page.getByRole("button",{name:"Review",exact:true}).click();
-  await page.getByRole("button",{name:/Conflict.*database/}).click();
-  const inspector=page.getByRole("region",{name:"Selected memory"});
+  await page.getByRole("button",{name:"Review · 1",exact:true}).click();
+  const inspector=page.getByRole("article").filter({has:page.getByRole("heading",{name:"database"})});
   await expect(inspector.getByRole("link",{name:"Planning notes"})).toBeVisible();
   await expect(inspector.getByRole("link",{name:"Decision notes"})).toBeVisible();
+  await expect(inspector.getByText(/Dec 10, 2026/)).toBeVisible();
   await inspector.getByRole("radio",{name:"Use MySQL"}).check();
   await inspector.getByRole("button",{name:"Confirm current decision"}).click();
   await expect(page.getByText("No decision conflicts need review.")).toBeVisible();
   expect(reviewed).toBeTruthy();
+});
+
+
+test("standalone run inspector shows recorded events and file targets",async ({page})=>{
+  await page.route("**/api/**",route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"run@example.test"}});
+    if(path==="/api/runs/file-run")return route.fulfill({json:{
+      id:"file-run",tool:"file.edit",state:"failed",created_at:"2026-12-09T12:00:00Z",can_reconcile:true,
+      payload:{file:{path:"notes.md",diff:"-old\n+new"}},payload_hash:"fixture-hash",outcome:{error:"File changed"},
+      events:[{id:1,stage:"failed",created_at:"2026-12-09T12:01:00Z",data:{reason:"File changed"}}],
+    }});
+    if(path==="/api/runs/file-run/reconcile"){
+      expect(route.request().postDataJSON()).toEqual({hash:"fixture-hash"});
+      return route.fulfill({json:true});
+    }
+    return route.fulfill({json:path==="/api/overview"?{hasSources:true}:[]});
+  });
+  await page.goto("/?view=agent&action=file-run&kind=run");
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.locator("details, select")).toHaveCount(0);
+  await expect(review.getByRole("region",{name:"Run recovery"})).toContainText("File changed");
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
+  await review.getByRole("button",{name:"Log",exact:true}).click();
+  await expect(review.getByRole("region",{name:"Run log"})).toContainText("Failed · Edit document");
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeHidden();
+  await review.getByRole("button",{name:"Files",exact:true}).click();
+  await expect(review.getByRole("region",{name:"Run files"})).toContainText("notes.md");
+  await expect(review.getByRole("region",{name:"Run files"})).toContainText("+new");
+  await review.getByRole("button",{name:"Details",exact:true}).click();
+  const check=page.waitForRequest("**/api/runs/file-run/reconcile");
+  await review.getByRole("button",{name:"Check outcome"}).click();
+  await check;
 });

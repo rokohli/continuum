@@ -30,6 +30,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
     const {message}=route.request().postDataJSON();
     if(message==="What did I decide about my project architecture?")return route.fulfill({json:{
       answer:"We chose a Go modular monolith.",citations:[{id:"source",title:"Architecture",body:"Go modular monolith.",kind:"decision"}],
+      results:[{id:"other",title:"Related architecture notes",body:"Earlier options.",kind:"decision"}],
     }});
     if(message==="I need to work on sift")return route.fulfill({json:{
       answer:"Here is your tracked work.",items:[{title:"Review matching rules",task:taskID}],
@@ -58,7 +59,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await conversation.getByText("Supporting sources",{exact:true}).click();
   await expect(conversation.locator("details a").first()).toBeVisible();
   await conversation.getByRole("button",{name:"Inspect context"}).click();
-  await expect(page.getByRole("complementary",{name:"Context in use"}).getByRole("link",{name:"Architecture"})).toBeVisible();
+  await expect(page.getByRole("complementary",{name:"Context in use"}).getByRole("link",{name:"Architecture",exact:true})).toBeVisible();
   await conversation.getByRole("button",{name:"Hide context"}).click();
   const taskFixture = await page.request.post("/api/tasks",{
     headers:{Origin:new URL(page.url()).origin},
@@ -68,6 +69,14 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   taskID=(await taskFixture.json()).id;
   await input.fill("I need to work on sift");
   await input.press("Enter");
+  await expect(conversation.getByText("Here is your tracked work.")).toBeVisible();
+  await conversation.getByRole("button",{name:"Inspect reply 1 context"}).click();
+  const earlierContext=page.getByRole("complementary",{name:"Context in use"});
+  await expect(earlierContext.getByRole("heading",{name:"Related / not cited"})).toBeVisible();
+  await expect(earlierContext.getByRole("link",{name:"Related architecture notes"})).toBeVisible();
+  await expect(earlierContext.getByText("Go modular monolith.",{exact:true})).toBeVisible();
+  await conversation.getByRole("button",{name:"Hide context"}).click();
+
   await expect(conversation.getByText("Review matching rules",{exact:true})).toBeVisible();
   await conversation.getByRole("button",{name:"Open Review matching rules"}).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -85,7 +94,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.fill("What did we approve for the missing project?");
   await input.press("Enter");
   await expect(conversation.getByText("I couldn’t find enough evidence to answer that.")).toBeVisible();
-  await expect(conversation.locator("details")).toHaveCount(1);
+  await expect(conversation.locator(".assistant-reply-content > details")).toHaveCount(1);
   await input.fill("Remind me to check the fixture launch notes");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Create task",exact:true}).click();
@@ -436,9 +445,10 @@ test("Approval policy picker and persisted turns survive reload and clear from T
   await expect(page.getByText("Saved prior question")).toBeVisible();
   await expect(page.getByText("Saved prior answer")).toBeVisible();
   const picker = page.getByLabel("Approval mode");
-  await expect(picker).toHaveValue("ask");
-  await picker.selectOption("full");
-  await expect(picker).toHaveValue("full");
+  await expect(picker).toContainText("Ask first");
+  await picker.click();
+  await page.getByRole("radio",{name:"Full approval (include external)"}).click();
+  await expect(picker).toContainText("Full approval");
   await expect(page.getByText(/25\/day external limit/)).toBeVisible();
 
   await page.getByRole("button",{name:"Clear conversation"}).click();
@@ -459,9 +469,10 @@ test("Command search keeps the query out of the URL and Home explains offline mo
   expect(preference.ok()).toBeTruthy();
   await page.keyboard.press("Control+k");
   const command=page.getByRole("dialog",{name:"Search or jump to"});
-  await expect(command.getByRole("textbox")).toBeFocused();
-  await command.getByRole("textbox").fill("Private launch note");
-  await command.getByRole("textbox").press("Enter");
+  await expect(command.getByRole("combobox")).toBeFocused();
+  await command.getByRole("combobox").fill("Private launch note");
+  await command.getByRole("combobox").press("ArrowDown");
+  await command.getByRole("combobox").press("Enter");
   await expect(page.getByRole("heading",{name:"Memory",exact:true})).toBeVisible();
   await expect(page.getByLabel("Ask your memory")).toHaveValue("Private launch note");
   expect(page.url()).not.toContain("Private");

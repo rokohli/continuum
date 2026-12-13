@@ -99,7 +99,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
 
   await page.getByRole("button", { name: "Manage coding agents", exact: true }).click();
   await page.getByText("Manual & project-scoped tokens", { exact: true }).click();
-  await page.getByRole("combobox", { name: "Limit access to a project", exact: true }).selectOption(project.id);
+  await page.getByRole("group", { name: "Limit access to a project", exact: true }).locator(`input[value="${project.id}"]`).check();
   const scoped = page.getByRole("region", { name: "Project-only access" });
   await scoped.getByRole("button", { name: "Issue Codex token", exact: true }).click();
   const token = await scoped.getByLabel("Codex token", { exact: true }).inputValue();
@@ -158,7 +158,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
 
     await page.goto("/?view=settings#advanced");
     await page.getByText("Coding agent retrieval log", { exact: true }).click();
-    await page.getByText("Retrieval details", { exact: true }).first().click();
+    await page.getByRole("button",{name:"Inspect",exact:true}).first().click();
     await expect(page.getByText(/Codex read context .*session codex-e2e-s2/i)).toBeVisible();
   } finally {
     await agent.dispose();
