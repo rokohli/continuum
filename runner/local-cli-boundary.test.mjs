@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -94,7 +94,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     runner = spawn(process.execPath, [new URL("host.mjs", import.meta.url).pathname], {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        PATH: `${binDir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin`,
+        PATH: [binDir, dirname(process.execPath), "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"].join(delimiter),
         HOME: fakeHome,
         TMPDIR: tmpdir(),
         CODING_RUNNER_MODE: "local-cli",
