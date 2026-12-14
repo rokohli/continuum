@@ -19,33 +19,44 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type settingsAction struct {
+	Timezone          string        `json:"timezone,omitempty"`
+	WeekdayHours      *weekdayHours `json:"weekdayHours,omitempty"`
+	ResetWeekdayHours bool          `json:"resetWeekdayHours,omitempty"`
+	SyncMinutes       int           `json:"syncMinutes,omitempty"`
+	RetentionDays     int           `json:"retentionDays,omitempty"`
+	CodingMinutes     int           `json:"codingMinutes,omitempty"`
+	CodingProvider    string        `json:"codingProvider,omitempty"`
+}
+
 type action struct {
-	Status         string      `json:"status,omitempty"`
-	To             string      `json:"to,omitempty"`
-	Subject        string      `json:"subject,omitempty"`
-	Body           string      `json:"body,omitempty"`
-	Title          string      `json:"title,omitempty"`
-	Repository     string      `json:"repository,omitempty"`
-	Number         string      `json:"number,omitempty"`
-	Thread         string      `json:"thread,omitempty"`
-	ReplyTo        string      `json:"replyTo,omitempty"`
-	Calendar       string      `json:"calendar,omitempty"`
-	EventID        string      `json:"eventId,omitempty"`
-	Start          string      `json:"start,omitempty"`
-	End            string      `json:"end,omitempty"`
-	Timezone       string      `json:"timezone,omitempty"`
-	Attendees      []string    `json:"attendees,omitempty"`
-	Agent          string      `json:"agent,omitempty"`
-	Model          string      `json:"model,omitempty"`
-	WireModel      string      `json:"wireModel,omitempty"`
-	FallbackAgent  string      `json:"fallbackAgent,omitempty"`
-	FallbackModel  string      `json:"fallbackModel,omitempty"`
-	ProjectContext string      `json:"projectContext,omitempty"`
-	Intent         string      `json:"intent,omitempty"`
-	Prompt         string      `json:"prompt,omitempty"`
-	Base           string      `json:"base,omitempty"`
-	Minutes        int         `json:"minutes,omitempty"`
-	File           *fileAction `json:"file,omitempty"`
+	Status         string          `json:"status,omitempty"`
+	To             string          `json:"to,omitempty"`
+	Subject        string          `json:"subject,omitempty"`
+	Body           string          `json:"body,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	Repository     string          `json:"repository,omitempty"`
+	Number         string          `json:"number,omitempty"`
+	Thread         string          `json:"thread,omitempty"`
+	ReplyTo        string          `json:"replyTo,omitempty"`
+	Calendar       string          `json:"calendar,omitempty"`
+	EventID        string          `json:"eventId,omitempty"`
+	Start          string          `json:"start,omitempty"`
+	End            string          `json:"end,omitempty"`
+	Timezone       string          `json:"timezone,omitempty"`
+	Attendees      []string        `json:"attendees,omitempty"`
+	Agent          string          `json:"agent,omitempty"`
+	Model          string          `json:"model,omitempty"`
+	WireModel      string          `json:"wireModel,omitempty"`
+	FallbackAgent  string          `json:"fallbackAgent,omitempty"`
+	FallbackModel  string          `json:"fallbackModel,omitempty"`
+	ProjectContext string          `json:"projectContext,omitempty"`
+	Intent         string          `json:"intent,omitempty"`
+	Prompt         string          `json:"prompt,omitempty"`
+	Base           string          `json:"base,omitempty"`
+	Minutes        int             `json:"minutes,omitempty"`
+	File           *fileAction     `json:"file,omitempty"`
+	Settings       *settingsAction `json:"settings,omitempty"`
 }
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
@@ -58,6 +69,7 @@ type toolSpec struct{ provider, scope, description string }
 
 var toolRegistry = map[string]toolSpec{
 	"task.update":     {"", "", "Update one local task"},
+	"settings.update": {"", "", "Update safe Continuum preferences"},
 	"email.draft":     {"gmail", gmailCompose, "Save one draft in Gmail"},
 	"email.send":      {"gmail", gmailSend, "Send one email"},
 	"calendar.create": {"calendar", calendarWrite, "Create one event and notify listed attendees"},
@@ -138,6 +150,38 @@ func validateAction(tool string, p action) bool {
 		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
 	case "coding.run":
 		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && p.Minutes > 0 && p.Minutes <= 30
+	case "settings.update":
+		s := p.Settings
+		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {
+			return false
+		}
+		if s.ResetWeekdayHours && s.WeekdayHours != nil {
+			return false
+		}
+		if s.Timezone != "" {
+			loc, err := time.LoadLocation(s.Timezone)
+			if err != nil || loc == time.Local || s.Timezone == "Local" {
+				return false
+			}
+		}
+		if s.WeekdayHours != nil {
+			if _, _, ok := s.WeekdayHours.clocks(); !ok {
+				return false
+			}
+		}
+		if s.SyncMinutes != 0 && (s.SyncMinutes < 5 || s.SyncMinutes > 1440) {
+			return false
+		}
+		if s.RetentionDays != 0 && (s.RetentionDays < 7 || s.RetentionDays > 3650) {
+			return false
+		}
+		if s.CodingMinutes != 0 && (s.CodingMinutes < 1 || s.CodingMinutes > 30) {
+			return false
+		}
+		if s.CodingProvider != "" && !(codingProvider(s.CodingProvider) || s.CodingProvider == "auto") {
+			return false
+		}
+		return true
 	}
 	return false
 }
