@@ -66,6 +66,57 @@ export function buildCodingInstructions({ intent, prompt, projectContext }) {
   ].join("\n");
 }
 
+const ALLOWED_CLI_ENV = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+];
+
+export function sanitizedCliEnv(agent, baseEnv = process.env) {
+  const clean = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  for (const key of ALLOWED_CLI_ENV) {
+    if (baseEnv[key] !== undefined && baseEnv[key] !== "") {
+      clean[key] = baseEnv[key];
+    }
+  }
+  // Never pass cross-provider keys or unrelated runner/database secrets into a local CLI process.
+  if (agent === "codex" && baseEnv.OPENAI_API_KEY) {
+    clean.OPENAI_API_KEY = baseEnv.OPENAI_API_KEY;
+  } else if (agent === "claude" && baseEnv.ANTHROPIC_API_KEY) {
+    clean.ANTHROPIC_API_KEY = baseEnv.ANTHROPIC_API_KEY;
+  }
+  return clean;
+}
+
 export function cliCommandArgs(agent, { workspace, intent, model }) {
   if (agent === "codex") {
     const sandbox = intent === "coding" ? "workspace-write" : "read-only";
@@ -97,6 +148,9 @@ export function cliCommandArgs(agent, { workspace, intent, model }) {
       tools,
       "--permission-mode",
       "dontAsk",
+      "--setting-sources",
+      "user",
+      "--strict-mcp-config",
     ];
     if (model && model !== "cli-default" && modelName.test(model)) {
       args.push("--model", model);
@@ -123,7 +177,7 @@ export async function runLocalCli({
   const child = launch(executable, args, {
     cwd: workspace,
     stdio: ["pipe", "pipe", "pipe"],
-    env: process.env,
+    env: sanitizedCliEnv(agent),
   });
 
   const report = {

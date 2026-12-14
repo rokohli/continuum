@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { cliCommandArgs, readDefaultCliModel, runLocalCli } from "./cli.mjs";
+import { cliCommandArgs, readDefaultCliModel, runLocalCli, sanitizedCliEnv } from "./cli.mjs";
 
 function fakeChild(lines, exitCode = 0) {
   const proc = new EventEmitter();
@@ -46,6 +46,36 @@ test("cliCommandArgs enforces read-only vs coding sandbox modes without API key 
   assert.ok(claudeRead.includes("Read,Glob,Grep"));
   assert.ok(!claudeRead.includes("Bash"));
   assert.ok(!claudeRead.includes("--model"));
+  assert.ok(claudeRead.includes("--strict-mcp-config"));
+  assert.equal(claudeRead[claudeRead.indexOf("--setting-sources") + 1], "user");
+});
+
+test("sanitizedCliEnv strips unrelated provider keys and host secrets", () => {
+  const dirty = {
+    PATH: "/usr/bin:/bin",
+    HOME: "/tmp/home",
+    OPENAI_API_KEY: "sk-openai-secret",
+    ANTHROPIC_API_KEY: "sk-anthropic-secret",
+    XAI_API_KEY: "xai-secret",
+    GEMINI_API_KEY: "gemini-secret",
+    POSTGRES_PASSWORD: "pg-secret",
+    DATABASE_URL: "postgres://user:pass@localhost/db",
+    CODING_LOCAL_REPOS: '{"a/b":"/tmp"}',
+  };
+  const codexEnv = sanitizedCliEnv("codex", dirty);
+  assert.equal(codexEnv.OPENAI_API_KEY, "sk-openai-secret");
+  assert.equal(codexEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(codexEnv.XAI_API_KEY, undefined);
+  assert.equal(codexEnv.GEMINI_API_KEY, undefined);
+  assert.equal(codexEnv.POSTGRES_PASSWORD, undefined);
+  assert.equal(codexEnv.DATABASE_URL, undefined);
+  assert.equal(codexEnv.CODING_LOCAL_REPOS, undefined);
+  assert.equal(codexEnv.GIT_TERMINAL_PROMPT, "0");
+
+  const claudeEnv = sanitizedCliEnv("claude", dirty);
+  assert.equal(claudeEnv.ANTHROPIC_API_KEY, "sk-anthropic-secret");
+  assert.equal(claudeEnv.OPENAI_API_KEY, undefined);
+  assert.equal(claudeEnv.XAI_API_KEY, undefined);
 });
 
 test("readDefaultCliModel reads local Codex and Claude configs or falls back to cli-default", () => {
