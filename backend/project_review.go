@@ -236,7 +236,20 @@ func reviewEntries(tasks []reviewTask, sources []reviewRecord) []reviewEntry {
 			break
 		}
 		label := strings.ReplaceAll(s.Kind, "_", " ")
-		if s.Kind == "agent_handoff" || s.Kind == "ai_conversation" || s.Kind == "ai_summary" {
+		switch s.Kind {
+		case "agent_handoff":
+			if s.State == "verified" {
+				label += " (verified)"
+			} else {
+				label += " (reported)"
+			}
+		case "agent_decision":
+			if s.State == "approved" {
+				label += " (approved)"
+			} else {
+				label += " (proposed)"
+			}
+		case "ai_conversation", "ai_summary":
 			label += " (reported)"
 		}
 		if (s.Kind == "issue" || s.Kind == "pull") && (s.State == "open" || s.State == "closed") {
