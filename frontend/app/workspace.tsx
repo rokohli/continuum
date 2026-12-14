@@ -77,9 +77,21 @@ function Shell(){
   const currentThread=listedThread??threadDetail.data?.[0];
   const savedTurns=useQuery({queryKey:["assistant-turns",threadId],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{run?:string;question?:boolean}}[]>("assistant/turns?thread="+threadId),enabled:!!me.data&&!!threadId&&view==="threads"});
   const persisted=savedTurns.data?.map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question}))??[];
+  const promotedThreads=useRef<Record<string,string>>({});
+  const resolveThreadKey=(key:string)=>{
+    let current=key;
+    while(promotedThreads.current[current]&&promotedThreads.current[current]!==current){
+      current=promotedThreads.current[current];
+    }
+    return current;
+  };
   const turns=turnsByThread[conversationKey]??persisted;
   function setTurns(update:SetStateAction<Turn[]>){
-    setTurnsByThread(previous=>({...previous,[conversationKey]:typeof update==="function"?update(previous[conversationKey]??persisted):update}));
+    const target=resolveThreadKey(conversationKey);
+    setTurnsByThread(previous=>{
+      const current=previous[target]??(target===conversationKey?persisted:[]);
+      return {...previous,[target]:typeof update==="function"?update(current):update};
+    });
   }
   function setThread(id:string){
     selectedThread.current=id;
@@ -87,11 +99,13 @@ function Shell(){
   }
   function savedThread(result:AssistantThread){
     if(!threadId){
+      promotedThreads.current[conversationKey]=result.id;
       setTurnsByThread(previous=>{
         const next={...previous,[result.id]:previous[conversationKey]??[]};
         delete next[conversationKey];
         return next;
       });
+      if(conversationKey===homeDraft)setHomeDraft(newDraft());
       if(selectedThread.current===conversationKey&&lowerView()==="threads"){
         setThread(result.id);
         window.history.replaceState({}, "", "/?view=threads&thread="+encodeURIComponent(result.id));
@@ -152,6 +166,7 @@ function Shell(){
     function callback(){
       const params=new URLSearchParams(window.location.search);
       const selected=params.get("thread");
+      if(lowerView()==="home")setHomeDraft(newDraft());
       const draft=selected==="new"||(!selected&&lowerView()==="threads"&&params.has("project"));
       const restored=window.history.state?.threadDraft;
       setThread(draft?(typeof restored==="string"&&restored.startsWith("draft-")?restored:newDraft()):selected??"");

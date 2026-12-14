@@ -168,3 +168,58 @@ test("standalone run inspector shows recorded events and file targets",async ({p
   await review.getByRole("button",{name:"Check outcome"}).click();
   await check;
 });
+
+test("draft thread reply actions remain active after promoting to a saved thread",async ({page})=>{
+  const firstThread="11111111-1111-4111-8111-111111111111";
+  const secondThread="22222222-2222-4222-8222-222222222222";
+  const createdRun="33333333-3333-4333-8333-333333333333";
+  let threads:{id:string;title:string;turn_count:number}[]=[];
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"draft@example.test"}});
+    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:threads});
+    if(url.pathname==="/api/assistant/turns")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/turn"&&method==="POST"){
+      const {message}=route.request().postDataJSON();
+      if(message.includes("task")){
+        const thread={id:firstThread,title:"Create task draft",turn_count:1};
+        threads=[thread];
+        return route.fulfill({json:{answer:"Create the task?",taskTitle:"Follow up on draft",turnId:1,thread}});
+      }
+      const thread={id:secondThread,title:"Prepare work draft",turn_count:1};
+      threads=[thread,...threads];
+      return route.fulfill({json:{answer:"Ready to prepare this work.",work:{title:"Atlas parser",task:"task-1"},turnId:2,thread}});
+    }
+    if(url.pathname==="/api/tasks"&&method==="POST")return route.fulfill({json:{id:"task-99"}});
+    if(url.pathname==="/api/tasks/task-99")return route.fulfill({json:{
+      id:"task-99",title:"Follow up on draft",status:"open",kind:"task",origin:"manual",
+      evidence:[],workflows:[],dependencies:[],review_evidence:[],related:[],history:[],
+    }});
+    if(url.pathname==="/api/runs"&&method==="POST")return route.fulfill({json:{id:createdRun}});
+    if(url.pathname==="/api/runs/"+createdRun)return route.fulfill({json:{
+      id:createdRun,tool:"task.update",state:"approval",created_at:"2026-12-14T00:00:00Z",
+      payload_hash:"fixture-run-hash",payload:{status:"in_progress",body:"Start working on Atlas parser."},
+    }});
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:url.pathname==="/api/settings"?{}:[]});
+  });
+
+  await page.goto("/");
+  const input=page.getByLabel("Ask Continuum");
+  await input.fill("Remind me about a task");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(new RegExp("thread="+firstThread));
+  await page.getByRole("button",{name:"Create task",exact:true}).click();
+  await expect(page.getByRole("button",{name:"Create task",exact:true})).toHaveCount(0);
+  await expect(page.getByText("I created the task.",{exact:true})).toBeVisible();
+  await expect(page.getByRole("dialog",{name:"Follow up on draft"})).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button",{name:"New thread",exact:true}).click();
+  await input.fill("Prepare Atlas parser work");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(new RegExp("thread="+secondThread));
+  await page.getByRole("button",{name:"Prepare this work",exact:true}).click();
+  await expect(page.getByRole("article",{name:"Action review"})).toBeVisible();
+  await expect(page.getByText("Start working on Atlas parser.")).toBeVisible();
+});
