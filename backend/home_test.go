@@ -860,3 +860,124 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected single calendar.create step, got %+v", p.Steps)
 	}
 }
+
+func TestHomeCompletesTaskAndDiscoversCodingCapabilities(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Seed a project entity + open task for Atlas, and verify codingAccess in homeCapabilities.
+	var taskID string
+	f.check(f.a.db.QueryRow(t.Context(), `WITH e AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-plan','local_file','Atlas plan','Calibrate Atlas sensors.','',now(),'{"FilePath":"work/atlas.md","FileSection":1}','atlas-plan') RETURNING id
+ ), se AS (
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,e.id,'confirmed' FROM s,e
+ )
+ INSERT INTO tasks(owner,title,project,status,origin) VALUES($1,'Calibrate Atlas sensors','atlas','open','manual') RETURNING id`,
+		f.user.owner, f.files).Scan(&taskID))
+
+	capsDisabled, err := f.a.homeCapabilities(t.Context(), f.user.owner)
+	f.check(err)
+	codingDisabled, _ := capsDisabled["codingAccess"].(map[string]any)
+	if codingDisabled["enabled"] != false {
+		t.Fatalf("expected codingAccess disabled before configuration: %+v", codingDisabled)
+	}
+	runsMap, _ := capsDisabled["run"].(map[string]string)
+	if runsMap["task.update"] == "" {
+		t.Fatalf("expected task.update exposed under run capabilities: %+v", runsMap)
+	}
+
+	// Configure coding registry and verify codingAccess exposes ready repositories and providers.
+	const repo = "fixture/atlas"
+	const base = "1111111111111111111111111111111111111111"
+	spool := t.TempDir()
+	registryPath := filepath.Join(spool, "status.json")
+	t.Setenv("CODING_OWNER_ID", f.user.owner)
+	t.Setenv("CODING_REPOSITORIES", repo)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", registryPath)
+	rawRegistry, _ := json.Marshal(codingRegistry{
+		UpdatedAt:    time.Now(),
+		Repositories: map[string]string{repo: base},
+		Providers:    []codingRunnerProvider{{Agent: "codex", Model: "fixture-codex", Intents: []string{"coding", "review"}}},
+	})
+	f.check(atomicFile(registryPath, rawRegistry))
+	capsEnabled, err := f.a.homeCapabilities(t.Context(), f.user.owner)
+	f.check(err)
+	codingEnabled, _ := capsEnabled["codingAccess"].(map[string]any)
+	if codingEnabled["enabled"] != true || codingEnabled["available"] != true {
+		t.Fatalf("expected codingAccess enabled and available: %+v", codingEnabled)
+	}
+
+	calls := 0
+	var seenMissingTaskErr, seenCodingAccess bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			calls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			if calls == 1 {
+				seenCodingAccess = strings.Contains(last, `"codingAccess"`) && strings.Contains(last, repo)
+				// Simulate missing task ID on task.update so Home self-corrects via work.
+				return homeModelResponse(`{"use":"run","tool":"task.update","task":"","payload":{"status":"completed","body":"Calibrated sensors"}}`), nil
+			}
+			if calls == 2 {
+				seenMissingTaskErr = strings.Contains(last, "Look up the task with work first")
+				return homeModelResponse(`{"use":"work","project":"Atlas","present":false}`), nil
+			}
+			if !strings.Contains(last, taskID) {
+				t.Fatalf("expected work lookup to supply task UUID %s: %s", taskID, last)
+			}
+			out, _ := json.Marshal(homeChoice{
+				Use:  "run",
+				Tool: "task.update",
+				Task: taskID,
+				Payload: action{
+					Status: "completed",
+					Body:   "Calibrated sensors",
+				},
+			})
+			return homeModelResponse(string(out)), nil
+		default:
+			return nil, nil
+		}
+	})
+
+	reply := f.home(homeInput{Message: "Mark my Atlas calibration task as completed"})
+	if !seenCodingAccess || !seenMissingTaskErr || reply.Run == "" {
+		t.Fatalf("expected codingAccess, missing-task recovery, and run proposal: seenCoding=%v seenErr=%v reply=%+v", seenCodingAccess, seenMissingTaskErr, reply)
+	}
+
+	var runDetail struct {
+		Hash  string `json:"payload_hash"`
+		State string `json:"state"`
+	}
+	f.user.call("GET", "runs/"+reply.Run, nil, 200, &runDetail)
+	if runDetail.State != "approval" {
+		t.Fatalf("expected run awaiting approval, got %+v", runDetail)
+	}
+	f.user.call("POST", "runs/"+reply.Run+"/approve", map[string]string{"hash": runDetail.Hash}, 200, nil)
+	f.work()
+
+	f.user.call("GET", "runs/"+reply.Run, nil, 200, &runDetail)
+	if runDetail.State != "verified" {
+		t.Fatalf("expected verified task.update run, got %+v", runDetail)
+	}
+	var taskStatus string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, taskID).Scan(&taskStatus))
+	if taskStatus != "completed" {
+		t.Fatalf("expected task status completed, got %q", taskStatus)
+	}
+}
