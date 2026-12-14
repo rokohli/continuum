@@ -53,3 +53,38 @@ test("reviews the exact steps of a coding workflow before approval", async ({ pa
     await page.request.delete("/api/me", { headers: { Origin: new URL(baseURL!).origin }, data: { confirmation: "DELETE" } });
   }
 });
+
+test("active coding runs show live milestones and keep technical details collapsed", async ({page})=>{
+  const id="4a77eb93-5a28-4c37-b804-124dda348c5e";
+  const run={
+    id,title:"Review the parser",tool:"coding.run",state:"executing",activity_group:"running",phase:"Running Codex",
+    created_at:"2026-12-13T12:00:00Z",payload_hash:"fixture-hash",
+    payload:{repository:"fixture/parser",intent:"review",agent:"codex"},
+  };
+  await page.route("**/api/**",route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"run@example.test"}});
+    if(path==="/api/runs")return route.fulfill({json:[run]});
+    if(path==="/api/runs/"+id)return route.fulfill({json:{...run,events:[
+      {id:1,stage:"provider",created_at:"2026-12-13T12:00:01Z",data:{stage:"sandbox",phase:"Preparing isolated workspace",summary:"Preparing a workspace from the approved commit."}},
+      {id:2,stage:"provider",created_at:"2026-12-13T12:00:02Z",data:{stage:"provider_started",phase:"Running Codex",summary:"The coding agent started."}},
+    ]}});
+    return route.fulfill({json:path==="/api/overview"?{hasSources:true}:path==="/api/proactive/briefing"?{suggestions:[]}:[]});
+  });
+  await page.goto("/");
+  await expect(page.getByRole("region",{name:"In motion"})).toContainText("Running Codex");
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
+  const running=page.getByRole("region",{name:"In progress"});
+  await expect(running).toContainText("Running Codex");
+  await running.getByRole("button",{name:"View Review the parser"}).click();
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.locator(".review-order")).toContainText("Running Codex");
+  await review.getByRole("button",{name:"Log",exact:true}).click();
+  const log=review.getByRole("region",{name:"Run log"});
+  await expect(log).toContainText("Preparing isolated workspace");
+  await expect(log).toContainText("The coding agent started.");
+  const event=log.getByRole("listitem").last();
+  await expect(event.locator("pre")).toBeHidden();
+  await event.getByText("Technical details",{exact:true}).click();
+  await expect(event.locator("pre")).toContainText("provider_started");
+});

@@ -4,7 +4,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input } from "../components/ui";
-import { api, date, type Action, type View } from "./api";
+import { api, date, type Action } from "./api";
 
 const providers = {
   gmail: "Gmail", github: "GitHub", calendar: "Google Calendar", files: "Local files", tasks: "Confirmed commitments",
@@ -80,9 +80,9 @@ function prepareFrom(item: Suggestion): BriefingPlan | undefined {
   return { ...plan, goal: "Follow up on " + item.title, tool: "", payload: {} };
 }
 
-export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,covered,extra,compact=false,navigate}:{
+export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,covered,extra,compact=false,askNoticed}:{
   data?:Briefing; error:unknown; openTask:(id:string)=>void; prepare:(plan:BriefingPlan)=>void;
-  reviewWorkflow?:(id:string)=>void; covered:{id:string;task?:string}[]; extra?:ReactNode; compact?:boolean; navigate?:(view:View,project?:string,query?:string)=>void;
+  reviewWorkflow?:(id:string)=>void; covered:{id:string;task?:string}[]; extra?:ReactNode; compact?:boolean; askNoticed?:(question:string,projectName:string)=>void;
 }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState("");
@@ -117,7 +117,7 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
     if(plan)return <Button variant="outline" onClick={()=>prepare(plan)}>{full?"Plan next action":"Prepare"}</Button>;
     if(item.task)return <Button variant="outline" onClick={()=>openTask(item.task!)}>Open</Button>;
     if(item.source)return <a className="finding-action" href={"/?view=memory&source="+item.source}>Open</a>;
-    return navigate&&<Button variant="outline" onClick={()=>navigate("threads",undefined,"Tell me more about "+item.title)}>Ask about this</Button>;
+    return askNoticed&&<Button variant="outline" onClick={()=>askNoticed("Tell me more about "+item.title,item.project)}>Ask about this</Button>;
   }
   function details(item:Suggestion) {
     const trial=item.observation_trial;

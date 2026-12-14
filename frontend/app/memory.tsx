@@ -4,7 +4,7 @@ import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "reac
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
-import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel} from "./imports";
+import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, useAgentContributions} from "./imports";
 import "./memory.css";
 
 const views=["Timeline","Graph","Review","Agent memory"] as const;
@@ -43,22 +43,20 @@ export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:strin
   const changed=()=>setMemoryRevision(revision=>revision+1);
   const showingProject=!!location.project;
   const review=useQuery({queryKey:conflictKey,queryFn:()=>api<Memory[]>(conflictPath),enabled:!showingProject});
-  const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<{id:string}[]>("projects?offset=0"),enabled:!showingProject});
-  const firstProject=agentProject||projects.data?.[0]?.id;
-  const pending=useQuery({queryKey:["project",firstProject,0,"agent-review"],queryFn:()=>api<{events:unknown[]}>("projects/"+firstProject+"?offset=0&view=agent-review"),enabled:!showingProject&&!!firstProject});
+  const pending=useAgentContributions(0,"",!showingProject);
   const reviewCount=review.data?conflicts(review.data).length:0;
-  const pendingCount=pending.data?.events?.length??0;
+  const pendingCount=pending.data?.count??0;
   return <div className="memory-explorer stack">
     {!showingProject&&<div className="tabs memory-views" role="group" aria-label="Memory views">
       {views.map(name=><Button key={name} aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>{setProject("");setView(name);}}>
-        {name}{name==="Review"&&reviewCount>0&&" · "+reviewCount+(review.data?.length===100?"+":"")}{name==="Agent memory"&&pendingCount>0&&<small title="Pending in the selected project"> · {pendingCount}{pendingCount===50?"+":""}</small>}
+        {name}{name==="Review"&&reviewCount>0&&" · "+reviewCount+(review.data?.length===100?"+":"")}{name==="Agent memory"&&pendingCount>0&&<small> · {pendingCount}</small>}
       </Button>)}
     </div>}
     {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={changed}/>}
     {showingProject?<ProjectTimelines open={open} project={project} onProject={setProject} view="Timeline" onChanged={changed}
       initialPanel={location.project?new URLSearchParams(window.location.search).get("panel")==="overview"?"overview":"timeline":undefined}
       ask={ask} search={scope=><MemorySearch key={memoryRevision} project={scope} initialQuery={initialQuery}/>}/>:
-      view==="Agent memory"?<AgentMemoryPanel open={open} project={agentProject} setProject={setAgentProject}/>:
+      view==="Agent memory"?<AgentMemoryPanel project={agentProject} setProject={setAgentProject}/>:
       view==="Review"?<MemoryRecords notify={notify} onMutation={changed} review/>:<>
         <MemorySearch key={memoryRevision} project={project} initialQuery={initialQuery}/>
         {view==="Timeline"?<MemoryRecords notify={notify} onMutation={changed}/>:

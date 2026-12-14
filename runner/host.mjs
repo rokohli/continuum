@@ -1,3 +1,4 @@
+import { codingMilestone } from "./milestones.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { access, appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -201,11 +202,12 @@ async function run(dir, id) {
   let root, repository, branch, checkout, usedDocker = false;
   let selected, selectedModel, providerStarted, usage;
   let output = {status:"failed",result:{error:"Coding setup failed"}};
-  let logBytes = 0;
-  const log = async (stage, data) => {
-    const line = JSON.stringify({stage,data,at:new Date().toISOString()})+"\n";
-    logBytes += Buffer.byteLength(line);
-    if (logBytes < 800000) await appendFile(join(dir,"events.ndjson"),line,{mode:0o600});
+  const logged = new Set();
+  const log = async stage => {
+    const milestone = codingMilestone(stage, selected);
+    if (!milestone || logged.has(stage)) return;
+    logged.add(stage);
+    await appendFile(join(dir,"events.ndjson"),JSON.stringify(milestone)+"\n",{mode:0o600});
   };
   try {
     const request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
@@ -225,7 +227,7 @@ async function run(dir, id) {
       if (p.fallbackAgent === selected || !modelName.test(p.fallbackModel ?? "") ||
           !providerAvailable(p.fallbackAgent,p.fallbackModel,p.intent)) throw new Error("The approved provider or model is unavailable");
       selected = p.fallbackAgent;
-      await log("routing",{requested:p.agent,selected,reason:"Approved provider unavailable before launch"});
+      await log("routing");
     }
     const {key,model,wireModel,cli} = providers[selected];
     selectedModel = providerModel(selected);
@@ -235,6 +237,7 @@ async function run(dir, id) {
     if (top !== repository) throw new Error("Allowlist must point to the repository root");
     const base = git(["-C",repository,"rev-parse","--verify",p.base+"^{commit}"]).trim();
     if (base !== p.base) throw new Error("The approved base was not a commit");
+    await log("sandbox");
     root = await mkdtemp(join(tmpdir(),"continuum-coding-"));
     checkout = join(root,"base");
     const workspace = join(root,"workspace");
@@ -247,7 +250,6 @@ async function run(dir, id) {
     command("tar",["-xf",archive,"-C",workspace]);
     await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
     const useLocalCli = runnerMode === "local-cli" && !!cli;
-    await log("sandbox",{base,repo:p.repository,provider:selected,intent:p.intent,mode:useLocalCli?"local-cli":"docker"});
     let result, diff;
     if (useLocalCli) {
       const executable = findCliExecutable(cli);
@@ -262,6 +264,7 @@ async function run(dir, id) {
           abortController.abort();
         }
       },500);
+      await log("provider_started");
       providerStarted = Date.now();
       try {
         const outcome = await runLocalCli({
@@ -269,7 +272,7 @@ async function run(dir, id) {
           prompt:p.prompt, projectContext:p.projectContext, signal:abortController.signal,
           emit: async (stage, data) => {
             if (stage === "usage") usage = reportedUsage(data, selected);
-            await log(stage, data);
+            await log(stage);
           },
         });
         if (outcome.cancelled) {
@@ -281,6 +284,7 @@ async function run(dir, id) {
       } finally {
         clearInterval(check);
       }
+      await log("diff_ready");
       diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
     } else {
       usedDocker = true;
@@ -294,6 +298,7 @@ async function run(dir, id) {
         return;
       }
       const mount = p.intent === "coding" ? workspace+":/work:rw" : workspace+":/work:ro";
+      await log("provider_started");
       providerStarted = Date.now();
       const child = spawn("docker",["run","--rm","-i","--name",names.agent,...sandbox,"--network",names.network,
         "--env",model,"--env","CONTINUUM_CLAUDE_BUDGET","--volume",mount,image],{stdio:["pipe","pipe","pipe"]});
@@ -319,7 +324,7 @@ async function run(dir, id) {
             if (e.stage === "result") result=e.data;
             else {
               if (e.stage === "usage") usage=reportedUsage(e.data,selected);
-              await log(e.stage,e.data);
+              await log(e.stage);
             }
           } catch {
             // SDK stderr and non-JSON diagnostic output are excluded from the event stream.
@@ -334,6 +339,7 @@ async function run(dir, id) {
         if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
       } finally { clearInterval(check); }
       // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
+      await log("diff_ready");
       diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
         "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
         "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
@@ -343,10 +349,12 @@ async function run(dir, id) {
       const path=line.slice(4).replace(/^([ab]\/(work|base|workspace|baseline)\/)/,"");
       return path==="/dev/null"?[]:[path];
     }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
+    await log("report_ready");
     output = {status:"observed",result:{...result,base,files,diff:diff!==null&&diff.length<500000?diff:undefined,
       patchUnavailable:diff===null||diff.length>=500000?patchSizeMessage:undefined,
       verification:p.intent === "coding" ? "Changes independently checked. Issue resolution and test results require review." : "Read-only report produced."}};
   } catch (error) {
+    await log("error").catch(() => {});
     output = {status:"failed",result:{error:(error instanceof Error?error.message:"Runner failed").slice(0,400)}};
   } finally {
     if (providerStarted) Object.assign(output.result,{provider:selected,model:selectedModel,

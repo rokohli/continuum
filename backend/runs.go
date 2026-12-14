@@ -918,6 +918,11 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
  WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool='coding.run' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
  WHEN r.state='uncertain' THEN 'attention'
  ELSE 'history' END AS activity_group,
+ CASE WHEN r.tool='coding.run' AND (r.state IN('queued','executing')
+ OR (r.state='cancelled' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb))
+ THEN (SELECT e.data->>'phase' FROM run_events e
+ WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage='provider' AND e.data ? 'phase' ORDER BY e.id DESC LIMIT 1)
+ END AS phase,
  CASE WHEN r.state IN('observed','verified') THEN (SELECT max(e.created_at) FROM run_events e
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)

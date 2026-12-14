@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
-import { api, date, pretty, safeLink, type Memory, type Source, type Task } from "./api";
+import { api, date, pretty, safeLink, type AssistantThread, type Memory, type Source, type Task } from "./api";
 
 type Batch = {
   id: string; provider: string; filename: string; status: string; created_at: string; started_at?: string;
@@ -409,9 +409,9 @@ const projectPanels=[
 ] as const;
 type ProjectPanel=typeof projectPanels[number]["id"];
 
-export function ProjectTimelines({open,project,onProject,view,onChanged,initialPanel="timeline",search,ask,agentReview=false}:{
+export function ProjectTimelines({open,project,onProject,view,onChanged,initialPanel="timeline",search,ask}:{
   open:(id:string)=>void; project:string; onProject:(id:string)=>void; onChanged?:()=>void; view:"Graph"|"Timeline";
-  initialPanel?:ProjectPanel; search?:(project:string)=>ReactNode; ask?:(project:string,question:string)=>void; agentReview?:boolean;
+  initialPanel?:ProjectPanel; search?:(project:string)=>ReactNode; ask?:(project:string,question:string)=>void;
 }) {
   const client=useQueryClient();
   const [page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
@@ -423,14 +423,14 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
   const [reviewBusy,setReviewBusy]=useState(false),[reviewError,setReviewError]=useState<unknown>();
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
   const selected=project||projects.data?.[0]?.id||"";
-  const filter=agentReview?"agent-review":panel==="overview"?"decisions":panel==="work"?"agents":panel==="files"?"files":timelineView;
+  const filter=panel==="overview"?"decisions":panel==="work"?"agents":panel==="files"?"files":timelineView;
   const timeline=useQuery({
     queryKey:["project",selected,page,filter],
     queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view:filter})),
     enabled:!!selected,
   });
   const p=timeline.data;
-  const files=useQuery({queryKey:["project",selected,0,"files"],queryFn:()=>api<Timeline>("projects/"+selected+"?offset=0&view=files"),enabled:!!selected&&panel==="work"&&!agentReview&&view==="Timeline"});
+  const files=useQuery({queryKey:["project",selected,0,"files"],queryFn:()=>api<Timeline>("projects/"+selected+"?offset=0&view=files"),enabled:!!selected&&panel==="work"&&view==="Timeline"});
   const openTasks=(p?.tasks??[]).filter(task=>["open","in_progress","waiting","blocked","awaiting_review"].includes(task.status));
   const decisions=(p?.events??[]).filter(event=>event.resolution==="current").slice(0,4);
   const context=(p?.related??[]).filter(item=>item.kind==="person"||item.kind==="repository");
@@ -448,7 +448,7 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
     try {
       await api(`agent-contributions/${source}/${decision}`,"POST");
       if(decision==="reject") setEntry("");
-      await client.invalidateQueries();
+      await invalidateContributions(client);
     } catch(e) { setReviewError(e); } finally { setReviewBusy(false); }
   }
   return <section id="project-memory" className="stack memory-project" aria-label="Project memory">
@@ -456,7 +456,7 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
     {(projects.isPending||selected&&timeline.isPending)&&<p role="status">Loading project…</p>}
     {!selected&&projects.data?.length===0&&<p className="muted">No projects have linked evidence yet.</p>}
     {selected&&<header className="project-title">
-      <p className="eyebrow">{agentReview?"Contribution review":"Project"}{p?.first_discussed&&" · First dated evidence "+date(p.first_discussed)}</p>
+      <p className="eyebrow">Project{p?.first_discussed&&" · First dated evidence "+date(p.first_discussed)}</p>
       <div className="memory-project-heading">
         <h2>{p?.name??projects.data?.find(item=>item.id===selected)?.name??"Project"}</h2>
         <Button variant="ghost" aria-expanded={choose} onClick={()=>setChoose(!choose)}>Change project</Button>
@@ -468,14 +468,14 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
       </li>)}</ul>
       {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={setProjectPage}/>}
     </div>}
-    {selected&&view==="Timeline"&&!agentReview&&<div className="tabs memory-views" role="group" aria-label="Project views">
+    {selected&&view==="Timeline"&&<div className="tabs memory-views" role="group" aria-label="Project views">
       {projectPanels.map(item=><Button key={item.id} variant={panel===item.id?"outline":"ghost"} aria-pressed={panel===item.id} onClick={()=>{
         setPanel(item.id);setPage(0);setEntry("");
       }}>{item.label}</Button>)}
     </div>}
-    {selected&&view==="Timeline"&&panel==="timeline"&&!agentReview&&search?.(selected)}
+    {selected&&view==="Timeline"&&panel==="timeline"&&search?.(selected)}
     {p&&view==="Graph"&&<RelatedEntities key={selected} project={{id:selected,name:p.name,kind:"project"}} ask={ask}/>}
-    {p&&view==="Timeline"&&panel==="overview"&&!agentReview&&<div className="project-overview">
+    {p&&view==="Timeline"&&panel==="overview"&&<div className="project-overview">
       <div className="stack">
         <section className="stack" aria-label="Project status">
           <h3>Where it stands</h3>
@@ -498,6 +498,7 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
           <Button type="submit" aria-label="Continue in Threads">↑</Button></form>}
       </div>
       <aside className="project-aside" aria-label="Connected project context">
+        <ProjectThreads project={selected}/>
         <h3>Connected context</h3>
         {context.length?<ul className="memory-items">{context.map(item=><li key={item.id}><div className="memory-item">{item.kind==="person"&&<span className="entity-initials" aria-hidden="true">{item.name.split(/[ .@]+/).slice(0,2).map(part=>part[0]).join("").toUpperCase()}</span>}{item.name}<small>{pretty(item.kind??"Related")}</small></div></li>)}</ul>:<p className="muted">People and repositories appear here as source links are established.</p>}
         {!!openTasks.length&&<><h4>Linked commitments</h4>{taskList(openTasks.slice(0,3))}</>}
@@ -505,7 +506,7 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
       </aside>
     </div>}
     {p&&view==="Timeline"&&panel!=="overview"&&<>
-      {panel==="timeline"&&!agentReview&&<>
+      {panel==="timeline"&&<>
         <details className="project-graph-disclosure" open={showGraph} onToggle={event=>setShowGraph(event.currentTarget.open)}>
           <summary>Explore project graph</summary>{showGraph&&<RelatedEntities key={selected} project={{id:selected,name:p.name,kind:"project"}} ask={ask}/>}
         </details>
@@ -521,8 +522,8 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
         </div>}
         {timelineView===""&&!!p.tasks.length&&<section><h3>Commitments</h3>{taskList(p.tasks)}</section>}
       </>}
-      <div className={panel==="work"&&!agentReview?"project-overview":"stack"}>
-      {panel==="work"&&!agentReview&&<div className="stack">
+      <div className={panel==="work"?"project-overview":"stack"}>
+      {panel==="work"&&<div className="stack">
         <section className="stack"><h3>Goals</h3>{p.objectives?.length?<ul className="project-goals">{p.objectives.map(item=><li key={item.source+item.statement}>
           <p>{item.statement}</p><a href={"/?view=memory&source="+item.source}>View evidence</a>
         </li>)}</ul>:<p className="muted">No sourced objectives yet.</p>}</section>
@@ -533,8 +534,8 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
           }):<p className="muted">No open commitments.</p>}
         </section>
       </div>}
-      <div className={panel==="work"&&!agentReview?"project-aside stack":"stack"}>
-      {panel==="work"&&!agentReview&&<>
+      <div className={panel==="work"?"project-aside stack":"stack"}>
+      {panel==="work"&&<>
         <section className="stack"><h3>Repository &amp; files</h3>
           <Problem error={files.error}/>
           {context.filter(item=>item.kind==="repository").map(item=><a key={item.id} href={"/?view=memory&project="+item.id+"&panel=overview"}>{item.name}</a>)}
@@ -544,43 +545,22 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
         <h3>Agent contributions</h3>
       </>}
       {panel==="files"&&<h3>Linked sources</h3>}
-      {!p.events.length&&<p className="muted">{agentReview?"No contributions to review in this project.":panel==="work"?"No linked agent contributions.":panel==="files"?"No linked file or repository records.":"No "+(timelineView||"entries")+" on this page."}</p>}
+      {!p.events.length&&<p className="muted">{panel==="work"?"No linked agent contributions.":panel==="files"?"No linked file or repository records.":"No "+(timelineView||"entries")+" on this page."}</p>}
       <ul className="memory-items">{p.events.map(ev=>{
         const key=ev.source+(ev.memory??"");
         const agentName=memoryAgents[ev.agent??""]??"connected agent";
         const agentTag=ev.kind==="agent_handoff"?(ev.agent_state==="verified"?"Verified agent report":"Agent report")+" from "+agentName+" · "
           :ev.kind==="agent_decision"?(ev.agent_state==="approved"?"Approved decision":"Proposed decision")+" from "+agentName+" · ":"";
-        const canReview=(ev.kind==="agent_decision"&&ev.agent_state==="proposed")||(ev.kind==="agent_handoff"&&ev.agent_state==="agent_reported");
         return <li key={key}>
-          {agentReview?<div className="memory-item"><strong>{ev.title}</strong><small>{agentTag}{date(ev.occurred_at,true)}</small></div>:<button type="button" className="memory-item" aria-expanded={entry===key} onClick={()=>setEntry(entry===key?"":key)}>
-            <span>{["sources","files","agents","agent-review"].includes(filter)?ev.title:ev.statement||ev.title}</span>
+          <button type="button" className="memory-item" aria-expanded={entry===key} onClick={()=>setEntry(entry===key?"":key)}>
+            <span>{["sources","files","agents"].includes(filter)?ev.title:ev.statement||ev.title}</span>
             <small>{agentTag}{date(ev.occurred_at,true)}
               {ev.fact_type&&" · "+pretty(ev.fact_type)}{ev.resolution&&" · "+(decisionStatus[ev.resolution]??pretty(ev.resolution))}</small>
-          </button>}
-          {(agentReview||entry===key)&&<div className="memory-detail stack">
-            {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
-            <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
+          </button>
+          {entry===key&&<ContributionDetails ev={ev} reviewBusy={reviewBusy} reviewContribution={reviewContribution}>
             {filter==="decisions"&&ev.memory&&(ev.resolution==="needs_review"||ev.owner_confirmed)&&
               <DecisionResolution id={ev.memory} chosen={!!ev.owner_confirmed} onChanged={()=>onChanged?.()}/>}
-            {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.artifacts?.length&&<div><h3>Artifacts</h3><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>}
-            {!!ev.handoff?.tests?.length&&<div><h3>Reported checks</h3><ul>{ev.handoff.tests.map((check,i)=><li key={i}>{check}</li>)}</ul></div>}
-            {!!ev.handoff?.refs?.length&&<div><h3>References</h3><ul>{ev.handoff.refs.map((ref,i)=><li key={i}>{ref}</li>)}</ul></div>}
-            {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
-            {ev.handoff?.next_action&&<p className="preline"><strong>Next action</strong><br/>{ev.handoff.next_action}</p>}
-            {canReview&&<div className="inline">
-              <Button variant="outline" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,ev.kind==="agent_decision"?"approve":"verify")}>
-                {ev.kind==="agent_decision"?"Approve decision":"Verify handoff"}
-              </Button>
-              <Button variant="ghost" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,"reject")}>Reject</Button>
-            </div>}
-            <div className="inline">
-              <a href={"/?view=memory&source="+ev.source}>View evidence</a>
-              {safeLink(ev.url)&&!ev.url.startsWith("/")&&<a href={safeLink(ev.url)} target="_blank" rel="noreferrer">Open original</a>}
-            </div>
-          </div>}
+          </ContributionDetails>}
         </li>;
       })}</ul>
       {(page>0||p.events.length>=50)&&<Pages page={page} size={50} count={p.events.length} setPage={next=>{setPage(next);setEntry("");}}/>}
@@ -618,14 +598,107 @@ export function RetrievalLog({expanded=false}:{expanded?:boolean}) {
   </section>;
 }
 
-export function AgentMemoryPanel({open,project,setProject}:{open:(id:string)=>void;project:string;setProject:(id:string)=>void}) {
+function ProjectThreads({project}:{project:string}) {
+  const threads=useQuery({queryKey:["assistant-threads",project],
+    queryFn:()=>api<AssistantThread[]>("assistant/threads?project="+encodeURIComponent(project))});
+  return <section aria-label="Project threads">
+    <h3>Threads</h3>
+    <Problem error={threads.error}/>
+    {threads.isPending?<p className="muted">Loading threads…</p>:threads.data?.length?
+      <ul className="project-evidence">{threads.data.map(item=><li key={item.id}>
+        <a href={"/?view=threads&thread="+encodeURIComponent(item.id)}>{item.title}</a>
+      </li>)}</ul>:<p className="muted">No threads linked to this project yet.</p>}
+  </section>;
+}
+
+type ContributionDecision = "approve"|"verify"|"reject";
+type Contribution = Timeline["events"][number] & {project:{id:string;name:string}};
+type ContributionPage = {count:number;events:Contribution[]};
+
+export function useAgentContributions(page=0,project="",enabled=true) {
+  const params=new URLSearchParams({state:"pending",offset:String(page*50)});
+  if(project)params.set("project",project);
+  return useQuery({queryKey:["agent-contributions",page,project],queryFn:()=>api<ContributionPage>("agent-contributions?"+params),enabled});
+}
+
+function invalidateContributions(client:ReturnType<typeof useQueryClient>) {
+  return Promise.all(["agent-contributions","project","projects","memory"].map(key=>client.invalidateQueries({queryKey:[key]})));
+}
+
+function ContributionDetails({ev,children,reviewBusy,reviewContribution}:{
+  ev:Timeline["events"][number];children?:ReactNode;reviewBusy:boolean;
+  reviewContribution?:(source:string,decision:ContributionDecision)=>Promise<void>;
+}) {
+  const canReview=(ev.kind==="agent_decision"&&ev.agent_state==="proposed")||(ev.kind==="agent_handoff"&&ev.agent_state==="agent_reported");
+  return <div className="memory-detail stack">
+    {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
+    <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
+    {children}
+    {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.artifacts?.length&&<div><h3>Artifacts</h3><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>}
+    {!!ev.handoff?.tests?.length&&<div><h3>Reported checks</h3><ul>{ev.handoff.tests.map((check,i)=><li key={i}>{check}</li>)}</ul></div>}
+    {!!ev.handoff?.refs?.length&&<div><h3>References</h3><ul>{ev.handoff.refs.map((ref,i)=><li key={i}>{ref}</li>)}</ul></div>}
+    {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
+    {ev.handoff?.next_action&&<p className="preline"><strong>Next action</strong><br/>{ev.handoff.next_action}</p>}
+    {canReview&&reviewContribution&&<div className="inline">
+      <Button variant="outline" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,ev.kind==="agent_decision"?"approve":"verify")}>
+        {ev.kind==="agent_decision"?"Approve decision":"Verify handoff"}
+      </Button>
+      <Button variant="ghost" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,"reject")}>Reject</Button>
+    </div>}
+    <div className="inline">
+      <a href={"/?view=memory&source="+ev.source}>View evidence</a>
+      {safeLink(ev.url)&&!ev.url.startsWith("/")&&<a href={safeLink(ev.url)} target="_blank" rel="noreferrer">Open original</a>}
+    </div>
+  </div>;
+}
+
+export function AgentMemoryPanel({project,setProject}:{project:string;setProject:(id:string)=>void}) {
+  const [page,setPage]=useState(0);
+  const [reviewBusy,setReviewBusy]=useState(false);
+  const [reviewError,setReviewError]=useState<unknown>();
+  const client=useQueryClient();
+  const pending=useAgentContributions(page,project);
+  const count=pending.data?.count;
+  useEffect(()=>{
+    if(count!==undefined&&page*50>=count&&page>0)setPage(Math.max(0,Math.ceil(count/50)-1));
+  },[count,page]);
+  async function reviewContribution(source:string,decision:ContributionDecision) {
+    setReviewBusy(true);setReviewError(undefined);
+    try {
+      await api(`agent-contributions/${source}/${decision}`,"POST");
+      await invalidateContributions(client);
+    }catch(e){setReviewError(e);}
+    finally{setReviewBusy(false);}
+  }
   const scopes=useQuery({queryKey:["agent-grants"],queryFn:()=>api<{agent:string;project:string|null;expires_at:string}[]>("agent-grants")});
   const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<Project[]>("projects?offset=0")});
   const active=scopes.data?.filter(grant=>!grant.expires_at||new Date(grant.expires_at).getTime()>Date.now());
   return <div className="project-overview" aria-label="Agent memory">
     <div className="stack">
       <p className="muted">Review what connected agents contributed and see when they retrieved context.</p>
-      <ProjectTimelines open={open} view="Timeline" project={project} onProject={setProject} agentReview/>
+      <section className="stack" aria-label="Contribution review">
+        <div className="memory-project-heading"><h2>Pending contributions</h2>
+          <label className="field"><span>Project</span><select aria-label="Project" value={project} onChange={event=>{setProject(event.target.value);setPage(0);}}>
+            <option value="">All projects</option>
+            {projects.data?.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></label>
+        </div>
+        <Problem error={pending.error||reviewError}/>
+        {pending.isPending&&<p role="status">Loading contributions…</p>}
+        {count===0&&<p className="muted">No pending contributions.</p>}
+        <ul className="memory-items">{pending.data?.events.map(ev=><li key={ev.source}>
+          <div className="memory-item">
+            <strong>{ev.title}</strong>
+            <small>{ev.kind==="agent_decision"?"Proposed decision":"Agent report"} from {memoryAgents[ev.agent??""]??"connected agent"} · {date(ev.occurred_at,true)}</small>
+            <a href={"/?view=memory&panel=overview&project="+encodeURIComponent(ev.project.id)+"#project-memory"}>{ev.project.name}</a>
+          </div>
+          <ContributionDetails ev={ev} reviewBusy={reviewBusy} reviewContribution={reviewContribution}/>
+        </li>)}</ul>
+        {(page>0||(count??0)>50)&&<Pages page={page} size={50} count={(count??0)-(page+1)*50>0?50:0} setPage={setPage}/>}
+      </section>
       <RetrievalLog expanded/>
     </div>
     <aside className="project-aside stack" aria-label="Agent access">

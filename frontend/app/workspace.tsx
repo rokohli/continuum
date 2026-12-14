@@ -1,12 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Home, Inbox, ListTodo, Mail, Menu, MessageSquareText, Plus, Search, Settings2, Share2, Sparkles, X } from "lucide-react";
 import { z } from "zod";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
-import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
+import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type AssistantThread, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
 import { AdvancedMonitoring, BriefingGroups, MonitoringSummary, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
@@ -43,7 +43,13 @@ export default function Workspace(){
 function Shell(){
   const [view,setView]=useState<View>("home");
   const [notice,setNotice]=useState("");
-  const [turns,setTurns]=useState<Turn[]>([]);
+  const [turnsByThread,setTurnsByThread]=useState<Record<string,Turn[]>>({});
+  const [activeThread,setActiveThread]=useState("");
+  const draftSequence=useRef(0);
+  const newDraft=()=> "draft-"+Date.now()+"-"+(++draftSequence.current);
+  const [homeDraft,setHomeDraft]=useState("draft-0");
+  const [draftProject,setDraftProject]=useState<string>();
+  const selectedThread=useRef("");
   const [task,setTask]=useState("");
   const [newTask,setNewTask]=useState<string|null>(null);
   const [run,setRun]=useState("");
@@ -61,20 +67,67 @@ function Shell(){
   const [draft,setDraft]=useState<{task?:string;tool?:string;parentRun?:string}>();
   const client=useQueryClient();
   const me=useQuery({queryKey:["me"],queryFn:()=>api<{email:string;id:string}>("me")});
-  const hydratedTurns=useRef(false);
-  const savedTurns=useQuery({queryKey:["assistant-turns"],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{workflow?:string;run?:string;question?:boolean}}[]>("assistant/turns"),enabled:!!me.data});
-  useEffect(()=>{
-    if(!savedTurns.data||hydratedTurns.current)return;
-    hydratedTurns.current=true;
-    if(savedTurns.data.length&&turns.length===0){
-      setTurns(savedTurns.data.slice(-10).map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question})));
+  const threads=useQuery({queryKey:["assistant-threads"],queryFn:()=>api<AssistantThread[]>("assistant/threads"),enabled:!!me.data});
+  const conversationKey=view==="home"?homeDraft:(activeThread||threads.data?.[0]?.id||"");
+  const threadId=conversationKey&&!conversationKey.startsWith("draft-")?conversationKey:undefined;
+  const listedThread=threads.data?.find(item=>item.id===threadId);
+  const threadDetail=useQuery({queryKey:["assistant-threads","detail",threadId],
+    queryFn:()=>api<AssistantThread[]>("assistant/threads?id="+threadId),
+    enabled:view==="threads"&&!!threadId&&threads.isSuccess&&!listedThread});
+  const currentThread=listedThread??threadDetail.data?.[0];
+  const savedTurns=useQuery({queryKey:["assistant-turns",threadId],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{run?:string;question?:boolean}}[]>("assistant/turns?thread="+threadId),enabled:!!me.data&&!!threadId&&view==="threads"});
+  const persisted=savedTurns.data?.map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question}))??[];
+  const turns=turnsByThread[conversationKey]??persisted;
+  function setTurns(update:SetStateAction<Turn[]>){
+    setTurnsByThread(previous=>({...previous,[conversationKey]:typeof update==="function"?update(previous[conversationKey]??persisted):update}));
+  }
+  function setThread(id:string){
+    selectedThread.current=id;
+    setActiveThread(id);
+  }
+  function savedThread(result:AssistantThread){
+    if(!threadId){
+      setTurnsByThread(previous=>{
+        const next={...previous,[result.id]:previous[conversationKey]??[]};
+        delete next[conversationKey];
+        return next;
+      });
+      if(selectedThread.current===conversationKey&&lowerView()==="threads"){
+        setThread(result.id);
+        window.history.replaceState({}, "", "/?view=threads&thread="+encodeURIComponent(result.id));
+        setMemoryLocation(window.location.search);
+      }
     }
-  },[savedTurns.data,turns.length]);
+    client.setQueryData<AssistantThread[]>(["assistant-threads"],previous=>[
+      {...previous?.find(item=>item.id===result.id),...result},
+      ...(previous??[]).filter(item=>item.id!==result.id),
+    ]);
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
+    void client.invalidateQueries({queryKey:["assistant-turns",result.id]});
+  }
   async function clearTurns(){
-    hydratedTurns.current=true;
-    await api("assistant/turns","DELETE");
-    client.setQueryData(["assistant-turns"],[]);
+    if(!threadId){setTurns([]);return;}
+    await api("assistant/turns?thread="+threadId,"DELETE");
+    client.setQueryData(["assistant-turns",threadId],[]);
     setTurns([]);
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
+  }
+  async function renameThread(title:string){
+    if(!threadId)return;
+    await api("assistant/threads/"+threadId,"PATCH",{title});
+    await client.invalidateQueries({queryKey:["assistant-threads"]});
+  }
+  async function deleteThread(){
+    if(!threadId)return;
+    await api("assistant/threads/"+threadId,"DELETE");
+    client.setQueryData<AssistantThread[]>(["assistant-threads"],previous=>previous?.filter(item=>item.id!==threadId));
+    setTurnsByThread(previous=>{
+      const next={...previous};
+      delete next[threadId];
+      return next;
+    });
+    navigate("threads");
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
   }
   const briefing=useBriefing(!!me.data);
   const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<{id:string;name:string}[]>("projects?offset=0"),enabled:!!me.data});
@@ -97,6 +150,12 @@ function Shell(){
   const summary=useQuery({queryKey:["overview"],queryFn:()=>api<Summary>("overview"),enabled:!!me.data});
   useEffect(()=>{
     function callback(){
+      const params=new URLSearchParams(window.location.search);
+      const selected=params.get("thread");
+      const draft=selected==="new"||(!selected&&lowerView()==="threads"&&params.has("project"));
+      const restored=window.history.state?.threadDraft;
+      setThread(draft?(typeof restored==="string"&&restored.startsWith("draft-")?restored:newDraft()):selected??"");
+      setDraftProject(params.get("project")??undefined);
       setView(lowerView());setMemoryLocation(window.location.search);setMemoryQuery("");
       setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");
       select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
@@ -119,15 +178,25 @@ function Shell(){
     window.addEventListener("keydown",command);return ()=>window.removeEventListener("keydown",command);
   },[me.data]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
-  function navigate(v:View,project?:string,query?:string,anchor?:string){
+  function navigate(v:View,project?:string,query?:string,anchor?:string,threadSelection?:string){
     const params=new URLSearchParams();
     if(v!=="home")params.set("view",v==="connections"?"settings":v);
     if(project)params.set("project",project);
+    let threadDraft:string|undefined;
+    if(v==="threads"){
+      const selection=threadSelection??(query||project?newDraft():"");
+      setThread(selection);
+      setDraftProject(project);
+      if(selection.startsWith("draft-"))threadDraft=selection;
+      if(selection)params.set("thread",threadDraft?"new":selection);
+    }
+    if(v==="home")setHomeDraft(newDraft());
     if(v==="memory"&&project)params.set("panel","overview");
     if(v==="memory"&&anchor==="all-projects")params.set("panel","projects");
     const hash=anchor?"#"+anchor:v==="connections"?"#connections":v==="memory"&&project?"#project-memory":"";
     const url="/"+(params.size?"?"+params:"")+hash;
-    if(url!==window.location.pathname+window.location.search+window.location.hash)window.history.pushState({}, "",url);
+    if(url!==window.location.pathname+window.location.search+window.location.hash||threadDraft!==window.history.state?.threadDraft)
+      window.history.pushState(threadDraft?{threadDraft}:{}, "",url);
     if(view==="settings"&&(v==="settings"||v==="connections"))window.dispatchEvent(new HashChangeEvent("hashchange"));
     setView(v==="connections"?"settings":v);setMemoryLocation(window.location.search);setMemoryQuery(query??"");
     setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
@@ -139,6 +208,10 @@ function Shell(){
       setFocusApprovals(false);
     }
   },[view,focusApprovals]);
+  function askNoticed(question:string,projectName:string) {
+    const matches=projects.data?.filter(item=>item.name.toLowerCase()===projectName?.toLowerCase());
+    navigate("threads",matches?.length===1?matches[0].id:undefined,question);
+  }
   function openApprovals(){navigate("home");setFocusApprovals(true);}
   function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
   function openAgentsTab(tab:"runs"|"automations"|"history"){
@@ -224,12 +297,20 @@ function Shell(){
             <Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>
           </div>}
         </div>}
-        {conversation&&<Assistant initialQuestion={view==="threads"?memoryQuery:""} projectScope={view==="threads"?projectId??undefined:undefined} thread={view==="threads"} offline={offline} historyPending={savedTurns.isPending}
+        {conversation&&<Assistant initialQuestion={view==="threads"?memoryQuery:""} projectScope={view==="threads"&&!threadId?draftProject:undefined} thread={view==="threads"} offline={offline}
+          threadId={threadId} threadKey={conversationKey} activeThread={currentThread}
+          threadList={threads.data??[]} threadListError={threads.error?.message}
+          onSelectThread={id=>navigate("threads",undefined,undefined,undefined,id)}
+          onNewThread={()=>navigate("threads",undefined,undefined,undefined,newDraft())}
+          onStartHome={()=>navigate("threads",undefined,undefined,undefined,homeDraft)}
+          onSavedThread={savedThread} onRenameThread={renameThread} onDeleteThread={deleteThread}
+          draftProjectName={projects.data?.find(item=>item.id===draftProject)?.name}
+          historyPending={view==="threads"&&(threads.isPending||!!threadId&&savedTurns.isPending)}
           historyError={savedTurns.error?errorText(savedTurns.error):undefined} retryHistory={()=>void savedTurns.refetch()}
           turns={turns} setTurns={setTurns} onClear={clearTurns} openApprovals={openApprovals} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}>
           <div className="home-briefing">
-            <HomeGreeting account={account} data={briefing.data} summary={summary.data} providers={activeSources} openPrepare={()=>navigate("prepare")} openThread={turns.length?()=>navigate("threads"):undefined}/>
-            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} select={select} navigate={navigate} reviewWorkflow={reviewWorkflow}/>
+            <HomeGreeting account={account} data={briefing.data} summary={summary.data} providers={activeSources} openPrepare={()=>navigate("prepare")} openThread={threads.data?.some(item=>item.turn_count)?()=>navigate("threads"):undefined}/>
+            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} select={select} askNoticed={askNoticed} reviewWorkflow={reviewWorkflow}/>
             {summary.data&&!summary.data.demo&&!summary.data.hasSources&&<section className="stack home-group" aria-label="Set up your workspace">
               <h2>Add your first source</h2>
               <p>Connect an account, choose local folders, or import past conversations so Home can use your context.</p>
@@ -244,7 +325,7 @@ function Shell(){
           {briefing.data&&!briefing.data.enabled&&<div className="inline prepare-settings">
             <p className="muted">Proactive monitoring is off.</p><Button variant="outline" onClick={()=>navigate("settings",undefined,undefined,"monitoring")}>Set up assistance</Button>
           </div>}
-          {(briefing.data||briefing.error)&&<BriefingGroups data={briefing.data} error={briefing.error} openTask={setTask} prepare={prepare} reviewWorkflow={reviewWorkflow} covered={[]} navigate={navigate}/>}
+          {(briefing.data||briefing.error)&&<BriefingGroups data={briefing.data} error={briefing.error} openTask={setTask} prepare={prepare} reviewWorkflow={reviewWorkflow} covered={[]} askNoticed={askNoticed}/>}
         </>}
         {view==="loops"&&<Loops open={setTask}/>}
         {view==="memory"&&<MemoryView key={memoryLocation+"|"+memoryQuery} initialQuery={memoryQuery} notify={setNotice} open={setTask}

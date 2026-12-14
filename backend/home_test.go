@@ -517,13 +517,20 @@ func TestHomeHostedReviewsEveryCallAndKeepsActionApprovalSeparate(t *testing.T) 
 		reply, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": choice}, "finish_reason": "stop"}}})
 		return respond(200, string(reply)), nil
 	})
-	in := homeInput{Hosted: true, Message: "Check the Otter scanner’s supplies and draft an email to recipient@example.test.",
+	in := homeInput{Hosted: true, Thread: "new", Message: "Check the Otter scanner’s supplies and draft an email to recipient@example.test.",
 		History: []homeExchange{{Answer: "Private history marker"}}}
 	first := f.home(in)
 	if first.Disclosure == nil || first.Continuation == "" || len(bodies) != 0 || strings.Contains(first.Disclosure.Payload, "Private history marker") {
 		t.Fatalf("first call lacked an isolated preview: %+v", first)
 	}
 	in.CloudApproval, in.Continuation = first.Disclosure.Token, first.Continuation
+	var otherThread assistantThread
+	f.user.call("POST", "assistant/threads", map[string]string{"title": "Other thread"}, 201, &otherThread)
+	moved := in
+	moved.Thread = otherThread.ID
+	if reply := f.home(moved); reply.Disclosure != nil || reply.TurnID != 0 || len(bodies) != 0 {
+		t.Fatalf("hosted continuation moved to another thread: %+v", reply)
+	}
 	second := f.home(in)
 	if second.Disclosure == nil || !strings.Contains(second.Disclosure.Payload, detail) || len(bodies) != 1 || bodies[0] != first.Disclosure.Payload {
 		t.Fatalf("tool output did not pause for a new review: %+v, sends=%d", second, len(bodies))
@@ -536,7 +543,7 @@ func TestHomeHostedReviewsEveryCallAndKeepsActionApprovalSeparate(t *testing.T) 
 	}
 	in.CloudApproval, in.Continuation = updated.Disclosure.Token, updated.Continuation
 	prepared := f.home(in)
-	if prepared.Workflow == "" || len(bodies) != 2 || bodies[1] != updated.Disclosure.Payload || f.drafts != 0 {
+	if prepared.Workflow == "" || prepared.Thread == nil || first.Thread == nil || prepared.Thread.ID != first.Thread.ID || len(bodies) != 2 || bodies[1] != updated.Disclosure.Payload || f.drafts != 0 {
 		t.Fatalf("fresh approval did not prepare exactly one reviewed workflow: %+v, sends=%d", prepared, len(bodies))
 	}
 	if replay := f.home(in); len(bodies) != 2 || replay.Workflow != "" {
@@ -860,5 +867,83 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval")
 	if len(p.Steps) != 1 || p.Steps[0].Tool != "calendar.create" {
 		t.Fatalf("expected single calendar.create step, got %+v", p.Steps)
+	}
+}
+
+func TestHomeThreadIsolationAndLegacySelection(t *testing.T) {
+	f := newPersonalFixture(t)
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+	other := register(t, f.a)
+	var project string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','thread-atlas','Thread Atlas') RETURNING id`, f.user.owner).Scan(&project))
+	var prompts []string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			raw, err := io.ReadAll(r.Body)
+			f.check(err)
+			prompts = append(prompts, string(raw))
+			return homeModelResponse(`{"use":"answer","text":"Fixture answer"}`), nil
+		default:
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil, nil
+		}
+	})
+	old := f.home(homeInput{Message: "First legacy message"})
+	if old.Thread == nil || old.Thread.Title != "First legacy message" || old.TurnID == 0 {
+		t.Fatalf("first implicit thread was not saved: %+v", old)
+	}
+	first := f.home(homeInput{Message: "Private question for Atlas", Thread: "new", Project: project, Title: "Atlas investigation"})
+	if first.Thread == nil || first.Thread.ID == old.Thread.ID || first.Thread.Project != project || first.Thread.Title != "Atlas investigation" {
+		t.Fatalf("missing scoped thread: %+v", first)
+	}
+	_, err := f.a.db.Exec(ctx, `UPDATE home_turns SET reply=reply||'{"checklist_followup":{"Paths":["safe-marker.md"]}}'::jsonb WHERE owner=$1 AND id=$2`, f.user.owner, first.TurnID)
+	f.check(err)
+	second := f.home(homeInput{Message: "1", Thread: "new", ReplyTo: first.TurnID})
+	if second.Thread == nil || second.Thread.ID == first.Thread.ID || len(prompts) != 3 {
+		t.Fatalf("new conversation did not infer independently: %+v, %d prompts", second, len(prompts))
+	}
+	if strings.Contains(prompts[2], "Private question") || strings.Contains(prompts[2], "Thread Atlas") || strings.Contains(prompts[2], "First legacy message") {
+		t.Fatalf("a different thread supplied context: %s", prompts[2])
+	}
+	again := f.home(homeInput{Message: "Legacy uses the most recent thread"})
+	if again.Thread == nil || again.Thread.ID != second.Thread.ID {
+		t.Fatalf("implicit selection changed: %+v", again)
+	}
+	f.home(homeInput{Message: "Continue here", Thread: first.Thread.ID})
+	if !strings.Contains(prompts[4], "Private question") || !strings.Contains(prompts[4], "Thread Atlas") {
+		t.Fatalf("scoped follow-up lost its project or earlier turn: %s", prompts[4])
+	}
+	other.call("POST", "assistant/threads", map[string]string{"project": project}, 404, nil)
+	other.call("POST", "assistant/turn", homeInput{Thread: first.Thread.ID, Message: "Try this thread"}, 404, nil)
+	other.call("GET", "assistant/turns?thread="+first.Thread.ID, nil, 404, nil)
+	other.call("PATCH", "assistant/threads/"+first.Thread.ID, map[string]string{"title": "Other owner"}, 404, nil)
+	other.call("DELETE", "assistant/threads/"+first.Thread.ID, nil, 404, nil)
+	var threads []assistantThread
+	other.call("GET", "assistant/threads", nil, 200, &threads)
+	if len(threads) != 0 {
+		t.Fatalf("other owner got threads: %+v", threads)
+	}
+	f.user.call("PATCH", "assistant/threads/"+first.Thread.ID, map[string]string{"title": "Atlas follow-up"}, 200, nil)
+	f.user.call("GET", "assistant/threads?project="+project, nil, 200, &threads)
+	if len(threads) != 1 || threads[0].Title != "Atlas follow-up" {
+		t.Fatalf("scoped list or rename failed: %+v", threads)
+	}
+	f.user.call("DELETE", "assistant/turns?thread="+old.Thread.ID, nil, 200, nil)
+	f.user.call("DELETE", "assistant/threads/"+first.Thread.ID, nil, 200, nil)
+	var remaining []struct{ Question string }
+	f.user.call("GET", "assistant/turns?thread="+first.Thread.ID, nil, 404, nil)
+	f.user.call("GET", "assistant/turns?thread="+second.Thread.ID, nil, 200, &remaining)
+	if len(remaining) != 2 {
+		t.Fatalf("another thread's turns were deleted: %+v", remaining)
+	}
+	f.user.call("GET", "assistant/turns?thread="+old.Thread.ID, nil, 200, &remaining)
+	if len(remaining) != 0 {
+		t.Fatalf("clear had no effect: %+v", remaining)
 	}
 }

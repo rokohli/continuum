@@ -608,3 +608,13 @@ summary { cursor:pointer; padding-block:8px; }
 @media (max-width:740px) {
   .choice-option,.agent-destinations .text-link { min-height:44px; }
 }
+
+.conversation-header { flex-wrap:wrap; }
+.thread-switcher { flex-basis:100%; }
+.thread-switcher > ul { max-height:18rem; overflow:auto; }
+.thread-switcher [aria-current="true"] { font-weight:700; }
+@media (max-width:760px) {
+  .thread-view .conversation-heading { display:block; }
+  .thread-view .conversation-heading h1 { display:none; }
+  .conversation-header .inline { width:auto; }
+}

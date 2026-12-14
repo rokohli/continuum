@@ -16,14 +16,15 @@ type hostedHomeStep struct {
 }
 
 type homeCheckpoint struct {
-	Started time.Time
-	ID      string
-	Model   string
-	Steps   []hostedHomeStep
+	Started  time.Time
+	ID       string
+	Model    string
+	ThreadID string
+	Steps    []hostedHomeStep
 }
 
 func homeCheckpointBinding(owner string, in homeInput) string {
-	return "hosted Home checkpoint:" + owner + ":" + in.RecentEntity + ":" + digest([]byte(in.Message))
+	return "hosted Home checkpoint:" + owner + ":" + in.RecentEntity + ":" + in.Thread + ":" + in.Project + ":" + digest([]byte(in.Title)) + ":" + digest([]byte(in.Message))
 }
 
 func (a *app) openHomeCheckpoint(owner string, cfg settings, in homeInput, now time.Time) (*homeCheckpoint, error) {

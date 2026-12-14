@@ -81,6 +81,21 @@ func (a *app) entityRelated(w http.ResponseWriter, r *http.Request) {
 		uid(r), sqlID(r), kind, relationship, name, queryOffset(r))
 }
 
+const timelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN c.provider END AS agent,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->'Handoff' END AS handoff,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'Session' END AS agent_session,
+ CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'State' END AS agent_state,
+ coalesce(m.fact_at,CASE
+ WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
+ ELSE s.occurred_at END) AS occurred_at,
+ m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
+`
+const timelineJoins = ` LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)`
+const timelineResponseFields = `source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,agent_state,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement,owner_confirmed`
+const pendingAgentContribution = `(kind,agent_state) IN(('agent_handoff','agent_reported'),('agent_decision','proposed'))`
+
 func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
 	view := r.URL.Query().Get("view")
 	if view != "" && view != "decisions" && view != "sources" && view != "files" && view != "agents" && view != "agent-review" {
@@ -94,24 +109,14 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH linked AS (`+relatedSources+`),
  filters AS (SELECT $5::text kind,$6::text relationship,$7::text name
  ), timeline AS(
- SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN c.provider END AS agent,
- CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->'Handoff' END AS handoff,
- CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'Session' END AS agent_session,
- CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'State' END AS agent_state,
- coalesce(m.fact_at,CASE
- WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
- ELSE s.occurred_at END) AS occurred_at,
- m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
- FROM linked s LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
- JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ `+timelineFields+` FROM linked s `+timelineJoins+`
  ), visible AS (
  SELECT * FROM timeline WHERE $4='' OR ($4='decisions' AND fact_type='decision')
  UNION ALL
  SELECT * FROM (SELECT DISTINCT ON (source) * FROM timeline WHERE $4='sources'
  OR ($4='files' AND (kind='local_file' OR kind='repository' OR agent IS NULL AND kind IN('issue','pull','commit')))
  OR ($4='agents' AND agent IS NOT NULL)
- OR ($4='agent-review' AND (kind,agent_state) IN(('agent_handoff','agent_reported'),('agent_decision','proposed')))
+ OR ($4='agent-review' AND `+pendingAgentContribution+`)
  ORDER BY source,occurred_at DESC NULLS LAST,memory) one_per_source
  ), project_status AS (
  SELECT statement,source FROM timeline WHERE statement ~* '^status:' AND occurred_at IS NOT NULL
@@ -131,7 +136,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
  SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
- SELECT source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,agent_state,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement,owner_confirmed
+ SELECT `+timelineResponseFields+`
  FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
  'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status,'origin',t.origin)
  ORDER BY t.group_order,t.updated_at DESC,t.id) FROM (
@@ -192,4 +197,38 @@ func (a *app) correctImportProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encode(w, 200, true)
+}
+
+func (a *app) agentContributions(w http.ResponseWriter, r *http.Request) {
+	params := r.URL.Query()
+	if state := params.Get("state"); state != "" && state != "pending" {
+		fail(w, 400, "Choose pending contributions")
+		return
+	}
+	project := params.Get("project")
+	if project != "" && !uuidRE.MatchString(project) {
+		fail(w, 400, "Choose a valid project")
+		return
+	}
+	a.query(w, r, `WITH timeline AS (
+ `+timelineFields+`,project.item AS project
+ FROM sources s `+timelineJoins+`
+ JOIN LATERAL (
+  SELECT e.id,jsonb_build_object('id',e.id,'name',e.name) AS item
+  FROM source_entities x JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)
+  WHERE (x.owner,x.source)=(s.owner,s.id) AND e.kind IN('project','repository')
+  AND x.relationship IN('agent_reported','confirmed') AND `+activeRelationship+`
+  ORDER BY (x.relationship='confirmed') DESC,e.id LIMIT 1
+ ) project ON ($3='' OR project.id=nullif($3,'')::uuid)
+ WHERE s.owner=$1 AND NOT s.suppressed
+ AND (s.kind,s.metadata->>'State') IN(('agent_handoff','agent_reported'),('agent_decision','proposed'))
+ ), pending AS (
+  SELECT DISTINCT ON(source) * FROM timeline ORDER BY source,occurred_at DESC NULLS LAST,memory
+ ), page AS (
+  SELECT `+timelineResponseFields+`,project FROM pending
+  ORDER BY occurred_at DESC NULLS LAST,source LIMIT 50 OFFSET $2
+ )
+ SELECT jsonb_build_object('count',(SELECT count(*) FROM pending),'events',
+ coalesce((SELECT jsonb_agg(to_jsonb(page) ORDER BY occurred_at DESC NULLS LAST,source) FROM page),'[]'))`,
+		uid(r), queryOffset(r), project)
 }

@@ -26,6 +26,11 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     await views.getByRole("button",{name:"Files and repos"}).click();
     await expect(project.getByRole("heading",{name:"Linked sources"})).toBeVisible();
     await views.getByRole("button",{name:"Overview"}).click();
+    const workspaceProject=new URL(page.url()).searchParams.get("project");
+    const linked=await page.request.post("/api/assistant/threads",{headers,data:{title:"Known project conversation",project:workspaceProject}});
+    expect(linked.status()).toBe(201);
+    await page.reload();
+    await expect(page.getByRole("region",{name:"Project threads"}).getByRole("link",{name:"Known project conversation"})).toBeVisible();
     const question="What sources support the current project decision?";
     await project.getByRole("textbox",{name:"Ask about "+projectName}).fill(question);
     await project.getByRole("button",{name:"Continue in Threads"}).click();
@@ -33,7 +38,7 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     const projectId=new URL(page.url()).searchParams.get("project");
     expect(projectId).toBeTruthy();
     await page.route("**/api/assistant/turn",async route=>{
-      expect(route.request().postDataJSON()).toMatchObject({recentEntity:projectId,message:question});
+      expect(route.request().postDataJSON()).toMatchObject({thread:"new",project:projectId,message:question});
       await route.fulfill({json:{answer:"Fixture project context",status:"supported"}});
     });
     await page.getByRole("button",{name:"Ask",exact:true}).click();
@@ -154,11 +159,11 @@ test("standalone run inspector shows recorded events and file targets",async ({p
   await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
   await review.getByRole("button",{name:"Log",exact:true}).click();
   await expect(review.getByRole("region",{name:"Run log"})).toContainText("Failed · Edit document");
-  await expect(review.getByRole("button",{name:"Check outcome"})).toBeHidden();
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
   await review.getByRole("button",{name:"Files",exact:true}).click();
   await expect(review.getByRole("region",{name:"Run files"})).toContainText("notes.md");
   await expect(review.getByRole("region",{name:"Run files"})).toContainText("+new");
-  await review.getByRole("button",{name:"Details",exact:true}).click();
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
   const check=page.waitForRequest("**/api/runs/file-run/reconcile");
   await review.getByRole("button",{name:"Check outcome"}).click();
   await check;

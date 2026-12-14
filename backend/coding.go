@@ -509,6 +509,8 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 			}
 			stopBy = time.Now().Add(20 * time.Second)
 		}
+		// The runner publishes its receipt after closing the milestone stream.
+		result, receiptState, receiptErr := readCodingReceipt(dir, r)
 		events, e := os.Open(filepath.Join(dir, "events.ndjson"))
 		if e == nil {
 			log, readErr := readBounded(events, 1<<20)
@@ -518,10 +520,11 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 			}
 			lines := strings.Split(string(log), "\n")
 			for _, line := range lines[min(seq, len(lines)-1) : len(lines)-1] {
-				if !json.Valid([]byte(line)) {
-					return effect{}, "", errors.New("invalid coding event")
+				event, parseErr := normalizeCodingEvent(line)
+				if parseErr != nil {
+					return effect{}, "", parseErr
 				}
-				if _, err = a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, line); err != nil {
+				if _, err = a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, event); err != nil {
 					return effect{}, "", err
 				}
 				seq++
@@ -532,9 +535,8 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		if !stopBy.IsZero() && !time.Now().Before(stopBy) {
 			return effect{result: map[string]any{"error": "Runner did not confirm that the sandbox stopped"}}, "uncertain", nil
 		}
-		result, state, err := readCodingReceipt(dir, r)
-		if !errors.Is(err, os.ErrNotExist) {
-			return result, state, err
+		if !errors.Is(receiptErr, os.ErrNotExist) {
+			return result, receiptState, receiptErr
 		}
 		select {
 		case <-ctx.Done():

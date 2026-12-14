@@ -592,3 +592,61 @@ func TestAgentMemoryCursorCrossAgentHandoff(t *testing.T) {
 		t.Fatalf("codex could not read cursor handoff: %s", codexMem)
 	}
 }
+
+func TestPendingAgentContributionsAcrossOwnerProjects(t *testing.T) {
+	a := fixtureApp(t)
+	owner, other := register(t, a), register(t, a)
+	seed := func(u *testClient, project, kind, state string, age int) (string, string) {
+		t.Helper()
+		var id, source string
+		err := a.db.QueryRow(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider,status) VALUES($1,'codex','paused')
+ ON CONFLICT(owner,provider) DO UPDATE SET status=excluded.status RETURNING id
+ ), e AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project',lower($2),$2)
+ ON CONFLICT(owner,kind,identifier) DO UPDATE SET name=excluded.name RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,gen_random_uuid()::text,$3,$2,'Summary','',now()-make_interval(days=>$5),jsonb_build_object('State',$4::text),'test' FROM c
+ RETURNING id
+ )
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,e.id,'agent_reported' FROM s,e RETURNING entity,source`,
+			u.owner, project, kind, state, age).Scan(&id, &source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, source
+	}
+	alpha, handoff := seed(owner, "Atlas", "agent_handoff", "agent_reported", 1)
+	beta, decision := seed(owner, "Beta", "agent_decision", "proposed", 0)
+	seed(owner, "Atlas", "agent_handoff", "verified", 0)
+	seed(owner, "Beta", "agent_decision", "approved", 0)
+	seed(owner, "Beta", "agent_decision", "rejected", 0)
+	foreign, _ := seed(other, "Foreign", "agent_handoff", "agent_reported", 0)
+	type result struct {
+		Count  int
+		Events []struct {
+			Source  string
+			Project struct{ ID, Name string }
+		}
+	}
+	var queue result
+	owner.call("GET", "agent-contributions", nil, 200, &queue)
+	if queue.Count != 2 || len(queue.Events) != 2 || queue.Events[0].Source != decision ||
+		queue.Events[0].Project.ID != beta || queue.Events[1].Source != handoff ||
+		queue.Events[1].Project.ID != alpha || queue.Events[1].Project.Name != "Atlas" {
+		t.Fatalf("unexpected queue: %+v", queue)
+	}
+	owner.call("GET", "agent-contributions?state=pending&offset=1", nil, 200, &queue)
+	if queue.Count != 2 || len(queue.Events) != 1 || queue.Events[0].Source != handoff {
+		t.Fatalf("unexpected second page: %+v", queue)
+	}
+	owner.call("GET", "agent-contributions?project="+foreign, nil, 200, &queue)
+	if queue.Count != 0 || len(queue.Events) != 0 {
+		t.Fatalf("foreign project exposed: %+v", queue)
+	}
+	other.call("GET", "agent-contributions", nil, 200, &queue)
+	if queue.Count != 1 || len(queue.Events) != 1 || queue.Events[0].Project.ID != foreign {
+		t.Fatalf("foreign owner queue mismatch: %+v", queue)
+	}
+}

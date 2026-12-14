@@ -127,6 +127,11 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
   }
   const recovering=["waiting","uncertain","failed","partially_completed"].includes(state);
   const events=steps.flatMap(step=>(step.events??[]).map(event=>({...event,step}))).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+  const latestPhase=(step:ReviewedStep)=>{
+    if(step.tool!=="coding.run"||!["queued","executing","running","cancelling"].includes(runState(step)))return undefined;
+    const phase=step.events?.findLast(event=>event.stage==="provider"&&typeof event.data.phase==="string")?.data.phase;
+    return step.phase??(typeof phase==="string"?phase:undefined);
+  };
   const fileSteps=steps.filter(step=>step.payload.file||step.tool==="coding.run");
   return <article className={"stack workflow-review"+(standalone?" run-review-page":" flat-section")} aria-label="Action review">
     <div className="run-overview stack">
@@ -146,7 +151,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     {body&&<div className="review-context">{body}</div>}
     {(standalone||steps.length>1)&&<div className="review-order">
       <h4>{coding?"Coding steps":"Changes in order"}</h4>
-      <ol>{standalone&&<li>Plan</li>}{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{stepStatus(step)}</strong></>}</li>)}{standalone&&approval&&<li>Approval checkpoint</li>}</ol>
+      <ol>{standalone&&<li>Plan</li>}{steps.map(step=><li key={step.id}>{destination(step)}{!approval&&step.state&&<> · <strong>{latestPhase(step)??stepStatus(step)}</strong></>}</li>)}{standalone&&approval&&<li>Approval checkpoint</li>}</ol>
     </div>}
     </div>
     <div className={standalone?"run-inspector stack":"stack"}>
@@ -157,9 +162,10 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
       </div>}
       {standalone&&tab==="log"&&<section className="stack" aria-label="Run log">
         {events.length?<ol className="run-event-list">{events.map(event=><li key={event.step.id+"-"+event.id}>
-          <small><time dateTime={event.created_at}>{date(event.created_at,true)}</time></small>
-          <p>{pretty(event.stage)} · {actionLabel(event.step.tool)}</p>
-          {Object.keys(event.data??{}).length>0&&<Disclosure label="Event details"><pre className="preline">{JSON.stringify(event.data,null,2)}</pre></Disclosure>}
+          <small><time dateTime={typeof event.data.at==="string"?event.data.at:event.created_at}>{date(typeof event.data.at==="string"?event.data.at:event.created_at,true)}</time></small>
+          <p><strong>{typeof event.data.phase==="string"?event.data.phase:pretty(event.stage)+" · "+actionLabel(event.step.tool)}</strong></p>
+          {typeof event.data.summary==="string"&&<p>{event.data.summary}</p>}
+          {Object.keys(event.data??{}).length>0&&<Disclosure label="Technical details"><pre className="preline">{JSON.stringify(event.data,null,2)}</pre></Disclosure>}
         </li>)}</ol>:<p className="muted">No run events recorded.</p>}
       </section>}
       {standalone&&tab==="files"&&<section className="stack" aria-label="Run files">
@@ -200,7 +206,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
         {step.tool==="coding.run"&&<CodingPatch run={step}/>}
       </div>
     </section>)}</div>
-    {controls&&<div className="inline workflow-decisions" hidden={standalone&&tab!=="details"}>{controls}</div>}
+    {controls&&<div className="inline workflow-decisions" hidden={standalone&&tab!=="details"&&!recovering}>{controls}</div>}
     </div>
   </article>;
 }

@@ -429,7 +429,9 @@ test("Approval policy picker and persisted turns survive reload and clear from T
     currentPolicy = body.approvalPolicy;
     return route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}});
   });
-  await page.route("**/api/assistant/turns",route=>{
+  const thread="159172ac-78c5-4ef3-9ac7-39e305892cb1";
+  await page.route("**/api/assistant/threads",route=>route.fulfill({json:[{id:thread,title:"Saved conversation",turn_count:savedTurns.length}]}));
+  await page.route("**/api/assistant/turns?thread="+thread,route=>{
     if (route.request().method() === "DELETE") {
       savedTurns = [];
       return route.fulfill({json:true});
@@ -443,6 +445,8 @@ test("Approval policy picker and persisted turns survive reload and clear from T
 
   await page.getByRole("button",{name:"Threads",exact:true}).click();
   await expect(page.getByText("Saved prior question")).toBeVisible();
+  await expect(page.getByText("Saved prior answer")).toBeVisible();
+  await page.reload();
   await expect(page.getByText("Saved prior answer")).toBeVisible();
   const picker = page.getByLabel("Approval mode");
   await expect(picker).toContainText("Ask first");
@@ -494,4 +498,32 @@ test("Command search keeps the query out of the URL and Home explains offline mo
   await expect(page.getByRole("heading",{name:"Prepare",exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Set up assistance"}).click();
   await expect(page.getByRole("heading",{name:"Proactive assistance",exact:true})).toBeVisible();
+});
+
+test("Threads save independent conversations and clear only the selected one", async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("thread-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic thread persistence passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+
+  const input=page.getByLabel("Ask Continuum");
+  const first="My first separate conversation";
+  const second="A different conversation";
+  await input.fill(first);
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(/thread=[a-f0-9-]{36}/);
+  const firstURL=page.url();
+  await page.getByRole("button",{name:"New thread",exact:true}).click();
+  await expect(page.getByText(first,{exact:true})).toHaveCount(0);
+  await input.fill(second);
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(/thread=[a-f0-9-]{36}/);
+  expect(page.url()).not.toBe(firstURL);
+  await expect(page.getByText(first,{exact:true})).toHaveCount(0);
+  await page.getByRole("button",{name:"Clear conversation",exact:true}).click();
+  await page.getByRole("button",{name:"Recent threads",exact:true}).click();
+  await page.getByRole("button",{name:new RegExp(first)}).click();
+  await expect(page).toHaveURL(firstURL);
+  await expect(page.getByRole("listitem").filter({hasText:first})).toBeVisible();
+  await expect(page.getByText(second,{exact:true})).toHaveCount(0);
 });
