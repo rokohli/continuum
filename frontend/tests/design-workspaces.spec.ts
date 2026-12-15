@@ -132,7 +132,7 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
   await expect(inspector.getByRole("link",{name:"Planning notes"})).toBeVisible();
   await expect(inspector.getByRole("link",{name:"Decision notes"})).toBeVisible();
   await expect(inspector.getByText(/Dec 10, 2026/)).toBeVisible();
-  await inspector.getByRole("radio",{name:"Use MySQL"}).check();
+  await inspector.getByRole("radio",{name:"Use MySQL"}).first().check();
   await inspector.getByRole("button",{name:"Confirm current decision"}).click();
   await expect(page.getByText("No decision conflicts need review.")).toBeVisible();
   expect(reviewed).toBeTruthy();
