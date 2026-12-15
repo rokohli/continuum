@@ -1270,10 +1270,11 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				(access.AccessRole != "owner" && access.AccessRole != "writer") {
 				return effect{}, errors.New("Access to the approved calendar could not be verified")
 			}
+			synced := normalizeCalendarEvent(p.Calendar, calendarEvent{ID: p.EventID, Status: "cancelled"})
 			return effect{
 				ref:    p.EventID,
 				result: map[string]any{"verification": "Event was deleted from the selected calendar"},
-				synced: &source{ID: p.Calendar + ":" + p.EventID, Deleted: true},
+				synced: &synced,
 			}, nil
 		}
 		if err != nil {

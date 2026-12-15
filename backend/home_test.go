@@ -1662,6 +1662,7 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	var ghIssueBody string
 	var commentID = 901
 	var ghCommentBody string
+	var wfDeleted bool
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas":
@@ -1688,6 +1689,9 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/7"):
 			return respond(200, `{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":"Atlas release checklist","body":`+jsonString(ghIssueBody)+`}`), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+			if strings.Contains(r.URL.RawQuery, "fields=accessRole") {
+				return respond(200, `{"accessRole":"owner"}`), nil
+			}
 			if calView.Ref == "" {
 				return respond(200, `{"items":[],"nextSyncToken":"sync-empty"}`), nil
 			}
@@ -1695,13 +1699,23 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events"):
 			return f.provider(r)
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodDelete:
-			calDesc = "DELETED"
+			if strings.Contains(r.URL.Path, "evt-wf-404") {
+				wfDeleted = true
+			} else {
+				calDesc = "DELETED"
+			}
 			return respond(204, ""), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && !strings.Contains(r.URL.Path, "/events?") && strings.Contains(r.URL.Path, "/events/"):
 			if strings.Contains(r.URL.RawQuery, "fields=") {
-				return respond(200, `{}`), nil
+				return respond(200, `{"accessRole":"owner"}`), nil
 			}
 			eventID := filepath.Base(r.URL.Path)
+			if eventID == "evt-wf-404" {
+				if wfDeleted {
+					return respond(404, `{"error":{"message":"Not Found"}}`), nil
+				}
+				return respond(200, `{"id":"evt-wf-404","status":"confirmed","summary":"WF Gone Event","start":{"dateTime":"2030-04-06T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-06T15:30:00Z","timeZone":"UTC"}}`), nil
+			}
 			if calDesc == "DELETED" {
 				return respond(200, `{"id":`+jsonString(eventID)+`,"status":"cancelled","htmlLink":"https://calendar.google.com/event?eid=`+eventID+`"}`), nil
 			}
@@ -1839,5 +1853,37 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas:/issues/comments:901'`, f.user.owner, ghConn).Scan(&excludedSrc))
 	if commentView.State != "verified" || excludedSrc != 0 {
 		t.Fatalf("expected verified excluded comment not to ingest into sources, got state=%s count=%d", commentView.State, excludedSrc)
+	}
+
+	// 5. Multi-step workflow deleting its own bound Calendar source on 404 preserves a tombstone & lets subsequent steps run.
+	tx4, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx4.Rollback(ctx)
+	goneAt, _ := time.Parse(time.RFC3339, "2030-04-06T15:00:00Z")
+	f.check(ingest(ctx, tx4, f.user.owner, calConn, "calendar", "UTC", source{
+		ID: "primary:evt-wf-404", Kind: "event", Title: "WF Gone Event", Body: "Cancel then archive.", At: goneAt,
+		Meta: metadata{Calendar: "primary", State: "confirmed", Start: "2030-04-06T15:00:00Z", End: "2030-04-06T15:30:00Z"},
+	}))
+	f.check(tx4.Commit(ctx))
+	var wfSourceID string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-wf-404'`, f.user.owner, calConn).Scan(&wfSourceID))
+	wfPlan := f.request(workflowInput{
+		Goal:   "Cancel event and record local note",
+		Source: wfSourceID,
+		Steps: []workflowStepInput{
+			{Tool: "calendar.delete", Payload: action{Calendar: "primary", EventID: "evt-wf-404", Title: "WF Gone Event"}},
+			documentStep("file.create", "work/cancel-note.md", "Cancelled evt-wf-404."),
+		},
+	})
+	f.decide(wfPlan, "approve", 200)
+	f.work()
+	f.work()
+	f.load(wfPlan, "completed", "verified", "verified")
+	var goneTitle string
+	var goneInvalidated int
+	f.check(f.a.db.QueryRow(ctx, `SELECT title FROM sources WHERE owner=$1 AND id=$2`, f.user.owner, wfSourceID).Scan(&goneTitle))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories WHERE owner=$1 AND source=$2 AND invalidated_at IS NOT NULL AND superseded_by IS NOT NULL`, f.user.owner, wfSourceID).Scan(&goneInvalidated))
+	if goneTitle != "Cancelled calendar event" || goneInvalidated != 1 {
+		t.Fatalf("expected 404 deletion tombstone + invalidated memory, got title=%q invalidated=%d", goneTitle, goneInvalidated)
 	}
 }
