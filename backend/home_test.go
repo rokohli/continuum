@@ -1310,3 +1310,123 @@ func TestHomeSettingsInspectionAndSafeUpdates(t *testing.T) {
 		},
 	}, 400, nil)
 }
+
+func TestHomeContinuityRetryProjectSwitchAndRevokedSource(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Seed two projects (Atlas and Beta) plus an Atlas source document.
+	var atlasSource string
+	f.check(f.a.db.QueryRow(t.Context(), `WITH p1 AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), p2 AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','beta','Beta') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-deadline','local_file','Atlas schedule','Atlas launch deadline is April 12.','',now(),'{"FilePath":"work/atlas-schedule.md"}','atlas-deadline') RETURNING id
+ ), link AS (
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,p1.id,'confirmed' FROM s,p1
+ ) SELECT id FROM s`, f.user.owner, f.files).Scan(&atlasSource))
+
+	var prompts []string
+	var modelCalls int
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			modelCalls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			prompts = append(prompts, last)
+			_, latest, _ := strings.Cut(last, "\n\nLatest user request:\n")
+			switch {
+			case strings.Contains(latest, "Atlas deadline"):
+				if !strings.Contains(last, "April 12") {
+					return homeModelResponse(`{"use":"search","query":"April 12"}`), nil
+				}
+				return homeModelResponse(`{"use":"answer","text":"Atlas launches April 12.","sources":["` + atlasSource + `"]}`), nil
+			case strings.Contains(latest, "Remind me"):
+				return homeModelResponse(`{"use":"answer","text":"Checked current context."}`), nil
+			case strings.Contains(latest, "Schedule Atlas review"):
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":30}]}`), nil
+			case strings.Contains(latest, "Move it"):
+				return homeModelResponse(`{"use":"revise","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T16:00:00Z","timezone":"UTC"},"durationMinutes":45}]}`), nil
+			default:
+				return homeModelResponse(`{"use":"answer","text":"Switch noted."}`), nil
+			}
+		default:
+			return nil, nil
+		}
+	})
+
+	// 1. Retry deduplication: same requestId on thread="new" invokes model once and creates 1 turn.
+	callsBefore := modelCalls
+	first := f.home(homeInput{Message: "What is the Atlas deadline?", Thread: "new", RequestID: "req-atlas-1"})
+	if first.TurnID == 0 || first.Thread == nil || len(first.Citations) != 1 || first.Citations[0].ID != atlasSource {
+		t.Fatalf("expected cited Atlas answer on first turn: %+v", first)
+	}
+	callsAfterFirst := modelCalls
+	retry := f.home(homeInput{Message: "What is the Atlas deadline?", Thread: "new", RequestID: "req-atlas-1"})
+	if modelCalls != callsAfterFirst || retry.TurnID != first.TurnID || retry.Thread == nil || retry.Thread.ID != first.Thread.ID {
+		t.Fatalf("retry created duplicate work/turn (calls %d -> %d): first=%+v retry=%+v", callsAfterFirst, modelCalls, first, retry)
+	}
+	_ = callsBefore
+	// Different question reusing same requestId fails with 409.
+	f.user.call("POST", "assistant/turn", homeInput{Message: "Different prompt", Thread: first.Thread.ID, RequestID: "req-atlas-1"}, 409, nil)
+
+	// 2. Explicit project switch to Beta must not inherit Atlas's cached answer in model history.
+	betaTurn := f.home(homeInput{Message: "Status of Beta?", Thread: first.Thread.ID, RequestID: "req-beta-2"})
+	_ = betaTurn
+	betaPrompt := prompts[len(prompts)-1]
+	if strings.Contains(betaPrompt, "Atlas launches April 12.") {
+		t.Fatalf("explicit project switch inherited Atlas answer into Beta prompt: %s", betaPrompt)
+	}
+
+	// 3. Delete/suppress the cited Atlas source -> follow-up in the thread must not replay the deleted source's answer!
+	f.user.call("DELETE", "sources/"+atlasSource, nil, 200, nil)
+	f.home(homeInput{Message: "Remind me about Atlas?", Thread: first.Thread.ID, RequestID: "req-atlas-revoke-3"})
+	afterDeletePrompt := prompts[len(prompts)-1]
+	if strings.Contains(afterDeletePrompt, "Atlas launches April 12.") {
+		t.Fatalf("deleted source answer leaked via cached history into follow-up prompt: %s", afterDeletePrompt)
+	}
+
+	// 4. Multi-turn replacement approval preserves revised exact time and invalidates replaced workflow.
+	planTurn := f.home(homeInput{Message: "Schedule Atlas review", Thread: first.Thread.ID, RequestID: "req-plan-4"})
+	if planTurn.Workflow == "" {
+		t.Fatalf("expected initial workflow proposal: %+v", planTurn)
+	}
+	revisedTurn := f.home(homeInput{Message: "Move it to 16:00 for 45 minutes", Thread: first.Thread.ID, Workflow: planTurn.Workflow, RequestID: "req-revise-5"})
+	if revisedTurn.Workflow == "" || revisedTurn.Replaces != planTurn.Workflow {
+		t.Fatalf("expected replacement workflow: %+v", revisedTurn)
+	}
+	var oldWf struct {
+		State   string `json:"state"`
+		Hash    string `json:"hash"`
+		Version int    `json:"version"`
+	}
+	f.user.call("GET", "workflows/"+planTurn.Workflow, nil, 200, &oldWf)
+	f.user.call("POST", "workflows/"+planTurn.Workflow+"/approve", map[string]any{"hash": oldWf.Hash, "version": oldWf.Version}, 409, nil)
+
+	// 5. History sent to model stays bounded to <=8 exchanges even after >8 turns in the thread.
+	for i := 0; i < 7; i++ {
+		f.home(homeInput{Message: "Check-in " + string(rune('1'+i)), Thread: first.Thread.ID})
+	}
+	latestPrompt := prompts[len(prompts)-1]
+	historySection, _, _ := strings.Cut(latestPrompt, "\n\nLatest user request:\n")
+	var payload struct {
+		History []homeExchange `json:"history"`
+	}
+	if _, rawJSON, ok := strings.Cut(historySection, "\nInput JSON:\n"); ok {
+		if err := json.Unmarshal([]byte(rawJSON), &payload); err == nil && len(payload.History) > 8 {
+			t.Fatalf("expected bounded model history <=8, got %d", len(payload.History))
+		}
+	}
+}

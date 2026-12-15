@@ -227,6 +227,7 @@ TOOLS = [
             "memories/decisions with resolution status, recent agent handoffs, and proposed/approved decisions). "
             "With an all-projects token and no project specified, returns available projects and recent handoffs."
         ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -242,6 +243,7 @@ TOOLS = [
             "Search Continuum project memory (local files, GitHub issues/PRs, conversations, memories, "
             "agent handoffs, and decisions) within authorized scope."
         ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -256,6 +258,7 @@ TOOLS = [
     {
         "name": "task_status",
         "description": "Retrieve active, open, blocked, or awaiting-review Continuum tasks for a project.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -271,6 +274,7 @@ TOOLS = [
             "Contribute a structured cross-session handoff to Continuum. Recorded as 'agent_reported' "
             "until verified by the owner."
         ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -298,6 +302,7 @@ TOOLS = [
             "Record a proposed architectural or engineering decision in Continuum. Stored as 'proposed' "
             "until approved by the owner."
         ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -319,6 +324,7 @@ TOOLS = [
             "Submit either an engineering handoff (kind='handoff') or a proposed decision (kind='decision') "
             "to Continuum shared memory."
         ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,

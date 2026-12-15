@@ -89,6 +89,10 @@ class ContinuumMCPTest(unittest.TestCase):
             "decision_record",
             "memory_contribute",
         ])
+        by_name = {tool["name"]: tool for tool in listed["result"]["tools"]}
+        self.assertTrue(by_name["project_context"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["memory_search"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["agent_handoff"]["annotations"]["idempotentHint"])
 
     @patch.dict(os.environ, {}, clear=True)
     def test_workspace_project_name_resolution_and_handoff(self):
