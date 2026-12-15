@@ -21,10 +21,10 @@ import (
 )
 
 type homeInput struct {
-	Message, RecentEntity, Workflow  string
-	Thread, ThreadID, Project, Title string
-	RequestID                        string
-	History                          []homeExchange
+	Message, RecentEntity, Workflow, Run string
+	Thread, ThreadID, Project, Title     string
+	RequestID                            string
+	History                              []homeExchange
 	ReplyTo                          int64
 	CloudConsent                     bool
 	Hosted                           bool
@@ -97,7 +97,8 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Message == "" || strings.ContainsRune(in.Message, 0) || len(in.Message) > 3000 || len(in.History) > 8 ||
 		slices.ContainsFunc(in.History, func(e homeExchange) bool { return len(e.Question) > 3000 || len(e.Answer) > 3000 }) ||
-		in.Workflow != "" && !uuidRE.MatchString(in.Workflow) || in.RecentEntity != "" && !uuidRE.MatchString(in.RecentEntity) {
+		in.Workflow != "" && !uuidRE.MatchString(in.Workflow) || in.Run != "" && !uuidRE.MatchString(in.Run) ||
+		in.RecentEntity != "" && !uuidRE.MatchString(in.RecentEntity) {
 		fail(w, 400, "Enter a valid message of up to 3,000 bytes")
 		return
 	}
@@ -202,7 +203,9 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
  AND jsonb_array_length(reply#>'{context,projects}')=1
  AND coalesce(reply#>>'{context,ambiguous}','false')='false' ORDER BY id DESC LIMIT 1),''),
  CASE WHEN EXISTS(SELECT FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'workflow'=$3)
- THEN $3 ELSE '' END`, owner, thread.ID, in.Workflow).Scan(&in.RecentEntity, &in.Workflow)
+ THEN $3 ELSE '' END,
+ coalesce(CASE WHEN $4<>'' AND EXISTS(SELECT FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'run'=$4)
+ THEN $4 ELSE (SELECT reply->>'run' FROM home_turns WHERE owner=$1 AND thread_id=$2 AND coalesce(reply->>'run','')<>'' ORDER BY id DESC LIMIT 1) END,'')`, owner, thread.ID, in.Workflow, in.Run).Scan(&in.RecentEntity, &in.Workflow, &in.Run)
 		if err != nil {
 			internal(w, err)
 			return
@@ -985,35 +988,63 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		return homeReadResult(assistantReply{Answer: result}, c.Present)
 	case "status":
-		if in.Workflow == "" {
-			return nil, nil, "There is no workflow from this conversation to check."
-		}
-		request := r.Clone(ctx)
-		request.SetPathValue("id", in.Workflow)
-		var response homeCapture
-		a.workflowDetail(&response, request)
-		var workflow struct {
-			State string
-			Steps []struct {
-				Tool, State string
-				Outcome     struct{ Verification, URL string }
-			}
-		}
-		if problem := response.read(&workflow); problem != "" {
-			return nil, nil, problem
-		}
-		result := assistantReply{Answer: "The workflow status is " + strings.ReplaceAll(workflow.State, "_", " ") + "."}
-		for _, step := range workflow.Steps {
-			item := assistantItem{Title: toolRegistry[step.Tool].description, Detail: step.State}
-			if step.State == "verified" {
-				item.URL = step.Outcome.URL
-				if step.Outcome.Verification != "" {
-					item.Detail = step.Outcome.Verification
+		if in.Workflow != "" {
+			request := r.Clone(ctx)
+			request.SetPathValue("id", in.Workflow)
+			var response homeCapture
+			a.workflowDetail(&response, request)
+			var workflow struct {
+				State string
+				Steps []struct {
+					Tool, State string
+					Outcome     struct{ Verification, URL string }
 				}
 			}
-			result.Items = append(result.Items, item)
+			if problem := response.read(&workflow); problem != "" {
+				return nil, nil, problem
+			}
+			result := assistantReply{Answer: "The workflow status is " + strings.ReplaceAll(workflow.State, "_", " ") + "."}
+			for _, step := range workflow.Steps {
+				item := assistantItem{Title: toolRegistry[step.Tool].description, Detail: step.State}
+				if step.State == "verified" {
+					item.URL = step.Outcome.URL
+					if step.Outcome.Verification != "" {
+						item.Detail = step.Outcome.Verification
+					}
+				}
+				result.Items = append(result.Items, item)
+			}
+			return homeReadResult(result, c.Present)
 		}
-		return homeReadResult(result, c.Present)
+		if in.Run != "" {
+			request := r.Clone(ctx)
+			request.SetPathValue("id", in.Run)
+			var response homeCapture
+			a.runDetail(&response, request)
+			var runView struct {
+				Tool, State string
+				Outcome     struct{ Verification, Summary, Error, URL string }
+			}
+			if problem := response.read(&runView); problem != "" {
+				return nil, nil, problem
+			}
+			result := assistantReply{Answer: "The action status is " + strings.ReplaceAll(runView.State, "_", " ") + "."}
+			detail := runView.State
+			if runView.Outcome.Verification != "" {
+				detail = runView.Outcome.Verification
+			} else if runView.Outcome.Summary != "" {
+				detail = runView.Outcome.Summary
+			} else if runView.Outcome.Error != "" {
+				detail = runView.Outcome.Error
+			}
+			result.Items = append(result.Items, assistantItem{
+				Title:  toolRegistry[runView.Tool].description,
+				Detail: detail,
+				URL:    runView.Outcome.URL,
+			})
+			return homeReadResult(result, c.Present)
+		}
+		return nil, nil, "There is no workflow or action from this conversation to check."
 	case "agenda":
 		if !slices.Contains([]string{"today", "tomorrow", "this week", "next week", "next 7 days"}, c.Period) {
 			return nil, nil, "Choose a supported calendar period."
