@@ -68,7 +68,7 @@ type workflowHomeReplay struct {
 func workflowAllowed(tool string) bool {
 	switch tool {
 	case "file.create", "file.edit", "file.replace", "file.move", "file.rename", "file.mkdir", "file.restore",
-		"email.draft", "calendar.create", "calendar.delete", "github.issue", "coding.run":
+		"email.draft", "calendar.create", "calendar.update", "calendar.delete", "github.issue", "github.issue.update", "coding.run":
 		return true
 	}
 	return false
@@ -271,7 +271,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			continue
 		}
 		if step.DurationMinutes < 0 || step.DurationMinutes > 480 || step.DurationMinutes > 0 &&
-			(step.Tool != "calendar.create" || step.Payload.Start != "" || step.Payload.End != "") ||
+			(step.Tool != "calendar.create" && step.Tool != "calendar.update" || step.Payload.Start != "" || step.Payload.End != "") ||
 			!workflowAllowed(step.Tool) || (step.Tool == "file.restore") != (req.Restore != "") {
 			fail(w, 400, "Choose supported Personal Actions tools")
 			return
@@ -557,11 +557,52 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 				return action{}, err
 			}
 		}
+	case "calendar.update":
+		if (strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "") ||
+			(p.Start == "" && p.End == "" && p.Timezone == "" && p.Body == "" && p.Attendees == nil && (p.EventID == "" || strings.TrimSpace(p.Title) == "")) {
+			return action{}, errors.New("Specify the target Calendar event and updated fields")
+		}
+		if step.DurationMinutes > 0 {
+			calendarDuration = time.Duration(step.DurationMinutes) * time.Minute
+		}
+		resolved, origStart, origEnd, err := a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
+		if err != nil {
+			return action{}, err
+		}
+		if !validateAction(step.Tool, resolved) {
+			return action{}, errors.New("Review the fields required for " + step.Tool)
+		}
+		if !selectedCalendar(c, resolved.Calendar) {
+			return action{}, errors.New("Select the calendar in Connections first")
+		}
+		if err = a.checkAvailabilityExclude(ctx, c, resolved, resolved.Calendar+":"+resolved.EventID, origStart, origEnd); err != nil {
+			return action{}, err
+		}
+		return resolved, nil
 	case "github.issue":
 		p.Repository = strings.ToLower(p.Repository)
 		if p.Body == "" {
 			p.Body = goal
 		}
+	case "github.issue.update":
+		p.Repository = strings.ToLower(p.Repository)
+		if p.Number == "" {
+			p.Number = s.Meta.Number
+		}
+		if p.Repository == "" {
+			p.Repository = s.Meta.Repository
+		}
+		if !containsFold(c.Config.Selected, p.Repository) {
+			return action{}, errors.New("Select the repository in Connections first")
+		}
+		resolved, err := a.resolveGitHubIssueUpdate(ctx, c, p)
+		if err != nil {
+			return action{}, err
+		}
+		if !validateAction(step.Tool, resolved) {
+			return action{}, errors.New("Review the fields required for " + step.Tool)
+		}
+		return resolved, nil
 	}
 	var err error
 	p, err = a.draft(ctx, c.Owner, step.Tool, c, cfg, s, t, p, calendarDuration)
@@ -603,9 +644,9 @@ func duplicateWorkflowStep(steps []preparedWorkflowStep, step workflowStepInput)
 				strings.EqualFold(strings.TrimSpace(prior.Calendar), strings.TrimSpace(cur.Calendar)) {
 				return "Remove the duplicate calendar event step"
 			}
-		case "calendar.delete":
+		case "calendar.delete", "calendar.update":
 			if prior.EventID == cur.EventID && strings.EqualFold(prior.Calendar, cur.Calendar) {
-				return "Remove the duplicate calendar deletion step"
+				return "Remove the duplicate calendar step"
 			}
 		case "file.create", "file.edit", "file.replace", "file.mkdir", "file.rename", "file.move":
 			if prior.File != nil && cur.File != nil && prior.File.Path == cur.File.Path && prior.File.Destination == cur.File.Destination {
@@ -618,6 +659,10 @@ func duplicateWorkflowStep(steps []preparedWorkflowStep, step workflowStepInput)
 		case "github.issue":
 			if prior.Repository == cur.Repository && strings.EqualFold(prior.Title, cur.Title) {
 				return "Remove the duplicate GitHub issue step"
+			}
+		case "github.issue.update":
+			if prior.Repository == cur.Repository && prior.Number == cur.Number {
+				return "Remove the duplicate GitHub issue update step"
 			}
 		}
 	}

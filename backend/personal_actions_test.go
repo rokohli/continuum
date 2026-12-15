@@ -1131,3 +1131,132 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 		},
 	}, 409, nil)
 }
+
+func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	ctx := t.Context()
+
+	var calConn, ghConn string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected') RETURNING id`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+
+	start := time.Date(2030, 5, 1, 15, 0, 0, 0, time.UTC)
+	end := start.Add(30 * time.Minute)
+	newStart := start.Add(15 * time.Minute)
+	newEnd := newStart.Add(30 * time.Minute)
+	conflictSlot := start.Add(2 * time.Hour)
+
+	eventState := map[string]any{
+		"id":          "evt-upd-1",
+		"status":      "confirmed",
+		"summary":     "Review Atlas",
+		"description": "Pre-launch check.",
+		"htmlLink":    "https://calendar.google.com/event?eid=evt-upd-1",
+		"start":       map[string]string{"dateTime": start.Format(time.RFC3339), "timeZone": "UTC"},
+		"end":         map[string]string{"dateTime": end.Format(time.RFC3339), "timeZone": "UTC"},
+	}
+	issueState := "open"
+	issueTitle := "Atlas launch checklist"
+	issueBody := "We decided to cut v1 on Friday."
+
+	// Seed existing Calendar event so reschedule records prior_schedule and schedule_changed_at.
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
+		ID: "primary:evt-upd-1", Kind: "event", Title: "Review Atlas", Body: "Pre-launch check.",
+		URL: "https://calendar.google.com/event?eid=evt-upd-1", At: start,
+		Meta: metadata{Calendar: "primary", State: "confirmed", Start: start.Format(time.RFC3339), End: end.Format(time.RFC3339)},
+	}))
+	f.check(ingest(ctx, tx, f.user.owner, ghConn, "github", "UTC", source{
+		ID: "org/atlas#12", Kind: "issue", Title: issueTitle, Body: issueBody,
+		URL: "https://github.com/org/atlas/issues/12", At: start,
+		Meta: metadata{Repository: "org/atlas", Number: "12", State: "open"},
+	}))
+	f.check(tx.Commit(ctx))
+
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/freeBusy"):
+			var req struct{ TimeMin, TimeMax string }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			tMin, _ := time.Parse(time.RFC3339, req.TimeMin)
+			// Overlap only against our own original [start, end] vs genuine busy slot [conflictSlot, conflictSlot+30m].
+			var busy []map[string]string
+			if !tMin.Before(conflictSlot.Add(-30 * time.Minute)) {
+				busy = append(busy, map[string]string{"start": conflictSlot.Format(time.RFC3339), "end": conflictSlot.Add(30 * time.Minute).Format(time.RFC3339)})
+			} else {
+				busy = append(busy, map[string]string{"start": start.Format(time.RFC3339), "end": end.Format(time.RFC3339)})
+			}
+			raw, _ := json.Marshal(map[string]any{"calendars": map[string]any{"owner@example.test": map[string]any{"busy": busy}}})
+			return respond(200, string(raw)), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+			raw, _ := json.Marshal(map[string]any{"items": []any{eventState}})
+			return respond(200, string(raw)), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-upd-1"):
+			raw, _ := json.Marshal(eventState)
+			return respond(200, string(raw)), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/events/evt-upd-1"):
+			var patch map[string]any
+			f.check(json.NewDecoder(r.Body).Decode(&patch))
+			for k, v := range patch {
+				eventState[k] = v
+			}
+			return respond(200, `{"id":"evt-upd-1"}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/99":
+			return respond(200, `{"number":99,"state":"open","title":"PR","body":"PR body","pull_request":{}}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/12":
+			raw, _ := json.Marshal(map[string]any{
+				"id": 120, "number": 12, "state": issueState, "title": issueTitle, "body": issueBody,
+				"html_url": "https://github.com/org/atlas/issues/12", "updated_at": "2030-05-01T12:00:00Z",
+			})
+			return respond(200, string(raw)), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPatch && r.URL.Path == "/repos/org/atlas/issues/12":
+			var patch struct{ Title, Body, State string }
+			f.check(json.NewDecoder(r.Body).Decode(&patch))
+			issueTitle, issueBody, issueState = patch.Title, patch.Body, patch.State
+			return respond(200, `{"number":12}`), nil
+		}
+		return f.provider(r)
+	})
+
+	// 1. Unsupported tool & conflict/PR guards reject cleanly.
+	f.user.call("POST", "runs", map[string]any{"tool": "file.delete", "payload": map[string]any{}}, 400, nil)
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.update",
+		"payload": map[string]any{"title": "Review Atlas", "start": conflictSlot.Format(time.RFC3339), "timezone": "UTC"},
+	}, 409, nil)
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "github.issue.update",
+		"payload": map[string]any{"repository": "org/atlas", "number": "99", "status": "closed"},
+	}, 409, nil)
+
+	// 2. Reschedule Review Atlas onto overlapping newStart (duration preserved) + close GitHub #12 in one workflow.
+	wf := f.request(workflowInput{
+		Goal: "Reschedule Review Atlas and close issue 12",
+		Steps: []workflowStepInput{
+			{Tool: "calendar.update", Payload: action{Title: "Review Atlas", Start: newStart.Format(time.RFC3339), Timezone: "UTC"}},
+			{Tool: "github.issue.update", Payload: action{Repository: "org/atlas", Number: "12", Status: "closed"}},
+		},
+	})
+	f.decide(wf, "approve", 200)
+	f.work()
+	f.work()
+	view := f.load(wf, "completed", "verified", "verified")
+	if view.Steps[0].Payload.End != newEnd.Format(time.RFC3339) || view.Steps[1].Payload.Title != "Atlas launch checklist" {
+		t.Fatalf("unexpected resolved payloads: cal=%+v gh=%+v", view.Steps[0].Payload, view.Steps[1].Payload)
+	}
+
+	var priorSchedule, ghMetaState string
+	var schedChanged bool
+	f.check(f.a.db.QueryRow(ctx, `SELECT prior_schedule, schedule_changed_at IS NOT NULL FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-upd-1'`,
+		f.user.owner, calConn).Scan(&priorSchedule, &schedChanged))
+	f.check(f.a.db.QueryRow(ctx, `SELECT metadata->>'State' FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas#12'`,
+		f.user.owner, ghConn).Scan(&ghMetaState))
+	if priorSchedule != start.Format(time.RFC3339) || !schedChanged || ghMetaState != "closed" {
+		t.Fatalf("expected synced schedule change & closed issue metadata, got prior=%q changed=%v ghState=%q", priorSchedule, schedChanged, ghMetaState)
+	}
+}

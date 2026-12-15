@@ -610,8 +610,10 @@ const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
   "email.draft":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
   "email.send":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
   "calendar.create":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
+  "calendar.update":[["title","Event title"],["calendar","Calendar ID"],["eventId","Event ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
   "calendar.delete":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["eventId","Event ID"]],
   "github.issue":[["repository","Repository (owner/name)"],["title","Issue title"],["body","Description",true]],
+  "github.issue.update":[["repository","Repository (owner/name)"],["number","Issue number"],["status","State (open or closed)"],["title","Issue title"],["body","Description",true]],
   "github.comment":[["repository","Repository (owner/name)"],["number","Issue or PR number"],["body","Comment",true]],
   "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (defaults to the runner’s registered commit)"],["prompt","Task instructions",true]],
 };

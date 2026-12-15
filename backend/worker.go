@@ -606,7 +606,13 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			next = "waiting"
 		case "calendar.delete":
 			next = "awaiting_review"
-		case "calendar.create":
+		case "github.issue.update":
+			if r.Payload.Status == "closed" {
+				next = "awaiting_review"
+			} else {
+				next = "in_progress"
+			}
+		case "calendar.create", "calendar.update":
 			if len(r.Payload.Attendees) > 0 {
 				next = "waiting"
 			}

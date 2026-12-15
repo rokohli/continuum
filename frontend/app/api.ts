@@ -14,7 +14,7 @@ export async function api<T>(path:string, method="GET", value?:unknown):Promise<
 
 export const statuses = ["suggested","open","in_progress","waiting","awaiting_review","blocked","completed","dismissed"];
 export const kinds=["general","communication","scheduling","coding","review","triage"];
-export const tools: Record<string,string> = {"task.update":"Update local task","settings.update":"Update preferences","email.draft":"Create Gmail draft","email.send":"Send email","calendar.create":"Create calendar event","calendar.delete":"Delete calendar event","github.issue":"Create GitHub issue","github.comment":"Post GitHub comment","coding.run":"Delegate coding task"};
+export const tools: Record<string,string> = {"task.update":"Update local task","settings.update":"Update preferences","email.draft":"Create Gmail draft","email.send":"Send email","calendar.create":"Create calendar event","calendar.update":"Update calendar event","calendar.delete":"Delete calendar event","github.issue":"Create GitHub issue","github.issue.update":"Update GitHub issue","github.comment":"Post GitHub comment","coding.run":"Delegate coding task"};
 export type View = "home" | "threads" | "prepare" | "loops" | "memory" | "agent" | "coding" | "connections" | "settings";
 export type Task = {id:string;title:string;activity_title?:string;description:string;origin:string;kind:string;project:string;status:string;priority:number;confidence:number;due_at?:string;updated_at:string};
 export type Source = {id:string;title:string;body:string;url:string;kind:string;provider?:string;occurred_at:string;evidence?:{text:string;category:string}[]};

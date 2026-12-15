@@ -1973,3 +1973,59 @@ func TestProactiveConflictWorkflowChecksRelatedAfterReceiptMutation(t *testing.T
 		})
 	}
 }
+
+func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+
+	_, err := f.a.db.Exec(ctx, `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected')`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github"))
+	f.check(err)
+
+	start := time.Date(2030, 5, 2, 15, 0, 0, 0, time.UTC)
+	end := start.Add(30 * time.Minute)
+	newStart := start.Add(time.Hour)
+	eventState := map[string]any{
+		"id": "evt-home-upd", "status": "confirmed", "summary": "Atlas Sync",
+		"description": "Weekly check", "htmlLink": "https://calendar.google.com/event?eid=evt-home-upd",
+		"start": map[string]string{"dateTime": start.Format(time.RFC3339), "timeZone": "UTC"},
+		"end":   map[string]string{"dateTime": end.Format(time.RFC3339), "timeZone": "UTC"},
+	}
+	modelCalls := 0
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "localhost:11434" && r.URL.Path == "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case r.URL.Host == "localhost:11434" && r.URL.Path == "/api/show":
+			return respond(200, `{}`), nil
+		case r.URL.Host == "localhost:11434" && r.URL.Path == "/api/chat":
+			modelCalls++
+			switch modelCalls {
+			case 1:
+				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.update","payload":{"title":"Atlas Sync","start":` + jsonString(newStart.Format(time.RFC3339)) + `,"timezone":"UTC"}},{"tool":"github.issue.update","payload":{"repository":"org/atlas","number":"7","status":"closed"}}]}`), nil
+			default:
+				return homeModelResponse(`{"use":"answer","text":"Deleting local files on disk is not supported."}`), nil
+			}
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/freeBusy"):
+			return respond(200, `{"calendars":{"owner@example.test":{"busy":[]}}}`), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+			raw, _ := json.Marshal(map[string]any{"items": []any{eventState}})
+			return respond(200, string(raw)), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/7":
+			return respond(200, `{"id":77,"number":7,"state":"open","title":"Release blockers","body":"Track launch blockers.","html_url":"https://github.com/org/atlas/issues/7"}`), nil
+		}
+		return f.provider(r)
+	})
+
+	reply := f.home(homeInput{Message: "Move Atlas Sync to 16:00 UTC and close org/atlas #7", Thread: "new"})
+	if reply.Workflow == "" {
+		t.Fatalf("expected prepared workflow from Home plan, got %+v", reply)
+	}
+	unsupported := f.home(homeInput{Message: "Delete the local notes/old.md file from disk", Thread: "new"})
+	if unsupported.Workflow != "" || unsupported.Run != "" || !strings.Contains(unsupported.Answer, "not supported") {
+		t.Fatalf("expected Home to refuse unsupported action cleanly, got %+v", unsupported)
+	}
+}
