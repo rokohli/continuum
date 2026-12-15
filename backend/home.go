@@ -30,6 +30,7 @@ type homeInput struct {
 	Hosted                           bool
 	CloudApproval, Continuation      string
 	disclosureVersions               map[string]string
+	statusRunFirst                   bool
 }
 
 type homeExchange struct {
@@ -197,6 +198,8 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	// Only saved context in this conversation may supply an earlier project or workflow.
 	in.RecentEntity = ""
 	if hosted == nil {
+		explicitRun := in.Run != ""
+		var workflowTurnID, runTurnID int64
 		err = a.db.QueryRow(ctx, `SELECT coalesce((
  SELECT reply#>>'{context,projects,0,id}' FROM home_turns WHERE owner=$1 AND thread_id=$2
  AND jsonb_typeof(reply#>'{context,projects}')='array'
@@ -204,12 +207,15 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
  AND coalesce(reply#>>'{context,ambiguous}','false')='false' ORDER BY id DESC LIMIT 1),''),
  CASE WHEN EXISTS(SELECT FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'workflow'=$3)
  THEN $3 ELSE '' END,
+ coalesce((SELECT id FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'workflow'=$3 ORDER BY id DESC LIMIT 1),0),
  coalesce(CASE WHEN $4<>'' AND EXISTS(SELECT FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'run'=$4)
- THEN $4 ELSE (SELECT reply->>'run' FROM home_turns WHERE owner=$1 AND thread_id=$2 AND coalesce(reply->>'run','')<>'' ORDER BY id DESC LIMIT 1) END,'')`, owner, thread.ID, in.Workflow, in.Run).Scan(&in.RecentEntity, &in.Workflow, &in.Run)
+ THEN $4 ELSE (SELECT reply->>'run' FROM home_turns WHERE owner=$1 AND thread_id=$2 AND coalesce(reply->>'run','')<>'' ORDER BY id DESC LIMIT 1) END,''),
+ coalesce((SELECT id FROM home_turns WHERE owner=$1 AND thread_id=$2 AND coalesce(reply->>'run','')<>'' ORDER BY id DESC LIMIT 1),0)`, owner, thread.ID, in.Workflow, in.Run).Scan(&in.RecentEntity, &in.Workflow, &workflowTurnID, &in.Run, &runTurnID)
 		if err != nil {
 			internal(w, err)
 			return
 		}
+		in.statusRunFirst = in.Run != "" && (explicitRun || in.Workflow == "" || runTurnID > workflowTurnID)
 	}
 	scope, err := a.resolveSearchContext(ctx, owner, in.Message, thread.Project, in.RecentEntity)
 	if err != nil {
@@ -988,7 +994,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		return homeReadResult(assistantReply{Answer: result}, c.Present)
 	case "status":
-		if in.Workflow != "" {
+		if in.Workflow != "" && !(in.statusRunFirst && in.Run != "") {
 			request := r.Clone(ctx)
 			request.SetPathValue("id", in.Workflow)
 			var response homeCapture

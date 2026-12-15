@@ -1541,6 +1541,12 @@ func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
 				if strings.Contains(latest, "Post update") {
 					return homeModelResponse(`{"use":"run","tool":"github.comment","payload":{"repository":"org/atlas","number":"12","body":"Scheduled work block and posted status."}}`), nil
 				}
+				if strings.Contains(latest, "Earlier workflow") {
+					return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-07T15:00:00Z","timezone":"UTC"},"durationMinutes":30}]}`), nil
+				}
+				if strings.Contains(latest, "Update quiet timezone") {
+					return homeModelResponse(`{"use":"run","tool":"settings.update","payload":{"settings":{"timezone":"UTC"}}}`), nil
+				}
 				return homeModelResponse(`{"use":"status","present":true}`), nil
 			}
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/12/comments"):
@@ -1619,5 +1625,19 @@ func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
 	statusReply := f.home(homeInput{Message: "Did that run?", Thread: postTurn.Thread.ID})
 	if !strings.Contains(statusReply.Answer, "The action status is verified.") || len(statusReply.Items) != 1 || statusReply.Items[0].URL == "" {
 		t.Fatalf("expected Home status follow-up to report verified run outcome: %+v", statusReply)
+	}
+
+	// 5. Latest action precedence: workflow on Turn 1 followed by standalone run on Turn 2 selects the newer run even when Workflow is passed.
+	wfTurn := f.home(homeInput{Message: "Earlier workflow", Thread: "new"})
+	if wfTurn.Workflow == "" || wfTurn.Thread == nil {
+		t.Fatalf("expected workflow turn: %+v", wfTurn)
+	}
+	newerRunTurn := f.home(homeInput{Message: "Update quiet timezone", Thread: wfTurn.Thread.ID, Workflow: wfTurn.Workflow})
+	if newerRunTurn.Run == "" {
+		t.Fatalf("expected newer standalone run turn: %+v", newerRunTurn)
+	}
+	latestStatus := f.home(homeInput{Message: "Did that run?", Thread: wfTurn.Thread.ID, Workflow: wfTurn.Workflow})
+	if !strings.Contains(latestStatus.Answer, "The action status is approval.") {
+		t.Fatalf("expected latest standalone run status instead of earlier workflow, got %+v", latestStatus)
 	}
 }
