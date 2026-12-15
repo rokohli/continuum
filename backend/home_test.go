@@ -1507,3 +1507,137 @@ func TestHomeConcurrentRetryExecutesSideEffectsOnce(t *testing.T) {
 		t.Fatalf("expected 1 workflow and 1 turn row, got workflows=%d turns=%d", wfCount, turnCount)
 	}
 }
+
+func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Seed general, scheduling, and failed-delete tasks plus a GitHub connection.
+	var genTask, schedTask, delTask string
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO tasks(owner,title,kind,status,origin) VALUES($1,'Build Atlas module','general','open','manual') RETURNING id`, f.user.owner).Scan(&genTask))
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO tasks(owner,title,kind,status,origin) VALUES($1,'Book Friday review','scheduling','open','manual') RETURNING id`, f.user.owner).Scan(&schedTask))
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO tasks(owner,title,kind,status,origin) VALUES($1,'Clean stale calendar','general','open','manual') RETURNING id`, f.user.owner).Scan(&delTask))
+
+	var ghConn string
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected') RETURNING id`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+	_ = ghConn
+
+	var commentBody string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "localhost:11434":
+			switch r.URL.Path {
+			case "/api/tags":
+				return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+			case "/api/show":
+				return respond(200, `{}`), nil
+			case "/api/chat":
+				var req struct{ Messages []struct{ Content string } }
+				f.check(json.NewDecoder(r.Body).Decode(&req))
+				_, latest, _ := strings.Cut(req.Messages[len(req.Messages)-1].Content, "\n\nLatest user request:\n")
+				if strings.Contains(latest, "Post update") {
+					return homeModelResponse(`{"use":"run","tool":"github.comment","payload":{"repository":"org/atlas","number":"12","body":"Scheduled work block and posted status."}}`), nil
+				}
+				if strings.Contains(latest, "Earlier workflow") {
+					return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-07T15:00:00Z","timezone":"UTC"},"durationMinutes":30}]}`), nil
+				}
+				if strings.Contains(latest, "Update quiet timezone") {
+					return homeModelResponse(`{"use":"run","tool":"settings.update","payload":{"settings":{"timezone":"UTC"}}}`), nil
+				}
+				return homeModelResponse(`{"use":"status","present":true}`), nil
+			}
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/12/comments"):
+			var reqBody struct{ Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			commentBody = reqBody.Body
+			return respond(201, `{"id":55,"html_url":"https://github.com/org/atlas/issues/12#issuecomment-55","issue_url":"https://api.github.com/repos/org/atlas/issues/12","body":`+jsonString(commentBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/comments/55"):
+			return respond(200, `{"id":55,"html_url":"https://github.com/org/atlas/issues/12#issuecomment-55","issue_url":"https://api.github.com/repos/org/atlas/issues/12","body":`+jsonString(commentBody)+`}`), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && strings.Contains(r.URL.Path, "/events") && r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "Missing"):
+			return respond(200, `{"items":[{"id":"evt-fail-1","status":"confirmed","summary":"Missing event","start":{"dateTime":"2030-04-06T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-06T15:30:00Z","timeZone":"UTC"}}]}`), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/events/evt-fail-1"):
+			return respond(400, `{"error":{"message":"Calendar delete rejected"}}`), nil
+		}
+		return f.provider(r)
+	})
+
+	// 1. Solo calendar.create work block on general task sets status=in_progress (distinct from completed).
+	var soloRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"task":    genTask,
+		"tool":    "calendar.create",
+		"payload": map[string]any{"title": "Review Atlas", "start": "2030-04-04T15:00:00Z", "end": "2030-04-04T15:30:00Z", "timezone": "UTC", "attendees": []string{}},
+	}, 201, &soloRun)
+	f.user.call("POST", "runs/"+soloRun.ID+"/approve", map[string]string{"hash": soloRun.Hash}, 200, nil)
+	f.work()
+	var genStatus string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, genTask).Scan(&genStatus))
+	if genStatus != "in_progress" {
+		t.Fatalf("solo work session prematurely changed general task status to %q, want in_progress", genStatus)
+	}
+
+	// 2. calendar.create on scheduling task sets status=completed.
+	var schedRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"task":    schedTask,
+		"tool":    "calendar.create",
+		"payload": map[string]any{"title": "Review Atlas", "start": "2030-04-05T15:00:00Z", "end": "2030-04-05T15:30:00Z", "timezone": "UTC", "attendees": []string{}},
+	}, 201, &schedRun)
+	f.user.call("POST", "runs/"+schedRun.ID+"/approve", map[string]string{"hash": schedRun.Hash}, 200, nil)
+	f.work()
+	var schedStatus string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, schedTask).Scan(&schedStatus))
+	if schedStatus != "completed" {
+		t.Fatalf("scheduling task status=%q, want completed", schedStatus)
+	}
+
+	// 3. Failed calendar.delete leaves linked task open.
+	var failRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"task":    delTask,
+		"tool":    "calendar.delete",
+		"payload": map[string]any{"title": "Missing event", "start": "2030-04-06T15:00:00Z"},
+	}, 201, &failRun)
+	f.user.call("POST", "runs/"+failRun.ID+"/approve", map[string]string{"hash": failRun.Hash}, 200, nil)
+	f.work()
+	var delStatus string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, delTask).Scan(&delStatus))
+	if delStatus != "open" {
+		t.Fatalf("failed action altered open task status to %q", delStatus)
+	}
+
+	// 4. Standalone Home run + follow-up "status" lookup reports verified outcome in Home.
+	postTurn := f.home(homeInput{Message: "Post update on Atlas issue 12", Thread: "new"})
+	if postTurn.Run == "" || postTurn.Thread == nil {
+		t.Fatalf("expected standalone Home run proposal: %+v", postTurn)
+	}
+	var runView struct {
+		Hash  string `json:"payload_hash"`
+		State string `json:"state"`
+	}
+	f.user.call("GET", "runs/"+postTurn.Run, nil, 200, &runView)
+	f.user.call("POST", "runs/"+postTurn.Run+"/approve", map[string]string{"hash": runView.Hash}, 200, nil)
+	f.work()
+
+	statusReply := f.home(homeInput{Message: "Did that run?", Thread: postTurn.Thread.ID})
+	if !strings.Contains(statusReply.Answer, "The action status is verified.") || len(statusReply.Items) != 1 || statusReply.Items[0].URL == "" {
+		t.Fatalf("expected Home status follow-up to report verified run outcome: %+v", statusReply)
+	}
+
+	// 5. Latest action precedence: workflow on Turn 1 followed by standalone run on Turn 2 selects the newer run even when Workflow is passed.
+	wfTurn := f.home(homeInput{Message: "Earlier workflow", Thread: "new"})
+	if wfTurn.Workflow == "" || wfTurn.Thread == nil {
+		t.Fatalf("expected workflow turn: %+v", wfTurn)
+	}
+	newerRunTurn := f.home(homeInput{Message: "Update quiet timezone", Thread: wfTurn.Thread.ID, Workflow: wfTurn.Workflow})
+	if newerRunTurn.Run == "" {
+		t.Fatalf("expected newer standalone run turn: %+v", newerRunTurn)
+	}
+	latestStatus := f.home(homeInput{Message: "Did that run?", Thread: wfTurn.Thread.ID, Workflow: wfTurn.Workflow})
+	if !strings.Contains(latestStatus.Answer, "The action status is approval.") {
+		t.Fatalf("expected latest standalone run status instead of earlier workflow, got %+v", latestStatus)
+	}
+}

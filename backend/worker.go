@@ -597,19 +597,31 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			return err
 		}
 	}
-	if state == "verified" && r.Task != "" {
-		next := "completed"
-		if r.Tool == "email.draft" {
-			next = "in_progress"
-		}
-		if r.Tool == "task.update" {
+	if state == "verified" && r.Task != "" && r.Workflow == "" && r.Tool != "settings.update" {
+		next := ""
+		switch r.Tool {
+		case "task.update":
 			next = r.Payload.Status
-		}
-		if r.Tool == "email.send" || r.Tool == "calendar.create" && len(r.Payload.Attendees) > 0 || r.Tool == "github.comment" {
+		case "email.draft", "file.create", "file.edit", "file.mkdir", "file.move", "github.issue":
+			next = "in_progress"
+		case "email.send", "github.comment":
 			next = "waiting"
+		case "calendar.delete":
+			next = "awaiting_review"
+		case "calendar.create":
+			if len(r.Payload.Attendees) > 0 {
+				next = "waiting"
+			}
 		}
-		if _, err = tx.Exec(ctx, `WITH t AS(UPDATE tasks SET status=$3,updated_at=now() WHERE owner=$1 AND id=$2 AND (status NOT IN('dismissed','completed') OR $5::boolean) AND status<>$3 RETURNING id)
-  INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,$3,$4 FROM t`, r.Owner, r.Task, next, "Verified run "+r.ID, r.Tool == "task.update"); err != nil {
+		if _, err = tx.Exec(ctx, `WITH target AS (
+ SELECT CASE WHEN $3<>'' THEN $3 WHEN t.kind='scheduling' THEN 'completed' ELSE 'in_progress' END AS status
+ FROM tasks t WHERE t.owner=$1 AND t.id=$2
+ ), t AS (
+ UPDATE tasks SET status=(SELECT status FROM target),updated_at=now()
+ WHERE owner=$1 AND id=$2 AND (status NOT IN('dismissed','completed') OR $5::boolean)
+ AND status IS DISTINCT FROM (SELECT status FROM target) RETURNING id,status
+ )
+ INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,$4 FROM t`, r.Owner, r.Task, next, "Verified run "+r.ID, r.Tool == "task.update"); err != nil {
 			return err
 		}
 	}
