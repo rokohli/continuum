@@ -1322,12 +1322,26 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 		t.Fatalf("expected durationMinutes-only update to extend from existing start=%s, got %+v", start.Format(time.RFC3339), durView.Steps[0].Payload)
 	}
 
-	// 1d. Ongoing meeting (start in the past, end in the future) allows extending end time; collaborator edit blocks issue PATCH before execution.
+	// 1d. Ongoing meeting (start in the past, end in the future) allows extending end time; intervening calendar/issue edits abort PATCH before execution.
 	var ongoingRes struct{ ID, Hash string }
 	f.user.call("POST", "runs", map[string]any{
 		"tool":    "calendar.update",
 		"payload": map[string]any{"eventId": "evt-ongoing", "end": ongoingEnd.Add(30 * time.Minute).Format(time.RFC3339), "timezone": "UTC"},
 	}, 201, &ongoingRes)
+	var staleCalRes struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.update",
+		"payload": map[string]any{"eventId": "evt-upd-1", "start": newStart.Format(time.RFC3339), "end": newEnd.Format(time.RFC3339), "timezone": "UTC"},
+	}, 201, &staleCalRes)
+	eventState["description"] = "Organizer updated agenda before execution."
+	f.user.call("POST", "runs/"+staleCalRes.ID+"/approve", map[string]string{"hash": staleCalRes.Hash}, 200, nil)
+	f.work()
+	var staleCalView struct{ State string }
+	f.user.call("GET", "runs/"+staleCalRes.ID, nil, 200, &staleCalView)
+	if staleCalView.State != "failed" || patches != 0 {
+		t.Fatalf("expected intervening calendar edit to abort PATCH cleanly, got state=%s patches=%d", staleCalView.State, patches)
+	}
+	eventState["description"] = "Pre-launch check."
 	var staleIssueRes struct{ ID, Hash string }
 	f.user.call("POST", "runs", map[string]any{
 		"tool":    "github.issue.update",

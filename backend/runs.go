@@ -905,11 +905,25 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 	return p, nil
 }
 
+func calendarSnapshotHash(m calendarMatch) string {
+	att := make([]string, len(m.attendees))
+	for i, a := range m.attendees {
+		att[i] = strings.ToLower(a)
+	}
+	slices.Sort(att)
+	raw, _ := json.Marshal(struct {
+		Cal, ID, Title, Start, End, TZ, Desc string
+		Att                                  []string
+	}{m.cal, m.id, m.title, m.start, m.end, m.tz, m.description, att})
+	return digest(raw)
+}
+
 func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg settings, p action, duration time.Duration) (action, error) {
 	m, err := a.resolveCalendarEvent(ctx, c, cfg, p, false, false)
 	if err != nil {
 		return p, err
 	}
+	p.Expected = calendarSnapshotHash(m)
 	origStart, _ := time.Parse(time.RFC3339, m.start)
 	origEnd, _ := time.Parse(time.RFC3339, m.end)
 	p.Calendar, p.EventID = m.cal, m.id

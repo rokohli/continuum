@@ -478,8 +478,16 @@ func (a *app) execute(ctx context.Context, j job) error {
 			exclude := ""
 			if r.Tool == "calendar.update" {
 				exclude = r.Payload.Calendar + ":" + r.Payload.EventID
-				if _, err := a.resolveCalendarEvent(callCtx, c, settings{}, action{Calendar: r.Payload.Calendar, EventID: r.Payload.EventID}, false, false); err != nil {
+				userCfg, cfgErr := a.loadSettings(callCtx, r.Owner)
+				if cfgErr != nil {
+					userCfg = defaults()
+				}
+				current, err := a.resolveCalendarEvent(callCtx, c, userCfg, action{Calendar: r.Payload.Calendar, EventID: r.Payload.EventID}, false, false)
+				if err != nil {
 					return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
+				}
+				if r.Payload.Expected != "" && calendarSnapshotHash(current) != r.Payload.Expected {
+					return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Calendar event changed after approval", "retryable": false}})
 				}
 			}
 			if err = a.checkAvailabilityExclude(callCtx, c, r.Payload, exclude); err != nil {
