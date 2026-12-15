@@ -823,7 +823,7 @@ func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
  AND ($2='' OR category=$2) ORDER BY occurred_at DESC,m.created_at DESC LIMIT 100)x`, uid(r), r.URL.Query().Get("category"), r.URL.Query().Get("history") == "true")
 }
 func (a *app) entities(w http.ResponseWriter, r *http.Request) {
-	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (SELECT e.*, count(s.source) evidence_count FROM entities e JOIN source_entities s ON (s.owner,s.entity)=(e.owner,e.id) WHERE e.owner=$1 AND s.relationship<>'excluded' GROUP BY e.id ORDER BY e.kind,e.name LIMIT 100)x`, uid(r))
+	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'),'[]') FROM (SELECT ent.*, count(DISTINCT x.source) evidence_count FROM entities ent JOIN source_entities x ON (x.owner,x.entity)=(ent.owner,ent.id) JOIN sources src ON (src.owner,src.id)=(x.owner,x.source) WHERE ent.owner=$1 AND NOT src.suppressed AND `+activeRelationship+` GROUP BY ent.id ORDER BY ent.kind,ent.name LIMIT 100)e`, uid(r))
 }
 func (a *app) createPreference(w http.ResponseWriter, r *http.Request) {
 	var p struct{ Statement string }

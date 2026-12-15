@@ -55,7 +55,7 @@ try{
   await writeFile(join(dir,"Dockerfile"),'FROM continuum-coding:local\nCOPY mock.mjs /opt/continuum/mock.mjs\nCMD ["node","/opt/continuum/mock.mjs"]\n');
   command("docker",["build","-q","-t",image,dir]);
   runner=spawn(process.execPath,[new URL("host.mjs",import.meta.url).pathname],{
-    stdio:"inherit",env:{...process.env,CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo}),CODING_IMAGE:image,
+    stdio:"inherit",env:{...process.env,CODING_RUNNER_MODE:"docker",CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo}),CODING_IMAGE:image,
     CONTINUUM_CODEX_MODEL:"fixture",CONTINUUM_CLAUDE_MODEL:"fixture",OPENAI_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture"},
   });
   runnerExit=new Promise(resolve=>runner.once("close",resolve));
