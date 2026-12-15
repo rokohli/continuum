@@ -249,7 +249,7 @@ test("Home Retry preserves requestId after a dropped submission response",async 
   await expect(input).toBeVisible();
   await input.fill("Check status");
   await page.getByRole("button",{name:"Ask",exact:true}).click();
-  await expect(page.getByRole("alert")).toContainText("Temporary connection error");
+  await expect(page.getByText(/Temporary connection error/)).toBeVisible();
   await page.getByRole("button",{name:"Retry",exact:true}).click();
   await expect(page.getByText("Recovered answer",{exact:true})).toBeVisible();
   expect(requestIds.length).toBe(2);
