@@ -225,3 +225,33 @@ test("draft thread reply actions remain active after promoting to a saved thread
   await expect(page.getByRole("article",{name:"Action review"})).toBeVisible();
   await expect(page.getByText("Start working on Atlas parser.")).toBeVisible();
 });
+
+test("Home Retry preserves requestId after a dropped submission response",async ({page})=>{
+  const threadId="11111111-1111-4111-8111-111111111111";
+  const requestIds:string[]=[];
+  let attempts=0;
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"retry@example.test"}});
+    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/turns")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/turn"&&route.request().method()==="POST"){
+      const body=route.request().postDataJSON() as {requestId?:string};
+      if(body.requestId)requestIds.push(body.requestId);
+      attempts++;
+      if(attempts===1)return route.fulfill({status:503,json:{error:"Temporary connection error"}});
+      return route.fulfill({json:{answer:"Recovered answer",turnId:1,thread:{id:threadId,title:"Retry test",turn_count:1}}});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:url.pathname==="/api/settings"?{}:[]});
+  });
+  await page.goto("/");
+  const input=page.getByLabel("Ask Continuum");
+  await expect(input).toBeVisible();
+  await input.fill("Check status");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page.getByRole("alert")).toContainText("Temporary connection error");
+  await page.getByRole("button",{name:"Retry",exact:true}).click();
+  await expect(page.getByText("Recovered answer",{exact:true})).toBeVisible();
+  expect(requestIds.length).toBe(2);
+  expect(requestIds[0]).toBe(requestIds[1]);
+});

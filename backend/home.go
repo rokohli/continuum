@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"hash/fnv"
 	"io"
 	"maps"
 	"math/big"
@@ -14,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -116,22 +116,12 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	in.disclosureVersions = map[string]string{}
 	selector := in.Thread
 	if in.RequestID != "" && (!in.Hosted || in.CloudApproval != "") {
-		lockConn, lockErr := a.db.Acquire(ctx)
+		releaseFlight, lockErr := a.acquireHomeRequest(ctx, owner, in.RequestID)
 		if lockErr != nil {
 			internal(w, lockErr)
 			return
 		}
-		defer lockConn.Release()
-		lockKey := homeRequestLockKey(owner, in.RequestID)
-		if _, lockErr = lockConn.Exec(ctx, "SELECT pg_advisory_lock($1)", lockKey); lockErr != nil {
-			internal(w, lockErr)
-			return
-		}
-		defer func() {
-			unlockCtx, cancelUnlock := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancelUnlock()
-			_, _ = lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", lockKey)
-		}()
+		defer releaseFlight()
 		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
 		if findErr != nil {
 			internal(w, findErr)
@@ -368,10 +358,43 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	finish(homeReply{assistantReply: assistantReply{Answer: lastFailure}})
 }
 
-func homeRequestLockKey(owner, requestID string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("home_req:" + owner + ":" + requestID))
-	return int64(h.Sum64())
+var homeGateInitMu sync.Mutex
+
+func (a *app) homeGate() *homeFlightGate {
+	homeGateInitMu.Lock()
+	defer homeGateInitMu.Unlock()
+	if a.homeFlights == nil {
+		a.homeFlights = &homeFlightGate{flights: map[string]*homeRequestFlight{}}
+	}
+	return a.homeFlights
+}
+
+func (a *app) acquireHomeRequest(ctx context.Context, owner, requestID string) (func(), error) {
+	gate := a.homeGate()
+	key := owner + "\x00" + requestID
+	for {
+		gate.mu.Lock()
+		existing := gate.flights[key]
+		if existing == nil {
+			flight := &homeRequestFlight{done: make(chan struct{})}
+			gate.flights[key] = flight
+			gate.mu.Unlock()
+			return func() {
+				gate.mu.Lock()
+				if gate.flights[key] == flight {
+					delete(gate.flights, key)
+				}
+				gate.mu.Unlock()
+				close(flight.done)
+			}, nil
+		}
+		gate.mu.Unlock()
+		select {
+		case <-existing.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (a *app) findHomeTurnByRequest(ctx context.Context, owner, requestID string) (string, int64, assistantThread, homeReply, bool, error) {

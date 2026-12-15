@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,11 +29,21 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
+type homeRequestFlight struct {
+	done chan struct{}
+}
+
+type homeFlightGate struct {
+	mu      sync.Mutex
+	flights map[string]*homeRequestFlight
+}
+
 type app struct {
 	db                *pgxpool.Pool
 	key               cipher.AEAD
 	origin, apiOrigin string
 	client            *http.Client
+	homeFlights       *homeFlightGate
 }
 
 func env(key, fallback string) string {
