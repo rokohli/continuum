@@ -1157,6 +1157,7 @@ func calendarID(id string) string { return strings.ReplaceAll(id, "-", "") }
 type effect struct {
 	ref    string
 	result map[string]any
+	synced *source
 }
 
 func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
@@ -1254,7 +1255,18 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			!start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
 			return effect{}, errors.New("Calendar event fields differ from the approved payload")
 		}
-		return effect{ref: v.ID, result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink}}, nil
+		title := v.Summary
+		if title == "" {
+			title = "Calendar event"
+		}
+		return effect{
+			ref:    v.ID,
+			result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink},
+			synced: &source{
+				ID: p.Calendar + ":" + v.ID, Kind: "event", Title: title, Body: strings.TrimSpace(v.Description), URL: v.HTMLLink, At: start,
+				Meta: metadata{Calendar: p.Calendar, State: v.Status, Start: p.Start, End: p.End, People: actual},
+			},
+		}, nil
 	case "calendar.delete":
 		var v struct {
 			ID, Status, HTMLLink string
@@ -1267,24 +1279,56 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				(access.AccessRole != "owner" && access.AccessRole != "writer") {
 				return effect{}, errors.New("Access to the approved calendar could not be verified")
 			}
-			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar"}}, nil
+			return effect{
+				ref:    p.EventID,
+				result: map[string]any{"verification": "Event was deleted from the selected calendar"},
+				synced: &source{ID: p.Calendar + ":" + p.EventID, Deleted: true},
+			}, nil
 		}
 		if err != nil {
 			return effect{}, err
 		}
 		if v.ID == p.EventID && v.Status == "cancelled" {
-			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink}}, nil
+			return effect{
+				ref:    p.EventID,
+				result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink},
+				synced: &source{ID: p.Calendar + ":" + p.EventID, Kind: "event", Title: "Cancelled calendar event", Meta: metadata{Calendar: p.Calendar, State: "cancelled"}},
+			}, nil
 		}
 		return effect{}, errors.New("Calendar event still exists")
 	case "github.issue", "github.comment":
 		root := ghBase + "/repos/" + p.Repository + "/issues"
 		type receipt struct {
-			ID          int64
-			Number      int
-			Body, Title string
-			HTMLURL     string    `json:"html_url"`
-			IssueURL    string    `json:"issue_url"`
-			PullRequest *struct{} `json:"pull_request"`
+			ID               int64
+			Number           int
+			Body, Title      string
+			State, UpdatedAt string
+			User             struct{ Login string }
+			HTMLURL          string    `json:"html_url"`
+			IssueURL         string    `json:"issue_url"`
+			PullRequest      *struct{} `json:"pull_request"`
+		}
+		githubSource := func(v receipt) *source {
+			at, _ := time.Parse(time.RFC3339, v.UpdatedAt)
+			if r.Tool == "github.comment" {
+				var people []string
+				if v.User.Login != "" {
+					people = []string{"github:" + v.User.Login}
+				}
+				return &source{
+					ID: fmt.Sprintf("%s:/issues/comments:%d", p.Repository, v.ID), Kind: "comment", Title: p.Repository + " discussion",
+					Body: v.Body, URL: v.HTMLURL, At: at, Meta: metadata{Repository: p.Repository, People: people},
+				}
+			}
+			state := v.State
+			if state == "" {
+				state = "open"
+			}
+			number := fmt.Sprint(v.Number)
+			return &source{
+				ID: p.Repository + "#" + number, Kind: "issue", Title: v.Title, Body: v.Body, URL: v.HTMLURL, At: at,
+				Meta: metadata{Repository: p.Repository, Number: number, State: state},
+			}
 		}
 		matchRef := func(v receipt) string {
 			if v.ID <= 0 || v.Body != p.Body+"\n\n"+marker(r.ID) {
@@ -1310,7 +1354,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, e
 			}
 			if matchRef(v) == r.Ref {
-				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}}, nil
+				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}, githubSource(v)}, nil
 			}
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
@@ -1356,7 +1400,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, err
 			}
 			if ref := matchRef(candidate); ref != "" {
-				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
+				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}, githubSource(candidate)}, nil
 			}
 		}
 	}

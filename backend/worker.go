@@ -625,6 +625,19 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			return err
 		}
 	}
+	if state == "verified" && result.synced != nil && r.Connection != "" {
+		var connProvider, zone string
+		syncErr := tx.QueryRow(ctx, `SELECT c.provider,coalesce(u.settings->>'timezone','UTC')
+ FROM connections c JOIN users u ON u.id=c.owner WHERE c.owner=$1 AND c.id=$2`, r.Owner, r.Connection).Scan(&connProvider, &zone)
+		if syncErr != nil && !errors.Is(syncErr, pgx.ErrNoRows) {
+			return syncErr
+		}
+		if syncErr == nil && connProvider != "" && connProvider != "demo" {
+			if err = ingest(ctx, tx, r.Owner, r.Connection, connProvider, zone, *result.synced); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, r.Owner, r.Tool+" • "+state); err != nil {
 		return err
 	}
