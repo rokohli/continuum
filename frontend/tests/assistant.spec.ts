@@ -527,3 +527,29 @@ test("Threads save independent conversations and clear only the selected one", a
   await expect(page.getByRole("listitem").filter({hasText:first})).toBeVisible();
   await expect(page.getByText(second,{exact:true})).toHaveCount(0);
 });
+
+test("Home Retry preserves requestId after a dropped submission response", async ({page})=>{
+  const threadId="11111111-1111-4111-8111-111111111111";
+  const requestIds:string[]=[];
+  let attempts=0;
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"retry@example.test"}});
+    if(url.pathname==="/api/assistant/turn"){
+      const body=route.request().postDataJSON() as {requestId?:string};
+      if(body.requestId)requestIds.push(body.requestId);
+      attempts++;
+      if(attempts===1)return route.fulfill({status:503,json:{error:"Temporary connection error"}});
+      return route.fulfill({json:{answer:"Recovered answer",turnId:1,thread:{id:threadId,title:"Retry test"}}});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:[]});
+  });
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Check status");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page.getByRole("alert")).toContainText("Temporary connection error");
+  await page.getByRole("button",{name:"Retry",exact:true}).click();
+  await expect(page.getByText("Recovered answer",{exact:true})).toBeVisible();
+  expect(requestIds.length).toBe(2);
+  expect(requestIds[0]).toBe(requestIds[1]);
+});

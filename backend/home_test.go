@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1428,5 +1431,79 @@ func TestHomeContinuityRetryProjectSwitchAndRevokedSource(t *testing.T) {
 		if err := json.Unmarshal([]byte(rawJSON), &payload); err == nil && len(payload.History) > 8 {
 			t.Fatalf("expected bounded model history <=8, got %d", len(payload.History))
 		}
+	}
+}
+
+func TestHomeConcurrentRetryExecutesSideEffectsOnce(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var modelCalls atomic.Int32
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			if modelCalls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-04T15:00:00Z","timezone":"UTC"},"durationMinutes":30}]}`), nil
+		default:
+			return nil, nil
+		}
+	})
+
+	type outcome struct {
+		status int
+		body   []byte
+	}
+	resA := make(chan outcome, 1)
+	resB := make(chan outcome, 1)
+	payload, _ := json.Marshal(homeInput{Message: "Schedule Review Atlas", Thread: "new", RequestID: "concurrent-req-1"})
+	cookie := f.user.cookie
+	handler := f.user.handler
+	send := func(ch chan outcome) {
+		req := httptest.NewRequest("POST", "http://localhost:3000/api/assistant/turn", bytes.NewReader(payload))
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.AddCookie(&http.Cookie{Name: "continuum_session", Value: cookie})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		ch <- outcome{rec.Code, rec.Body.Bytes()}
+	}
+
+	go send(resA)
+	<-entered
+	go send(resB)
+	time.Sleep(150 * time.Millisecond)
+	close(release)
+
+	outA := <-resA
+	outB := <-resB
+	if outA.status != 200 || outB.status != 200 {
+		t.Fatalf("expected 200 from both concurrent retries, got A=%d(%s) B=%d(%s)", outA.status, outA.body, outB.status, outB.body)
+	}
+	var replyA, replyB homeReply
+	f.check(json.Unmarshal(outA.body, &replyA))
+	f.check(json.Unmarshal(outB.body, &replyB))
+	if got := modelCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 model invocation across concurrent retries, got %d", got)
+	}
+	if replyA.Workflow == "" || replyA.Workflow != replyB.Workflow || replyA.TurnID != replyB.TurnID {
+		t.Fatalf("expected identical workflow and turn IDs, got A=%+v B=%+v", replyA, replyB)
+	}
+	var wfCount, turnCount int
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT count(*) FROM workflows WHERE owner=$1`, f.user.owner).Scan(&wfCount))
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT count(*) FROM home_turns WHERE owner=$1`, f.user.owner).Scan(&turnCount))
+	if wfCount != 1 || turnCount != 1 {
+		t.Fatalf("expected 1 workflow and 1 turn row, got workflows=%d turns=%d", wfCount, turnCount)
 	}
 }

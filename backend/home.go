@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"io"
 	"maps"
 	"math/big"
@@ -114,6 +115,39 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	var hosted *homeCheckpoint
 	in.disclosureVersions = map[string]string{}
 	selector := in.Thread
+	if in.RequestID != "" && (!in.Hosted || in.CloudApproval != "") {
+		lockConn, lockErr := a.db.Acquire(ctx)
+		if lockErr != nil {
+			internal(w, lockErr)
+			return
+		}
+		defer lockConn.Release()
+		lockKey := homeRequestLockKey(owner, in.RequestID)
+		if _, lockErr = lockConn.Exec(ctx, "SELECT pg_advisory_lock($1)", lockKey); lockErr != nil {
+			internal(w, lockErr)
+			return
+		}
+		defer func() {
+			unlockCtx, cancelUnlock := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelUnlock()
+			_, _ = lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", lockKey)
+		}()
+		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
+		if findErr != nil {
+			internal(w, findErr)
+			return
+		}
+		if found {
+			if storedQ != in.Message ||
+				(in.Thread != "" && in.Thread != "new" && in.Thread != prevThread.ID) ||
+				(in.Project != "" && in.Project != prevThread.Project) {
+				fail(w, 409, "Request ID was already used for a different Home turn")
+				return
+			}
+			encode(w, 200, prevReply)
+			return
+		}
+	}
 	if in.Hosted && cfg.Inference != "off" {
 		hosted, err = a.openHomeCheckpoint(owner, cfg, in, started)
 		if err != nil {
@@ -130,23 +164,6 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		title = strings.Join(strings.Fields(in.Message), " ")
 		if chars := []rune(title); len(chars) > 64 {
 			title = strings.TrimSpace(string(chars[:63])) + "…"
-		}
-	}
-	if hosted == nil && in.RequestID != "" {
-		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
-		if findErr != nil {
-			internal(w, findErr)
-			return
-		}
-		if found {
-			if storedQ != in.Message ||
-				(in.Thread != "" && in.Thread != "new" && in.Thread != prevThread.ID) ||
-				(in.Project != "" && in.Project != prevThread.Project) {
-				fail(w, 409, "Request ID was already used for a different Home turn")
-				return
-			}
-			encode(w, 200, prevReply)
-			return
 		}
 	}
 	thread, err := a.resolveAssistantThread(ctx, owner, selector, title, in.Project)
@@ -349,6 +366,12 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		lastFailure = "I reached the limit for this request. Tell me which part you want me to continue with."
 	}
 	finish(homeReply{assistantReply: assistantReply{Answer: lastFailure}})
+}
+
+func homeRequestLockKey(owner, requestID string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("home_req:" + owner + ":" + requestID))
+	return int64(h.Sum64())
 }
 
 func (a *app) findHomeTurnByRequest(ctx context.Context, owner, requestID string) (string, int64, assistantThread, homeReply, bool, error) {

@@ -139,6 +139,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
   const [savingPolicy,setSavingPolicy] = useState(false);
   const policyMenu=useRef<HTMLDetailsElement>(null);
   const [problem,setProblem] = useState("");
+  const [failedRequest,setFailedRequest] = useState<HomeRequest>();
   const [composerHint,setComposerHint] = useState("");
   const [hosted,setHosted] = useState(false);
   const [showContext,setShowContext] = useState(false);
@@ -166,6 +167,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     if(preparing.current)return;
     setQuestion(initialQuestion);
     setProblem("");
+    setFailedRequest(undefined);
     setHosted(false);
     setCloudReview(undefined);
     setShowContext(false);
@@ -247,6 +249,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     preparing.current = true;
     setBusy(true);
     setProblem("");
+    setFailedRequest(undefined);
     setCloudReview(undefined);
     try {
       const reply = await api<HomeReply>("assistant/turn","POST",request);
@@ -285,6 +288,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
       if(reply.thread&&reply.turnId)onSavedThread(reply.thread);
     } catch (e) {
       setProblem(e instanceof Error?e.message:"The request could not be completed.");
+      setFailedRequest(request);
     } finally {
       preparing.current = false;
       setBusy(false);
@@ -308,6 +312,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
   async function clearConversation() {
     if (preparing.current) return;
     setProblem("");
+    setFailedRequest(undefined);
     setCloudReview(undefined);
     try {
       if (onClear) await onClear();
@@ -461,7 +466,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
         </div>
       </section>}
       {busy&&<p role="status" className="conversation-progress muted"><span aria-hidden="true"/> Working on your request…</p>}
-      {problem&&<p role="alert" className="conversation-progress form-error">{problem}</p>}
+      {problem&&<p role="alert" className="conversation-progress form-error">{problem}{failedRequest&&<> <Button type="button" variant="ghost" disabled={offline||busy} onClick={()=>void submitHome(failedRequest)}>Retry</Button></>}</p>}
     </div>}
     <div className="conversation-footer">
       {!thread&&<div className="composer-shortcuts" aria-label="Suggested prompts">
