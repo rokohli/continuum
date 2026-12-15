@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -114,6 +115,29 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	var hosted *homeCheckpoint
 	in.disclosureVersions = map[string]string{}
 	selector := in.Thread
+	if in.RequestID != "" && (!in.Hosted || in.CloudApproval != "") {
+		releaseFlight, lockErr := a.acquireHomeRequest(ctx, owner, in.RequestID)
+		if lockErr != nil {
+			internal(w, lockErr)
+			return
+		}
+		defer releaseFlight()
+		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
+		if findErr != nil {
+			internal(w, findErr)
+			return
+		}
+		if found {
+			if storedQ != in.Message ||
+				(in.Thread != "" && in.Thread != "new" && in.Thread != prevThread.ID) ||
+				(in.Project != "" && in.Project != prevThread.Project) {
+				fail(w, 409, "Request ID was already used for a different Home turn")
+				return
+			}
+			encode(w, 200, prevReply)
+			return
+		}
+	}
 	if in.Hosted && cfg.Inference != "off" {
 		hosted, err = a.openHomeCheckpoint(owner, cfg, in, started)
 		if err != nil {
@@ -130,23 +154,6 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		title = strings.Join(strings.Fields(in.Message), " ")
 		if chars := []rune(title); len(chars) > 64 {
 			title = strings.TrimSpace(string(chars[:63])) + "…"
-		}
-	}
-	if hosted == nil && in.RequestID != "" {
-		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
-		if findErr != nil {
-			internal(w, findErr)
-			return
-		}
-		if found {
-			if storedQ != in.Message ||
-				(in.Thread != "" && in.Thread != "new" && in.Thread != prevThread.ID) ||
-				(in.Project != "" && in.Project != prevThread.Project) {
-				fail(w, 409, "Request ID was already used for a different Home turn")
-				return
-			}
-			encode(w, 200, prevReply)
-			return
 		}
 	}
 	thread, err := a.resolveAssistantThread(ctx, owner, selector, title, in.Project)
@@ -349,6 +356,45 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		lastFailure = "I reached the limit for this request. Tell me which part you want me to continue with."
 	}
 	finish(homeReply{assistantReply: assistantReply{Answer: lastFailure}})
+}
+
+var homeGateInitMu sync.Mutex
+
+func (a *app) homeGate() *homeFlightGate {
+	homeGateInitMu.Lock()
+	defer homeGateInitMu.Unlock()
+	if a.homeFlights == nil {
+		a.homeFlights = &homeFlightGate{flights: map[string]*homeRequestFlight{}}
+	}
+	return a.homeFlights
+}
+
+func (a *app) acquireHomeRequest(ctx context.Context, owner, requestID string) (func(), error) {
+	gate := a.homeGate()
+	key := owner + "\x00" + requestID
+	for {
+		gate.mu.Lock()
+		existing := gate.flights[key]
+		if existing == nil {
+			flight := &homeRequestFlight{done: make(chan struct{})}
+			gate.flights[key] = flight
+			gate.mu.Unlock()
+			return func() {
+				gate.mu.Lock()
+				if gate.flights[key] == flight {
+					delete(gate.flights, key)
+				}
+				gate.mu.Unlock()
+				close(flight.done)
+			}, nil
+		}
+		gate.mu.Unlock()
+		select {
+		case <-existing.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (a *app) findHomeTurnByRequest(ctx context.Context, owner, requestID string) (string, int64, assistantThread, homeReply, bool, error) {
