@@ -17,7 +17,7 @@ type Answer = {answer:string; status?:string; citations?:Source[]; results?:Sour
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
 type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string; turnId?:number; thread?:AssistantThread;
   cloudDisclosure?:{endpoint:string;payload:string;token:string}; continuation?:string};
-type HomeRequest = {message:string;thread:string;project?:string;workflow?:string;replyTo?:number;hosted:boolean;
+type HomeRequest = {message:string;thread:string;project?:string;workflow?:string;replyTo?:number;requestId?:string;hosted:boolean;
   continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Agents", threads:"Open Threads", prepare:"Open Prepare", coding:"Open coding sessions",
@@ -237,7 +237,8 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     const previous=turns.findLast(turn=>turn.turnId!==undefined);
     const replyTo=previous?.clarification?previous.turnId:undefined;
     setHosted(false);
-    await submitHome({message:prompt,thread:threadId??"new",project:threadId?undefined:projectScope,workflow,replyTo,
+    const requestId=typeof crypto!=="undefined"&&typeof crypto.randomUUID==="function"?crypto.randomUUID():undefined;
+    await submitHome({message:prompt,thread:threadId??"new",project:threadId?undefined:projectScope,workflow,replyTo,requestId,
       hosted:hosted&&settings?.inference==="cloud"});
   }
 

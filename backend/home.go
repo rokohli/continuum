@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -21,6 +22,7 @@ import (
 type homeInput struct {
 	Message, RecentEntity, Workflow  string
 	Thread, ThreadID, Project, Title string
+	RequestID                        string
 	History                          []homeExchange
 	ReplyTo                          int64
 	CloudConsent                     bool
@@ -45,6 +47,7 @@ type homeReply struct {
 	Thread       *assistantThread  `json:"thread,omitempty"`
 	TurnID       int64             `json:"turnId,omitempty"`
 	historyScope string
+	requestID    string
 	checklist    *homeChecklistFollowup
 }
 type homeChecklistFollowup struct {
@@ -81,11 +84,13 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	in.Message = strings.TrimSpace(in.Message)
 	in.Project = strings.ToLower(in.Project)
 	in.Title = strings.TrimSpace(in.Title)
+	in.RequestID = strings.TrimSpace(in.RequestID)
 	if in.Thread == "" {
 		in.Thread = in.ThreadID
 	}
 	if in.Thread != "" && in.Thread != "new" && !uuidRE.MatchString(in.Thread) ||
-		in.Project != "" && !uuidRE.MatchString(in.Project) || !validThreadTitle(in.Title) {
+		in.Project != "" && !uuidRE.MatchString(in.Project) || !validThreadTitle(in.Title) ||
+		len(in.RequestID) > 120 || strings.ContainsFunc(in.RequestID, unicode.IsControl) {
 		fail(w, 400, "Choose a valid thread, project, and title")
 		return
 	}
@@ -127,6 +132,23 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			title = strings.TrimSpace(string(chars[:63])) + "…"
 		}
 	}
+	if hosted == nil && in.RequestID != "" {
+		storedQ, _, prevThread, prevReply, found, findErr := a.findHomeTurnByRequest(ctx, owner, in.RequestID)
+		if findErr != nil {
+			internal(w, findErr)
+			return
+		}
+		if found {
+			if storedQ != in.Message ||
+				(in.Thread != "" && in.Thread != "new" && in.Thread != prevThread.ID) ||
+				(in.Project != "" && in.Project != prevThread.Project) {
+				fail(w, 409, "Request ID was already used for a different Home turn")
+				return
+			}
+			encode(w, 200, prevReply)
+			return
+		}
+	}
 	thread, err := a.resolveAssistantThread(ctx, owner, selector, title, in.Project)
 	if threadError(w, err) {
 		return
@@ -139,6 +161,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		hosted.ThreadID = thread.ID
 	}
 	finish := func(reply homeReply) {
+		reply.requestID = in.RequestID
 		a.finishHomeTurn(w, ctx, owner, thread, in.Message, reply)
 	}
 	if cfg.Inference == "off" {
@@ -328,12 +351,37 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	finish(homeReply{assistantReply: assistantReply{Answer: lastFailure}})
 }
 
+func (a *app) findHomeTurnByRequest(ctx context.Context, owner, requestID string) (string, int64, assistantThread, homeReply, bool, error) {
+	var question string
+	var turnID int64
+	var thread assistantThread
+	var raw []byte
+	err := a.db.QueryRow(ctx, `SELECT h.question,h.id,t.id,t.title,coalesce(t.project::text,''),h.reply
+ FROM home_turns h JOIN assistant_threads t ON (t.owner,t.id)=(h.owner,h.thread_id)
+ WHERE h.owner=$1 AND h.reply->>'request_id'=$2 ORDER BY h.id DESC LIMIT 1`, owner, requestID).
+		Scan(&question, &turnID, &thread.ID, &thread.Title, &thread.Project, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", 0, assistantThread{}, homeReply{}, false, nil
+	}
+	if err != nil {
+		return "", 0, assistantThread{}, homeReply{}, false, err
+	}
+	var reply homeReply
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return "", 0, assistantThread{}, homeReply{}, false, err
+	}
+	reply.TurnID = turnID
+	reply.Thread = &thread
+	return question, turnID, thread, reply, true, nil
+}
+
 func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner string, thread assistantThread, question string, reply homeReply) {
 	raw, err := json.Marshal(struct {
 		homeReply
 		HistoryScope string                 `json:"history_scope,omitempty"`
+		RequestID    string                 `json:"request_id,omitempty"`
 		Checklist    *homeChecklistFollowup `json:"checklist_followup,omitempty"`
-	}{reply, reply.historyScope, reply.checklist})
+	}{reply, reply.historyScope, reply.requestID, reply.checklist})
 	if err != nil {
 		internal(w, err)
 		return
@@ -344,6 +392,42 @@ func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner s
 		return
 	}
 	defer tx.Rollback(ctx)
+	if reply.requestID != "" {
+		if err = lockOwner(ctx, tx, owner); err != nil {
+			internal(w, err)
+			return
+		}
+		var existingID int64
+		var existingRaw []byte
+		var existingQuestion string
+		var existingThread assistantThread
+		findErr := tx.QueryRow(ctx, `SELECT h.question,h.id,t.id,t.title,coalesce(t.project::text,''),h.reply
+ FROM home_turns h JOIN assistant_threads t ON (t.owner,t.id)=(h.owner,h.thread_id)
+ WHERE h.owner=$1 AND h.reply->>'request_id'=$2 ORDER BY h.id DESC LIMIT 1`, owner, reply.requestID).
+			Scan(&existingQuestion, &existingID, &existingThread.ID, &existingThread.Title, &existingThread.Project, &existingRaw)
+		if findErr == nil {
+			if existingQuestion != question {
+				fail(w, 409, "Request ID was already used for a different Home turn")
+				return
+			}
+			var existingReply homeReply
+			if err = json.Unmarshal(existingRaw, &existingReply); err != nil {
+				internal(w, err)
+				return
+			}
+			existingReply.TurnID = existingID
+			existingReply.Thread = &existingThread
+			if err = tx.Commit(ctx); err != nil {
+				internal(w, err)
+				return
+			}
+			encode(w, 200, existingReply)
+			return
+		} else if !errors.Is(findErr, pgx.ErrNoRows) {
+			internal(w, findErr)
+			return
+		}
+	}
 	err = tx.QueryRow(ctx, `WITH touched AS (
  UPDATE assistant_threads SET updated_at=now() WHERE owner=$1 AND id=$2 RETURNING id,title,project
  ), saved AS (
@@ -409,19 +493,55 @@ func homeHistoryScope(state []byte, scope searchContext) string {
 	return digest(append(bytes.Clone(state), project...))
 }
 
+func homeTurnSourceIDs(citationsRaw, resultsRaw []byte) []string {
+	var seen []string
+	for _, raw := range [][]byte{citationsRaw, resultsRaw} {
+		var items []struct{ ID string }
+		if len(raw) == 0 || json.Unmarshal(raw, &items) != nil {
+			continue
+		}
+		for _, item := range items {
+			id := strings.ToLower(strings.TrimSpace(item.ID))
+			if uuidRE.MatchString(id) && !slices.Contains(seen, id) {
+				seen = append(seen, id)
+			}
+		}
+	}
+	return seen
+}
+
+func (a *app) homeCitationsActive(ctx context.Context, owner string, sourceIDs, projectIDs []string) (bool, error) {
+	if len(sourceIDs) == 0 {
+		return true, nil
+	}
+	var active int
+	err := a.db.QueryRow(ctx, `SELECT count(*) FROM sources s
+ WHERE s.owner=$1 AND s.id=ANY($2::uuid[]) AND NOT s.suppressed
+ AND (coalesce(cardinality($3::uuid[]),0)=0 OR NOT EXISTS(
+  SELECT 1 FROM source_entities ex WHERE (ex.owner,ex.source)=(s.owner,s.id)
+  AND ex.entity=ANY($3::uuid[]) AND ex.relationship='excluded'))`, owner, sourceIDs, projectIDs).Scan(&active)
+	return err == nil && active == len(sourceIDs), err
+}
+
 func (a *app) homeModelHistory(ctx context.Context, owner string, thread assistantThread, state []byte, current searchContext) ([]homeExchange, bool, error) {
 	type savedExchange struct {
 		homeExchange
-		scope string
+		scope     string
+		sourceIDs []string
 	}
-	rows, err := a.db.Query(ctx, `SELECT question,coalesce(reply->>'answer',''),coalesce(reply->>'history_scope','')
+	rows, err := a.db.Query(ctx, `SELECT question,coalesce(reply->>'answer',''),coalesce(reply->>'history_scope',''),
+ coalesce(reply->'citations','[]'::jsonb),coalesce(reply->'results','[]'::jsonb)
  FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 AND thread_id=$2 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner, thread.ID)
 	if err != nil {
 		return nil, false, err
 	}
 	saved, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (savedExchange, error) {
 		var item savedExchange
-		err := row.Scan(&item.Question, &item.Answer, &item.scope)
+		var citationsRaw, resultsRaw []byte
+		err := row.Scan(&item.Question, &item.Answer, &item.scope, &citationsRaw, &resultsRaw)
+		if err == nil {
+			item.sourceIDs = homeTurnSourceIDs(citationsRaw, resultsRaw)
+		}
 		return item, err
 	})
 	if err != nil {
@@ -440,8 +560,14 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, thread assista
 			// Short follow-ups can inherit a verified prior context. An explicit switch cannot.
 			if item.scope == homeHistoryScope(state, prior) &&
 				(len(current.Projects) == 0 || slices.Equal(current.ids(), prior.ids())) {
-				answer = truncate(item.Answer, 750)
-				inherited = inherited || item.scope != currentScope
+				active, activeErr := a.homeCitationsActive(ctx, owner, item.sourceIDs, prior.ids())
+				if activeErr != nil {
+					return nil, false, activeErr
+				}
+				if active {
+					answer = truncate(item.Answer, 750)
+					inherited = inherited || item.scope != currentScope
+				}
 			}
 		}
 		history = append(history, homeExchange{Question: item.Question, Answer: answer})
