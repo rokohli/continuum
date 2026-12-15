@@ -25,6 +25,7 @@ class ContinuumMCPTest(unittest.TestCase):
                     "scope": scope,
                     "project_id": self.project_id if scope == "project" else "",
                     "project": project_name if scope == "project" else "",
+                    "project_identifier": "org/atlas" if scope == "project" else "",
                 }
             if method == "GET" and path.startswith("/api/agent-memory") and "view=" not in path and "q=" not in path:
                 return 200, {
@@ -146,7 +147,15 @@ class ContinuumMCPTest(unittest.TestCase):
         self.assertEqual(decision_res["result"]["structuredContent"]["state"], "proposed")
 
     def test_project_scoped_token_rejects_foreign_project(self):
-        client, _ = self.make_client(scope="project", project_name="org/atlas")
+        client, calls = self.make_client(scope="project", project_name="Atlas")
+        ok_res = handle_message(client, {
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"query": "arch", "project": "atlas"}},
+        })
+        self.assertFalse(ok_res["result"]["isError"])
+        self.assertTrue(any(f"project={self.project_id}" in path for _, _, path, _, _ in calls))
         err_res = handle_message(client, {
             "jsonrpc": "2.0",
             "id": 6,

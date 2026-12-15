@@ -180,9 +180,9 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	var owner, project, name, agent string
-	err = tx.QueryRow(ctx, `SELECT g.owner,coalesce(g.project::text,''),coalesce(e.name,''),g.agent FROM agent_memory_grants g LEFT JOIN entities e ON (g.owner,g.project)=(e.owner,e.id)
- WHERE g.token_hash=$1 AND g.expires_at>now() FOR SHARE OF g`, digest([]byte(token))).Scan(&owner, &project, &name, &agent)
+	var owner, project, name, identifier, agent string
+	err = tx.QueryRow(ctx, `SELECT g.owner,coalesce(g.project::text,''),coalesce(e.name,''),coalesce(e.identifier,''),g.agent FROM agent_memory_grants g LEFT JOIN entities e ON (g.owner,g.project)=(e.owner,e.id)
+ WHERE g.token_hash=$1 AND g.expires_at>now() FOR SHARE OF g`, digest([]byte(token))).Scan(&owner, &project, &name, &identifier, &agent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 401, "Agent project token expired or was revoked")
 		return
@@ -196,7 +196,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 		if project == "" {
 			scope = "all-projects"
 		}
-		result := map[string]any{"project": name, "project_id": project, "agent": agent, "scope": scope}
+		result := map[string]any{"project": name, "project_id": project, "project_identifier": identifier, "agent": agent, "scope": scope}
 		if r.URL.Query().Get("binding") == "true" {
 			encode(w, 200, result)
 			return
