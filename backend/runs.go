@@ -1226,11 +1226,8 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		return a.verifyGmailSent(ctx, c.Account, tok, r)
 	case "calendar.create":
 		var v struct {
-			ID, Status, HTMLLink string
-			Summary, Description string
-			Start, End           struct{ DateTime time.Time }
-			Attendees            []struct{ Email string }
-			ExtendedProperties   struct{ Private map[string]string }
+			calendarEvent
+			ExtendedProperties struct{ Private map[string]string }
 		}
 		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+calendarID(r.ID), nil, &v)
 		if err != nil {
@@ -1241,6 +1238,8 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		start, startErr := time.Parse(time.RFC3339, p.Start)
 		end, endErr := time.Parse(time.RFC3339, p.End)
+		evStart, evStartErr := time.Parse(time.RFC3339, v.Start.DateTime)
+		evEnd, evEndErr := time.Parse(time.RFC3339, v.End.DateTime)
 		actual := make([]string, 0, len(v.Attendees))
 		approved := make([]string, 0, len(p.Attendees))
 		for _, attendee := range v.Attendees {
@@ -1251,26 +1250,18 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		slices.Sort(actual)
 		slices.Sort(approved)
-		if startErr != nil || endErr != nil || v.Summary != p.Title || v.Description != p.Body ||
-			!start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
+		if startErr != nil || endErr != nil || evStartErr != nil || evEndErr != nil || v.Summary != p.Title || v.Description != p.Body ||
+			!start.Equal(evStart) || !end.Equal(evEnd) || !slices.Equal(actual, approved) {
 			return effect{}, errors.New("Calendar event fields differ from the approved payload")
 		}
-		title := v.Summary
-		if title == "" {
-			title = "Calendar event"
-		}
+		synced := normalizeCalendarEvent(p.Calendar, v.calendarEvent)
 		return effect{
 			ref:    v.ID,
 			result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink},
-			synced: &source{
-				ID: p.Calendar + ":" + v.ID, Kind: "event", Title: title, Body: strings.TrimSpace(v.Description), URL: v.HTMLLink, At: start,
-				Meta: metadata{Calendar: p.Calendar, State: v.Status, Start: p.Start, End: p.End, People: actual},
-			},
+			synced: &synced,
 		}, nil
 	case "calendar.delete":
-		var v struct {
-			ID, Status, HTMLLink string
-		}
+		var v calendarEvent
 		events := calendarBase + "/calendars/" + url.PathEscape(p.Calendar) + "/events"
 		err := a.providerRequest(ctx, tok, "GET", events+"/"+url.PathEscape(p.EventID), nil, &v)
 		if isHTTP(err, http.StatusNotFound) || isHTTP(err, http.StatusGone) {
@@ -1289,46 +1280,43 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			return effect{}, err
 		}
 		if v.ID == p.EventID && v.Status == "cancelled" {
+			synced := normalizeCalendarEvent(p.Calendar, v)
 			return effect{
 				ref:    p.EventID,
 				result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink},
-				synced: &source{ID: p.Calendar + ":" + p.EventID, Kind: "event", Title: "Cancelled calendar event", Meta: metadata{Calendar: p.Calendar, State: "cancelled"}},
+				synced: &synced,
 			}, nil
 		}
 		return effect{}, errors.New("Calendar event still exists")
 	case "github.issue", "github.comment":
 		root := ghBase + "/repos/" + p.Repository + "/issues"
 		type receipt struct {
-			ID               int64
-			Number           int
-			Body, Title      string
-			State, UpdatedAt string
-			User             struct{ Login string }
-			HTMLURL          string    `json:"html_url"`
-			IssueURL         string    `json:"issue_url"`
-			PullRequest      *struct{} `json:"pull_request"`
+			ID          int64
+			Number      int
+			Body, Title string
+			State       string
+			UpdatedAt   string `json:"updated_at"`
+			User        gitUser
+			Assignees   []gitUser
+			HTMLURL     string    `json:"html_url"`
+			IssueURL    string    `json:"issue_url"`
+			PullRequest *struct{} `json:"pull_request"`
 		}
 		githubSource := func(v receipt) *source {
-			at, _ := time.Parse(time.RFC3339, v.UpdatedAt)
 			if r.Tool == "github.comment" {
-				var people []string
-				if v.User.Login != "" {
-					people = []string{"github:" + v.User.Login}
-				}
-				return &source{
-					ID: fmt.Sprintf("%s:/issues/comments:%d", p.Repository, v.ID), Kind: "comment", Title: p.Repository + " discussion",
-					Body: v.Body, URL: v.HTMLURL, At: at, Meta: metadata{Repository: p.Repository, People: people},
-				}
+				s := normalizeGitHubComment(p.Repository, "/issues/comments", "discussion", gitComment{
+					ID: v.ID, Body: v.Body, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, User: v.User,
+				})
+				return &s
 			}
 			state := v.State
 			if state == "" {
 				state = "open"
 			}
-			number := fmt.Sprint(v.Number)
-			return &source{
-				ID: p.Repository + "#" + number, Kind: "issue", Title: v.Title, Body: v.Body, URL: v.HTMLURL, At: at,
-				Meta: metadata{Repository: p.Repository, Number: number, State: state},
-			}
+			s := normalizeGitHubIssue(p.Repository, c.Account, gitIssue{
+				Number: v.Number, Title: v.Title, Body: v.Body, State: state, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, Assignees: v.Assignees,
+			})
+			return &s
 		}
 		matchRef := func(v receipt) string {
 			if v.ID <= 0 || v.Body != p.Body+"\n\n"+marker(r.ID) {

@@ -327,6 +327,40 @@ func (g gmailConnector) sync(ctx context.Context, c connection, tok string) (syn
 	return b, nil
 }
 
+func normalizeCalendarEvent(calendar string, e calendarEvent) source {
+	s := source{ID: calendar + ":" + e.ID, Kind: "event", Title: e.Summary, Body: strings.TrimSpace(e.Description + "\n" + e.Location), URL: e.HTMLLink,
+		Meta: metadata{Calendar: calendar, State: e.Status, Thread: e.RecurringEventID, Recurrence: e.Recurrence, CalendarFree: e.Transparency == "transparent"}}
+	if s.Title == "" {
+		s.Title = "Calendar event"
+	}
+	if e.Status == "cancelled" {
+		s.Title = "Cancelled calendar event"
+		s.Body = ""
+		s.URL = ""
+	}
+	s.Meta.Start = e.Start.DateTime
+	if s.Meta.Start == "" {
+		s.Meta.Start = e.Start.Date
+	}
+	s.Meta.End = e.End.DateTime
+	if s.Meta.End == "" {
+		s.Meta.End = e.End.Date
+	}
+	s.At, _ = time.Parse(time.RFC3339, s.Meta.Start)
+	if s.At.IsZero() {
+		s.At, _ = time.Parse("2006-01-02", s.Meta.Start)
+	}
+	if s.At.IsZero() {
+		s.At, _ = time.Parse(time.RFC3339, e.Updated)
+	}
+	if s.Meta.State != "cancelled" {
+		for _, p := range e.Attendees {
+			s.Meta.People = append(s.Meta.People, p.Email)
+		}
+	}
+	return s
+}
+
 type calendarEvent struct {
 	ID, Summary, Description, Status, HTMLLink, Location, Updated, RecurringEventID, Transparency string
 	Recurrence                                                                                    []string
@@ -404,38 +438,7 @@ func (cc calendarConnector) sync(ctx context.Context, c connection, tok string) 
 				return b, err
 			}
 			for _, e := range list.Items {
-				s := source{ID: calendar + ":" + e.ID, Kind: "event", Title: e.Summary, Body: strings.TrimSpace(e.Description + "\n" + e.Location), URL: e.HTMLLink,
-					Meta: metadata{Calendar: calendar, State: e.Status, Thread: e.RecurringEventID, Recurrence: e.Recurrence, CalendarFree: e.Transparency == "transparent"}}
-				if s.Title == "" {
-					s.Title = "Calendar event"
-				}
-				if e.Status == "cancelled" {
-					s.Title = "Cancelled calendar event"
-					s.Body = ""
-					s.URL = ""
-				}
-
-				s.Meta.Start = e.Start.DateTime
-				if s.Meta.Start == "" {
-					s.Meta.Start = e.Start.Date
-				}
-				s.Meta.End = e.End.DateTime
-				if s.Meta.End == "" {
-					s.Meta.End = e.End.Date
-				}
-				s.At, _ = time.Parse(time.RFC3339, s.Meta.Start)
-				if s.At.IsZero() {
-					s.At, _ = time.Parse("2006-01-02", s.Meta.Start)
-				}
-				if s.At.IsZero() {
-					s.At, _ = time.Parse(time.RFC3339, e.Updated)
-				}
-				if s.Meta.State != "cancelled" {
-					for _, p := range e.Attendees {
-						s.Meta.People = append(s.Meta.People, p.Email)
-					}
-				}
-				b.Sources = append(b.Sources, s)
+				b.Sources = append(b.Sources, normalizeCalendarEvent(calendar, e))
 			}
 			if list.NextPageToken == "" {
 				if list.NextSyncToken == "" {
@@ -451,6 +454,31 @@ func (cc calendarConnector) sync(ctx context.Context, c connection, tok string) 
 		}
 	}
 	return b, nil
+}
+
+func normalizeGitHubIssue(repo, account string, item gitIssue) source {
+	number := strconv.Itoa(item.Number)
+	at, _ := time.Parse(time.RFC3339, item.UpdatedAt)
+	s := source{ID: repo + "#" + number, Kind: "issue", Title: item.Title, Body: item.Body, URL: item.HTMLURL, At: at, Meta: metadata{Repository: repo, Number: number, State: item.State}}
+	for _, p := range item.Assignees {
+		if strings.EqualFold(p.Login, account) {
+			s.Meta.Assigned = true
+		}
+		s.Meta.People = append(s.Meta.People, "github:"+p.Login)
+	}
+	return s
+}
+
+func normalizeGitHubComment(repo, collectionPath, label string, comment gitComment) source {
+	at, _ := time.Parse(time.RFC3339, comment.UpdatedAt)
+	var people []string
+	if comment.User.Login != "" {
+		people = []string{"github:" + comment.User.Login}
+	}
+	return source{
+		ID: fmt.Sprintf("%s:%s:%d", repo, collectionPath, comment.ID), Kind: "comment", Title: repo + " " + label,
+		Body: comment.Body, URL: comment.HTMLURL, At: at, Meta: metadata{Repository: repo, People: people},
+	}
 }
 
 type gitUser struct{ Login string }
@@ -542,17 +570,9 @@ func (g githubConnector) sync(ctx context.Context, c connection, tok string) (sy
 				return b, err
 			}
 			for _, item := range items {
-				number := strconv.Itoa(item.Number)
-				kind := "issue"
-				at, _ := time.Parse(time.RFC3339, item.UpdatedAt)
-				s := source{ID: repo + "#" + number, Kind: kind, Title: item.Title, Body: item.Body, URL: item.HTMLURL, At: at, Meta: metadata{Repository: repo, Number: number, State: item.State}}
-				for _, p := range item.Assignees {
-					if strings.EqualFold(p.Login, c.Account) {
-						s.Meta.Assigned = true
-					}
-					s.Meta.People = append(s.Meta.People, "github:"+p.Login)
-				}
+				s := normalizeGitHubIssue(repo, c.Account, item)
 				if item.PullRequest != nil {
+					number := s.Meta.Number
 					s.Kind = "pull"
 					if item.State == "open" {
 						var pr struct {
@@ -583,9 +603,7 @@ func (g githubConnector) sync(ctx context.Context, c connection, tok string) (sy
 				return b, err
 			}
 			for _, comment := range comments {
-				at, _ := time.Parse(time.RFC3339, comment.UpdatedAt)
-				b.Sources = append(b.Sources, source{ID: fmt.Sprintf("%s:%s:%d", repo, collection.path, comment.ID), Kind: "comment", Title: repo + " " + collection.label,
-					Body: comment.Body, URL: comment.HTMLURL, At: at, Meta: metadata{Repository: repo, People: []string{"github:" + comment.User.Login}}})
+				b.Sources = append(b.Sources, normalizeGitHubComment(repo, collection.path, collection.label, comment))
 			}
 		}
 		commits, err := gitPages[gitCommit](ctx, g.a, tok, root+"/commits", url.Values{"since": {since}})

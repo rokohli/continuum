@@ -1660,8 +1660,26 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	}
 	var calDesc string
 	var ghIssueBody string
+	var commentID = 901
+	var ghCommentBody string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		switch {
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas":
+			return respond(200, `{"full_name":"org/atlas","description":"Atlas repo","html_url":"https://github.com/org/atlas","updated_at":"2030-04-01T10:00:00Z"}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues":
+			return respond(200, `[{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":"Atlas release checklist","body":`+jsonString(ghIssueBody)+`}]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && (r.URL.Path == "/repos/org/atlas/issues/comments" || r.URL.Path == "/repos/org/atlas/pulls/comments"):
+			return respond(200, `[]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/commits":
+			return respond(200, `[]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/7/comments"):
+			var reqBody struct{ Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			ghCommentBody = reqBody.Body
+			return respond(201, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/comments/901":
+			_ = commentID
+			return respond(200, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
 			var reqBody struct{ Title, Body string }
 			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
@@ -1671,9 +1689,9 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 			return respond(200, `{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":"Atlas release checklist","body":`+jsonString(ghIssueBody)+`}`), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			if calView.Ref == "" {
-				return respond(200, `{"items":[]}`), nil
+				return respond(200, `{"items":[],"nextSyncToken":"sync-empty"}`), nil
 			}
-			return respond(200, `{"items":[{"id":`+jsonString(calView.Ref)+`,"status":"confirmed","summary":"Review Atlas","start":{"dateTime":"2030-04-04T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-04T15:30:00Z","timeZone":"UTC"}}]}`), nil
+			return respond(200, `{"items":[{"id":`+jsonString(calView.Ref)+`,"status":"confirmed","summary":"Review Atlas","description":"Verify Atlas launch gates.","start":{"dateTime":"2030-04-04T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-04T15:30:00Z","timeZone":"UTC"}}],"nextSyncToken":"sync-cal-1"}`), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events"):
 			return f.provider(r)
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodDelete:
@@ -1714,16 +1732,19 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 		t.Fatalf("expected 1 ingested calendar source and 1 active memory, got src=%d mem=%d", srcCount, activeMemCount)
 	}
 
-	// Re-ingesting identical Calendar event during periodic sync must not duplicate source or memory rows.
+	// Real calendarConnector.sync on unchanged provider data must create zero duplicate sources or memory revisions.
+	calConnObj, err := f.a.loadConnection(ctx, f.user.owner, calConn)
+	f.check(err)
+	calBatch, err := f.a.connector("calendar").sync(ctx, calConnObj, "cal-tok")
+	f.check(err)
+	cfg, err := f.a.loadSettings(ctx, f.user.owner)
+	f.check(err)
 	tx, err := f.a.db.Begin(ctx)
 	f.check(err)
 	defer tx.Rollback(ctx)
-	startAt, _ := time.Parse(time.RFC3339, "2030-04-04T15:00:00Z")
-	f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
-		ID: calRemote, Kind: "event", Title: "Review Atlas", Body: "Verify Atlas launch gates.",
-		At: startAt,
-		Meta: metadata{Calendar: "primary", State: "confirmed", Start: "2030-04-04T15:00:00Z", End: "2030-04-04T15:30:00Z", People: []string{}},
-	}))
+	for _, s := range calBatch.Sources {
+		f.check(ingestSyncedSource(ctx, tx, f.user.owner, calConn, "calendar", calConnObj.Config, cfg, s))
+	}
 	f.check(tx.Commit(ctx))
 	var totalCalMem int
 	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&srcCount))
@@ -1732,7 +1753,7 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
  WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&totalCalMem))
 	if srcCount != 1 || activeMemCount != 1 || totalCalMem != 1 {
-		t.Fatalf("periodic sync duplicated source or memory: src=%d active=%d total=%d", srcCount, activeMemCount, totalCalMem)
+		t.Fatalf("periodic calendar sync duplicated source or memory: src=%d active=%d total=%d", srcCount, activeMemCount, totalCalMem)
 	}
 
 	// 2. Verified calendar.delete (cancelled status) updates the same source and invalidates the old derived assertion.
@@ -1752,7 +1773,7 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 		t.Fatalf("expected cancelled calendar source + invalidated prior memory, got title=%q invalidated=%d", cancelledTitle, invalidatedCount)
 	}
 
-	// 3. Verified github.issue ingests canonical "org/atlas#7" and periodic sync update supersedes derived memory cleanly.
+	// 3. Verified github.issue ingests canonical "org/atlas#7" with real updated_at, deduplicates on unchanged connector sync, and supersedes on revision.
 	var ghRun struct{ ID, Hash string }
 	f.user.call("POST", "runs", map[string]any{
 		"tool":    "github.issue",
@@ -1761,24 +1782,62 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	f.user.call("POST", "runs/"+ghRun.ID+"/approve", map[string]string{"hash": ghRun.Hash}, 200, nil)
 	f.work()
 
-	var ghSrcCount int
-	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&ghSrcCount))
-	if ghSrcCount != 1 {
-		t.Fatalf("expected 1 ingested github issue source, got %d", ghSrcCount)
+	var ghSrcCount, ghTotalMem int
+	var ghOccurred time.Time
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*), min(occurred_at) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&ghSrcCount, &ghOccurred))
+	if ghSrcCount != 1 || ghOccurred.UTC().Format(time.RFC3339) != "2030-04-01T10:00:00Z" {
+		t.Fatalf("expected 1 ingested github issue with updated_at 2030-04-01T10:00:00Z, got count=%d at=%s", ghSrcCount, ghOccurred.UTC().Format(time.RFC3339))
 	}
+	ghConnObj, err := f.a.loadConnection(ctx, f.user.owner, ghConn)
+	f.check(err)
+	ghBatch, err := f.a.connector("github").sync(ctx, ghConnObj, "gh-tok")
+	f.check(err)
 	tx2, err := f.a.db.Begin(ctx)
 	f.check(err)
 	defer tx2.Rollback(ctx)
-	f.check(ingest(ctx, tx2, f.user.owner, ghConn, "github", "UTC", source{
-		ID: "org/atlas#7", Kind: "issue", Title: "Atlas release checklist", Body: "We decided to cut v2 next Tuesday.",
-		URL: "https://github.com/org/atlas/issues/7", At: startAt, Meta: metadata{Repository: "org/atlas", Number: "7", State: "open"},
-	}))
+	for _, s := range ghBatch.Sources {
+		f.check(ingestSyncedSource(ctx, tx2, f.user.owner, ghConn, "github", ghConnObj.Config, cfg, s))
+	}
 	f.check(tx2.Commit(ctx))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&ghTotalMem))
+	if ghTotalMem != 1 {
+		t.Fatalf("unchanged periodic github sync duplicated memory rows: %d", ghTotalMem)
+	}
+
+	ghIssueBody = "We decided to cut v2 next Tuesday."
+	ghBatch2, err := f.a.connector("github").sync(ctx, ghConnObj, "gh-tok")
+	f.check(err)
+	tx3, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx3.Rollback(ctx)
+	for _, s := range ghBatch2.Sources {
+		f.check(ingestSyncedSource(ctx, tx3, f.user.owner, ghConn, "github", ghConnObj.Config, cfg, s))
+	}
+	f.check(tx3.Commit(ctx))
 	var activeStmt string
 	f.check(f.a.db.QueryRow(ctx, `SELECT count(*), coalesce(max(m.statement) FILTER (WHERE m.invalidated_at IS NULL),'')
  FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
  WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&srcCount, &activeStmt))
 	if !strings.Contains(activeStmt, "v2 next Tuesday") || strings.Contains(activeStmt, "v1 on Friday") {
 		t.Fatalf("expected updated issue revision to supersede old assertion, got %q (count=%d)", activeStmt, srcCount)
+	}
+
+	// 4. Connection exclusions block verified receipt ingestion into sources and memories.
+	_, err = f.a.db.Exec(ctx, `UPDATE connections SET config='{"selected":["org/atlas"],"exclude":["confidential-term"]}'::jsonb WHERE owner=$1 AND id=$2`, f.user.owner, ghConn)
+	f.check(err)
+	var commentRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "github.comment",
+		"payload": map[string]any{"repository": "org/atlas", "number": "7", "body": "We decided confidential-term stays private."},
+	}, 201, &commentRun)
+	f.user.call("POST", "runs/"+commentRun.ID+"/approve", map[string]string{"hash": commentRun.Hash}, 200, nil)
+	f.work()
+	var commentView struct{ State string }
+	f.user.call("GET", "runs/"+commentRun.ID, nil, 200, &commentView)
+	var excludedSrc int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas:/issues/comments:901'`, f.user.owner, ghConn).Scan(&excludedSrc))
+	if commentView.State != "verified" || excludedSrc != 0 {
+		t.Fatalf("expected verified excluded comment not to ingest into sources, got state=%s count=%d", commentView.State, excludedSrc)
 	}
 }

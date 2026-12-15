@@ -279,19 +279,12 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 			return err
 		}
 	}
-	cutoff := time.Now().AddDate(0, 0, -p.RetentionDays)
 	for _, s := range b.Sources {
-		if sourceExcluded(s.Title, s.Body, c.Config.Exclude) {
-			s.Deleted = true
-		}
-		if c.Provider != "files" && !s.At.IsZero() && s.At.Before(cutoff) {
-			s.Deleted = true
-		}
-		if err = ingest(ctx, tx, j.owner, j.target, c.Provider, p.Timezone, s); err != nil {
+		if err = ingestSyncedSource(ctx, tx, j.owner, j.target, c.Provider, c.Config, p, s); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND occurred_at<$3 AND NOT suppressed AND kind<>'local_file'`, j.owner, j.target, cutoff); err != nil {
+	if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND occurred_at<$3 AND NOT suppressed AND kind<>'local_file'`, j.owner, j.target, time.Now().AddDate(0, 0, -p.RetentionDays)); err != nil {
 		return err
 	}
 	if err = prune(ctx, tx, j.owner); err != nil {
@@ -626,14 +619,27 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 		}
 	}
 	if state == "verified" && result.synced != nil && r.Connection != "" {
-		var connProvider, zone string
-		syncErr := tx.QueryRow(ctx, `SELECT c.provider,coalesce(u.settings->>'timezone','UTC')
- FROM connections c JOIN users u ON u.id=c.owner WHERE c.owner=$1 AND c.id=$2`, r.Owner, r.Connection).Scan(&connProvider, &zone)
+		var connProvider string
+		var connCfgRaw, userSettingsRaw []byte
+		syncErr := tx.QueryRow(ctx, `SELECT c.provider,c.config,u.settings
+ FROM connections c JOIN users u ON u.id=c.owner WHERE c.owner=$1 AND c.id=$2`, r.Owner, r.Connection).Scan(&connProvider, &connCfgRaw, &userSettingsRaw)
 		if syncErr != nil && !errors.Is(syncErr, pgx.ErrNoRows) {
 			return syncErr
 		}
 		if syncErr == nil && connProvider != "" && connProvider != "demo" {
-			if err = ingest(ctx, tx, r.Owner, r.Connection, connProvider, zone, *result.synced); err != nil {
+			var connCfg connectionConfig
+			if len(connCfgRaw) > 0 {
+				if err = json.Unmarshal(connCfgRaw, &connCfg); err != nil {
+					return err
+				}
+			}
+			userCfg := defaults()
+			if len(userSettingsRaw) > 0 {
+				if err = json.Unmarshal(userSettingsRaw, &userCfg); err != nil {
+					return err
+				}
+			}
+			if err = ingestSyncedSource(ctx, tx, r.Owner, r.Connection, connProvider, connCfg, userCfg, *result.synced); err != nil {
 				return err
 			}
 		}
@@ -642,4 +648,14 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 		return err
 	}
 	return nil
+}
+
+func ingestSyncedSource(ctx context.Context, tx pgx.Tx, owner, connID, provider string, cfg connectionConfig, p settings, s source) error {
+	if sourceExcluded(s.Title, s.Body, cfg.Exclude) {
+		s.Deleted = true
+	}
+	if provider != "files" && !s.At.IsZero() && s.At.Before(time.Now().AddDate(0, 0, -p.RetentionDays)) {
+		s.Deleted = true
+	}
+	return ingest(ctx, tx, owner, connID, provider, p.Timezone, s)
 }
