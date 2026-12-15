@@ -4,10 +4,10 @@ import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "reac
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
-import {ImportedConversation, ProjectTimelines} from "./imports";
+import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, useAgentContributions} from "./imports";
 import "./memory.css";
 
-const views=["Graph","Timeline","Browse"] as const;
+const views=["Timeline","Graph","Review","Agent memory"] as const;
 type MemoryViewName=(typeof views)[number];
 type MemoryQuery={question:string;provider:string;entity:string;recentEntity?:string;from?:string;to?:string};
 type CloudDisclosure={endpoint:string;payload:string;token:string};
@@ -17,37 +17,56 @@ type SearchAnswer={
   context:{ambiguous?:boolean;projects?:{id:string;name:string}[]};
 };
 
-const categories=["semantic","episodic","operational","preference"];
+const conflicts=(items:Memory[])=>[...new Map(items.map(item=>[JSON.stringify([item.fact_project,item.fact_topic]),item])).values()];
+const conflictKey=["memory","","false","review",0] as const;
+const conflictPath="memory?category=&history=false&view=review&offset=0";
 const providers={files:"Local files",chatgpt:"ChatGPT",claude:"Claude",github:"GitHub",gmail:"Gmail",calendar:"Calendar"};
 
 function Problem({error}:{error:unknown}) {
   return error?<p role="alert" className="form-error">{error instanceof Error?error.message:"Memory is unavailable"}</p>:null;
 }
 
-export function MemoryView({notify,open}:{notify:(message:string)=>void;open:(id:string)=>void}) {
+export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:string)=>void;open:(id:string)=>void;initialQuery:string;ask:(project:string,name:string)=>void}) {
   const [location,setLocation]=useState({source:"",conversation:"",project:""});
-  const [view,setView]=useState<MemoryViewName>("Browse");
+  const [view,setView]=useState<MemoryViewName>("Timeline");
   const [project,setProject]=useState("");
+  const [agentProject,setAgentProject]=useState("");
   const [memoryRevision,setMemoryRevision]=useState(0);
   useEffect(()=>{
     const params=new URLSearchParams(window.location.search);
     const requested=params.get("project")??"";
     const project=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requested)?requested:"";
     setLocation({source:params.get("source")??"",conversation:params.get("conversation")??"",project});
-    if(project){setProject(project);setView("Timeline");}
+    if(project)setProject(project);
+    if(params.get("panel")==="projects")setView("Graph");
   },[]);
+  const changed=()=>setMemoryRevision(revision=>revision+1);
+  const showingProject=!!location.project;
+  const review=useQuery({queryKey:conflictKey,queryFn:()=>api<Memory[]>(conflictPath),enabled:!showingProject});
+  const pending=useAgentContributions(0,"",!showingProject);
+  const reviewCount=review.data?conflicts(review.data).length:0;
+  const pendingCount=pending.data?.count??0;
   return <div className="memory-explorer stack">
-    <MemorySearch key={memoryRevision} project={project}/>
-    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
-    <div className="tabs memory-views" role="group" aria-label="Memory views">{views.map(name=><Button key={name}
-      aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>setView(name)}>{name}</Button>)}</div>
-    {view==="Browse"?<MemoryRecords notify={notify} onMutation={()=>setMemoryRevision(revision=>revision+1)}/>:
-      <ProjectTimelines open={open} project={project} onProject={setProject} view={view} onChanged={()=>setMemoryRevision(revision=>revision+1)}/>}
+    {!showingProject&&<div className="tabs memory-views" role="group" aria-label="Memory views">
+      {views.map(name=><Button key={name} aria-pressed={view===name} variant={view===name?"outline":"ghost"} onClick={()=>{setProject("");setView(name);}}>
+        {name}{name==="Review"&&reviewCount>0&&" · "+reviewCount+(review.data?.length===100?"+":"")}{name==="Agent memory"&&pendingCount>0&&<small> · {pendingCount}</small>}
+      </Button>)}
+    </div>}
+    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={changed}/>}
+    {showingProject?<ProjectTimelines open={open} project={project} onProject={setProject} view="Timeline" onChanged={changed}
+      initialPanel={location.project?new URLSearchParams(window.location.search).get("panel")==="overview"?"overview":"timeline":undefined}
+      ask={ask} search={scope=><MemorySearch key={memoryRevision} project={scope} initialQuery={initialQuery}/>}/>:
+      view==="Agent memory"?<AgentMemoryPanel project={agentProject} setProject={setAgentProject}/>:
+      view==="Review"?<MemoryRecords notify={notify} onMutation={changed} review/>:<>
+        <MemorySearch key={memoryRevision} project={project} initialQuery={initialQuery}/>
+        {view==="Timeline"?<MemoryRecords notify={notify} onMutation={changed}/>:
+          <ProjectTimelines open={open} project={project} onProject={setProject} view="Graph" onChanged={changed} ask={ask}/>}
+      </>}
   </div>;
 }
 
-function MemorySearch({project}:{project:string}) {
-  const [question,setQuestion]=useState(""),[filters,setFilters]=useState(false);
+function MemorySearch({project,initialQuery}:{project:string;initialQuery:string}) {
+  const [question,setQuestion]=useState(initialQuery),[filters,setFilters]=useState(false);
   const [provider,setProvider]=useState(""),[entity,setEntity]=useState(project),[from,setFrom]=useState(""),[to,setTo]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
   const [review,setReview]=useState<{input:MemoryQuery;disclosure:CloudDisclosure}>();
@@ -146,18 +165,27 @@ function Evidence({sources,cited=false}:{sources:Source[];cited?:boolean}) {
   </li>)}</ul>;
 }
 
-function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMutation:()=>void}) {
-  const [category,setCategory]=useState(""),[history,setHistory]=useState(false),[filters,setFilters]=useState(false);
+function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)=>void;onMutation:()=>void;review?:boolean}) {
+  const [category,setCategory]=useState(""),[history,setHistory]=useState(false);
   const [selected,setSelected]=useState("");
+  const [offset,setOffset]=useState(0);
   const [evidence,setEvidence]=useState(false);
   const [mode,setMode]=useState<"add"|"correct"|"delete"|"deleteSource">();
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
   const client=useQueryClient();
-  const records=useQuery({queryKey:["memory",category,history],queryFn:()=>api<Memory[]>("memory?"+new URLSearchParams({category,history:String(history)})),enabled:category!=="entities"});
+  const recordView=review?"review":category==="decisions"?"decisions":"";
+  const records=useQuery({queryKey:["memory",category,String(history),recordView,offset],queryFn:()=>api<Memory[]>("memory?"+new URLSearchParams({
+    category:category==="decisions"?"":category,history:String(history),view:recordView,offset:String(offset),
+  })),enabled:category!=="entities"});
   const entities=useQuery({
     queryKey:["entities"],queryFn:()=>api<{id:string;kind:string;name:string;evidence_count:number}[]>("entities"),enabled:category==="entities",
   });
   const current=records.data?.find(memory=>memory.id===selected);
+  const inspector=useRef<HTMLElement>(null);
+  const selectionTrigger=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    if(selected)inspector.current?.focus();
+  },[selected]);
   function select(id:string) {
     setSelected(id);
     setMode(undefined);
@@ -194,20 +222,29 @@ function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMuta
     <label className="field">Statement<Textarea key={mode} name="statement" maxLength={3000} defaultValue={mode==="add"?"":current?.statement} required autoFocus/></label>
     <div className="inline"><Button disabled={busy} type="submit">Save memory</Button><Button variant="ghost" disabled={busy} type="button" onClick={()=>setMode(undefined)}>Cancel</Button></div>
   </form>;
-  return <section className="stack" aria-label="Browse memory">
+  const today=new Date();
+  const yesterday=new Date(today);
+  yesterday.setDate(today.getDate()-1);
+  const dayFormat=new Intl.DateTimeFormat(undefined,{dateStyle:"medium"});
+  const datedRecords=records.data?.map((memory,index,all)=>{
+    const day=new Date(memory.occurred_at??memory.created_at);
+    const last=all[index-1];
+    const previous=last&&new Date(last.occurred_at??last.created_at).toDateString();
+    return {memory,heading:day.toDateString()===previous?null:day.toDateString()===today.toDateString()?"Today":
+      day.toDateString()===yesterday.toDateString()?"Yesterday":dayFormat.format(day)};
+  });
+  return <section className="stack" aria-label={review?"Memory review":"Browse memory"}>
     <div className="memory-project-heading">
-      <h2>Saved knowledge</h2>
-      <div className="inline">
-        <Button variant="ghost" aria-expanded={filters} onClick={()=>setFilters(!filters)}>Browse filters{(category||history)?" (active)":""}</Button>
+      <h2>{review?"Decision conflicts":"Saved knowledge"}</h2>
+      {!review&&<div className="inline">
+        {category!=="entities"&&<label className="check"><input type="checkbox" checked={history} onChange={event=>{setHistory(event.target.checked);setOffset(0);select("");}}/> Include history</label>}
         <Button variant="ghost" disabled={busy} onClick={()=>{select("");setMode("add");}}>Add preference</Button>
-      </div>
+      </div>}
     </div>
-    {filters&&<div className="inline memory-filters">
-      <label className="field">Memory category<select value={category} onChange={event=>{setCategory(event.target.value);select("");}}>
-        <option value="">All categories</option>{categories.map(category=><option key={category} value={category}>{pretty(category)}</option>)}
-        <option value="entities">Entities</option>
-      </select></label>
-      {category!=="entities"&&<label className="check"><input type="checkbox" checked={history} onChange={event=>{setHistory(event.target.checked);select("");}}/> Include history</label>}
+    {review?<p className="muted">Compare competing decisions and choose which statement should stay current.</p>:
+    <div className="tabs memory-facets" role="group" aria-label="Filter timeline">
+      {[["","All"],["decisions","Decisions"],["entities","Entities"],["preference","Preferences"],["operational","Work"],["semantic","Facts"],["episodic","Events"]].map(([value,label])=>
+        <Button key={value} variant="ghost" aria-pressed={category===value} onClick={()=>{setCategory(value);setOffset(0);select("");}}>{label}</Button>)}
     </div>}
     {mode==="add"&&<div className="memory-detail stack">{statementEditor}</div>}
     <Problem error={error||(category==="entities"?entities.error:records.error)}/>
@@ -220,30 +257,55 @@ function MemoryRecords({notify,onMutation}:{notify:(message:string)=>void;onMuta
       </li>)}</ul>
     </>:<>
       {records.isPending&&<p role="status">Loading memory…</p>}
-      {records.data?.length===0&&<p className="muted">No memories match this view.</p>}
-      <ul className="memory-items">{records.data?.map(memory=><li key={memory.id}>
-        <button type="button" className="memory-item" aria-expanded={selected===memory.id} disabled={busy}
-          onClick={()=>select(selected===memory.id?"":memory.id)}>
-          <span>{memory.statement}</span>
-          <small>{pretty(memory.category)} · {date(memory.occurred_at??memory.created_at)}{memory.invalidated_at?" · Historical":""}</small>
-        </button>
-        {selected===memory.id&&<div className="memory-detail stack" role="region" aria-label="Selected memory">
-          <p className="preline">{memory.statement}</p>
-          {memory.source_title&&<p className="muted">{memory.source_title}</p>}
+      {records.data?.length===0&&<p className="muted">{review?"No decision conflicts need review.":"No memories match this view."}</p>}
+      {review?<div className="stack conflict-list">{conflicts(records.data??[]).map(memory=><article className="stack conflict-card" key={memory.id}>
+        <header><p className="eyebrow">{memory.fact_project}</p><h3>{memory.fact_topic||"Decision conflict"}</h3></header>
+        <DecisionResolution id={memory.id} chosen={false} expanded inline dates={new Map(records.data?.map(record=>[record.id,date(record.occurred_at??record.created_at)]))}
+          onChanged={onMutation}/>
+      </article>)}</div>:<div className="memory-browse">
+        <ul className="memory-items memory-dated">{datedRecords?.map(({memory,heading})=><li key={memory.id}>
+          {heading&&!review&&<p className="eyebrow memory-date">{heading}</p>}
+          <button type="button" className="memory-item" aria-expanded={selected===memory.id} aria-controls={selected===memory.id?"memory-inspector":undefined} disabled={busy}
+            onClick={event=>{
+              selectionTrigger.current=event.currentTarget;
+              select(selected===memory.id?"":memory.id);
+            }}>
+            <span className="eyebrow memory-kind">{memory.fact_type==="decision"?"Decision":memory.category==="preference"?"Preference":memory.category==="operational"?"Operational":"Fact"}</span>
+            <span>{review&&memory.fact_topic?memory.fact_topic:memory.statement}</span>
+            <small>{review?memory.fact_project:memory.source_title??(memory.provenance==="user"?"Added by you":"Saved memory")}{memory.invalidated_at?" · Historical":""}</small>
+          </button>
+        </li>)}</ul>
+        {current&&<aside className="memory-inspector stack" ref={inspector} id="memory-inspector" tabIndex={-1} role="region" aria-label="Selected memory">
+          <div className="memory-project-heading">
+            <p className="eyebrow">{pretty(current.category)}{current.invalidated_at?" · Historical":""}</p>
+            <Button variant="ghost" disabled={busy} onClick={()=>{select("");selectionTrigger.current?.focus();}}>Close details</Button>
+          </div>
+          <h3 className="preline">{current.statement}</h3>
+          {current.source_title&&<p className="muted">{current.source_title}</p>}
           {mode==="correct"?statementEditor:mode==="delete"||mode==="deleteSource"?<div className="stack">
             <p>{mode==="deleteSource"?"Delete the source and its derived data from Continuum?":"Delete this memory from Continuum?"}</p>
             <div className="inline"><Button variant="danger" disabled={busy} onClick={()=>void remove()}>Confirm deletion</Button>
               <Button variant="ghost" disabled={busy} onClick={()=>setMode(undefined)}>Cancel</Button></div>
           </div>:<div className="inline">
-            {memory.source&&<Button variant="outline" aria-expanded={evidence} onClick={()=>setEvidence(!evidence)}>{evidence?"Close evidence":"View evidence"}</Button>}
-            {safeLink(memory.url)&&<a href={safeLink(memory.url)} target="_blank" rel="noreferrer">Open original</a>}
-            {!memory.invalidated_at&&<Button variant="ghost" onClick={()=>setMode("correct")}>Correct</Button>}
+            {current.source&&<Button variant="outline" aria-expanded={evidence} onClick={()=>setEvidence(!evidence)}>{evidence?"Close evidence":"View evidence"}</Button>}
+            {safeLink(current.url)&&<a href={safeLink(current.url)} target="_blank" rel="noreferrer">Open original</a>}
+            {!current.invalidated_at&&<Button variant="ghost" onClick={()=>setMode("correct")}>Correct</Button>}
             <Button variant="ghost" onClick={()=>setMode("delete")}>Delete memory</Button>
-            {memory.source&&<Button variant="ghost" onClick={()=>setMode("deleteSource")}>Delete source</Button>}
+            {current.source&&<Button variant="ghost" onClick={()=>setMode("deleteSource")}>Delete source</Button>}
           </div>}
-          {memory.source&&evidence&&<ImportedConversation key={memory.source} source={memory.source} conversation="" onChanged={onMutation}/>}
-        </div>}
-      </li>)}</ul>
+          {current.fact_type==="decision"&&(current.resolution==="needs_review"||current.owner_confirmed)&&
+            <DecisionResolution key={current.id} id={current.id} chosen={!!current.owner_confirmed} expanded={review}
+              onChanged={()=>{select("");onMutation();}}/>}
+          {current.source&&evidence&&<dialog className="modal memory-evidence-dialog" aria-label="Memory evidence" ref={dialog=>{if(dialog&&!dialog.open)dialog.showModal();}} onClose={()=>setEvidence(false)}>
+            <div className="panel-head"><h2>Memory evidence</h2><Button variant="ghost" onClick={event=>event.currentTarget.closest("dialog")?.close()}>Close evidence</Button></div>
+            <div className="modal-body"><ImportedConversation key={current.source} source={current.source} conversation="" onChanged={onMutation}/></div>
+          </dialog>}
+        </aside>}
+      </div>}
+      {(offset>0||(records.data?.length??0)>=100)&&<div className="inline">
+        <Button variant="outline" disabled={!offset||busy} onClick={()=>{setOffset(offset-100);select("");}}>Previous</Button>
+        <Button variant="outline" disabled={(records.data?.length??0)<100||busy} onClick={()=>{setOffset(offset+100);select("");}}>Next</Button>
+      </div>}
     </>}
   </section>;
 }

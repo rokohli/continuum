@@ -33,7 +33,7 @@ try{
     assert.equal(process.env.GEMINI_API_KEY,undefined);
     assert.equal(await readFile("/work/sample.txt","utf8"),"before\\n");
     if (p.prompt === "fixture hold") {
-      console.log(JSON.stringify({stage:"fixtureWaiting",data:{}}));
+      console.log(JSON.stringify({stage:"tool",data:{name:"fixtureWaiting"}}));
       await new Promise(resolve=>setTimeout(resolve,30000));
     }
     if (p.prompt === "fixture failure") {
@@ -85,8 +85,14 @@ try{
   }
   const request = async action => finish(await enqueue(action));
   for(const [agent,intent] of [["codex","coding"],["claude","review"]]){
-    const outcome=await request({agent,intent,base,model:"fixture"});
+    const run=await enqueue({agent,intent,base,model:"fixture"});
+    const outcome=await finish(run);
     assert.equal(outcome?.status,"observed",JSON.stringify(outcome));
+    const rawEvents=await readFile(join(run,"events.ndjson"),"utf8");
+    assert.ok(Buffer.byteLength(rawEvents)<4096);
+    assert.doesNotMatch(rawEvents,/Synthetic task|test\/project|offline check/);
+    assert.deepEqual(rawEvents.trim().split("\n").map(line=>JSON.parse(line).stage),
+      ["sandbox","provider_started","usage","diff_ready","report_ready"]);
     assert.equal(outcome.result.base,base);
     assert.equal(outcome.result.usage.inputTokens,45);
     assert.equal(outcome.result.usage.totalTokens,agent==="claude"?71:57);
@@ -126,10 +132,13 @@ try{
   assert.equal(failed.result.usage.totalTokens,null);
   const holding=await enqueue({agent:"codex",intent:"review",base,model:"fixture",prompt:"fixture hold",fallbackAgent:"claude",fallbackModel:"fixture"});
   for(let i=0;i<30;i++){
-    if ((await readFile(join(holding,"events.ndjson"),"utf8").catch(()=> "")).includes("fixtureWaiting")) break;
+    if ((await readFile(join(holding,"events.ndjson"),"utf8").catch(()=> "")).includes('"stage":"tool"')) break;
     await delay(500);
   }
-  assert.match(await readFile(join(holding,"events.ndjson"),"utf8"),/fixtureWaiting/);
+  const holdingEvents = await readFile(join(holding,"events.ndjson"),"utf8");
+  assert.match(holdingEvents,/"phase":"Running Codex"/);
+  assert.match(holdingEvents,/"stage":"tool"/);
+  assert.doesNotMatch(holdingEvents,/fixtureWaiting|fixture hold/);
   const same=await enqueue({agent:"claude",intent:"review",base,model:"fixture"});
   const independent=await request({repository:"test/other",agent:"claude",intent:"review",base,model:"fixture"});
   assert.equal(independent.status,"observed");

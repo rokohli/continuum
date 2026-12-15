@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
-import { api, date, pretty, safeLink, type Memory, type Source, type Task } from "./api";
+import { api, date, pretty, safeLink, type AssistantThread, type Memory, type Source, type Task } from "./api";
 
 type Batch = {
   id: string; provider: string; filename: string; status: string; created_at: string; started_at?: string;
@@ -40,6 +41,7 @@ type Timeline = {
     occurred_at?:string; memory?:string; statement?:string; fact_type?:string; resolution?:string; owner_confirmed?:boolean;
   }[];
   tasks: Pick<Task,"id"|"title"|"status">[];
+  related?: GraphNode[];
 };
 
 const providerName = (value: string) => value === "chatgpt" ? "ChatGPT" : "Claude";
@@ -93,14 +95,15 @@ export function ImportSettings({notify}:{notify:(text:string)=>void}) {
     </div>
     {importing&&<form className="stack" onSubmit={preview} aria-label="Preview an AI import">
       <div className="form-grid">
-        <label className="field"><span>Source app</span><select name="provider"><option value="chatgpt">ChatGPT</option><option value="claude">Claude</option></select></label>
-        <label className="field"><span>Data</span><select aria-label="Data" value={mode} onChange={e=>setMode(e.target.value)}><option value="file">Conversation export</option><option value="summary">Memory summary file</option><option value="text">Paste a memory summary</option></select></label>
+        <Choices label="Source app" name="provider" defaultValue="chatgpt" options={[["chatgpt","ChatGPT"],["claude","Claude"]]}/>
+        <Choices label="Data" value={mode} onChange={setMode}
+          options={[["file","Conversation export"],["summary","Memory summary file"],["text","Paste a memory summary"]]}/>
 
       </div>
       {mode==="text"?<label className="field"><span>Memory summary</span><Textarea name="summary" required maxLength={500000}/></label>:
         <label className="field"><span>{mode==="file"?"Conversation export file":"Memory summary file"}</span><Input type="file" name="file" required accept={mode==="file"?".zip,.json":".txt,.md,.json"}/></label>}
       <label className="check"><input type="checkbox" checked={retaining} onChange={e=>setRetaining(e.target.checked)}/> Keep an encrypted copy of the original</label>
-      {retaining&&<label className="field"><span>Keep the encrypted original for</span><select name="retain" defaultValue="7"><option value="7">7 days</option><option value="30">30 days</option></select></label>}
+      {retaining&&<Choices label="Keep the encrypted original for" name="retain" defaultValue="7" options={[["7","7 days"],["30","30 days"]]}/>}
       <Problem error={error}/>
       <div><Button type="submit" disabled={busy}>{busy?"Reading export…":"Preview import"}</Button></div>
     </form>}
@@ -164,9 +167,8 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
       {b.skipped_files>0&&<p>{b.skipped_files} files were skipped. Attachments and unsupported files are excluded.</p>}
       {b.raw_expires&&<p>Encrypted original retained until {date(b.raw_expires,true)}.</p>}
       <div className="inline">
-        <label className="field"><span>Category</span><select value={category} onChange={e=>{setCategory(e.target.value);setPage(0);setExceptions([]);}}>
-          <option value="">All data</option><option value="conversation">Conversations</option><option value="summary">Memory summaries</option>
-        </select></label>
+        <Choices label="Category" value={category} onChange={value=>{setCategory(value);setPage(0);setExceptions([]);}}
+          options={[["","All data"],["conversation","Conversations"],["summary","Memory summaries"]]}/>
         {b.status==="preview"&&<label><input type="checkbox" checked={all} onChange={e=>{setAll(e.target.checked);setExceptions([]);}}/> Select all in this category</label>}
       </div>
       <ul className="history">{shownItems.map(item=><li key={item.id}>
@@ -179,9 +181,8 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
         <label><input name="extract" type="checkbox" defaultChecked={b.extract}/> Extract memories and historical task suggestions</label>
         <div><Button type="button" variant="ghost" aria-expanded={processingOptions} onClick={()=>setProcessingOptions(value=>!value)}>{processingOptions?"Hide processing options":"Processing options"}</Button></div>
         <div className="form-grid" hidden={!processingOptions&&inference==="off"}>
-          <label className="field"><span>Extraction</span><select value={inference} onChange={e=>setInference(e.target.value)}>
-            <option value="off">Local rules</option><option value="ollama">Local Ollama and rules</option><option value="cloud">Cloud model and local rules</option>
-          </select></label>
+          <Choices label="Extraction" value={inference} onChange={setInference}
+            options={[["off","Local rules"],["ollama","Local Ollama and rules"],["cloud","Cloud model and local rules"]]}/>
           {inference!=="off"&&<><label className="field"><span>Model override</span><Input name="model" defaultValue={b.model} placeholder="Use settings model"/></label>
             <label className="field"><span>Import token budget (0 for unlimited)</span><Input name="tokenBudget" type="number" min={0} max={1000000000} defaultValue={0}/></label></>}
           {inference==="cloud"&&<label className="field"><span>Import cost budget (cents)</span><Input name="costBudget" type="number" min={1} required/></label>}
@@ -232,8 +233,12 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
     catch(e){setError(e);}finally{setBusy(false);}
   }
   const c=thread.data;
-  return <section className="panel below">
-    <div className="panel-head"><div><h2>{c?.title??selected?.title??"Source evidence"}</h2>{c&&<p>{providerName(c.provider)} · {date(c.created_at,true)}</p>}</div></div>
+  return <section className="flat-section below">
+    <div className="flat-section-head"><h2>{c?.title??selected?.title??"Source evidence"}</h2>
+      {c?<p>{providerName(c.provider)} · {date(c.created_at,true)}</p>:selected&&<p className="muted">
+        {pretty(selected.provider??selected.kind)}{selected.occurred_at&&" · "+date(selected.occurred_at,true)}
+      </p>}
+    </div>
     <div className="settings-form stack">
       <Problem error={evidence.error||thread.error||error}/>
       {selected&&<>{selected.metadata.FilePath&&<p>{selected.metadata.FilePath} · {selected.metadata.FilePage?"Page "+selected.metadata.FilePage:"Section "+selected.metadata.FileSection}</p>}<h3>Excerpt</h3><p className="preline">{selected.body||"This excerpt has no text."}</p>
@@ -266,12 +271,12 @@ const relatedSourceLinks:Record<string,string> = {
 type GraphNode = {id:string;name:string;kind?:string};
 type RelatedPage = {related:(GraphNode&{relationship:string;source:string;source_title:string;occurred_at?:string;evidence_confidence?:number;evidence_conflict?:boolean})[];has_more:boolean};
 
-function RelatedEntities({project}:{project:GraphNode}) {
-  const [options,setOptions]=useState(false),[page,setPage]=useState(0),[zoom,setZoom]=useState(100);
+function RelatedEntities({project,ask}:{project:GraphNode;ask?:(project:string,question:string)=>void}) {
+  const [options,setOptions]=useState(false),[page,setPage]=useState(0),[list,setList]=useState(false);
   const [kind,setKind]=useState(""),[relationship,setRelationship]=useState(""),[name,setName]=useState("");
   const [trail,setTrail]=useState([project]);
   const heading=useRef<HTMLHeadingElement>(null);
-  const graph=useRef<HTMLDivElement>(null);
+  const [selected,setSelected]=useState("");
   const node=trail[trail.length-1];
   const root=node.id===project.id;
   const relations=useQuery({
@@ -285,8 +290,14 @@ function RelatedEntities({project}:{project:GraphNode}) {
     setTrail(existing<0?[...trail,next]:trail.slice(0,existing+1));
     setKind("");setRelationship("");setName("");setPage(0);
     heading.current?.focus({preventScroll:true});
-    graph.current?.scrollTo({left:0,top:0});
+    setSelected("");
   }
+  const items=relations.data?.related??[];
+  const focused=items.find(item=>item.id===selected);
+  const nodes=items.map((item,index)=>{
+    const angle=(index/items.length)*2*Math.PI-(items.length>2?Math.PI/2:0);
+    return {item,x:50+36*Math.cos(angle),y:50+37*Math.sin(angle)};
+  });
   return <div className="stack">
       {trail.length>1&&<div className="inline" aria-label="Relationship path">
         {trail.slice(0,-1).map(item=><Button key={item.id} variant="ghost" onClick={()=>explore(item)}>Back to {item.name}</Button>)}
@@ -306,47 +317,61 @@ function RelatedEntities({project}:{project:GraphNode}) {
         <label className="field">Source link<select value={relationship} onChange={event=>{setRelationship(event.target.value);setPage(0);}}>
           {Object.entries(relatedSourceLinks).map(([value,label])=><option key={value} value={value}>{label}</option>)}
         </select></label>
-        <label className="field">Zoom<select value={zoom} onChange={event=>setZoom(Number(event.target.value))}>
-          {[80,100,125,150].map(level=><option key={level} value={level}>{level}%</option>)}
-        </select></label>
-        <div className="inline" aria-label="Graph view">
-          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:-220})}>Pan left</Button>
-          <Button variant="outline" onClick={()=>graph.current?.scrollBy({left:220})}>Pan right</Button>
-        </div>
       </div>
       </div>}
-      <div className="project-graph" ref={graph} role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}
-        tabIndex={0} style={{fontSize:zoom+"%"}}>
-        <div className="graph-nodes">
-          <h3 ref={heading} tabIndex={-1}>{node.name}{node.kind&&<> <small>{pretty(node.kind)}</small></>}</h3>
+      <div className="project-overview entity-workspace" role="group" aria-label={root?"Project entities that share evidence":"Entities that share evidence with "+node.name}>
+        <div className="stack">
+          <div className="memory-project-heading"><h3 ref={heading} tabIndex={-1}>{node.name}</h3>
+            <Button variant="ghost" aria-pressed={list} onClick={()=>setList(!list)}>{list?"Graph view":"List view"}</Button>
+          </div>
           <Problem error={relations.error}/>
-        {relations.isPending?<p role="status">Loading related entities…</p>:!!relations.data&&
-          (relations.data.related.length?<ul className="history">{relations.data.related.map(item=><li key={item.id}>
-            <div className="inline">
-              <Button variant="ghost" aria-label={"Explore "+item.name} onClick={()=>explore(item)}>{item.name}</Button>
-              <small>{pretty(item.kind??"")}</small>
-              {item.kind!=="person"&&<a href={"/?view=memory&project="+item.id+"#project-memory"}>Open project</a>}
-            </div>
-            <span>{relatedSourceLinks[item.relationship]??pretty(item.relationship)} · <a href={"/?view=memory&source="+item.source}>{item.source_title}</a>
-              {item.occurred_at&&<> · {date(item.occurred_at,true)}</>}
-              {typeof item.evidence_confidence==="number"&&<> · Evidence memory confidence {Math.round(item.evidence_confidence*100)}%</>}
-              {item.evidence_conflict&&<> · Decision conflict in source</>}</span>
-          </li>)}</ul>:<p className="muted">No related entities match these filters.</p>)}
+          {relations.isPending?<p role="status">Loading related entities…</p>:items.length?(list?<ul className="memory-items">
+            {items.map(item=><li key={item.id}><button className="memory-item" aria-pressed={item.id===selected} onClick={()=>setSelected(item.id)}>
+              {item.name}<small>{pretty(item.kind??"Related entity")}</small></button></li>)}
+          </ul>:<div className="entity-canvas">
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              {nodes.map(({item,x,y})=><line key={item.id} x1="50" y1="50" x2={x} y2={y} vectorEffect="non-scaling-stroke"/>)}
+            </svg>
+            <div className="entity-node entity-root" data-kind={node.kind??"project"}><i aria-hidden="true"/><span>{node.name}</span></div>
+            {nodes.map(({item,x,y})=><button key={item.id} type="button" className="entity-node" data-kind={item.kind} style={{left:x+"%",top:y+"%"}}
+              aria-label={"Explore "+item.name} aria-pressed={item.id===selected} onClick={()=>setSelected(item.id)} title={item.name}>
+              <i aria-hidden="true"/><span>{item.name}</span>
+            </button>)}
+          </div>):relations.data&&<p className="muted">No related entities match these filters.</p>}
         </div>
+        <aside className="project-aside stack" aria-label="Entity Inspector">
+          <h3>{focused?.name??node.name}</h3><p className="eyebrow">{pretty(focused?.kind??node.kind??"project")}</p>
+          {focused?<><h4>Connected to {node.name}</h4>
+            <p>{relatedSourceLinks[focused.relationship]??pretty(focused.relationship)}</p>
+            <a href={"/?view=memory&source="+focused.source}>{focused.source_title}</a>
+            {focused.occurred_at&&<small>{date(focused.occurred_at,true)}</small>}
+            {typeof focused.evidence_confidence==="number"&&<p>Evidence confidence {Math.round(focused.evidence_confidence*100)}%</p>}
+            {focused.evidence_conflict&&<p className="warning-text">Decision conflict in source</p>}
+            <div><Button variant="outline" onClick={()=>explore(focused)}>Explore connections</Button></div>
+          </>:<p className="muted">{items.length} related entities on this page</p>}
+          {(!focused||["project","repository"].includes(focused.kind??""))&&<a href={"/?view=memory&project="+(focused?.id??node.id)+"&panel=overview#project-memory"}>Open project</a>}
+          {ask&&<Button variant="ghost" onClick={()=>ask(project.id,"What should I know about "+(focused?.name??node.name)+"?")}>Ask about this</Button>}
+        </aside>
       </div>
       {(page>0||relations.data?.has_more)&&<Pages page={page} size={1} count={relations.data?.has_more?1:0} setPage={setPage}/>}
     </div>;
 }
 
-function DecisionResolution({id,chosen,onChanged}:{id:string;chosen:boolean;onChanged:()=>void}) {
+export function DecisionResolution({id,chosen,onChanged,expanded=false,inline=false,dates}:{id:string;chosen:boolean;onChanged:()=>void;expanded?:boolean;inline?:boolean;dates?:Map<string,string>}) {
   const client=useQueryClient();
-  const [review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
+  const [review,setReview]=useState(expanded),[choice,setChoice]=useState(id),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
   const path="memory/"+id+"/resolution";
   const query=useQuery({queryKey:["decision-resolution",id],queryFn:()=>api<{id:string;statement:string;source:string;title:string}[]>(path),enabled:review&&!chosen,staleTime:0});
+  const missingDates=[...new Set(query.data?.filter(item=>item.source&&!dates?.has(item.id)).map(item=>item.source))];
+  const sourceDates=useQueries({queries:missingDates.map(source=>({
+    queryKey:["import-source",source],queryFn:()=>api<ImportedSource>("sources/"+source),enabled:review,
+  }))});
+  const dateBySource=new Map(missingDates.map((source,i)=>[source,sourceDates[i]?.data?.occurred_at]));
   async function save() {
     setBusy(true);setError(undefined);
     try {
-      await api(path,chosen?"DELETE":"POST",chosen?undefined:{supersede:query.data?.filter(item=>item.id!==id).map(item=>item.id)});
+      const target=chosen?undefined:choice===id?(query.data??[]):await api<{id:string;statement:string;source:string;title:string}[]>("memory/"+choice+"/resolution");
+      await api(chosen?path:"memory/"+choice+"/resolution",chosen?"DELETE":"POST",chosen?undefined:{supersede:target?.filter(item=>item.id!==choice).map(item=>item.id)});
       onChanged();
       setReview(false);
       await client.invalidateQueries();
@@ -356,37 +381,63 @@ function DecisionResolution({id,chosen,onChanged}:{id:string;chosen:boolean;onCh
     } finally {setBusy(false);}
   }
   return <>
-    <div><Button variant="outline" onClick={()=>setReview(!review)} aria-expanded={review}>{chosen?"Restore conflicting decisions":"Review conflicting decisions"}</Button></div>
+    {!inline&&<div><Button variant="outline" onClick={()=>setReview(!review)} aria-expanded={review}>{chosen?"Restore conflicting decisions":"Review conflicting decisions"}</Button></div>}
     {review&&<div className="stack">
       <Problem error={error??query.error}/>
       {chosen?<p>Make the previously displaced decisions eligible for review again.</p>:
-        query.isPending?<p role="status">Loading competing decisions…</p>:<ul className="history">{query.data?.map(item=><li key={item.id}>
-          <span>{item.id===id?"Keep current: ":"Move to history: "}{item.statement}</span>
-          <a href={"/?view=memory&source="+item.source}>{item.title}</a>
-        </li>)}</ul>}
+        query.isPending?<p role="status">Loading competing decisions…</p>:<fieldset className="conflict-options">
+          <legend>Which decision should stay current?</legend>
+          {query.data?.map(item=>{
+            const occurred=dateBySource.get(item.source);
+            const when=dates?.get(item.id)??(occurred?date(occurred,true):undefined);
+            return <div className="conflict-option" key={item.id}>
+            <label><input type="radio" name={"decision-"+id} value={item.id} checked={choice===item.id} disabled={busy} onChange={()=>setChoice(item.id)}/><span>{item.statement}</span></label>
+            <a href={"/?view=memory&source="+item.source}>{item.title}</a>
+            {when&&<small>{when}</small>}
+          </div>;})}
+        </fieldset>}
       <div className="inline">
-        <Button disabled={busy||(!chosen&&(query.isFetching||(query.data?.length??0)<2))} onClick={()=>void save()}>{chosen?"Restore conflict":"Confirm current decision"}</Button>
-        <Button variant="ghost" disabled={busy} onClick={()=>{setReview(false);setError(undefined);}}>Cancel</Button>
+        <Button disabled={busy||(!chosen&&(query.isFetching||!!query.error||(query.data?.length??0)<2||!query.data?.some(item=>item.id===choice)))} onClick={()=>void save()}>{chosen?"Restore conflict":"Confirm current decision"}</Button>
+        {!inline&&<Button variant="ghost" disabled={busy} onClick={()=>{setReview(false);setError(undefined);}}>Cancel</Button>}
       </div>
     </div>}
   </>;
 }
 
-export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(id:string)=>void;project:string;onProject:(id:string)=>void;onChanged?:()=>void;view:"Graph"|"Timeline"}) {
+const projectPanels=[
+  {id:"overview",label:"Overview"},{id:"work",label:"Work and agents"},
+  {id:"timeline",label:"Memory"},{id:"files",label:"Files and repos"},
+] as const;
+type ProjectPanel=typeof projectPanels[number]["id"];
+
+export function ProjectTimelines({open,project,onProject,view,onChanged,initialPanel="timeline",search,ask}:{
+  open:(id:string)=>void; project:string; onProject:(id:string)=>void; onChanged?:()=>void; view:"Graph"|"Timeline";
+  initialPanel?:ProjectPanel; search?:(project:string)=>ReactNode; ask?:(project:string,question:string)=>void;
+}) {
   const client=useQueryClient();
   const [page,setPage]=useState(0),[projectPage,setProjectPage]=useState(0);
   const [timelineView,setTimelineView]=useState("");
+  const [panel,setPanel]=useState(initialPanel);
+  const [showGraph,setShowGraph]=useState(false);
   const [choose,setChoose]=useState(false),[showExport,setShowExport]=useState(false);
   const [entry,setEntry]=useState("");
   const [reviewBusy,setReviewBusy]=useState(false),[reviewError,setReviewError]=useState<unknown>();
   const projects=useQuery({queryKey:["projects",projectPage],queryFn:()=>api<Project[]>("projects?offset="+projectPage*100)});
   const selected=project||projects.data?.[0]?.id||"";
+  const filter=panel==="overview"?"decisions":panel==="work"?"agents":panel==="files"?"files":timelineView;
   const timeline=useQuery({
-    queryKey:["project",selected,page,timelineView],
-    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view:timelineView})),
+    queryKey:["project",selected,page,filter],
+    queryFn:()=>api<Timeline>(`projects/${selected}?`+new URLSearchParams({offset:String(page*50),view:filter})),
     enabled:!!selected,
   });
   const p=timeline.data;
+  const files=useQuery({queryKey:["project",selected,0,"files"],queryFn:()=>api<Timeline>("projects/"+selected+"?offset=0&view=files"),enabled:!!selected&&panel==="work"&&view==="Timeline"});
+  const openTasks=(p?.tasks??[]).filter(task=>["open","in_progress","waiting","blocked","awaiting_review"].includes(task.status));
+  const decisions=(p?.events??[]).filter(event=>event.resolution==="current").slice(0,4);
+  const context=(p?.related??[]).filter(item=>item.kind==="person"||item.kind==="repository");
+  const taskList=(items:Timeline["tasks"])=>items.length?<ul className="memory-items">{items.map(task=><li key={task.id}>
+    <button type="button" className="memory-item" onClick={()=>open(task.id)}>{task.title} <small>{pretty(task.status)}</small></button>
+  </li>)}</ul>:<p className="muted">No commitments in this group.</p>;
   function select(id:string) {
     onProject(id);
     setPage(0);
@@ -398,82 +449,123 @@ export function ProjectTimelines({open,project,onProject,view,onChanged}:{open:(
     try {
       await api(`agent-contributions/${source}/${decision}`,"POST");
       if(decision==="reject") setEntry("");
-      await client.invalidateQueries();
+      await invalidateContributions(client);
     } catch(e) { setReviewError(e); } finally { setReviewBusy(false); }
   }
   return <section id="project-memory" className="stack memory-project" aria-label="Project memory">
     <Problem error={projects.error||timeline.error||reviewError}/>
     {(projects.isPending||selected&&timeline.isPending)&&<p role="status">Loading project…</p>}
     {!selected&&projects.data?.length===0&&<p className="muted">No projects have linked evidence yet.</p>}
-    {selected&&<div className="memory-project-heading">
-      <h2>{p?.name??projects.data?.find(item=>item.id===selected)?.name??"Project"}</h2>
-      <Button variant="ghost" aria-expanded={choose} onClick={()=>setChoose(!choose)}>Change project</Button>
-    </div>}
+    {selected&&<header className="project-title">
+      <p className="eyebrow">Project{p?.first_discussed&&" · First dated evidence "+date(p.first_discussed)}</p>
+      <div className="memory-project-heading">
+        <h2>{p?.name??projects.data?.find(item=>item.id===selected)?.name??"Project"}</h2>
+        <Button variant="ghost" aria-expanded={choose} onClick={()=>setChoose(!choose)}>Change project</Button>
+      </div>
+    </header>}
     {choose&&<div className="stack memory-project-picker" aria-label="Choose a project">
       <ul className="memory-items">{projects.data?.map(item=><li key={item.id}>
         <button type="button" className="memory-item" aria-pressed={selected===item.id} onClick={()=>select(item.id)}>{item.name}</button>
       </li>)}</ul>
       {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0} setPage={setProjectPage}/>}
     </div>}
-    {p&&view==="Graph"&&<RelatedEntities key={selected} project={{id:selected,name:p.name}}/>}
-    {p&&view==="Timeline"&&<>
-      {p.first_discussed&&<p className="muted">First dated evidence · {date(p.first_discussed,true)}</p>}
-      {p.known_status&&<p>{p.known_status} {p.status_source&&<a href={"/?view=memory&source="+p.status_source}>View status evidence</a>}</p>}
-      {!!p.blockers?.length&&<div><h3>Reported blockers</h3><ul>{p.blockers.map(item=><li key={item.memory}>{item.statement} <a href={"/?view=memory&source="+item.source}>View blocker evidence</a></li>)}</ul></div>}
-      {!!p.objectives?.length&&<div><h3>Stated objectives</h3><ul>{p.objectives.map(item=><li key={item.source+item.statement}>{item.statement} <a href={"/?view=memory&source="+item.source}>View evidence</a></li>)}</ul></div>}
-      <div className="memory-project-heading">
-        <label className="field"><span>Timeline entries</span><select value={timelineView} onChange={event=>{setTimelineView(event.target.value);setPage(0);setEntry("");}}>
-          <option value="">All entries</option><option value="decisions">Decisions</option><option value="sources">Sources</option>
-        </select></label>
-        <Button variant="ghost" aria-expanded={showExport} onClick={()=>setShowExport(!showExport)}>Export project memory</Button>
+    {selected&&view==="Timeline"&&<div className="tabs memory-views" role="group" aria-label="Project views">
+      {projectPanels.map(item=><Button key={item.id} variant={panel===item.id?"outline":"ghost"} aria-pressed={panel===item.id} onClick={()=>{
+        setPanel(item.id);setPage(0);setEntry("");
+      }}>{item.label}</Button>)}
+    </div>}
+    {selected&&view==="Timeline"&&panel==="timeline"&&search?.(selected)}
+    {p&&view==="Graph"&&<RelatedEntities key={selected} project={{id:selected,name:p.name,kind:"project"}} ask={ask}/>}
+    {p&&view==="Timeline"&&panel==="overview"&&<div className="project-overview">
+      <div className="stack">
+        <section className="stack" aria-label="Project status">
+          <h3>Where it stands</h3>
+          <p>{p.known_status?.replace(/^status:\s*/i,"")??"No status update has been recorded."} {p.status_source&&<a href={"/?view=memory&source="+p.status_source}>View status evidence</a>}</p>
+          {!!p.blockers?.length&&<ul className="project-evidence">{p.blockers.map(item=><li key={item.memory}><a href={"/?view=memory&source="+item.source}>{item.statement}</a></li>)}</ul>}
+        </section>
+        <div className="project-columns">
+          <section aria-label="Open commitments"><h3>Open <small>· {openTasks.length}</small></h3>{taskList(openTasks)}</section>
+          <section aria-label="Current decisions"><h3>Decided</h3>
+            {decisions.length?<ul className="memory-items">{decisions.map(event=><li key={event.memory}>
+              <a className="memory-item" href={"/?view=memory&source="+event.source}>{event.statement??event.title}<small>{date(event.occurred_at)}</small></a>
+            </li>)}</ul>:<p className="muted">No current decisions on this page.</p>}
+          </section>
+        </div>
+        {ask&&<form className="project-handoff prompt-handoff" onSubmit={event=>{
+          event.preventDefault();
+          const question=String(new FormData(event.currentTarget).get("question")??"").trim();
+          if(question)ask(selected,question);
+        }}><Input name="question" aria-label={"Ask about "+p.name} placeholder={"Ask about "+p.name+"…"} maxLength={3000} required/>
+          <Button type="submit" aria-label="Continue in Threads">↑</Button></form>}
       </div>
-      {showExport&&<div className="inline">
-        <a href={"/api/projects/"+selected+"/export?format=json"}>Download JSON</a>
-        <a href={"/api/projects/"+selected+"/export?format=markdown"}>Download Markdown</a>
+      <aside className="project-aside" aria-label="Connected project context">
+        <ProjectThreads project={selected}/>
+        <h3>Connected context</h3>
+        {context.length?<ul className="memory-items">{context.map(item=><li key={item.id}><div className="memory-item">{item.kind==="person"&&<span className="entity-initials" aria-hidden="true">{item.name.split(/[ .@]+/).slice(0,2).map(part=>part[0]).join("").toUpperCase()}</span>}{item.name}<small>{pretty(item.kind??"Related")}</small></div></li>)}</ul>:<p className="muted">People and repositories appear here as source links are established.</p>}
+        {!!openTasks.length&&<><h4>Linked commitments</h4>{taskList(openTasks.slice(0,3))}</>}
+        {!!p.events.length&&<><h4>Linked evidence</h4><ul className="project-evidence">{[...new Map(p.events.map(event=>[event.source,event])).values()].slice(0,4).map(event=><li key={event.source}><a href={"/?view=memory&source="+event.source}>{event.title}</a></li>)}</ul></>}
+      </aside>
+    </div>}
+    {p&&view==="Timeline"&&panel!=="overview"&&<>
+      {panel==="timeline"&&<>
+        <details className="project-graph-disclosure" open={showGraph} onToggle={event=>setShowGraph(event.currentTarget.open)}>
+          <summary>Explore project graph</summary>{showGraph&&<RelatedEntities key={selected} project={{id:selected,name:p.name,kind:"project"}} ask={ask}/>}
+        </details>
+        <div className="memory-project-heading">
+          <label className="field"><span>Timeline entries</span><select value={timelineView} onChange={event=>{setTimelineView(event.target.value);setPage(0);setEntry("");}}>
+            <option value="">All entries</option><option value="decisions">Decisions</option><option value="sources">Sources</option>
+          </select></label>
+          <Button variant="ghost" aria-expanded={showExport} onClick={()=>setShowExport(!showExport)}>Export project memory</Button>
+        </div>
+        {showExport&&<div className="inline">
+          <a href={"/api/projects/"+selected+"/export?format=json"}>Download JSON</a>
+          <a href={"/api/projects/"+selected+"/export?format=markdown"}>Download Markdown</a>
+        </div>}
+        {timelineView===""&&!!p.tasks.length&&<section><h3>Commitments</h3>{taskList(p.tasks)}</section>}
+      </>}
+      <div className={panel==="work"?"project-overview":"stack"}>
+      {panel==="work"&&<div className="stack">
+        <section className="stack"><h3>Goals</h3>{p.objectives?.length?<ul className="project-goals">{p.objectives.map(item=><li key={item.source+item.statement}>
+          <p>{item.statement}</p><a href={"/?view=memory&source="+item.source}>View evidence</a>
+        </li>)}</ul>:<p className="muted">No sourced objectives yet.</p>}</section>
+        <section className="stack"><h3>Backlog <small>· {openTasks.length}</small></h3>
+          {openTasks.length?["in_progress","blocked","waiting","awaiting_review","open"].map(status=>{
+            const tasks=openTasks.filter(task=>task.status===status);
+            return tasks.length?<div key={status}><h4 className="eyebrow">{pretty(status)}</h4>{taskList(tasks)}</div>:null;
+          }):<p className="muted">No open commitments.</p>}
+        </section>
       </div>}
-      {timelineView===""&&!!p.tasks.length&&<div><h3>Commitments</h3><ul className="memory-items">{p.tasks.map(t=><li key={t.id}>
-        <button type="button" className="memory-item" onClick={()=>open(t.id)}>{t.title} <small>{pretty(t.status)}</small></button>
-      </li>)}</ul></div>}
-      {!p.events.length&&<p className="muted">No {timelineView||"entries"} on this page.</p>}
+      <div className={panel==="work"?"project-aside stack":"stack"}>
+      {panel==="work"&&<>
+        <section className="stack"><h3>Repository &amp; files</h3>
+          <Problem error={files.error}/>
+          {context.filter(item=>item.kind==="repository").map(item=><a key={item.id} href={"/?view=memory&project="+item.id+"&panel=overview"}>{item.name}</a>)}
+          {files.data?.events.slice(0,5).map(event=><a key={event.source} href={"/?view=memory&source="+event.source}>{event.title}</a>)}
+          <Button variant="ghost" onClick={()=>{setPanel("files");setPage(0);setEntry("");}}>View linked sources</Button>
+        </section>
+        <h3>Agent contributions</h3>
+      </>}
+      {panel==="files"&&<h3>Linked sources</h3>}
+      {!p.events.length&&<p className="muted">{panel==="work"?"No linked agent contributions.":panel==="files"?"No linked file or repository records.":"No "+(timelineView||"entries")+" on this page."}</p>}
       <ul className="memory-items">{p.events.map(ev=>{
         const key=ev.source+(ev.memory??"");
         const agentName=memoryAgents[ev.agent??""]??"connected agent";
         const agentTag=ev.kind==="agent_handoff"?(ev.agent_state==="verified"?"Verified agent report":"Agent report")+" from "+agentName+" · "
           :ev.kind==="agent_decision"?(ev.agent_state==="approved"?"Approved decision":"Proposed decision")+" from "+agentName+" · ":"";
-        const canReview=(ev.kind==="agent_decision"&&ev.agent_state==="proposed")||(ev.kind==="agent_handoff"&&ev.agent_state==="agent_reported");
         return <li key={key}>
           <button type="button" className="memory-item" aria-expanded={entry===key} onClick={()=>setEntry(entry===key?"":key)}>
-            <span>{timelineView==="sources"?ev.title:ev.statement||ev.title}</span>
+            <span>{["sources","files","agents"].includes(filter)?ev.title:ev.statement||ev.title}</span>
             <small>{agentTag}{date(ev.occurred_at,true)}
               {ev.fact_type&&" · "+pretty(ev.fact_type)}{ev.resolution&&" · "+(decisionStatus[ev.resolution]??pretty(ev.resolution))}</small>
           </button>
-          {entry===key&&<div className="memory-detail stack">
-            {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
-            <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
-            {timelineView==="decisions"&&ev.memory&&(ev.resolution==="needs_review"||ev.owner_confirmed)&&
+          {entry===key&&<ContributionDetails ev={ev} reviewBusy={reviewBusy} reviewContribution={reviewContribution}>
+            {filter==="decisions"&&ev.memory&&(ev.resolution==="needs_review"||ev.owner_confirmed)&&
               <DecisionResolution id={ev.memory} chosen={!!ev.owner_confirmed} onChanged={()=>onChanged?.()}/>}
-            {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
-            {!!ev.handoff?.artifacts?.length&&<div><h3>Artifacts</h3><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>}
-            {!!ev.handoff?.tests?.length&&<div><h3>Reported checks</h3><ul>{ev.handoff.tests.map((check,i)=><li key={i}>{check}</li>)}</ul></div>}
-            {!!ev.handoff?.refs?.length&&<div><h3>References</h3><ul>{ev.handoff.refs.map((ref,i)=><li key={i}>{ref}</li>)}</ul></div>}
-            {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
-            {ev.handoff?.next_action&&<p className="preline"><strong>Next action</strong><br/>{ev.handoff.next_action}</p>}
-            {canReview&&<div className="inline">
-              <Button variant="outline" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,ev.kind==="agent_decision"?"approve":"verify")}>
-                {ev.kind==="agent_decision"?"Approve decision":"Verify handoff"}
-              </Button>
-              <Button variant="ghost" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,"reject")}>Reject</Button>
-            </div>}
-            <div className="inline">
-              <a href={"/?view=memory&source="+ev.source}>View evidence</a>
-              {safeLink(ev.url)&&!ev.url.startsWith("/")&&<a href={safeLink(ev.url)} target="_blank" rel="noreferrer">Open original</a>}
-            </div>
-          </div>}
+          </ContributionDetails>}
         </li>;
       })}</ul>
       {(page>0||p.events.length>=50)&&<Pages page={page} size={50} count={p.events.length} setPage={next=>{setPage(next);setEntry("");}}/>}
+      </div></div>
     </>}
   </section>;
 }
@@ -484,21 +576,146 @@ function formatRetrievalEvent(event:string):string {
   return event;
 }
 
-export function RetrievalLog() {
-  const [open,setOpen]=useState(false);
+export function RetrievalLog({expanded=false}:{expanded?:boolean}) {
+  const [open,setOpen]=useState(expanded);
+  const [selected,setSelected]=useState<number>();
   const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:open});
-  const reads=audit.data?.filter(row=>Object.values(memoryAgents).some(name=>row.event.startsWith(name+" read ")));
-  return <details className="panel settings-form" onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>Coding agent retrieval log</summary>
-    <p className="muted">Recent workspace audit records show when connected agents read project context, searches, or handoffs.</p>
-    <Problem error={audit.error}/>
-    {audit.isPending&&open&&<p role="status">Loading retrievals…</p>}
-    {reads?.length===0&&<p>No recent agent retrievals.</p>}
-    {!!reads?.length&&<ul className="history">{reads.map(row=><li key={row.id}>
-      <div><span>{formatRetrievalEvent(row.event)}</span>
-        <details><summary>Retrieval details</summary><small>{row.event}</small></details></div><small>{date(row.created_at,true)}</small>
-    </li>)}</ul>}
-  </details>;
+  const reads=audit.data?.flatMap(row=>{
+    const agent=Object.values(memoryAgents).find(name=>row.event.startsWith(name+" read "));
+    return agent?[{...row,agent}]:[];
+  });
+  return <section className="stack flat-section" aria-label="Coding agent retrieval log">
+    {expanded?<h3>Coding agent retrieval log</h3>:<Button variant="ghost" aria-expanded={open} onClick={()=>setOpen(!open)}>Coding agent retrieval log</Button>}
+    {open&&<>
+      <Problem error={audit.error}/>
+      {audit.isPending&&<p role="status">Loading retrievals…</p>}
+      {reads?.length===0&&<p>No recent agent retrievals.</p>}
+      {!!reads?.length&&<ul className="retrieval-entries">{reads.map(row=><li key={row.id}>
+        <div className="activity-row-main"><span><time dateTime={row.created_at}>{date(row.created_at,true)}</time> · {row.agent} · <span>{formatRetrievalEvent(row.event.replace(row.agent+" ",""))}</span></span>
+          <Button variant="ghost" aria-expanded={selected===row.id} onClick={()=>setSelected(selected===row.id?undefined:row.id)}>Inspect</Button></div>
+        {selected===row.id&&<small>{row.event}</small>}
+      </li>)}</ul>}
+    </>}
+  </section>;
+}
+
+function ProjectThreads({project}:{project:string}) {
+  const threads=useQuery({queryKey:["assistant-threads",project],
+    queryFn:()=>api<AssistantThread[]>("assistant/threads?project="+encodeURIComponent(project))});
+  return <section aria-label="Project threads">
+    <h3>Threads</h3>
+    <Problem error={threads.error}/>
+    {threads.isPending?<p className="muted">Loading threads…</p>:threads.data?.length?
+      <ul className="project-evidence">{threads.data.map(item=><li key={item.id}>
+        <a href={"/?view=threads&thread="+encodeURIComponent(item.id)}>{item.title}</a>
+      </li>)}</ul>:<p className="muted">No threads linked to this project yet.</p>}
+  </section>;
+}
+
+type ContributionDecision = "approve"|"verify"|"reject";
+type Contribution = Timeline["events"][number] & {project:{id:string;name:string}};
+type ContributionPage = {count:number;events:Contribution[]};
+
+export function useAgentContributions(page=0,project="",enabled=true) {
+  const params=new URLSearchParams({state:"pending",offset:String(page*50)});
+  if(project)params.set("project",project);
+  return useQuery({queryKey:["agent-contributions",page,project],queryFn:()=>api<ContributionPage>("agent-contributions?"+params),enabled});
+}
+
+function invalidateContributions(client:ReturnType<typeof useQueryClient>) {
+  return Promise.all(["agent-contributions","project","projects","memory"].map(key=>client.invalidateQueries({queryKey:[key]})));
+}
+
+function ContributionDetails({ev,children,reviewBusy,reviewContribution}:{
+  ev:Timeline["events"][number];children?:ReactNode;reviewBusy:boolean;
+  reviewContribution?:(source:string,decision:ContributionDecision)=>Promise<void>;
+}) {
+  const canReview=(ev.kind==="agent_decision"&&ev.agent_state==="proposed")||(ev.kind==="agent_handoff"&&ev.agent_state==="agent_reported");
+  return <div className="memory-detail stack">
+    {ev.handoff?.goal&&<p className="preline"><strong>Goal</strong><br/>{ev.handoff.goal}</p>}
+    <p className="preline">{ev.handoff?.summary??((ev.kind==="agent_handoff"||ev.kind==="agent_decision")?ev.body.split("\n").slice(1).join("\n")||ev.body:ev.body)}</p>
+    {children}
+    {!!ev.handoff?.observations?.length&&<div><h3>Observations</h3><ul>{ev.handoff.observations.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.decisions?.length&&<div><h3>Decisions</h3><ul>{ev.handoff.decisions.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.blockers?.length&&<div><h3>Blockers</h3><ul>{ev.handoff.blockers.map((item,i)=><li key={i}>{item}</li>)}</ul></div>}
+    {!!ev.handoff?.artifacts?.length&&<div><h3>Artifacts</h3><ul>{ev.handoff.artifacts.map((artifact,i)=><li key={i}>{artifact}</li>)}</ul></div>}
+    {!!ev.handoff?.tests?.length&&<div><h3>Reported checks</h3><ul>{ev.handoff.tests.map((check,i)=><li key={i}>{check}</li>)}</ul></div>}
+    {!!ev.handoff?.refs?.length&&<div><h3>References</h3><ul>{ev.handoff.refs.map((ref,i)=><li key={i}>{ref}</li>)}</ul></div>}
+    {ev.handoff?.remaining&&<p className="preline"><strong>Remaining work</strong><br/>{ev.handoff.remaining}</p>}
+    {ev.handoff?.next_action&&<p className="preline"><strong>Next action</strong><br/>{ev.handoff.next_action}</p>}
+    {canReview&&reviewContribution&&<div className="inline">
+      <Button variant="outline" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,ev.kind==="agent_decision"?"approve":"verify")}>
+        {ev.kind==="agent_decision"?"Approve decision":"Verify handoff"}
+      </Button>
+      <Button variant="ghost" disabled={reviewBusy} onClick={()=>void reviewContribution(ev.source,"reject")}>Reject</Button>
+    </div>}
+    <div className="inline">
+      <a href={"/?view=memory&source="+ev.source}>View evidence</a>
+      {safeLink(ev.url)&&!ev.url.startsWith("/")&&<a href={safeLink(ev.url)} target="_blank" rel="noreferrer">Open original</a>}
+    </div>
+  </div>;
+}
+
+export function AgentMemoryPanel({project,setProject}:{project:string;setProject:(id:string)=>void}) {
+  const [page,setPage]=useState(0);
+  const [reviewBusy,setReviewBusy]=useState(false);
+  const [reviewError,setReviewError]=useState<unknown>();
+  const client=useQueryClient();
+  const pending=useAgentContributions(page,project);
+  const count=pending.data?.count;
+  useEffect(()=>{
+    if(count!==undefined&&page*50>=count&&page>0)setPage(Math.max(0,Math.ceil(count/50)-1));
+  },[count,page]);
+  async function reviewContribution(source:string,decision:ContributionDecision) {
+    setReviewBusy(true);setReviewError(undefined);
+    try {
+      await api(`agent-contributions/${source}/${decision}`,"POST");
+      await invalidateContributions(client);
+    }catch(e){setReviewError(e);}
+    finally{setReviewBusy(false);}
+  }
+  const scopes=useQuery({queryKey:["agent-grants"],queryFn:()=>api<{agent:string;project:string|null;expires_at:string}[]>("agent-grants")});
+  const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<Project[]>("projects?offset=0")});
+  const active=scopes.data?.filter(grant=>!grant.expires_at||new Date(grant.expires_at).getTime()>Date.now());
+  return <div className="project-overview" aria-label="Agent memory">
+    <div className="stack">
+      <p className="muted">Review what connected agents contributed and see when they retrieved context.</p>
+      <section className="stack" aria-label="Contribution review">
+        <div className="memory-project-heading"><h2>Pending contributions</h2>
+          <label className="field"><span>Project</span><select aria-label="Project" value={project} onChange={event=>{setProject(event.target.value);setPage(0);}}>
+            <option value="">All projects</option>
+            {projects.data?.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></label>
+        </div>
+        <Problem error={pending.error||reviewError}/>
+        {pending.isPending&&<p role="status">Loading contributions…</p>}
+        {count===0&&<p className="muted">No pending contributions.</p>}
+        <ul className="memory-items">{pending.data?.events.map(ev=><li key={ev.source}>
+          <div className="memory-item">
+            <strong>{ev.title}</strong>
+            <small>{ev.kind==="agent_decision"?"Proposed decision":"Agent report"} from {memoryAgents[ev.agent??""]??"connected agent"} · {date(ev.occurred_at,true)}</small>
+            <a href={"/?view=memory&panel=overview&project="+encodeURIComponent(ev.project.id)+"#project-memory"}>{ev.project.name}</a>
+          </div>
+          <ContributionDetails ev={ev} reviewBusy={reviewBusy} reviewContribution={reviewContribution}/>
+        </li>)}</ul>
+        {(page>0||(count??0)>50)&&<Pages page={page} size={50} count={(count??0)-(page+1)*50>0?50:0} setPage={setPage}/>}
+      </section>
+      <RetrievalLog expanded/>
+    </div>
+    <aside className="project-aside stack" aria-label="Agent access">
+      <h3>Connected agents</h3>
+      <Problem error={scopes.error}/>
+      {scopes.isPending&&<p role="status">Loading access…</p>}
+      {active?.length===0&&<p className="muted">No active agent grants.</p>}
+      {!!active?.length&&<ul className="memory-items">{active.map(grant=><li key={grant.agent+"|"+grant.project}>
+        <div className="memory-item">{memoryAgents[grant.agent]??pretty(grant.agent)}
+          <p className="muted">Reads project context and contributes reports for review. Personal sources are outside this grant.</p>
+          <small>{grant.project?(projects.data?.find(item=>item.id===grant.project)?.name??"Project-only access"):"Workspace access"}{grant.expires_at?" · Expires "+date(grant.expires_at):""}</small>
+        </div>
+      </li>)}</ul>}
+      <a href="/?view=settings#connections">Manage agent access</a>
+    </aside>
+  </div>;
 }
 
 function AgentSessions({project}:{project:string}) {
@@ -510,8 +727,7 @@ function AgentSessions({project}:{project:string}) {
   });
   const events=timeline.data?.events??[];
   const sessions=events.filter(event=>event.agent_session);
-  return <details onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>Agent contribution details</summary>
+  return <Disclosure label="Agent contribution details" onOpenChange={setOpen}>
     <Problem error={timeline.error}/>
     {open&&timeline.isPending&&<p role="status">Loading agent contributions…</p>}
     {timeline.data&&!sessions.length&&<p className="muted">No agent sessions on this page.</p>}
@@ -520,7 +736,7 @@ function AgentSessions({project}:{project:string}) {
       <small>{event.agent_session}</small>
     </li>)}</ul>
     {(page>0||events.length>=50)&&<Pages page={page} size={50} count={events.length} setPage={setPage}/>}
-  </details>;
+  </Disclosure>;
 }
 
 export async function macLauncher<T>(path:string, body:unknown, timeoutMs=8000):Promise<T> {
@@ -586,9 +802,9 @@ export function AgentConnections() {
       setNotice(memoryAgents[agent]+" disconnected.");
     } catch(e) {setProblem(e);} finally {setBusy(false);}
   }
-  return <section className="panel below" tabIndex={-1} ref={section}>
-    <div className="panel-head"><h2>Connect coding agents</h2></div>
-    <div className="settings-form stack">
+  return <section className="flat-section stack agent-connections" tabIndex={-1} ref={section}>
+    <h2>Connect coding agents</h2>
+    <div className="stack">
       <p>Give your local Codex, Claude Code, or Cursor / Grok Build sessions persistent MCP access to read project memory and contribute handoffs across sessions.</p>
       {pair&&<p>Check that your setup command shows code <strong>{pair.hash.slice(-8)}</strong>.</p>}
       <Problem error={grants.error}/>
@@ -613,25 +829,20 @@ export function AgentConnections() {
           </li>;
         })}
       </ul>
-      {!pair&&<p className="muted">Configures persistent MCP access for your local CLI or IDE sessions—no terminal stays open. For autonomous coding runs, use Activity → Coding sessions.</p>}
+      {!pair&&<p className="muted">Configures persistent MCP access for your local CLI or IDE sessions—no terminal stays open. For autonomous coding runs, open Coding sessions in Agents.</p>}
       {notice&&<p role="status">{notice}</p>}
       <Problem error={problem}/>
-      {!pair&&<details onToggle={event=>setAdvancedOpen(event.currentTarget.open)}>
-        <summary>Manual &amp; project-scoped tokens</summary>
+      {!pair&&<Disclosure label="Manual & project-scoped tokens" onOpenChange={setAdvancedOpen}>
         {advancedOpen&&<div className="stack">
           <AgentMemoryGrant/>
           <Problem error={projects.error}/>
-          {!!projects.data?.length&&<label className="field">Limit access to a project
-            <select value={project} onChange={event=>setProject(event.target.value)}>
-              <option value="">Choose a project</option>
-              {projects.data.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
-          </label>}
+          {!!projects.data?.length&&<Choices label="Limit access to a project" value={project} onChange={setProject} list
+            options={[["","No project selected"],...projects.data.map(item=>[item.id,item.name] as const)]}/>}
           {(projectPage>0||(projects.data?.length??0)>=100)&&<Pages page={projectPage} size={100} count={projects.data?.length??0}
             setPage={next=>{setProjectPage(next);setProject("");}}/>}
           {project&&<div key={project} className="stack"><AgentMemoryGrant project={project}/><AgentSessions project={project}/></div>}
         </div>}
-      </details>}
+      </Disclosure>}
     </div>
   </section>;
 }
@@ -663,17 +874,16 @@ function AgentMemoryGrant({project}:{project?:string}) {
   return <section className="stack grant-card" aria-label={project?"Project-only access":"Workspace access"}>
     <h3>{project?"Project-only access":"Workspace access"}</h3>
     <p className="muted">{project?"Read and contribute handoffs for this project.":"Read and contribute handoffs across current and future projects."}</p>
-    <label className="field"><span>Agent</span><select value={agent} disabled={busy} onChange={event=>{setAgent(event.target.value);setToken("");setNotice("");setError(undefined);}}>
-      {Object.entries(memoryAgents).map(([id,label])=><option key={id} value={id}>{label}</option>)}
-    </select></label>
+    <Choices label="Agent" value={agent} disabled={busy} options={Object.entries(memoryAgents)}
+      onChange={value=>{setAgent(value);setToken("");setNotice("");setError(undefined);}}/>
     <Problem error={grants.error}/>
     {grant?<p role="status">{active?"Expires":"Expired"} {date(grant.expires_at,true)}</p>:grants.data&&<p>Access is off.</p>}
-    {!project&&<details><summary>Manual setup</summary><p>Register Continuum MCP automatically via browser pairing (persists across sessions):</p><code>{command}</code>
+    {!project&&<Disclosure label="Manual setup"><p>Register Continuum MCP automatically via browser pairing (persists across sessions):</p><code>{command}</code>
       <p>Or configure {memoryAgents[agent]} stdio MCP using a token below:</p><code>{mcpCommand}</code>
       <div className="inline">
         <Button variant="outline" onClick={()=>void copy(command,"MCP pair command")}>Copy pair command</Button>
         <Button variant="outline" onClick={()=>void copy(mcpCommand,"MCP command")}>Copy MCP command</Button>
-      </div></details>}
+      </div></Disclosure>}
     <div className="inline">
       <Button variant="outline" disabled={busy} onClick={()=>void change(false)}>{active?"Replace":"Issue"} {memoryAgents[agent]} token</Button>
       <Button variant="outline" disabled={busy||!grant} onClick={()=>void change(true)}>Revoke {memoryAgents[agent]} token</Button>

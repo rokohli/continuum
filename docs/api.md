@@ -11,7 +11,10 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/POST /api/tasks, GET/PATCH /api/tasks/{id} | Filtered 50-item pages, task creation, detail and status changes |
 | PUT /api/tasks/{id}/dependencies | Replace prerequisites with owner-scoped, cycle-checked IDs |
 | POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis returns an exact `cloudDisclosure` preview. Resubmit the same search with its one-use token in `cloudApproval` within five minutes. |
-| POST /api/assistant/turn | Home uses local reasoning by default. With configured cloud inference and `hosted:true`, a response can return `cloudDisclosure` and an opaque `continuation`. Resubmit the same message and recent project with that `continuation` and the preview token in `cloudApproval`. A new preview requires another approval. The continuation expires 15 minutes after the turn starts. |
+| POST /api/assistant/turn | Home uses local reasoning by default. With configured cloud inference and `hosted:true`, a response can return `cloudDisclosure` and an opaque `continuation`. Resubmit the same message, thread selection, project, and title with that `continuation` and the preview token in `cloudApproval`. A new preview requires another approval. The continuation expires 15 minutes after the turn starts. |
+| GET/POST /api/assistant/threads | List 50 owner-scoped threads in recent order with count and project metadata, or create a thread with optional `title` and `project`. The list accepts `offset`, `project`, and `id`. |
+| PATCH/DELETE /api/assistant/threads/{id} | Rename with `{ "title": "..." }` or delete the selected thread and its turns. |
+| GET/DELETE /api/assistant/turns | Read the last 20 turns or clear the selected thread using `?thread=<uuid>`. Omission selects the owner’s latest thread. |
 | GET/POST /api/memory, PATCH/DELETE /api/memory/{id} | Timelines, preferences, correction and deletion |
 | GET/DELETE /api/sources/{id}, GET /api/entities | Suppress source and derived records or browse entity references |
 | GET/POST /api/imports | List batches or preview a binary upload with provider and filename query parameters |
@@ -24,6 +27,8 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
 | GET /api/proactive/feedback | Inspect the latest ratings on previously surfaced trial observations |
+| GET /api/agent-contributions | Owner review queue. Defaults to `state=pending` and returns `{ count, events }` with a 50-item page and the total matching count. Each contribution includes its project ID and name. Supports `offset` and an optional `project` filter. |
+| POST /api/agent-contributions/{id}/{decision} | Verify or reject a handoff, or approve or reject a proposed decision. |
 | GET /api/agent-grants | List the signed-in owner’s agent grants with project scope and expiry |
 | POST/DELETE /api/agent-grants/{agent} | Issue or revoke one agent’s workspace grant. It covers current and future projects. |
 | POST/DELETE /api/projects/{id}/agent-grants/{agent} | Issue or revoke one project's grant for `codex` or `claude-code`. Issuing a token replaces that agent's previous token |
@@ -39,6 +44,10 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/runs/{id}/approve, /reject, /cancel | Approve the exact payload with hash, reject, or cancel |
 | POST /api/runs/{id}/reconcile | With the original hash, check the outcome of an uncertain standalone provider action in the originally reviewed account |
 | GET/PATCH /api/settings, GET /api/audit, GET /api/diagnostics, GET /api/coding | Preferences, audit events and runner status |
+
+Send `thread` with the thread ID in a Home turn. Use `"new"` to start a separate thread and optionally supply a `project` ID to scope it and a `title`. Home derives a title from the first question when one is omitted. If `thread` is omitted, Home continues the latest thread or creates the first one. Completed turn responses include the thread and `turnId`. Use a prior `turnId` as `replyTo` within the same thread. A hosted preview's continuation is bound to the same thread selection and resolved thread.
+
+Active standalone coding runs include a short `phase` in the run list when the runner has emitted a milestone. Detail events include a phase, summary and runner timestamp. The milestone stream uses predefined text.
 
 Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. A run that offers `can_reconcile` can be checked up to twice after background verification ends. The worker looks for the original receipt without repeating the write. If the action is still uncertain, check the original account before making another proposal.
 

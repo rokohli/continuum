@@ -45,11 +45,15 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	type result struct {
-		KnownStatus                  string `json:"known_status"`
-		StatusSource                 string `json:"status_source"`
-		Events, Objectives, Blockers []struct{ Source, Statement string }
-		Related                      []struct{ Source, Name, Kind, Relationship string }
-		Tasks                        []struct{ Title, Status string }
+		KnownStatus  string `json:"known_status"`
+		StatusSource string `json:"status_source"`
+		Events       []struct {
+			Source, Statement string
+			AgentState        string `json:"agent_state"`
+		}
+		Objectives, Blockers []struct{ Source, Statement string }
+		Related              []struct{ Source, Name, Kind, Relationship string }
+		Tasks                []struct{ Title, Status string }
 	}
 	var timeline result
 	owner.call("GET", path, nil, 200, &timeline)
@@ -75,7 +79,32 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	if len(timeline.Events) != 3 || timeline.Events[2].Source != source {
 		t.Fatalf("source pagination included repeated memories: %+v", timeline.Events)
 	}
-	other.call("GET", path+"?view=decisions", nil, 404, nil)
+	owner.call("GET", path+"?view=files&offset=50", nil, 200, &timeline)
+	if len(timeline.Events) != 3 || timeline.Events[2].Source != source {
+		t.Fatalf("file and repository pagination lost older items: %+v", timeline.Events)
+	}
+	if _, err := a.db.Exec(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'codex') RETURNING id
+ ), reports AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,state,'agent_handoff',state,'','',now()-interval '1 day',jsonb_build_object('State',state),state
+ FROM c CROSS JOIN (VALUES ('agent_reported'),('verified')) r(state) RETURNING id
+ )
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,id,$2,'confirmed' FROM reports`, owner.owner, project); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("GET", path+"?view=agents", nil, 200, &timeline)
+	if len(timeline.Events) != 2 {
+		t.Fatalf("agent contributions were mixed with other sources: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=agent-review", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].AgentState != "agent_reported" {
+		t.Fatalf("agent review did not isolate pending work: %+v", timeline.Events)
+	}
+	for _, view := range []string{"decisions", "files", "agents", "agent-review"} {
+		other.call("GET", path+"?view="+view, nil, 404, nil)
+	}
 }
 
 func TestProjectRelatedEntityFiltersBeforeCap(t *testing.T) {

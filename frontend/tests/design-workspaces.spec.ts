@@ -1,0 +1,227 @@
+import {expect,test} from "@playwright/test";
+
+test("the project workspace hands grounded work to Home and exposes settings by purpose",async ({page,baseURL})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("workspace-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic workspace redesign password");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  await expect(page.getByLabel("Ask Continuum")).toBeVisible();
+  const headers={Origin:new URL(baseURL!).origin};
+  try {
+    expect((await page.request.post("/api/demo",{headers,data:{}})).ok()).toBeTruthy();
+    await page.reload();
+    const projects=page.getByRole("navigation",{name:"Projects",exact:true});
+    const projectButton=projects.getByRole("button").first();
+    await expect(projectButton).toBeVisible();
+    const projectName=await projectButton.innerText();
+    await projectButton.click();
+    const project=page.getByRole("region",{name:"Project memory"});
+    const views=project.getByRole("group",{name:"Project views"});
+    await expect(views.getByRole("button",{name:"Overview"})).toHaveAttribute("aria-pressed","true");
+    await expect(project.getByRole("heading",{name:projectName,exact:true})).toBeVisible();
+    await expect(project.getByRole("region",{name:"Current decisions"})).toBeVisible();
+    await views.getByRole("button",{name:"Work and agents"}).click();
+    await expect(project.getByRole("heading",{name:"Backlog"})).toBeVisible();
+    await expect(project.getByRole("heading",{name:"Agent contributions"})).toBeVisible();
+    await views.getByRole("button",{name:"Files and repos"}).click();
+    await expect(project.getByRole("heading",{name:"Linked sources"})).toBeVisible();
+    await views.getByRole("button",{name:"Overview"}).click();
+    const workspaceProject=new URL(page.url()).searchParams.get("project");
+    const linked=await page.request.post("/api/assistant/threads",{headers,data:{title:"Known project conversation",project:workspaceProject}});
+    expect(linked.status()).toBe(201);
+    await page.reload();
+    await expect(page.getByRole("region",{name:"Project threads"}).getByRole("link",{name:"Known project conversation"})).toBeVisible();
+    const question="What sources support the current project decision?";
+    await project.getByRole("textbox",{name:"Ask about "+projectName}).fill(question);
+    await project.getByRole("button",{name:"Continue in Threads"}).click();
+    await expect(page.getByLabel("Ask Continuum")).toHaveValue(question);
+    const projectId=new URL(page.url()).searchParams.get("project");
+    expect(projectId).toBeTruthy();
+    await page.route("**/api/assistant/turn",async route=>{
+      expect(route.request().postDataJSON()).toMatchObject({thread:"new",project:projectId,message:question});
+      await route.fulfill({json:{answer:"Fixture project context",status:"supported"}});
+    });
+    await page.getByRole("button",{name:"Ask",exact:true}).click();
+    await expect(page.getByText("Fixture project context", {exact:true})).toBeVisible();
+
+    await page.keyboard.press("Control+k");
+    const command=page.getByRole("dialog",{name:"Search or jump to"});
+    const search=command.getByRole("combobox");
+    await expect(search).toBeFocused();
+    await search.fill("Atlas delivery");
+    await expect(command.getByRole("option",{name:/Ask Continuum/})).toHaveAttribute("aria-selected","true");
+    await search.press("ArrowDown");
+    await expect(command.getByRole("option",{name:/Search Memory for/})).toHaveAttribute("aria-selected","true");
+    await search.press("Enter");
+    await expect(page.getByRole("searchbox",{name:"Ask your memory"})).toHaveValue("Atlas delivery");
+    await page.keyboard.press("Control+k");
+    await expect(command).toBeVisible();
+    await search.press("Escape");
+    await expect(command).toHaveCount(0);
+
+    await page.getByRole("button",{name:"Agents",exact:true}).click();
+    await expect(page.getByRole("group",{name:"Prepare work"}).getByRole("button",{name:"Plan a workflow"})).toBeVisible();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
+    await page.getByRole("textbox",{name:"Hand off a task"}).fill("Plan the next project check");
+    await page.getByRole("button",{name:"Continue"}).click();
+    await expect(page.getByLabel("Ask Continuum")).toHaveValue("Plan the next project check");
+    await page.getByRole("button",{name:"Agents",exact:true}).click();
+    await page.getByRole("button",{name:"Automations",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Background assistance"})).toBeVisible();
+    await page.getByRole("button",{name:"History",exact:true}).click();
+    await expect(page.getByRole("region",{name:"Run history"})).toBeVisible();
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    const settings=page.getByRole("navigation",{name:"Settings sections"});
+    await expect(page.getByRole("heading",{name:"General",exact:true})).toBeVisible();
+    const theme=page.getByRole("group",{name:"Theme"});
+    await theme.getByRole("radio",{name:"Dark",exact:true}).check();
+    await expect(page.locator("html")).toHaveAttribute("data-appearance","dark");
+    await theme.getByRole("radio",{name:"Follow device"}).check();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
+    await settings.getByRole("link",{name:"Sources",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Sources",exact:true})).toBeVisible();
+    await settings.getByRole("link",{name:"Local files",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Local files",exact:true})).toBeVisible();
+    await settings.getByRole("link",{name:"AI and models",exact:true}).click();
+    await expect(page.getByRole("heading",{name:"Usage today"})).toBeVisible();
+    await expect(page.getByRole("group",{name:"Inference"}).getByRole("radio",{name:"Local Ollama"})).toBeVisible();
+    await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
+    await settings.getByRole("link",{name:"Get started",exact:true}).click();
+    await expect(page.getByRole("region",{name:"Workspace setup"})).toBeVisible();
+
+    await page.route("**/api/proactive/briefing",route=>route.fulfill({json:{
+      enabled:true,suggestions:[{id:"source-finding",title:"Review the project notes",provider:"files",reason:"file_note",
+        classification:"likely",source:"example-evidence",project:projectName}],
+    }}));
+    await page.goto("/?view=prepare");
+    await page.getByRole("button",{name:/Review the project notes/}).click();
+    const finding=page.getByRole("complementary",{name:"Finding details"});
+    await expect(finding.getByRole("link",{name:"Inspect source"})).toHaveAttribute("href",/source=example-evidence$/);
+    await expect(finding.getByRole("button",{name:"Plan next action"})).toBeVisible();
+  } finally {
+    await page.request.delete("/api/me",{headers,data:{confirmation:"DELETE"}});
+  }
+});
+
+test("Memory conflict review shows both sources and confirms the chosen alternative",async ({page})=>{
+  const first={id:"first",statement:"Use Postgres",title:"Planning notes",source:"fixture-one"};
+  const second={id:"second",statement:"Use MySQL",title:"Decision notes",source:"fixture-two"};
+  const duplicate={id:"third",statement:"Use MySQL",title:"Architecture notes",source:"fixture-three"};
+  let reviewed=false;
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"review@example.test"}});
+    if(url.pathname==="/api/memory"&&url.searchParams.get("view")==="review")return route.fulfill({json:reviewed?[]:[{
+      ...first,category:"semantic",fact_type:"decision",fact_topic:"database",fact_project:"Atlas",resolution:"needs_review",
+      created_at:"2026-12-09T12:00:00Z",provenance:"observed_statement",
+    }]});
+    if(url.pathname==="/api/memory/first/resolution")return route.fulfill({json:[first,second,duplicate]});
+    if(url.pathname==="/api/sources/fixture-two")return route.fulfill({json:{occurred_at:"2026-12-10T12:00:00Z"}});
+    if(url.pathname==="/api/memory/second/resolution"){
+      if(route.request().method()==="GET")return route.fulfill({json:[first,second]});
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual({supersede:["first"]});
+      reviewed=true;
+      return route.fulfill({json:true});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:[]});
+  });
+  await page.goto("/?view=memory");
+  await page.getByRole("button",{name:"Review · 1",exact:true}).click();
+  const inspector=page.getByRole("article").filter({has:page.getByRole("heading",{name:"database"})});
+  await expect(inspector.getByRole("link",{name:"Planning notes"})).toBeVisible();
+  await expect(inspector.getByRole("link",{name:"Decision notes"})).toBeVisible();
+  await expect(inspector.getByText(/Dec 10, 2026/)).toBeVisible();
+  await inspector.getByRole("radio",{name:"Use MySQL"}).first().check();
+  await inspector.getByRole("button",{name:"Confirm current decision"}).click();
+  await expect(page.getByText("No decision conflicts need review.")).toBeVisible();
+  expect(reviewed).toBeTruthy();
+});
+
+
+test("standalone run inspector shows recorded events and file targets",async ({page})=>{
+  await page.route("**/api/**",route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"run@example.test"}});
+    if(path==="/api/runs/file-run")return route.fulfill({json:{
+      id:"file-run",tool:"file.edit",state:"failed",created_at:"2026-12-09T12:00:00Z",can_reconcile:true,
+      payload:{file:{path:"notes.md",diff:"-old\n+new"}},payload_hash:"fixture-hash",outcome:{error:"File changed"},
+      events:[{id:1,stage:"failed",created_at:"2026-12-09T12:01:00Z",data:{reason:"File changed"}}],
+    }});
+    if(path==="/api/runs/file-run/reconcile"){
+      expect(route.request().postDataJSON()).toEqual({hash:"fixture-hash"});
+      return route.fulfill({json:true});
+    }
+    return route.fulfill({json:path==="/api/overview"?{hasSources:true}:[]});
+  });
+  await page.goto("/?view=agent&action=file-run&kind=run");
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.locator("details, select")).toHaveCount(0);
+  await expect(review.getByRole("region",{name:"Run recovery"})).toContainText("File changed");
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
+  await review.getByRole("button",{name:"Log",exact:true}).click();
+  await expect(review.getByRole("region",{name:"Run log"})).toContainText("Failed · Edit document");
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
+  await review.getByRole("button",{name:"Files",exact:true}).click();
+  await expect(review.getByRole("region",{name:"Run files"})).toContainText("notes.md");
+  await expect(review.getByRole("region",{name:"Run files"})).toContainText("+new");
+  await expect(review.getByRole("button",{name:"Check outcome"})).toBeVisible();
+  const check=page.waitForRequest("**/api/runs/file-run/reconcile");
+  await review.getByRole("button",{name:"Check outcome"}).click();
+  await check;
+});
+
+test("draft thread reply actions remain active after promoting to a saved thread",async ({page})=>{
+  const firstThread="11111111-1111-4111-8111-111111111111";
+  const secondThread="22222222-2222-4222-8222-222222222222";
+  const createdRun="33333333-3333-4333-8333-333333333333";
+  let threads:{id:string;title:string;turn_count:number}[]=[];
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"draft@example.test"}});
+    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:threads});
+    if(url.pathname==="/api/assistant/turns")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/turn"&&method==="POST"){
+      const {message}=route.request().postDataJSON();
+      if(message.includes("task")){
+        const thread={id:firstThread,title:"Create task draft",turn_count:1};
+        threads=[thread];
+        return route.fulfill({json:{answer:"Create the task?",taskTitle:"Follow up on draft",turnId:1,thread}});
+      }
+      const thread={id:secondThread,title:"Prepare work draft",turn_count:1};
+      threads=[thread,...threads];
+      return route.fulfill({json:{answer:"Ready to prepare this work.",work:{title:"Atlas parser",task:"task-1"},turnId:2,thread}});
+    }
+    if(url.pathname==="/api/tasks"&&method==="POST")return route.fulfill({json:{id:"task-99"}});
+    if(url.pathname==="/api/tasks/task-99")return route.fulfill({json:{
+      id:"task-99",title:"Follow up on draft",status:"open",kind:"task",origin:"manual",
+      evidence:[],workflows:[],dependencies:[],review_evidence:[],related:[],history:[],
+    }});
+    if(url.pathname==="/api/runs"&&method==="POST")return route.fulfill({json:{id:createdRun}});
+    if(url.pathname==="/api/runs/"+createdRun)return route.fulfill({json:{
+      id:createdRun,tool:"task.update",state:"approval",created_at:"2026-12-14T00:00:00Z",
+      payload_hash:"fixture-run-hash",payload:{status:"in_progress",body:"Start working on Atlas parser."},
+    }});
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:url.pathname==="/api/settings"?{}:[]});
+  });
+
+  await page.goto("/");
+  const input=page.getByLabel("Ask Continuum");
+  await input.fill("Remind me about a task");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(new RegExp("thread="+firstThread));
+  await page.getByRole("button",{name:"Create task",exact:true}).click();
+  await expect(page.getByRole("button",{name:"Create task",exact:true})).toHaveCount(0);
+  await expect(page.getByText("I created the task.",{exact:true})).toBeVisible();
+  await expect(page.getByRole("dialog",{name:"Follow up on draft"})).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button",{name:"New thread",exact:true}).click();
+  await input.fill("Prepare Atlas parser work");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(new RegExp("thread="+secondThread));
+  await page.getByRole("button",{name:"Prepare this work",exact:true}).click();
+  await expect(page.getByRole("article",{name:"Action review"})).toBeVisible();
+  await expect(page.getByText("Start working on Atlas parser.")).toBeVisible();
+});

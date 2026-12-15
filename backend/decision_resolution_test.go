@@ -71,9 +71,20 @@ func TestOwnerResolvesDecisionConflictsWithoutLosingEvidence(t *testing.T) {
 			t.Fatalf("related entity lost its evidence state: %+v", result)
 		}
 	}
+	reviewQueue := func(client *testClient, count int) {
+		t.Helper()
+		var queue []struct{ ID, Resolution string }
+		client.call("GET", "memory?view=review", nil, 200, &queue)
+		if len(queue) != count || count > 0 && (queue[0].Resolution != "needs_review" || queue[0].ID != chosen && queue[0].ID != displaced) {
+			t.Fatalf("unexpected review queue: %+v", queue)
+		}
+	}
 	search("conflicting")
 	graph(true)
+	reviewQueue(owner, 1)
+	reviewQueue(other, 0)
 	owner.call("POST", path, map[string][]string{"supersede": {displaced}}, 200, nil)
+	reviewQueue(owner, 0)
 	search("supported")
 	graph(false)
 	var grant struct{ Token string }

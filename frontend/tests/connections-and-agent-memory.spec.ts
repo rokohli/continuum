@@ -14,7 +14,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await page.getByRole("button", { name: "Create account", exact: true }).click();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
 
   // Sample data shows an explicit Connected status once loaded.
   await page.getByRole("button", { name: "Load demo workspace", exact: true }).click();
@@ -50,7 +50,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   await page.getByRole("link", { name: "Advanced", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Agent memory audit", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Connect coding agents", exact: true })).toHaveCount(0);
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
 
   // GitHub connected with 0 selected repos shows inline guidance and quick Choose repositories button.
   await page.route("**/api/connections", async route => {
@@ -74,7 +74,7 @@ test("Connections surfaces coding agents, clear status, and folder setup guidanc
   });
   await page.reload();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
   const githubRow = page.locator(".settings-list > li").filter({ hasText: "GitHub" });
   await expect(githubRow.getByText("Connected · Choose repositories to get started")).toBeVisible();
   await expect(githubRow.getByRole("button", { name: "Choose repositories", exact: true })).toBeVisible();
@@ -87,7 +87,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
   await page.getByRole("button", { name: "Create account", exact: true }).click();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("link", { name: "Connections and data", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
   await page.getByRole("button", { name: "Load demo workspace", exact: true }).click();
   await expect(page.getByText("Demo workspace", { exact: true })).toBeVisible();
 
@@ -99,7 +99,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
 
   await page.getByRole("button", { name: "Manage coding agents", exact: true }).click();
   await page.getByText("Manual & project-scoped tokens", { exact: true }).click();
-  await page.getByRole("combobox", { name: "Limit access to a project", exact: true }).selectOption(project.id);
+  await page.getByRole("group", { name: "Limit access to a project", exact: true }).locator(`input[value="${project.id}"]`).check();
   const scoped = page.getByRole("region", { name: "Project-only access" });
   await scoped.getByRole("button", { name: "Issue Codex token", exact: true }).click();
   const token = await scoped.getByLabel("Codex token", { exact: true }).inputValue();
@@ -132,6 +132,43 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
     });
     expect(decisionPost.status()).toBe(201);
 
+    const origin={Origin:new URL(baseURL!).origin};
+    const preview=await page.request.post("/api/imports?provider=claude&filename=second.txt&summary=true",{
+      headers:{...origin,"Content-Type":"text/plain"},
+      data:"Project: Second review project\nWe decided to record the fixture decision.",
+    });
+    expect(preview.status()).toBe(201);
+    const batch=(await preview.json()).id;
+    const queued=await page.request.post("/api/imports/"+batch+"/start",{headers:origin,data:{all:true,extract:true,inference:"off"}});
+    expect(queued.ok()).toBeTruthy();
+    const loadProjects=async()=>(await (await page.request.get("/api/projects")).json()) as {id:string;name:string}[];
+    await expect.poll(async()=>(await loadProjects()).map(item=>item.name),{timeout:15000}).toContain("Second review project");
+    const secondProject=(await loadProjects()).find(item=>item.name==="Second review project")!;
+    const grant=await page.request.post("/api/projects/"+secondProject.id+"/agent-grants/claude-code",{
+      headers:origin,data:{},
+    });
+    expect(grant.status()).toBe(201);
+    const secondAgent=await playwright.request.newContext({baseURL,extraHTTPHeaders:{Authorization:"Bearer "+(await grant.json()).token}});
+    try {
+      const contributed=await secondAgent.post("/api/agent-memory",{data:{
+        session:"claude-e2e-s1",title:"Review a second project",summary:"This pending handoff belongs to the other project.",
+      }});
+      expect(contributed.status()).toBe(201);
+    } finally {
+      await secondAgent.dispose();
+    }
+    await page.goto("/?view=memory");
+    await page.getByRole("button",{name:"Agent memory · 3",exact:true}).click();
+    const queue=page.getByRole("region",{name:"Contribution review"});
+    await expect(queue.getByText("MCP streaming check",{exact:true})).toBeVisible();
+    const second=queue.getByRole("listitem").filter({hasText:"Review a second project"});
+    await expect(second.getByRole("link",{name:secondProject.name,exact:true})).toHaveAttribute("href",
+      "/?view=memory&panel=overview&project="+secondProject.id+"#project-memory");
+    await queue.getByLabel("Project",{exact:true}).selectOption(secondProject.id);
+    await expect(queue.getByText("MCP streaming check",{exact:true})).toHaveCount(0);
+    await second.getByRole("button",{name:"Reject",exact:true}).click();
+    await expect(page.getByRole("button",{name:"Agent memory · 2",exact:true})).toBeVisible();
+
     // Trigger a session-attributed context read for the retrieval log.
     const ctxRead = await agent.get("/api/agent-memory?view=context&session=codex-e2e-s2");
     expect(ctxRead.ok()).toBeTruthy();
@@ -158,7 +195,7 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
 
     await page.goto("/?view=settings#advanced");
     await page.getByText("Coding agent retrieval log", { exact: true }).click();
-    await page.getByText("Retrieval details", { exact: true }).first().click();
+    await page.getByRole("button",{name:"Inspect",exact:true}).first().click();
     await expect(page.getByText(/Codex read context .*session codex-e2e-s2/i)).toBeVisible();
   } finally {
     await agent.dispose();

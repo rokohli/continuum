@@ -201,11 +201,13 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Acceptance:** Owner finds decision, blocker, next task and original evidence without knowing filename; old open commitments remain visible; large project usable on mobile and desktop; no unsupported graph claims.
   - **Refs:** [`frontend/app/memory.tsx`](frontend/app/memory.tsx), [`backend/memory.go`](backend/memory.go), [`backend/project_review.go`](backend/project_review.go), [`docs/execution/PHASE_7B.md`](docs/execution/PHASE_7B.md)
 
-- [ ] **P1-17 · Unify Home, Memory, Activity and Settings UX (7C)** — Partially implemented / Confirmed
-  - **Remaining:** Continue latest flat-chat simplification; reduce excessive dropdowns/buttons and duplicated controls; keep contextual approvals, citations and receipts inline, secondary controls progressively disclosed. Preserve keyboard/mobile and clear empty/error states.
-  - **Dependencies/blockers:** P1-01/14/16; owner walkthrough.
-  - **Acceptance:** Typical question→evidence→action→receipt needs no manual subsystem switching; fresh user can connect/index/ask; owner validates fewer steps and understandable controls.
-  - **Refs:** [`frontend/app/assistant.tsx`](frontend/app/assistant.tsx), [`frontend/app/page.tsx`](frontend/app/page.tsx), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx), [`frontend/app/memory.tsx`](frontend/app/memory.tsx)
+- [ ] **P1-17 · Unify Home, Threads, Memory, Agents and Settings (7C)** — Partially implemented / Confirmed
+  - **December 13 redesign:** Home presents approvals, running work and proactive findings above the composer. Threads retains the saved conversation, receipts and cited context. Agents replaces Activity and links directly to Commitments and Coding sessions. The project rail and command menu reach the existing Memory and Settings destinations. Home and Agents open the same exact-payload review dialog; requests that generated a proposal keep the review in the originating turn.
+  - **Expanded redesign:** Memory has a dated timeline, a decision conflict queue, and project-scoped agent contribution review. Projects have Overview, Work and agents, Memory, and Files and repos. Agents has Runs, Automations, History, and dedicated checkpoint and recovery pages. Prepare has an evidence inspector. Settings separates Sources, Local files, AI and models, Assistance, and setup.
+  - **Remaining:** Owner walkthrough and large-corpus review, meeting-specific Prepare briefs, independently retained threads, live integration acceptance, device pairing, and arbitrary automation editing. Per-memory sharing controls and project milestone and repository summaries also need product and backend work.
+  - **Dependencies/blockers:** P1-01/08/14/16, P0-07 and project-scoped APIs for future interaction beyond the existing timeline and grants.
+  - **Acceptance:** A question, evidence review, proposed action and verified receipt form one journey. A new owner can connect, index and ask. Keyboard and mobile navigation reach the same capabilities.
+  - **Refs:** [Design and capability map](docs/claude-design-redesign.md), [`frontend/app/assistant.tsx`](frontend/app/assistant.tsx), [`frontend/app/workspace.tsx`](frontend/app/workspace.tsx), [`frontend/app/memory.tsx`](frontend/app/memory.tsx)
 
 - [ ] **P1-18 · Validate local Home intelligence and optional cloud routing** — Partially implemented / Confirmed
   - **Remaining:** Benchmark existing local Ollama planner and memory answer path on actual owner tasks; choose models by capability and hardware, enforce structured output, bounded retries and context limits. Cloud remains opt-in and not required for core supported tasks; define explicit fallback behavior, never silently send local context.
@@ -531,6 +533,18 @@ The original audit used `b26dbc3` and migrations 001–026. `main` is now at `29
 **Continuation after integration.** `main` is at `29adf61` (PRs #2–#6 merged, schema 028). Disposable verification for `P0-05` (`P0-05a`–`P0-05d`) and `P0-06a` (`local-cli` + Docker runner + host file boundaries) is in place; remaining `P0` items (`P0-01`, live `P0-02`/`03`/`04`/`07`, and `P0-06` live provider/kernel `EXDEV` checks) are gated on external credentials, operator approval, or Linux mount privileges. The next unblocked cycle priorities are `P1-01`/`P1-02`/`P1-03` (Home task orchestration and continuity) and `P1-13` (shared agent memory validation). Preserve the Home planner, Personal Actions engine and scoped Codex MCP.
 
 ## Evidence and maintenance
+
+### December 13 expanded Claude Design verification
+
+- Passed the standalone production build, TypeScript, Oxlint, and all 25 Chromium scenarios against a disposable API and worker. The browser journeys covered project-to-Threads handoff, decision conflict resolution, standalone Agent recovery, Sources and model navigation, indexed-file revocation, and an approved file write with read-back.
+- Go vet and the Go race suite passed against PostgreSQL 17 with pgvector, with 250 passing tests and subtests and seven opt-in skips. Added regression coverage for one conflict per active group, owner isolation, and filtering project evidence before paging.
+- Captured sixteen side-by-side export comparisons for the expanded screens. Live-account acceptance and the remaining design gaps stay open under P0-07 and P1-17.
+
+### December 13 Claude Design redesign verification
+
+- Reviewed all 32 exported artboards and compared eight desktop and mobile screens in Chromium using synthetic data. The [capability map](docs/claude-design-redesign.md) records the retained workflows, consolidation decisions, and remaining design gaps.
+- The standalone production build, TypeScript, Oxlint, Go vet and the Go race suite passed. The backend suite recorded 250 passing tests and subtests and seven opt-in skips against disposable PostgreSQL 17 with pgvector. The Home agenda fixture now places its event inside the week it queries.
+- All 23 Chromium scenarios passed against the standalone frontend and an isolated API. The mounted-file scenarios verified indexing, source revocation, and a versioned file write with worker read-back. Provider demonstrations and hosted consent used fixtures, so live release acceptance remains under P0-07.
 
 ### December 9 verification ledger
 

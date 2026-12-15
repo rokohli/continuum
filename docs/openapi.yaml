@@ -272,7 +272,7 @@ paths:
     get:
       summary: List recent proposals and outcomes
       responses:
-        "200": {description: Recent runs}
+        "200": {description: Recent runs. Active standalone coding runs include a short phase when a milestone is available.}
     post:
       summary: Preview or create a typed action proposal
       requestBody:

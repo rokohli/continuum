@@ -339,9 +339,13 @@ func TestEmbeddingsAndChatRetentionRevocation(t *testing.T) {
 	}
 
 	// Home turn retention: caps at 30, returns newest 20, isolates owners, and clearHomeTurns deletes all.
+	homeThread, err := insertAssistantThread(ctx, a.db, owner.owner, "Home retention", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 32; i++ {
 		rec := httptest.NewRecorder()
-		a.finishHomeTurn(rec, ctx, owner.owner, "Question "+string(rune('A'+(i%26))), homeReply{assistantReply: assistantReply{Answer: "Reply"}})
+		a.finishHomeTurn(rec, ctx, owner.owner, homeThread, "Question "+string(rune('A'+(i%26))), homeReply{assistantReply: assistantReply{Answer: "Reply"}})
 	}
 	var storedCount int
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM home_turns WHERE owner=$1`, owner.owner).Scan(&storedCount); err != nil || storedCount != 30 {

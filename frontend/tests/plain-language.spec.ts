@@ -58,8 +58,9 @@ test("everyday screens show results and source content without internal records"
   await expect(review.getByRole("link",{name:"Open result"})).toBeVisible();
   await expect(review.getByText(/fixture-(approval-hash|receipt-id|content-hash)|inputTokens|Technical details/)).toHaveCount(0);
 
+  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data"}).click();
+  await page.getByRole("link",{name:"Sources"}).click();
   await page.getByRole("button",{name:"Choose folders"}).click();
   const folders=page.getByRole("dialog",{name:"Local folders"});
   await expect(folders.getByRole("link",{name:"folder setup guide"})).toBeVisible();

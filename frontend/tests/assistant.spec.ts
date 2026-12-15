@@ -7,24 +7,30 @@ test.afterEach(async ({page, baseURL}) => {
 
 test("Home answers questions, reviews a personal task, and works by keyboard on mobile", async ({page}) => {
   await page.setViewportSize({width:390,height:844});
+  await page.emulateMedia({colorScheme:"dark"});
   await page.goto("/");
   await page.getByLabel("Email address").fill("assistant-"+Date.now()+"@example.test");
   await page.getByLabel("Password").fill("A synthetic assistant passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
+  const menu = page.getByRole("button",{name:"Open navigation"});
+  await menu.click();
   const nav = page.getByRole("navigation",{name:"Main navigation"});
-  await expect(nav.getByRole("button")).toHaveText(["Home","Activity","Memory","Settings"]);
+  await expect(nav.getByRole("button")).toHaveText(["Home","Threads","Memory","Agents"]);
+  expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
   await page.getByRole("button",{name:"Settings",exact:true}).click();
-  await page.getByRole("link",{name:"Connections and data",exact:true}).click();
+  await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Load demo workspace"}).click();
   await expect(page.getByText("Demo workspace",{exact:true})).toBeVisible();
   await page.getByRole("button",{name:"Dismiss notification"}).click();
+  await menu.click();
   await page.getByRole("button",{name:"Home",exact:true}).click();
   const conversation = page.getByRole("region",{name:"Conversation"});
-  const input = conversation.getByLabel("Ask Continuum");
+  const input = page.getByLabel("Ask Continuum");
   await page.route("**/api/assistant/turn",route=>{
     const {message}=route.request().postDataJSON();
     if(message==="What did I decide about my project architecture?")return route.fulfill({json:{
       answer:"We chose a Go modular monolith.",citations:[{id:"source",title:"Architecture",body:"Go modular monolith.",kind:"decision"}],
+      results:[{id:"other",title:"Related architecture notes",body:"Earlier options.",kind:"decision"}],
     }});
     if(message==="I need to work on sift")return route.fulfill({json:{
       answer:"Here is your tracked work.",items:[{title:"Review matching rules",task:taskID}],
@@ -52,6 +58,9 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await expect(conversation.getByText(/Go modular monolith/).first()).toBeVisible();
   await conversation.getByText("Supporting sources",{exact:true}).click();
   await expect(conversation.locator("details a").first()).toBeVisible();
+  await conversation.getByRole("button",{name:"Inspect context"}).click();
+  await expect(page.getByRole("complementary",{name:"Context in use"}).getByRole("link",{name:"Architecture",exact:true})).toBeVisible();
+  await conversation.getByRole("button",{name:"Hide context"}).click();
   const taskFixture = await page.request.post("/api/tasks",{
     headers:{Origin:new URL(page.url()).origin},
     data:{title:"Review matching rules",project:"Sift"},
@@ -60,6 +69,14 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   taskID=(await taskFixture.json()).id;
   await input.fill("I need to work on sift");
   await input.press("Enter");
+  await expect(conversation.getByText("Here is your tracked work.")).toBeVisible();
+  await conversation.getByRole("button",{name:"Inspect reply 1 context"}).click();
+  const earlierContext=page.getByRole("complementary",{name:"Context in use"});
+  await expect(earlierContext.getByRole("heading",{name:"Related / not cited"})).toBeVisible();
+  await expect(earlierContext.getByRole("link",{name:"Related architecture notes"})).toBeVisible();
+  await expect(earlierContext.getByText("Go modular monolith.",{exact:true})).toBeVisible();
+  await conversation.getByRole("button",{name:"Hide context"}).click();
+
   await expect(conversation.getByText("Review matching rules",{exact:true})).toBeVisible();
   await conversation.getByRole("button",{name:"Open Review matching rules"}).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -77,7 +94,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.fill("What did we approve for the missing project?");
   await input.press("Enter");
   await expect(conversation.getByText("I couldn’t find enough evidence to answer that.")).toBeVisible();
-  await expect(conversation.locator("details")).toHaveCount(1);
+  await expect(conversation.locator(".assistant-reply-content > details")).toHaveCount(1);
   await input.fill("Remind me to check the fixture launch notes");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Create task",exact:true}).click();
@@ -91,22 +108,22 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
     steps:[{id:"step",tool:"file.create",payload:{file:{displayPath:"work/mobile.md",diff:"+Fixture"}}}],
   }}));
   await page.reload();
-  await expect(page.getByRole("button",{name:"Review Review mobile fixture"})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Threads"})).toBeVisible();
   await input.fill("What have you prepared for me?");
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Go to review inbox"}).click();
   const inbox = page.getByRole("region",{name:"Needs your approval"});
-  await expect(inbox).toBeFocused();
-  await conversation.getByRole("button",{name:/^Approvals/}).click();
+  const reviewButton=inbox.getByRole("button",{name:"Review Review mobile fixture"});
+  await expect(reviewButton).toBeVisible();
   await expect(inbox).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(inbox.getByRole("button").first()).toBeFocused();
+  await expect(reviewButton).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(inbox.getByRole("article",{name:"Action review"})).toBeVisible();
-  await inbox.getByRole("button",{name:/^Close /}).first().click();
-  await expect(inbox.getByRole("article",{name:"Action review"})).toHaveCount(0);
-  expect(await nav.getByRole("button",{name:"Home"}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44);
-  expect(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor)).toBe("rgb(21, 23, 27)");
+  const reviewDialog=page.getByRole("dialog",{name:"Action details"});
+  await expect(reviewDialog.getByRole("article",{name:"Action review"})).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(inbox.getByRole("button").first()).toBeFocused();
+  expect(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor)).toBe("rgb(14, 15, 17)");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
 });
@@ -189,7 +206,8 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await dialog.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(dialog.getByRole("button",{name:"Check calendar outcome"})).toBeVisible();
   await expect(dialog.getByRole("status")).toHaveText("Awaiting check");
-  await page.getByRole("button",{name:"Activity",exact:true}).click();
+  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
+  await page.getByRole("button",{name:"Agents",exact:true}).click();
   const attention=page.getByRole("region",{name:"Needs your attention"});
   await expect(attention.getByText("Draft a reply for Atlas")).toHaveCount(0);
   await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Draft a reply for Atlas")).toBeVisible();
@@ -198,7 +216,7 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
   await attention.getByRole("button",{name:"Review Reserve time and prepare a reply for Atlas"}).click();
   await dialog.getByRole("button",{name:"Check calendar outcome"}).click();
   await expect(dialog.getByRole("status")).toHaveText("Complete");
-  await page.getByRole("dialog",{name:"Action details"}).getByRole("button",{name:"Close",exact:true}).click();
+  await page.getByRole("button",{name:/Back to Runs/}).click();
   await expect(page.getByRole("region",{name:"Recent activity"}).getByText("Reserve time and prepare a reply for Atlas").first()).toBeVisible();
   expect(recoveries).toBe(1);
   if (process.env.CONTINUUM_SCREENSHOTS) await page.screenshot({path:join(process.env.CONTINUUM_SCREENSHOTS,"activity.png"),fullPage:true,animations:"disabled"});
@@ -354,7 +372,7 @@ test("Memory drops delayed cloud previews after changing projects",async ({page}
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await request;
   await page.getByRole("button",{name:"Change project"}).click();
-  await page.getByRole("button",{name:"Second fixture",exact:true}).click();
+  await page.getByRole("region",{name:"Project memory"}).getByRole("button",{name:"Second fixture",exact:true}).click();
   await expect(page.getByText("Searching Second fixture")).toBeVisible();
   const response=page.waitForResponse("**/api/memory/search");
   release();
@@ -402,7 +420,7 @@ test("Home asks before each hosted call and allows local continuation",async ({p
   await expect(hosted).not.toBeChecked();
 });
 
-test("Approval policy picker and persisted turns survive reload and clear on New chat",async ({page})=>{
+test("Approval policy picker and persisted turns survive reload and clear from Threads",async ({page})=>{
   let currentPolicy:"ask"|"local"|"full" = "ask";
   let savedTurns = [{id:1,question:"Saved prior question",reply:{answer:"Saved prior answer"}}];
   await page.route("**/api/settings",route=>route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}}));
@@ -411,7 +429,9 @@ test("Approval policy picker and persisted turns survive reload and clear on New
     currentPolicy = body.approvalPolicy;
     return route.fulfill({json:{inference:"ollama",approvalPolicy:currentPolicy,timezone:"UTC"}});
   });
-  await page.route("**/api/assistant/turns",route=>{
+  const thread="159172ac-78c5-4ef3-9ac7-39e305892cb1";
+  await page.route("**/api/assistant/threads",route=>route.fulfill({json:[{id:thread,title:"Saved conversation",turn_count:savedTurns.length}]}));
+  await page.route("**/api/assistant/turns?thread="+thread,route=>{
     if (route.request().method() === "DELETE") {
       savedTurns = [];
       return route.fulfill({json:true});
@@ -423,15 +443,87 @@ test("Approval policy picker and persisted turns survive reload and clear on New
   await page.getByLabel("Password").fill("Synthetic persistence passphrase");
   await page.getByRole("button",{name:"Create account",exact:true}).click();
 
+  await page.getByRole("button",{name:"Threads",exact:true}).click();
   await expect(page.getByText("Saved prior question")).toBeVisible();
   await expect(page.getByText("Saved prior answer")).toBeVisible();
+  await page.reload();
+  await expect(page.getByText("Saved prior answer")).toBeVisible();
   const picker = page.getByLabel("Approval mode");
-  await expect(picker).toHaveValue("ask");
-  await picker.selectOption("full");
-  await expect(picker).toHaveValue("full");
+  await expect(picker).toContainText("Ask first");
+  await picker.click();
+  await page.getByRole("radio",{name:"Full approval (include external)"}).click();
+  await expect(picker).toContainText("Full approval");
   await expect(page.getByText(/25\/day external limit/)).toBeVisible();
 
-  await page.getByRole("button",{name:"New chat"}).click();
+  await page.getByRole("button",{name:"Clear conversation"}).click();
   await expect(page.getByRole("heading",{name:"What are we working on?"})).toBeVisible();
   await expect(page.getByText("Saved prior answer")).toHaveCount(0);
+});
+
+
+test("Command search keeps the query out of the URL and Home explains offline mode",async ({page,context})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("commands-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic command passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+  await expect(page.getByRole("button",{name:/Search or jump to/})).toBeVisible();
+  const preference=await page.request.post("/api/memory",{
+    headers:{Origin:new URL(page.url()).origin},data:{statement:"Prefer short meeting briefs"},
+  });
+  expect(preference.ok()).toBeTruthy();
+  await page.keyboard.press("Control+k");
+  const command=page.getByRole("dialog",{name:"Search or jump to"});
+  await expect(command.getByRole("combobox")).toBeFocused();
+  await command.getByRole("combobox").fill("Private launch note");
+  await command.getByRole("combobox").press("ArrowDown");
+  await command.getByRole("combobox").press("Enter");
+  await expect(page.getByRole("heading",{name:"Memory",exact:true})).toBeVisible();
+  await expect(page.getByLabel("Ask your memory")).toHaveValue("Private launch note");
+  expect(page.url()).not.toContain("Private");
+  const record=page.getByRole("button",{name:/Prefer short meeting briefs/});
+  await record.click();
+  const inspector=page.getByRole("region",{name:"Selected memory"});
+  await expect(inspector).toBeFocused();
+  await inspector.getByRole("button",{name:"Close details"}).click();
+  await expect(record).toBeFocused();
+  await page.getByRole("button",{name:"Home",exact:true}).click();
+  await expect(page.getByLabel("Approval mode")).toBeEnabled();
+  await context.setOffline(true);
+  await expect(page.getByText("Offline · New requests and live updates are unavailable.")).toBeVisible();
+  await page.getByLabel("Ask Continuum").fill("Where is the launch note?");
+  await expect(page.getByRole("button",{name:"Ask",exact:true})).toBeDisabled();
+  await context.setOffline(false);
+  await expect(page.getByRole("button",{name:"Ask",exact:true})).toBeEnabled();
+  await page.getByRole("button",{name:"Full briefing"}).click();
+  await expect(page.getByRole("heading",{name:"Prepare",exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Set up assistance"}).click();
+  await expect(page.getByRole("heading",{name:"Proactive assistance",exact:true})).toBeVisible();
+});
+
+test("Threads save independent conversations and clear only the selected one", async ({page})=>{
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("thread-"+Date.now()+"@example.test");
+  await page.getByLabel("Password").fill("Synthetic thread persistence passphrase");
+  await page.getByRole("button",{name:"Create account",exact:true}).click();
+
+  const input=page.getByLabel("Ask Continuum");
+  const first="My first separate conversation";
+  const second="A different conversation";
+  await input.fill(first);
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(/thread=[a-f0-9-]{36}/);
+  const firstURL=page.url();
+  await page.getByRole("button",{name:"New thread",exact:true}).click();
+  await expect(page.getByText(first,{exact:true})).toHaveCount(0);
+  await input.fill(second);
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page).toHaveURL(/thread=[a-f0-9-]{36}/);
+  expect(page.url()).not.toBe(firstURL);
+  await expect(page.getByText(first,{exact:true})).toHaveCount(0);
+  await page.getByRole("button",{name:"Clear conversation",exact:true}).click();
+  await page.getByRole("button",{name:"Recent threads",exact:true}).click();
+  await page.getByRole("button",{name:new RegExp(first)}).click();
+  await expect(page).toHaveURL(firstURL);
+  await expect(page.getByRole("listitem").filter({hasText:first})).toBeVisible();
+  await expect(page.getByText(second,{exact:true})).toHaveCount(0);
 });

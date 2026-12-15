@@ -1,13 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Inbox, ListTodo, Mail, MessageSquareText, Plus, Settings2, Sparkles, Unplug, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Home, Inbox, ListTodo, Mail, Menu, MessageSquareText, Plus, Search, Settings2, Share2, Sparkles, X } from "lucide-react";
 import { z } from "zod";
+import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
-import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
+import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type AssistantThread, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
-import { AdvancedMonitoring, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
+import { AdvancedMonitoring, BriefingGroups, MonitoringSummary, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
 import { RunReview } from "./action-review";
 import { PersonalActions } from "./personal-actions";
@@ -15,16 +16,18 @@ import { AgentConnections, ImportSettings, RetrievalLog, macLauncher } from "./i
 import { MemoryView } from "./memory";
 
 const nav = [
-  {key:"home",name:"Home",icon:MessageSquareText}, {key:"agent",name:"Activity",icon:Activity},
-  {key:"memory",name:"Memory",icon:Database}, {key:"settings",name:"Settings",icon:Settings2},
+  {key:"home",name:"Home",icon:Home}, {key:"threads",name:"Threads",icon:MessageSquareText},
+  {key:"memory",name:"Memory",icon:Database}, {key:"agent",name:"Agents",icon:Share2},
 ] as const;
 const providerNames:Record<string,string> = {demo:"Demo",gmail:"Gmail",github:"GitHub",calendar:"Google Calendar",files:"Local files",chatgpt:"ChatGPT",claude:"Claude",manual:"Manual"};
 const codingProviders={codex:"OpenAI Codex",claude:"Claude Code",grok:"Grok Build",antigravity:"Google Antigravity"} as const;
 const labels:Record<View,{title:string; description:string}> = {
   home:{title:"Home",description:""},
+  threads:{title:"Threads",description:""},
+  prepare:{title:"Prepare",description:"Review what Continuum noticed and decide what to prepare."},
   loops:{title:"Commitments",description:"Track commitments and suggested next steps."},
   memory:{title:"Memory",description:"Find decisions, conversations, and events."},
-  agent:{title:"Activity",description:"Track what’s in progress and what needs your attention."},
+  agent:{title:"Agents",description:"Review checkpoints, follow running work, and verify outcomes."},
   coding:{title:"Coding sessions",description:"Review coding results and suggested changes."},
   connections:{title:"Connections",description:"Choose the accounts and sources Continuum can access."},
   settings:{title:"Settings",description:"Manage privacy, connections, and how Continuum helps."},
@@ -40,38 +43,139 @@ export default function Workspace(){
 function Shell(){
   const [view,setView]=useState<View>("home");
   const [notice,setNotice]=useState("");
-  const [turns,setTurns]=useState<Turn[]>([]);
+  const [turnsByThread,setTurnsByThread]=useState<Record<string,Turn[]>>({});
+  const [activeThread,setActiveThread]=useState("");
+  const draftSequence=useRef(0);
+  const newDraft=()=> "draft-"+Date.now()+"-"+(++draftSequence.current);
+  const [homeDraft,setHomeDraft]=useState("draft-0");
+  const [draftProject,setDraftProject]=useState<string>();
+  const selectedThread=useRef("");
   const [task,setTask]=useState("");
   const [newTask,setNewTask]=useState<string|null>(null);
   const [run,setRun]=useState("");
   const [workflowTask,setWorkflowTask]=useState("");
   const [selection,select]=useState<{id:string;kind:"workflow"|"run"}>();
   const [planner,setPlanner]=useState(false);
-  const [activityTools,setActivityTools]=useState(false);
+  const [command,setCommand]=useState(false);
+  const [mobileNav,setMobileNav]=useState(false);
+  const [offline,setOffline]=useState(false);
+  const [memoryLocation,setMemoryLocation]=useState("");
+  const [memoryQuery,setMemoryQuery]=useState("");
+  const [focusApprovals,setFocusApprovals]=useState(false);
+  const [appearance,setAppearance]=useState<"system"|"dark"|"light">("system");
   const [briefingPlan,setBriefingPlan]=useState<BriefingPlan>();
   const [draft,setDraft]=useState<{task?:string;tool?:string;parentRun?:string}>();
   const client=useQueryClient();
   const me=useQuery({queryKey:["me"],queryFn:()=>api<{email:string;id:string}>("me")});
-  const hydratedTurns=useRef(false);
-  const savedTurns=useQuery({queryKey:["assistant-turns"],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{workflow?:string;run?:string;question?:boolean}}[]>("assistant/turns"),enabled:!!me.data});
-  useEffect(()=>{
-    if(!savedTurns.data||hydratedTurns.current)return;
-    hydratedTurns.current=true;
-    if(savedTurns.data.length&&turns.length===0){
-      setTurns(savedTurns.data.slice(-10).map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question})));
+  const threads=useQuery({queryKey:["assistant-threads"],queryFn:()=>api<AssistantThread[]>("assistant/threads"),enabled:!!me.data});
+  const conversationKey=view==="home"?homeDraft:(activeThread||threads.data?.[0]?.id||"");
+  const threadId=conversationKey&&!conversationKey.startsWith("draft-")?conversationKey:undefined;
+  const listedThread=threads.data?.find(item=>item.id===threadId);
+  const threadDetail=useQuery({queryKey:["assistant-threads","detail",threadId],
+    queryFn:()=>api<AssistantThread[]>("assistant/threads?id="+threadId),
+    enabled:view==="threads"&&!!threadId&&threads.isSuccess&&!listedThread});
+  const currentThread=listedThread??threadDetail.data?.[0];
+  const savedTurns=useQuery({queryKey:["assistant-turns",threadId],queryFn:()=>api<{id:number;question:string;reply:NonNullable<Turn["answer"]>&{run?:string;question?:boolean}}[]>("assistant/turns?thread="+threadId),enabled:!!me.data&&!!threadId&&view==="threads"});
+  const persisted=savedTurns.data?.map(item=>({question:item.question,turnId:item.id,answer:item.reply,workflow:item.reply.workflow,run:item.reply.run,clarification:item.reply.question}))??[];
+  const promotedThreads=useRef<Record<string,string>>({});
+  const resolveThreadKey=(key:string)=>{
+    let current=key;
+    while(promotedThreads.current[current]&&promotedThreads.current[current]!==current){
+      current=promotedThreads.current[current];
     }
-  },[savedTurns.data,turns.length]);
+    return current;
+  };
+  const turns=turnsByThread[conversationKey]??persisted;
+  function setTurns(update:SetStateAction<Turn[]>){
+    const target=resolveThreadKey(conversationKey);
+    setTurnsByThread(previous=>{
+      const current=previous[target]??(target===conversationKey?persisted:[]);
+      return {...previous,[target]:typeof update==="function"?update(current):update};
+    });
+  }
+  function setThread(id:string){
+    selectedThread.current=id;
+    setActiveThread(id);
+  }
+  function savedThread(result:AssistantThread){
+    if(!threadId){
+      promotedThreads.current[conversationKey]=result.id;
+      setTurnsByThread(previous=>{
+        const next={...previous,[result.id]:previous[conversationKey]??[]};
+        delete next[conversationKey];
+        return next;
+      });
+      if(conversationKey===homeDraft)setHomeDraft(newDraft());
+      if(selectedThread.current===conversationKey&&lowerView()==="threads"){
+        setThread(result.id);
+        window.history.replaceState({}, "", "/?view=threads&thread="+encodeURIComponent(result.id));
+        setMemoryLocation(window.location.search);
+      }
+    }
+    client.setQueryData<AssistantThread[]>(["assistant-threads"],previous=>[
+      {...previous?.find(item=>item.id===result.id),...result},
+      ...(previous??[]).filter(item=>item.id!==result.id),
+    ]);
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
+    void client.invalidateQueries({queryKey:["assistant-turns",result.id]});
+  }
   async function clearTurns(){
-    hydratedTurns.current=true;
-    await api("assistant/turns","DELETE");
-    client.setQueryData(["assistant-turns"],[]);
+    if(!threadId){setTurns([]);return;}
+    await api("assistant/turns?thread="+threadId,"DELETE");
+    client.setQueryData(["assistant-turns",threadId],[]);
     setTurns([]);
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
+  }
+  async function renameThread(title:string){
+    if(!threadId)return;
+    await api("assistant/threads/"+threadId,"PATCH",{title});
+    await client.invalidateQueries({queryKey:["assistant-threads"]});
+  }
+  async function deleteThread(){
+    if(!threadId)return;
+    await api("assistant/threads/"+threadId,"DELETE");
+    client.setQueryData<AssistantThread[]>(["assistant-threads"],previous=>previous?.filter(item=>item.id!==threadId));
+    setTurnsByThread(previous=>{
+      const next={...previous};
+      delete next[threadId];
+      return next;
+    });
+    navigate("threads");
+    void client.invalidateQueries({queryKey:["assistant-threads"]});
   }
   const briefing=useBriefing(!!me.data);
+  const projects=useQuery({queryKey:["projects",0],queryFn:()=>api<{id:string;name:string}[]>("projects?offset=0"),enabled:!!me.data});
+  useEffect(()=>{
+    const saved=localStorage.getItem("continuum-appearance");
+    if(saved==="dark"||saved==="light")setAppearance(saved);
+    const sync=()=>setOffline(!navigator.onLine);
+    sync();
+    window.addEventListener("online",sync);
+    window.addEventListener("offline",sync);
+    return ()=>{window.removeEventListener("online",sync);window.removeEventListener("offline",sync);};
+  },[]);
+  useEffect(()=>{document.documentElement.dataset.appearance=appearance;},[appearance]);
+  function updateAppearance(next:typeof appearance){
+    setAppearance(next);localStorage.setItem("continuum-appearance",next);
+  }
+  const connections=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),enabled:!!me.data});
+  const connected=connections.data?.filter(item=>item.status==="connected"&&item.provider!=="demo");
+  const activeSources=[...new Set(connected?.map(item=>item.provider))];
   const summary=useQuery({queryKey:["overview"],queryFn:()=>api<Summary>("overview"),enabled:!!me.data});
   useEffect(()=>{
-    setView(lowerView());
-    const callback=()=>{setView(lowerView());setActivityTools(false);select(undefined);setPlanner(false);};window.addEventListener("popstate",callback);
+    function callback(){
+      const params=new URLSearchParams(window.location.search);
+      const selected=params.get("thread");
+      if(lowerView()==="home")setHomeDraft(newDraft());
+      const draft=selected==="new"||(!selected&&lowerView()==="threads"&&params.has("project"));
+      const restored=window.history.state?.threadDraft;
+      setThread(draft?(typeof restored==="string"&&restored.startsWith("draft-")?restored:newDraft()):selected??"");
+      setDraftProject(params.get("project")??undefined);
+      setView(lowerView());setMemoryLocation(window.location.search);setMemoryQuery("");
+      setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");
+      select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
+    }
+    callback();window.addEventListener("popstate",callback);
     const params=new URLSearchParams(window.location.search);
     const oauth=params.get("oauth");
     if(oauth){
@@ -84,18 +188,62 @@ function Shell(){
   },[]);
   useEffect(()=>{
     function command(event:KeyboardEvent){
-      if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();navigate("memory");}
+      if(me.data&&(event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();if(!document.querySelector("dialog[open]"))setCommand(true);}
     }
     window.addEventListener("keydown",command);return ()=>window.removeEventListener("keydown",command);
-  },[]);
+  },[me.data]);
   useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(""),6000);return ()=>clearTimeout(timer);},[notice]);
-  function navigate(v:View,project?:string){
-    const url=v==="home"?"/":v==="agent"?"?view=activity":v==="connections"?"?view=settings#connections":"?view="+v;
-    window.history.pushState({}, "",project?url+"&project="+encodeURIComponent(project)+"#project-memory":url);
-    if(v==="connections"&&view==="settings")window.dispatchEvent(new HashChangeEvent("hashchange"));
-    setView(v==="connections"?"settings":v);setActivityTools(false);setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);
+  function navigate(v:View,project?:string,query?:string,anchor?:string,threadSelection?:string){
+    const params=new URLSearchParams();
+    if(v!=="home")params.set("view",v==="connections"?"settings":v);
+    if(project)params.set("project",project);
+    let threadDraft:string|undefined;
+    if(v==="threads"){
+      const selection=threadSelection??(query||project?newDraft():"");
+      setThread(selection);
+      setDraftProject(project);
+      if(selection.startsWith("draft-"))threadDraft=selection;
+      if(selection)params.set("thread",threadDraft?"new":selection);
+    }
+    if(v==="home")setHomeDraft(newDraft());
+    if(v==="memory"&&project)params.set("panel","overview");
+    if(v==="memory"&&anchor==="all-projects")params.set("panel","projects");
+    const hash=anchor?"#"+anchor:v==="connections"?"#connections":v==="memory"&&project?"#project-memory":"";
+    const url="/"+(params.size?"?"+params:"")+hash;
+    if(url!==window.location.pathname+window.location.search+window.location.hash||threadDraft!==window.history.state?.threadDraft)
+      window.history.pushState(threadDraft?{threadDraft}:{}, "",url);
+    if(view==="settings"&&(v==="settings"||v==="connections"))window.dispatchEvent(new HashChangeEvent("hashchange"));
+    setView(v==="connections"?"settings":v);setMemoryLocation(window.location.search);setMemoryQuery(query??"");
+    setTask("");setRun("");setDraft(undefined);setNewTask(null);setWorkflowTask("");select(undefined);setBriefingPlan(undefined);setPlanner(false);setMobileNav(false);setCommand(false);
+    window.scrollTo(0,0);
   }
+  useEffect(()=>{
+    if(view==="home"&&focusApprovals){
+      document.getElementById("review-inbox")?.focus();
+      setFocusApprovals(false);
+    }
+  },[view,focusApprovals]);
+  function askNoticed(question:string,projectName:string) {
+    const matches=projects.data?.filter(item=>item.name.toLowerCase()===projectName?.toLowerCase());
+    navigate("threads",matches?.length===1?matches[0].id:undefined,question);
+  }
+  function openApprovals(){navigate("home");setFocusApprovals(true);}
   function reviewWorkflow(id:string){setTask("");select({kind:"workflow",id});}
+  function openAgentsTab(tab:"runs"|"automations"|"history"){
+    const url=tab==="runs"?"/?view=agent":"/?view=agent&tab="+tab;
+    if(url!==window.location.pathname+window.location.search)window.history.pushState({},"",url);
+    setMemoryLocation(window.location.search);
+    window.scrollTo(0,0);
+  }
+  function openAgentAction(action:NonNullable<typeof selection>){
+    const params=new URLSearchParams(window.location.search);
+    params.set("view","agent");
+    params.set("action",action.id);
+    params.set("kind",action.kind);
+    window.history.pushState({},"","/?"+params);
+    setMemoryLocation(window.location.search);
+    window.scrollTo(0,0);
+  }
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
   async function mutate<T>(path:string,method:string,body?:unknown){
     const out=await api<T>(path,method,body);await client.invalidateQueries();return out;
@@ -111,80 +259,214 @@ function Shell(){
     if(me.error instanceof ApiError&&me.error.status===401)return <Auth done={()=>client.invalidateQueries({queryKey:["me"]})}/>;
     return <div className="splash"><Brand/><p role="alert">{errorText(me.error)}</p><Button onClick={()=>me.refetch()}>Retry</Button></div>;
   }
-  const renderRun=(id:string,chat=false)=><RunReview key={id} id={id} chat={chat} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
-  const renderReview=(value:NonNullable<typeof selection>)=>value.kind==="run"?renderRun(value.id):
-    <PersonalActions key={value.id} initialWorkflow={value.id} onPrepared={id=>select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={id=>{select(undefined);setTask(id);}}/>;
+  const renderRun=(id:string,chat=false,standalone=false)=><RunReview key={id} id={id} chat={chat} standalone={standalone} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
+  const renderReview=(value:NonNullable<typeof selection>,standalone=false)=>value.kind==="run"?renderRun(value.id,false,standalone):
+    <PersonalActions key={value.id} initialWorkflow={value.id} standalone={standalone} onPrepared={id=>standalone?openAgentAction({kind:"workflow",id}):select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={id=>{select(undefined);setTask(id);}}/>;
+  const conversation=view==="home"||view==="threads";
+  const routeParams=new URLSearchParams(memoryLocation);
+  const requestedProject=routeParams.get("project");
+  const projectId=requestedProject&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestedProject)?requestedProject:null;
+  const agentTab=routeParams.get("tab")==="history"?"history":routeParams.get("tab")==="automations"?"automations":"runs";
+  const actionId=routeParams.get("action");
+  const actionKind=routeParams.get("kind");
+  const agentAction:typeof selection=actionId&&/^[a-z\d-]+$/i.test(actionId)&&(actionKind==="run"||actionKind==="workflow")?{id:actionId,kind:actionKind}:undefined;
+  const account=me.data.email.split("@")[0];
+  const sidebarLinks=<>
+    <nav className="nav-section" aria-label="Main navigation">
+      {nav.map(n=>{
+        const active=view===n.key||(n.key==="agent"&&["loops","coding"].includes(view));
+        return <button key={n.key} className={active?"nav active":"nav"} aria-current={active?"page":undefined} aria-label={n.name} onClick={()=>navigate(n.key)}>
+          <n.icon size={16}/><span>{n.name}</span>{n.key==="agent"&&!!summary.data?.approval&&<span className="nav-count" aria-label={summary.data.approval+" awaiting approval"}>{summary.data.approval}</span>}
+        </button>;
+      })}
+    </nav>
+    {!!projects.data?.length&&<nav className="sidebar-projects" aria-label="Projects">
+      <p className="eyebrow">Projects</p>
+      {projects.data.slice(0,5).map(project=><button key={project.id} className="nav" aria-current={view==="memory"&&projectId===project.id?"page":undefined} onClick={()=>navigate("memory",project.id)}><span className="project-dot"/><span>{project.name}</span></button>)}
+      {projects.data.length>5&&<button className="nav" onClick={()=>navigate("memory",undefined,undefined,"all-projects")}>All projects</button>}
+    </nav>}
+    <div className="sidebar-bottom">
+      <button className={"nav"+(view==="settings"?" active":"")} aria-current={view==="settings"?"page":undefined} onClick={()=>navigate("settings")}><Settings2 size={16}/><span>Settings</span></button>
+      <button className="profile" aria-label="Account settings" onClick={()=>navigate("settings")}><b>{account.charAt(0).toUpperCase()}</b><span><strong>{account}</strong><small className="workspace-status"><i aria-hidden="true" data-offline={offline}/>{offline?"Offline":summary.data?.demo?"Demo · Sample data":connected?"Local · "+connected.length+(connected.length===1?" source":" sources"):"Local"}</small></span></button>
+    </div>
+  </>;
   return <div className="shell">
+    <a className="skip-link" href="#main-content">Skip to content</a>
     <aside className="sidebar">
       <Brand/>
-      <nav className="nav-section" aria-label="Main navigation">
-        {nav.map(n=><button key={n.key} className={(view===n.key||(n.key==="agent"&&["loops","coding"].includes(view)))?"nav active":"nav"} aria-label={n.name} aria-current={view===n.key?"page":undefined} onClick={()=>navigate(n.key)}><n.icon size={18}/><span>{n.name}</span></button>)}
-      </nav>
-      <div className="sidebar-bottom">
-        <button className="profile" title="Account settings" onClick={()=>navigate("settings")}><b>{me.data.email.charAt(0).toUpperCase()}</b><span><strong>{me.data.email.split("@")[0]}</strong><small>{me.data.email}</small></span><ChevronRight size={14}/></button>
-      </div>
+      <button className="command-trigger" onClick={()=>setCommand(true)}><Search size={15}/><span>Search or jump to…</span><kbd>⌘K</kbd></button>
+      {sidebarLinks}
     </aside>
+    <header className="mobile-bar">{view==="home"?<Brand/>:<button className="mobile-back" onClick={()=>navigate(agentAction?"agent":"home")}>← {agentAction?"Agents":"Home"}</button>}{view==="threads"&&<h1 className="mobile-thread-title">Threads</h1>}<div className="inline">
+      <Button className="icon" variant="ghost" aria-label="Search or jump to" onClick={()=>setCommand(true)}><Search size={19}/></Button>
+      <Button className="icon" variant="ghost" aria-label="Open navigation" aria-haspopup="dialog" onClick={()=>setMobileNav(true)}><Menu size={20}/></Button>
+    </div></header>
     <div className="main-area">
-      <main className={"content"+(view==="home"?" assistant-home":"")}>
-        {view!=="home"&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
+      {offline&&<p className="offline-notice" role="status">Offline · New requests and live updates are unavailable.</p>}
+      <main id="main-content" tabIndex={-1} className={"content"+(conversation?" assistant-home":view==="agent"?" agents-page":view==="prepare"?" prepare-page":view==="settings"?" settings-page":"")}>
+        {!conversation&&view!=="settings"&&!(view==="memory"&&projectId)&&!(view==="agent"&&agentAction)&&<div className="heading"><div>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
           <h1>{labels[view].title}</h1>{labels[view].description&&<p>{labels[view].description}</p>}</div>
-          {view==="agent"&&<Button variant="ghost" onClick={()=>setActivityTools(!activityTools)}>{activityTools?"Back to activity":"Activity tools"}</Button>}
           {view==="loops"&&<Button onClick={()=>setNewTask("")}><Plus size={17}/> New task</Button>}
           {view==="coding"&&<div className="inline">
             <Button variant="outline" onClick={()=>prepare()}>Plan coding workflow</Button>
             <Button onClick={()=>setDraft({tool:"coding.run"})}><Plus size={17}/> New coding run</Button>
           </div>}
         </div>}
-        {view==="home"&&<>
-          <Assistant data={briefing.data} error={briefing.error}
-            turns={turns} setTurns={setTurns} onClear={clearTurns} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}
-            approvalCount={summary.data?.approval??0}/>
-          <aside className="home-companion" aria-label="Daily briefing">
-            <header className="home-companion-heading"><h2>Briefing</h2>{summary.data?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}</header>
-            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} selection={selection} select={select} renderReview={renderReview} turns={turns}/>
+        {conversation&&<Assistant initialQuestion={view==="threads"?memoryQuery:""} projectScope={view==="threads"&&!threadId?draftProject:undefined} thread={view==="threads"} offline={offline}
+          threadId={threadId} threadKey={conversationKey} activeThread={currentThread}
+          threadList={threads.data??[]} threadListError={threads.error?.message}
+          onSelectThread={id=>navigate("threads",undefined,undefined,undefined,id)}
+          onNewThread={()=>navigate("threads",undefined,undefined,undefined,newDraft())}
+          onStartHome={()=>navigate("threads",undefined,undefined,undefined,homeDraft)}
+          onSavedThread={savedThread} onRenameThread={renameThread} onDeleteThread={deleteThread}
+          draftProjectName={projects.data?.find(item=>item.id===draftProject)?.name}
+          historyPending={view==="threads"&&(threads.isPending||!!threadId&&savedTurns.isPending)}
+          historyError={savedTurns.error?errorText(savedTurns.error):undefined} retryHistory={()=>void savedTurns.refetch()}
+          turns={turns} setTurns={setTurns} onClear={clearTurns} openApprovals={openApprovals} openTask={setTask} navigate={navigate} renderRun={id=>renderRun(id,true)}>
+          <div className="home-briefing">
+            <HomeGreeting account={account} data={briefing.data} summary={summary.data} providers={activeSources} openPrepare={()=>navigate("prepare")} openThread={threads.data?.some(item=>item.turn_count)?()=>navigate("threads"):undefined}/>
+            <ActionInbox openTask={setTask} data={briefing.data} error={briefing.error} prepare={prepare} select={select} askNoticed={askNoticed} reviewWorkflow={reviewWorkflow}/>
             {summary.data&&!summary.data.demo&&!summary.data.hasSources&&<section className="stack home-group" aria-label="Set up your workspace">
-              <h3>Add your first source</h3>
+              <h2>Add your first source</h2>
               <p>Connect an account, choose local folders, or import past conversations so Home can use your context.</p>
               <div><Button onClick={()=>navigate("connections")}>Set up sources</Button></div>
-              <details><summary>Try sample data</summary>
-                <Button variant="outline" onClick={demo}>Load demo workspace</Button>
-              </details>
+              <details><summary>Try sample data</summary><Button variant="outline" onClick={demo}>Load demo workspace</Button></details>
             </section>}
-          </aside>
+          </div>
+        </Assistant>}
+        {view==="prepare"&&<>
+          {briefing.isPending&&<p className="muted" role="status">Loading your briefing…</p>}
+          {briefing.error&&<Button variant="outline" disabled={offline} onClick={()=>void briefing.refetch()}>Retry briefing</Button>}
+          {briefing.data&&!briefing.data.enabled&&<div className="inline prepare-settings">
+            <p className="muted">Proactive monitoring is off.</p><Button variant="outline" onClick={()=>navigate("settings",undefined,undefined,"monitoring")}>Set up assistance</Button>
+          </div>}
+          {(briefing.data||briefing.error)&&<BriefingGroups data={briefing.data} error={briefing.error} openTask={setTask} prepare={prepare} reviewWorkflow={reviewWorkflow} covered={[]} askNoticed={askNoticed}/>}
         </>}
         {view==="loops"&&<Loops open={setTask}/>}
-        {view==="memory"&&<MemoryView notify={setNotice} open={setTask}/>}
-        {view==="agent"&&<>
-          {activityTools?<section className="stack activity-tools" aria-label="Activity tools"><div className="inline">
-            <Button variant="outline" onClick={()=>prepare()}>Plan a workflow</Button>
-            <Button variant="outline" onClick={()=>setDraft({})}>Prepare a single action</Button>
-            <Button variant="outline" onClick={()=>navigate("loops")}>Commitments</Button>
-            <Button variant="outline" onClick={()=>navigate("coding")}>Coding sessions</Button>
-          </div></section>:
-            <ActionInbox openTask={setTask} select={select} renderReview={renderReview} activity/>}
-          {selection&&<Modal title="Action details" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
-        </>}
+        {view==="memory"&&<MemoryView key={memoryLocation+"|"+memoryQuery} initialQuery={memoryQuery} notify={setNotice} open={setTask}
+          ask={(project,question)=>navigate("threads",project,question)}/>}
+        {view==="agent"&&(agentAction?<section className="stack agent-run-page" aria-label="Run details">
+          <div><Button variant="ghost" onClick={()=>openAgentsTab(agentTab)}>Back to {agentTab==="history"?"History":"Runs"}</Button></div>
+          {renderReview(agentAction,true)}
+        </section>:<>
+          <div className="agent-page-header">
+            <div className="tabs memory-views" role="group" aria-label="Agents views">
+              {([{id:"runs",label:"Runs"},{id:"automations",label:"Automations"},{id:"history",label:"History"}] as const).map(tab=>
+                <Button key={tab.id} aria-pressed={agentTab===tab.id} variant={agentTab===tab.id?"outline":"ghost"} onClick={()=>openAgentsTab(tab.id)}>{tab.label}</Button>)}
+            </div>
+          </div>
+          {agentTab==="automations"?<div className="stack agent-automations">
+            <h2>Background assistance</h2><div className="project-overview"><ProactiveSettings embedded/><div className="project-aside"><MonitoringSummary data={briefing.data}/></div></div>
+            <a href="/?view=settings#advanced">Schedules, limits, and feedback</a>
+          </div>:<>
+            {agentTab==="runs"&&<form className="prompt-handoff" onSubmit={event=>{
+              event.preventDefault();
+              const prompt=String(new FormData(event.currentTarget).get("prompt")??"").trim();
+              if(prompt)navigate("threads",undefined,prompt);
+            }}><Input name="prompt" aria-label="Hand off a task" placeholder="Hand off a task…" maxLength={3000} required/>
+              <Button type="submit">Continue</Button></form>}
+            {agentTab==="runs"&&<div className="agent-destinations">
+              <div className="inline" role="group" aria-label="Prepare work">
+                <Button variant="outline" onClick={()=>prepare()}>Plan a workflow</Button>
+                <Button variant="ghost" onClick={()=>setDraft({})}>Prepare a single action</Button>
+              </div>
+              <nav className="inline" aria-label="Agent work">
+                <button className="text-link" onClick={()=>navigate("loops")}>Commitments</button>
+                <button className="text-link" onClick={()=>navigate("coding")}>Coding sessions</button>
+              </nav>
+            </div>}
+            <ActionInbox openTask={setTask} select={openAgentAction} activity historyOnly={agentTab==="history"}/>
+          </>}
+        </>)}
         {view==="coding"&&<Runs coding open={setRun} openWorkflow={reviewWorkflow}/>}
         {view==="connections"&&<ConnectionsAndData demo={demo} notify={setNotice}/>}
-        {view==="settings"&&<SettingsSections accountId={me.data.id} demo={demo} logout={logout} notify={setNotice}/>}
-        {view==="coding"&&selection?.kind==="workflow"&&<Modal title="Coding workflow review" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
-        {view!=="home"&&view!=="agent"&&view!=="coding"&&selection&&<div className="stack below">
-          <div><Button variant="ghost" onClick={()=>select(undefined)}>Close review</Button></div>{renderReview(selection)}
-        </div>}
+        {view==="settings"&&<SettingsSections accountId={me.data.id} demonstration={!!summary.data?.demo} demo={demo} logout={logout} notify={setNotice} appearance={appearance} updateAppearance={updateAppearance}/>}
       </main>
     </div>
+    {mobileNav&&<Modal title="Navigation" close={()=>setMobileNav(false)}>{sidebarLinks}</Modal>}
+    {command&&<Modal title="Search or jump to" minimal close={()=>setCommand(false)}><CommandMenu projects={projects.data??[]} navigate={navigate}/></Modal>}
+    {selection&&<Modal title="Action details" close={()=>select(undefined)}>{renderReview(selection)}</Modal>}
     {task&&<TaskSheet id={task} close={()=>setTask("")} notify={setNotice} workflow={()=>prepare(undefined,task)} openWorkflow={reviewWorkflow} plan={(tool)=>{setDraft({task,tool});setTask("");}}/>}
     {planner&&<Modal title={view==="coding"?"Plan coding workflow":"Plan a workflow"} close={()=>setPlanner(false)}><PersonalActions key={workflowTask||briefingPlan?.suggestion}
       codingOnly={view==="coding"} initialTask={workflowTask} briefingPlan={briefingPlan} openConnections={()=>navigate("connections")} openTask={id=>{setPlanner(false);setTask(id);}}
       onPrepared={id=>{setPlanner(false);reviewWorkflow(id);}}/></Modal>}
     {newTask!==null&&<TaskEditor initialTitle={newTask} close={()=>setNewTask(null)} notify={setNotice}/>}
-    {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(view!=="home")navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
+    {draft&&<DraftSheet {...draft} openConnections={()=>navigate("connections")} close={()=>setDraft(undefined)} created={id=>{setDraft(undefined);if(!conversation)navigate(draft.tool==="coding.run"?"coding":"agent");setRun(id);}}/>}
     {run&&<Modal title="Action details" close={()=>setRun("")}>{renderRun(run)}</Modal>}
     {notice&&<div className="toast" role="status">{notice}<button aria-label="Dismiss notification" onClick={()=>setNotice("")}><X size={15}/></button></div>}
   </div>;
 }
 
-function Brand(){return <div className="brand"><div className="brand-mark"><Activity size={22}/></div><strong>Continuum</strong></div>;}
+function Brand(){return <div className="brand"><span className="brand-symbol" aria-hidden="true"/><strong>Continuum</strong></div>;}
+
+function HomeGreeting({account,data,summary,providers,openPrepare,openThread}:{account:string;providers:string[];data?:ReturnType<typeof useBriefing>["data"];summary?:Summary;openPrepare:()=>void;openThread?:()=>void}){
+  const {data:settings}=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
+  const now=new Date();
+  const timeZone=settings?.timezone;
+  const hour=Number(new Intl.DateTimeFormat("en",{timeZone,hour:"numeric",hourCycle:"h23"}).format(now));
+  const timestamp=new Intl.DateTimeFormat("en",{timeZone,weekday:"long",month:"long",day:"numeric"}).format(now);
+  const greeting=hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";
+  const name=account.split(/[._+-]/).find(Boolean)?.replace(/^./,letter=>letter.toUpperCase())||account;
+  const firstFinding=data?.suggestions.find(item=>!item.workflow);
+  return <header className="home-intro">
+    <p className="eyebrow">{timestamp}
+      {data?.enabled&&!data.unhealthy&&<span role="status"> · {data.notify?"New briefing items":"Monitoring active"}</span>}</p>
+    <h1>{greeting}, {name}.</h1>
+    <p>{summary?.approval?summary.approval+(summary.approval===1?" change needs":" changes need")+" your approval. ":""}
+      {data?.unhealthy?"Proactive assistance needs attention.":firstFinding?<>Continuum noticed <button className="text-link" onClick={openPrepare}>{firstFinding.title}</button>.</>:data?.enabled?"Nothing new has surfaced.":summary&&!summary.demo&&!summary.hasSources?"Add a source to make this briefing yours.":"Ask about your work, recall a decision, or prepare an action."}</p>
+    {!!providers.length&&<p className="eyebrow source-attribution">From {providers.map(provider=>providerNames[provider]??pretty(provider)).join(" · ")}</p>}
+    <div className="home-intro-links">
+      <Button variant="ghost" onClick={openPrepare}>Full briefing <span aria-hidden="true">→</span></Button>
+      {openThread&&<Button variant="ghost" onClick={openThread}>Continue conversation</Button>}
+      {summary?.demo&&<span className="pill demo-pill"><span/> Demo workspace</span>}
+    </div>
+  </header>;
+}
+
+function CommandMenu({projects,navigate}:{projects:{id:string;name:string}[];navigate:(view:View,project?:string,query?:string)=>void}){
+  const [query,setQuery]=useState("");
+  const [active,setActive]=useState(0);
+  const search=useRef<HTMLInputElement>(null);
+  useEffect(()=>{search.current?.focus();},[]);
+  const term=query.trim();
+  const matches=(name:string)=>name.toLocaleLowerCase().includes(term.toLocaleLowerCase());
+  const groups:{label:string;items:{name:string;view:View;project?:string;prompt?:string}[]}[]=[
+    {label:"Ask Continuum",items:term?[{name:"Ask Continuum: “"+term+"”",view:"threads",prompt:term}]:[]},
+    {label:"Go to",items:[...nav.map(item=>({name:item.name,view:item.key})),{name:"Prepare",view:"prepare"},{name:"Settings",view:"settings"}].filter(item=>matches(item.name)) as {name:string;view:View}[]},
+    {label:"Projects",items:projects.filter(project=>matches(project.name)).slice(0,8).map(project=>({name:project.name,view:"memory",project:project.id}))},
+    {label:"Memory",items:term?[{name:"Search Memory for “"+term+"”",view:"memory",prompt:term}]:[]},
+  ];
+  const choices=groups.flatMap(group=>group.items);
+  function choose(item:typeof choices[number]|undefined){
+    if(item)navigate(item.view,item.project,item.prompt);
+  }
+  return <form className="command-menu" onSubmit={event=>{event.preventDefault();choose(choices[active]);}}>
+    <div className="command-search"><Search size={18} aria-hidden="true"/><Input role="combobox" aria-label="Search commands and projects"
+      aria-expanded="true" aria-controls="command-options" aria-autocomplete="list" aria-activedescendant={choices[active]?"command-option-"+active:undefined}
+      placeholder="Ask, search, or jump to…" ref={search} value={query} maxLength={3000}
+      onChange={event=>{setQuery(event.target.value);setActive(0);}} onKeyDown={event=>{
+        if(!choices.length||!["ArrowUp","ArrowDown"].includes(event.key))return;
+        event.preventDefault();
+        const next=(active+(event.key==="ArrowDown"?1:-1)+choices.length)%choices.length;
+        setActive(next);
+        document.getElementById("command-option-"+next)?.scrollIntoView({block:"nearest"});
+      }}/><kbd>Esc</kbd></div>
+    <div id="command-options" className="command-options" role="listbox" aria-label="Commands">
+      {groups.filter(group=>group.items.length).map(group=><div key={group.label} role="group" aria-label={group.label}>
+        <p className="eyebrow" aria-hidden="true">{group.label}</p>
+        {group.items.map(item=>{
+          const index=choices.indexOf(item);
+          return <button className="nav" key={item.project??item.view} type="button" role="option" tabIndex={-1}
+            aria-selected={index===active} id={"command-option-"+index} onClick={()=>choose(item)}>
+            {item.project&&<span className="project-dot"/>}<span>{item.name}</span><ChevronRight size={14}/>
+          </button>;
+        })}
+      </div>)}
+    </div>
+    <footer><kbd>↑ ↓</kbd> Navigate <kbd>↵</kbd> Open <kbd>Esc</kbd> Close</footer>
+  </form>;
+}
+
 function Auth({done}:{done:()=>void}){
   const [mode,setMode]=useState("register"), [error,setError]=useState(""), [busy,setBusy]=useState(false);
   async function submit(e:FormEvent<HTMLFormElement>){
@@ -240,7 +522,7 @@ function Loops({open}:{open:(id:string)=>void}){
   </div><ErrorLine error={tasks.error}/>{tasks.isPending?<p className="loading">Loading tasks…</p>:<TaskRows tasks={tasks.data??[]} open={open}/>}
   {(page>0||tasks.data?.length===50)&&<div className="panel-footer"><Button variant="outline" disabled={page===0} onClick={()=>setPage(page-1)}>Previous</Button><Button variant="outline" disabled={tasks.data?.length!==50} onClick={()=>setPage(page+1)}>Next</Button></div>}</section>;
 }
-function Modal({title,children,close}:{title:string;children:ReactNode;close:()=>void}){
+function Modal({title,children,close,minimal=false}:{title:string;children:ReactNode;close:()=>void;minimal?:boolean}){
   const mount=useCallback((dialog:HTMLDialogElement|null)=>{
     if(!dialog)return;
     const trigger=document.activeElement;
@@ -250,7 +532,7 @@ function Modal({title,children,close}:{title:string;children:ReactNode;close:()=
       if(trigger instanceof HTMLElement&&trigger.isConnected)trigger.focus();
     };
   },[]);
-  return <dialog className="modal" ref={mount} onCancel={e=>{e.preventDefault();close();}} aria-label={title}><div className="panel-head"><h2>{title}</h2><Button variant="ghost" className="icon" aria-label="Close" onClick={close}><X size={20}/></Button></div><div className="modal-body">{children}</div></dialog>;
+  return <dialog className={minimal?"modal command-dialog":"modal"} ref={mount} onCancel={e=>{e.preventDefault();close();}} aria-label={title}>{!minimal&&<div className="panel-head"><h2>{title}</h2><Button variant="ghost" className="icon" aria-label="Close" onClick={close}><X size={20}/></Button></div>}<div className="modal-body">{children}</div></dialog>;
 }
 function TaskEditor({task,initialTitle,close,notify}:{task?:Task;initialTitle?:string;close:()=>void;notify:Notify}){
   const client=useQueryClient();
@@ -351,7 +633,8 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
   }
   return <Modal title="Prepare an action" close={close}>
     <div className="stack">
-      {!task&&!tool&&<Field label="Action type"><select value={selected} onChange={e=>setSelected(e.target.value)}>{Object.entries(tools).filter(([k])=>k!=="task.update").map(([k,v])=><option value={k} key={k}>{v}</option>)}</select></Field>}
+      {!task&&!tool&&<Choices label="Action type" value={selected} onChange={setSelected}
+        options={Object.entries(tools).filter(([key])=>key!=="task.update")}/>}
       <ErrorLine error={preview.error||error}/>
       {/^(?:Connect |Connection unavailable|Authorize |Select the (?:calendar|repository))/.test(error||(preview.error?.message??""))&&
         <Button variant="outline" onClick={openConnections}>Open Connections</Button>}
@@ -361,9 +644,12 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
         {actionFields[actual].map(([field,label,long])=>{
           const raw=preview.data.payload[field];const value=Array.isArray(raw)?raw.join(", "):String(raw??"");
           if(field==="repository"&&parentRun)return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
-          if(field==="status")return <Field label={label} key={field}><select name={field} defaultValue={value}>{statuses.filter(s=>s!=="suggested").map(s=><option value={s} key={s}>{pretty(s)}</option>)}</select></Field>;
-          if(field==="agent")return <Field label={label} key={field}><select name={field} defaultValue={value||"codex"}><option value="auto">Automatic with approved fallback</option>{Object.entries(codingProviders).map(([id,name])=><option key={id} value={id}>{name}{id==="grok"||id==="antigravity"?" (experimental)":""}</option>)}</select></Field>;
-          if(field==="intent")return <Field label={label} key={field}><select name={field} defaultValue={value||"triage"} disabled={!!task}>{["coding","review","triage"].map(s=><option key={s} value={s}>{pretty(s)}</option>)}</select></Field>;
+          if(field==="status")return <Choices key={field} label={label} name={field} defaultValue={value}
+            options={statuses.filter(status=>status!=="suggested").map(status=>[status,pretty(status)])}/>;
+          if(field==="agent")return <Choices key={field} label={label} name={field} defaultValue={value||"codex"}
+            options={[["auto","Automatic with approved fallback"],...Object.entries(codingProviders).map(([id,name])=>[id,name+(id==="grok"||id==="antigravity"?" (experimental)":"")] as const)]}/>;
+          if(field==="intent")return <Choices key={field} label={label} name={field} defaultValue={value||"triage"} disabled={!!task}
+            options={[["coding","Coding"],["review","Review"],["triage","Triage"]]}/>;
           return <Field label={label} key={field}>{long?<Textarea name={field} defaultValue={value} rows={5}/>:<Input name={field} defaultValue={value}/>}</Field>;
         })}
         <Button type="submit" disabled={busy}>{busy?"Saving proposal…":"Request approval"}</Button>
@@ -395,8 +681,8 @@ function Runs({coding,open,openWorkflow}:{coding:boolean;open:(id:string)=>void;
     }catch(e){setRepoError(errorText(e));}finally{setRepoBusy(false);}
   }
   return <>
-    {coding&&<section className="panel coding-info"><span className="tile purple"><Code2 size={20}/></span><div className="stack" style={{flex:1}}>
-      <div className="panel-head">
+    {coding&&<section className="flat-section coding-info"><div className="stack">
+      <div className="flat-section-head">
         <div><h2>Repository access</h2>
           <p>{info.data?.enabled?(info.data.repositories.length?"Repositories registered with your local runner:":"No repositories registered yet."):"Live coding is unavailable. Try a sample GitHub task in the demo workspace."}</p>
         </div>
@@ -408,8 +694,8 @@ function Runs({coding,open,openWorkflow}:{coding:boolean;open:(id:string)=>void;
         <Button variant="ghost" disabled={repoBusy} onClick={()=>void removeRepo(repo)}>Remove</Button>
       </li>)}</ul>}
     </div></section>}
-    {coding&&info.data?.enabled&&<section className="panel settings-form stack">
-      <div className="panel-head">
+    {coding&&info.data?.enabled&&<section className="flat-section settings-form stack">
+      <div className="flat-section-head">
         <div><h2>Autonomous coding runner</h2><p className="muted">Runs tasks in an isolated scratch workspace using your local Codex or Claude Code CLI (no API keys required) and records handoffs back into shared memory.</p></div>
         <Badge state={info.data.available?"connected":"paused"}/>
       </div>
@@ -424,37 +710,45 @@ function Runs({coding,open,openWorkflow}:{coding:boolean;open:(id:string)=>void;
         </div>:
           <p>The runner is active, but no local CLI or provider configuration is ready.</p>}
     </section>}
-    {(!!plans.length||workflows.error)&&<section className="panel">
-      <div className="panel-head"><h2>Coding workflows</h2></div>
+    {(!!plans.length||workflows.error)&&<section className="flat-section">
+      <div className="flat-section-head"><h2>Coding workflows</h2></div>
       <ErrorLine error={workflows.error}/>
       <ul className="task-list">{plans.map(plan=><li key={plan.id}><button className="task-row" onClick={()=>openWorkflow(plan.id)}>
-        <strong>{plan.goal}</strong><Badge state={plan.state}/><ChevronRight size={16} className="row-chevron"/>
+        <strong>{plan.goal}</strong><Badge state={plan.state}/><span className="row-action-label">View</span>
       </button></li>)}</ul>
     </section>}
-    <section className="panel"><div className="panel-head"><div><h2>{coding?"Run history":"Execution history"}</h2></div></div>
+    <section className="flat-section"><div className="flat-section-head"><div><h2>{coding?"Run history":"Execution history"}</h2></div></div>
     <ErrorLine error={q.error}/>
     {list.length?<ul className="task-list">{list.map(r=><li key={r.id}><button className="task-row" onClick={()=>open(r.id)}>
-      <span className="tile purple">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={runState(r)}/><ChevronRight size={16} className="row-chevron"/></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
+      <span className="tile source-tile">{coding?<Code2 size={17}/>:<Sparkles size={17}/>}</span><span className="task-name"><strong>{r.payload.subject||r.payload.title||r.payload.repository||tools[r.tool]}</strong><small>{tools[r.tool]} · {date(r.created_at,true)}{r.provider==="demo"?" · Demo":""}</small></span><Badge state={runState(r)}/><span className="row-action-label">View</span></button></li>)}</ul>:<Empty title={q.isPending?"Loading runs…":"No runs yet"} text="Prepare an action from a task or start from this view."/>}</section>
   </>;
 }
 const settingsSections=[
-  {id:"monitoring",label:"Assistance"},
-  {id:"connections",label:"Connections and data"},
-  {id:"models-privacy",label:"Privacy and account"},
-  {id:"advanced",label:"Advanced"},
+  {id:"models-privacy",label:"General",description:"Manage your local workspace, work hours, and approval settings."},
+  {id:"connections",label:"Sources",description:"See what Continuum can read, when it last synced, and which permissions each source has."},
+  {id:"folders",label:"Local files",description:"Choose which folders Continuum can index and review its searchable files."},
+  {id:"models",label:"AI and models",description:"Configure local reasoning, optional hosted help, and the default coding provider."},
+  {id:"monitoring",label:"Assistance",description:"Choose what Continuum notices or prepares while you work."},
+  {id:"setup",label:"Get started",description:"Give Continuum useful context and try your first request."},
+  {id:"advanced",label:"Advanced",description:"Manage monitoring schedules and inspect the system health and audit log."},
 ] as const;
 type SettingsSection=typeof settingsSections[number]["id"];
 
 function settingsSectionFromURL():SettingsSection {
-  if(typeof window!=="undefined"&&new URLSearchParams(window.location.search).has("connectAgent"))return "connections";
+  if(typeof window==="undefined")return "models-privacy";
+  const query=new URLSearchParams(window.location.search);
   const id=window.location.hash.slice(1);
-  if(id==="folders"||id==="data-memory")return "connections";
+  if(query.has("connectAgent")||id==="data-memory"||!id&&query.get("view")==="connections")return "connections";
   if(id==="account")return "models-privacy";
-  return settingsSections.find(section=>section.id===id)?.id??"monitoring";
+  return settingsSections.find(section=>section.id===id)?.id??"models-privacy";
 }
 
-function SettingsSections({accountId,demo,logout,notify}:{accountId:string;demo:()=>void;logout:()=>void;notify:Notify}){
+function SettingsSections({accountId,demonstration,demo,logout,notify,appearance,updateAppearance}:{
+  accountId:string;demonstration:boolean;demo:()=>void;logout:()=>void;notify:Notify;
+  appearance:"system"|"dark"|"light";updateAppearance:(value:"system"|"dark"|"light")=>void;
+}){
   const [section,setSection]=useState(settingsSectionFromURL);
+  const current=settingsSections.find(item=>item.id===section)!;
   useEffect(()=>{
     const sync=()=>setSection(settingsSectionFromURL());
     window.addEventListener("hashchange",sync);
@@ -463,15 +757,27 @@ function SettingsSections({accountId,demo,logout,notify}:{accountId:string;demo:
   },[]);
   return <div className="settings-layout">
     <nav className="settings-nav" aria-label="Settings sections">
+      <p className="eyebrow">Settings</p>
       {settingsSections.map(item=><a key={item.id} aria-current={section===item.id?"location":undefined} href={"#"+item.id}>{item.label}</a>)}
     </nav>
     <div className="stack settings-sections">
+      <header className="settings-intro">{demonstration&&<span className="pill demo-pill"><span/> Demo workspace</span>}<h1>{current.label}</h1><p>{current.description}</p></header>
       {section==="monitoring"&&<ProactiveSettings/>}
       {section==="connections"&&<ConnectionsAndData demo={demo} notify={notify}/>}
-      {section==="models-privacy"&&<SettingsView accountId={accountId} logout={logout} notify={notify}/>}
-      {section==="advanced"&&<div className="stack" id="advanced">
+      {section==="folders"&&<Connections key="folders" demo={demo} notify={notify} filesOnly/>}
+      {section==="models"&&<SettingsView logout={logout} notify={notify} models/>}
+      {section==="models-privacy"&&<>
+        <section className="settings-section stack" aria-labelledby="appearance-heading">
+          <h2 id="appearance-heading">Appearance</h2>
+          <Choices label="Theme" value={appearance} onChange={value=>updateAppearance(value as typeof appearance)}
+            options={[["system","Follow device"],["dark","Dark"],["light","Light"]]}/>
+        </section>
+        <SettingsView logout={logout} notify={notify}/><SystemHealth/>
+      </>}
+      {section==="setup"&&<SetupChecklist/>}
+      {section==="advanced"&&<div className="stack">
         <AdvancedMonitoring/>
-        <SettingsView accountId={accountId} logout={logout} notify={notify} advanced/>
+        <SettingsDiagnostics accountId={accountId}/>
         <section className="settings-section stack">
           <h2>Agent memory audit</h2>
           <p className="muted"><a href="#connections">Manage coding agent MCP access</a></p>
@@ -480,6 +786,18 @@ function SettingsSections({accountId,demo,logout,notify}:{accountId:string;demo:
       </div>}
     </div>
   </div>;
+}
+
+function SetupChecklist(){
+  const sources=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections")});
+  const connected=sources.data?.filter(item=>item.status==="connected"&&item.provider!=="demo");
+  return <section className="setup-checklist stack" aria-label="Workspace setup">
+    <ErrorLine error={sources.error}/>
+    <div className="setup-step"><div><h2>Connect a source</h2><p>{sources.isPending?"Checking sources…":connected?.length?`${connected.length} connected`:"Add an account or import past conversations."}</p></div><a href="#connections">Sources →</a></div>
+    <div className="setup-step"><div><h2>Choose local folders</h2><p>Choose files that can provide context for your work.</p></div><a href="#folders">Local files →</a></div>
+    <div className="setup-step"><div><h2>Decide what Continuum can do</h2><p>Choose how it monitors sources and prepares work.</p></div><a href="#monitoring">Assistance →</a></div>
+    <div className="setup-step"><div><h2>Ask about your work</h2><p>Recall a decision or prepare a task from Home.</p></div><a href="/">Home →</a></div>
+  </section>;
 }
 
 function ConnectionsAndData({demo,notify}:{demo:()=>void;notify:Notify}){
@@ -501,13 +819,15 @@ function ConnectionsAndData({demo,notify}:{demo:()=>void;notify:Notify}){
 
 const connectionProviders=["gmail","calendar","github","files","demo"] as const;
 
-function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
+function Connections({demo,notify,filesOnly=false}:{demo:()=>void;notify:Notify;filesOnly?:boolean}){
   const q=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),refetchInterval:5000});
   const client=useQueryClient();
   const monitoring=useMonitoringSettings();
-  const [selected,setSelected]=useState<string>(()=>window.location.hash==="#folders"?"files":"");
+  const [selected,setSelected]=useState<string>(()=>filesOnly?"files":"");
   const [editing,setEditing]=useState<Connection>(),[disconnect,setDisconnect]=useState<Connection>(),[busy,setBusy]=useState(false);
   const [folders,setFolders]=useState(false);
+  const audit=useQuery({queryKey:["audit"],queryFn:()=>api<{id:number;event:string;created_at:string}[]>("audit"),enabled:!filesOnly});
+  const recentRuns=useQuery({queryKey:["runs"],queryFn:()=>api<Run[]>("runs"),enabled:!filesOnly});
   const activity=useQuery({queryKey:["diagnostics","sync"],queryFn:()=>api<{jobs:{provider?:string;active:boolean;kind:string}[]}>("diagnostics"),enabled:!!selected&&selected!=="files"&&selected!=="demo",refetchInterval:4000});
   async function connect(provider:string,write=false){
     setBusy(true);
@@ -554,12 +874,18 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
       void monitoring.update({...config,sources,enabled:config.enabled&&sources.length>0});
     }}/>{label}</label>;
   }
-  return <section className="settings-section stack" aria-label="Source connections">
-    <h2>Connections</h2>
-    <p className="muted">Connect your accounts and folders once so Continuum can search them and prepare actions for your approval.</p>
+  const events=[
+    ...(q.data??[]).flatMap(item=>item.provider!=="demo"&&item.last_sync?[{id:"sync-"+item.id,at:item.last_sync,text:(providerNames[item.provider]??pretty(item.provider))+" synced"}]:[]),
+    ...(recentRuns.data??[]).flatMap(run=>run.provider&&run.provider!=="demo"?[{id:"run-"+run.id,at:run.completed_at??run.created_at,text:(tools[run.tool]??pretty(run.tool))+" · "+pretty(runState(run))}]:[]),
+    ...(audit.data??[]).filter(row=>/sync|connection|folder|indexed/i.test(row.event)).map(row=>({id:"audit-"+row.id,at:row.created_at,text:row.event})),
+  ].sort((a,b)=>b.at.localeCompare(a.at)).slice(0,8);
+  const fileConnection=q.data?.find(row=>row.provider==="files");
+  return <section className="settings-section stack" aria-label={filesOnly?"Local file connections":"Source connections"}>
     <ErrorLine error={q.error||monitoring.error}/>
+    {q.isPending&&<p role="status">Loading connections…</p>}
+    <div className={filesOnly?"":"source-settings-grid"}>
     <ul className="settings-list">
-      {connectionProviders.map(provider=>{
+      {(filesOnly?["files"] as const:connectionProviders).map(provider=>{
         const c=q.data?.find(row=>row.provider===provider);
         const active=c?.status==="connected";
         const paused=provider==="files"&&c?.status==="paused";
@@ -567,7 +893,7 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
         const summary=provider==="files"?(chosen.length?chosen.map(folder=>folder==="."?"This folder":folder).join(", "):"Choose the folders Continuum can use")
           :provider==="github"?(active&&chosen.length?chosen.join(", "):c?.account||"Repositories, issues, and pull requests")
           :c?.account||({gmail:"Messages and conversation threads",calendar:"Events and availability",demo:"Sample sources and simulated actions"} as const)[provider];
-        const name=provider==="demo"?"Sample data":providerNames[provider];
+        const name=provider==="demo"?"Sample data":filesOnly?"Indexed folders":providerNames[provider];
         const shown=selected===provider;
         const syncState=c?.sync_state;
         const syncing=syncState?["syncing","queued","retrying"].includes(syncState):
@@ -578,9 +904,9 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
         const status=paused?"File updates paused":c&&!active?"Disconnected":c?.error?"Needs attention":
           active&&provider==="github"&&chosen.length===0?"Connected · Choose repositories to get started":
           active?(proactiveAllowed?"Connected · Assistance enabled":"Connected"): "";
-        return <li key={provider} id={provider==="files"?"folders":undefined}>
+        return <li key={provider}>
           <div className="settings-row">
-            <div className="connection-title"><span className="tile purple"><SourceIcon provider={provider} size={18}/></span>
+            <div className="connection-title"><span className="tile source-tile"><SourceIcon provider={provider} size={18}/></span>
               <div><h3>{name}</h3><p>{summary}</p>{status&&<small>{status}</small>}</div>
             </div>
             {!active&&provider==="files"&&!c&&!shown&&<Button onClick={()=>setFolders(true)}>Choose folders</Button>}
@@ -604,7 +930,7 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
             <div className="inline">
               {!active&&provider!=="files"&&<Button disabled={busy} onClick={()=>provider==="demo"?demo():connect(provider,google)}>{provider==="demo"?"Load demo workspace":"Connect"}</Button>}
               {provider==="files"&&<Button onClick={()=>setFolders(true)}>{c?"Change folders":"Choose folders"}</Button>}
-              {provider==="files"&&c&&(paused?<Button variant="outline" disabled={busy} onClick={()=>void controlFiles("connect")}>Resume file updates</Button>:
+              {provider==="files"&&c&&!filesOnly&&(paused?<Button variant="outline" disabled={busy} onClick={()=>void controlFiles("connect")}>Resume file updates</Button>:
                 <><Button variant="outline" disabled={busy} onClick={()=>void controlFiles("pause")}>Pause file updates</Button>
                   <Button variant="outline" disabled={busy} onClick={()=>void controlFiles("reindex")}>Check for file changes</Button></>)}
               {active&&provider==="github"&&<Button variant={chosen.length===0?undefined:"outline"} onClick={()=>setEditing(c)}>{chosen.length?"Change repositories":"Choose repositories"}</Button>}
@@ -617,8 +943,19 @@ function Connections({demo,notify}:{demo:()=>void;notify:Notify}){
           </div>}
         </li>;
       })}
-      <li className="settings-row"><div><h3>Confirmed commitments</h3><p className="muted">Tasks you’ve confirmed in Continuum.</p></div>{permission("tasks","Allow proactive assistance for confirmed commitments")}</li>
+      {!filesOnly&&<li className="settings-row"><div><h3>Confirmed commitments</h3><p className="muted">Tasks you’ve confirmed in Continuum.</p></div>{permission("tasks","Allow proactive assistance for confirmed commitments")}</li>}
     </ul>
+    {!filesOnly&&<aside className="settings-inspector" aria-label="Source activity">
+      <h2>Activity log</h2>
+      <ErrorLine error={audit.error||recentRuns.error}/>
+      {!audit.isPending&&!recentRuns.isPending&&events.length===0&&<p className="muted">No recent source activity.</p>}
+      <ul className="source-activity">{events.map(event=><li key={event.id}>
+        <small><time dateTime={event.at}>{date(event.at,true)}</time></small>
+        <strong>{event.text}</strong>
+      </li>)}</ul>
+    </aside>}
+    </div>
+    {filesOnly&&fileConnection&&<FileIndexing connection={fileConnection} onControl={controlFiles} revoke={()=>setDisconnect(fileConnection)}/>}
     {monitoring.saved&&<p role="status">Source permission updated.</p>}
     {folders&&<LocalFolders connection={q.data?.find(row=>row.provider==="files")} notify={notify} close={()=>setFolders(false)}/>}
     {editing&&<ConnectionEditor connection={editing} notify={notify} close={()=>setEditing(undefined)}/>}
@@ -717,30 +1054,53 @@ function LocalFolders({connection,notify,close}:{connection?:Connection;notify:N
     {connection&&indexing&&<FileIndexing connection={connection}/>}
   </form></Modal>;
 }
-function FileIndexing({connection}:{connection:Connection}){
+function FileIndexing({connection,onControl,revoke}:{connection:Connection;onControl?:(action:"pause"|"connect"|"reindex")=>Promise<void>;revoke?:()=>void}){
   const [offset,setOffset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState("");
   const client=useQueryClient();
   const paused=connection.status==="paused";
   const files=useQuery({queryKey:["indexed-files",offset],queryFn:()=>api<{path:string;modified_at:string;source:string}[]>("connections/files/indexed?offset="+offset),refetchInterval:5000});
   async function control(action:"pause"|"connect"|"reindex"){
     setBusy(true);setError("");
-    try{await api("connections/files/"+action,"POST");await client.invalidateQueries();}
-    catch(e){setError(errorText(e));}finally{setBusy(false);}
+    try{
+      if(onControl)await onControl(action);
+      else{await api("connections/files/"+action,"POST");await client.invalidateQueries();}
+    }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
-  return <section className="stack" aria-label="Searchable files">
-    <ErrorLine error={error||files.error}/>
-    <div className="inline">
-      {paused?<Button type="button" disabled={busy} onClick={()=>control("connect")}>Resume file updates</Button>:
-        <Button type="button" variant="outline" disabled={busy} onClick={()=>control("pause")}>Pause file updates</Button>}
-      {!paused&&<Button type="button" variant="outline" disabled={busy} onClick={()=>control("reindex")}>Check for file changes</Button>}
+  const flag=paused?"Paused":connection.sync_state==="syncing"?"Indexing":"Configured";
+  const folders=connection.config.selected??[];
+  const latestChange=files.data?.reduce((latest,file)=>file.modified_at>latest?file.modified_at:latest,"");
+  return <section className="source-settings-grid" aria-label="Searchable files">
+    <div className="stack">
+      <ErrorLine error={error||files.error}/>
+      {!!folders.length&&<section className="stack"><h3>Configured folders</h3><ul className="retrieval-entries">{folders.map(folder=><li key={folder}>
+        <div className="activity-row-main"><span>{folder==="."?"All mounted folders":folder}</span><small>{flag}</small></div>
+      </li>)}</ul></section>}
+      <h3>Indexed files</h3>
+      {files.isPending?<p>Loading files…</p>:files.data?.length?<ul className="history">{files.data.map(file=><li key={file.path}>
+        <span><a href={"/?view=memory&source="+file.source}><b>{file.path}</b></a></span>
+        <small>{date(file.modified_at,true)}</small>
+      </li>)}</ul>:<p>No searchable files yet.</p>}
+      <div className="inline">{offset>0&&<Button type="button" variant="outline" onClick={()=>setOffset(offset-100)}>Previous files</Button>}{files.data?.length===100&&<Button type="button" variant="outline" onClick={()=>setOffset(offset+100)}>Next files</Button>}</div>
     </div>
-    {files.isPending?<p>Loading files…</p>:files.data?.length?<ul className="history">{files.data.map(file=><li key={file.path}>
-      <span><a href={"/?view=memory&source="+file.source}><b>{file.path}</b></a></span>
-      <small>{date(file.modified_at,true)}</small>
-    </li>)}</ul>:<p>No searchable files yet.</p>}
-    <div className="inline">{offset>0&&<Button type="button" variant="outline" onClick={()=>setOffset(offset-100)}>Previous files</Button>}{files.data?.length===100&&<Button type="button" variant="outline" onClick={()=>setOffset(offset+100)}>Next files</Button>}</div>
+    <aside className="settings-inspector stack" aria-label="File indexing summary">
+      <h3>Index summary</h3>
+      <dl className="model-usage">
+        <div><dt>Indexed files on this page</dt><dd>{files.data?.length??"—"}</dd></div>
+        <div><dt>Last sync</dt><dd>{connection.last_sync?date(connection.last_sync,true):"No sync recorded"}</dd></div>
+        {latestChange&&<div><dt>Latest change on this page</dt><dd>{date(latestChange,true)}</dd></div>}
+        <div><dt>Folder edits</dt><dd>{Object.values(connection.config.writeFolders??{}).some(Boolean)?"Allowed in selected folders":"Read only"}</dd></div>
+      </dl>
+      {revoke&&<a href="/?view=settings&connectAgent=1#connections">Manage coding agent access</a>}
+      <div className="inline">
+        {paused?<Button type="button" disabled={busy} onClick={()=>control("connect")}>Resume file updates</Button>:
+          <Button type="button" variant="outline" disabled={busy} onClick={()=>control("pause")}>Pause file updates</Button>}
+        {!paused&&<Button type="button" variant="outline" disabled={busy} onClick={()=>control("reindex")}>Check for file changes</Button>}
+        {revoke&&<Button type="button" variant="ghost" onClick={revoke}>Revoke access</Button>}
+      </div>
+    </aside>
   </section>;
 }
+
 function ConnectionEditor({connection:c,notify,close}:{connection:Connection;notify:Notify;close:()=>void}){
   const [selected,setSelected]=useState(c.config.selected??[]),[error,setError]=useState(""),[busy,setBusy]=useState(false);
   const q=useQuery({queryKey:["connection-options",c.id],queryFn:()=>api<{id:string;name:string}[]>("connections/"+c.id+"/options"),enabled:c.provider!=="gmail"});
@@ -755,16 +1115,17 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
     <ErrorLine error={q.error||error}/>
     {q.isFetching&&<p>Loading…</p>}
     {q.data&&<div className="stack">{q.data.length?q.data.map(o=><label className="check" key={o.id}><input type="checkbox" checked={selected.includes(o.id)} onChange={e=>setSelected(e.target.checked?[...selected,o.id]:selected.filter(s=>s!==o.id))}/>{o.name||o.id}</label>):<p className="muted">{github?"No repositories are available for this GitHub account.":"No calendars are available."}</p>}</div>}
-    <details><summary>More options</summary><div className="stack">
+    <Disclosure label="Sync options">
       <Field label="Initial history (days)"><Input type="number" name="days" min={1} max={365} defaultValue={c.config.historyDays??60} required/></Field>
       <Field label="Exclude phrases, one per line"><Textarea name="exclude" defaultValue={c.config.exclude?.join("\n")}/></Field>
-    </div></details>
+    </Disclosure>
     <Button type="submit" disabled={busy||q.isFetching}>{github?"Save repositories":c.provider==="gmail"?"Save Gmail sources":"Save calendars"}</Button>
   </form></Modal>;
 }
-function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string;logout:()=>void;notify:Notify;advanced?:boolean}){
+function SettingsView({logout,notify,models=false}:{logout:()=>void;notify:Notify;models?:boolean}){
   const q=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
   const client=useQueryClient();
+  const usage=useQuery({queryKey:["diagnostics","model-usage"],queryFn:()=>api<{models:{requests:number;tokens:number;reservedCents:number;failures:number}}>("diagnostics"),enabled:models});
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[remove,setRemove]=useState(false);
   const settings=q.data;
   const [customHours,setCustomHours]=useState<boolean>();
@@ -775,35 +1136,41 @@ function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string
     const {weekdayStart,weekdayEnd,...values}=Object.fromEntries(new FormData(e.currentTarget));
     const numbers=["retentionDays","syncMinutes","dailyCents","codingMinutes"];
     const data={...settings,...Object.fromEntries(Object.entries(values).map(([k,v])=>[k,numbers.includes(k)?Number(v):v])),
-      weekdayHours:advanced?settings.weekdayHours:useCustomHours?{start:weekdayStart,end:weekdayEnd}:undefined,
-      resetWeekdayHours:!advanced&&!useCustomHours};
+      weekdayHours:models?settings.weekdayHours:useCustomHours?{start:weekdayStart,end:weekdayEnd}:undefined,
+      resetWeekdayHours:!models&&!useCustomHours};
     setBusy(true);setError("");
     try{await api("settings","PATCH",data);await client.invalidateQueries();notify("Settings saved");}
     catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
-  return <>
-    <section className="settings-section stack" id={advanced?undefined:"models-privacy"}>
-      <h2>{advanced?"Models and execution":"Privacy and working hours"}</h2>
-      {advanced?<p className="muted">Memory cloud synthesis requires review of the exact request. Home uses local Ollama.</p>:
-        <p className="muted">{settings?.inference==="cloud"?"Cloud answers are enabled.":"Answers use local processing."} <a href="#advanced">Manage models</a></p>}
+  return <div className={models?"source-settings-grid":"stack"}>
+    <section className="settings-section stack">
+      <h2>{models?"Inference and routing":"Privacy and work hours"}</h2>
+      <p className="muted">{models?"Hosted reasoning uses per-request review.":settings?.inference==="cloud"?"Hosted reasoning is available with consent.":"Workspace processing stays local."} {!models&&<a href="#models">Manage models</a>}</p>
       <ErrorLine error={q.error||error}/>
       {settings&&<form className="stack" onSubmit={save}>
-        {advanced?<><fieldset className="stack"><legend>Inference policy</legend>
-          {[{value:"off",label:"Reasoning off"},{value:"ollama",label:"Local Ollama"},{value:"cloud",label:"Cloud available with per-request consent"}].map(option=>
-            <label className="check" key={option.value}><input type="radio" name="inference" value={option.value} defaultChecked={settings.inference===option.value}/>{option.label}</label>)}
-        </fieldset><div className="form-grid">
+        {models?<><Choices label="Inference" name="inference" defaultValue={settings.inference}
+          options={[["ollama","Local Ollama"],["cloud","Hosted with consent"],["off","Off"]]}/>
+        <section className="settings-form-group stack" aria-labelledby="model-configuration-title">
+          <h3 id="model-configuration-title">Model and budget</h3>
+          <div className="form-grid">
           <Field label="Reasoning model"><Input name="model" defaultValue={settings.model} placeholder="Auto-select an installed Ollama model"/></Field>
           <Field label="Ollama embedding model"><Input name="embeddingModel" defaultValue={settings.embeddingModel}/></Field>
           <Field label="Daily cloud budget (cents)"><Input type="number" name="dailyCents" min={0} max={100000} defaultValue={settings.dailyCents}/></Field>
           <Field label="Sync interval (minutes)"><Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={settings.syncMinutes}/></Field>
-          <Field label="Default autonomous runner provider"><select name="codingProvider" defaultValue={settings.codingProvider}><option value="auto">Automatic with approved fallback</option><option value="codex">OpenAI Codex</option><option value="claude">Claude Code</option></select></Field>
+          </div>
+        </section>
+        <section className="settings-form-group stack" aria-labelledby="coding-preferences-title">
+          <h3 id="coding-preferences-title">Coding runs</h3>
+          <Choices label="Default provider" name="codingProvider" defaultValue={settings.codingProvider}
+            options={[["auto","Automatic with approved fallback"],["codex","OpenAI Codex"],["claude","Claude Code"]]}/>
           <Field label="Autonomous run limit (minutes)"><Input type="number" name="codingMinutes" min={1} max={30} defaultValue={settings.codingMinutes}/></Field>
-          <Field label="Approval mode"><select name="approvalPolicy" defaultValue={settings.approvalPolicy??"ask"}><option value="ask">Ask before every action</option><option value="local">Approve local &amp; drafts</option><option value="full">Full approval (include external)</option></select></Field>
-        </div></>:<>
+        </section></>:<>
           <div className="form-grid">
             <Field label="Time zone"><Input name="timezone" defaultValue={settings.timezone} required/></Field>
             <Field label="Data retention (days)"><Input type="number" name="retentionDays" min={7} max={3650} defaultValue={settings.retentionDays}/></Field>
           </div>
+          <Choices label="Approval mode" name="approvalPolicy" defaultValue={settings.approvalPolicy??"ask"}
+            options={[["ask","Ask before every action"],["local","Approve local changes and drafts"],["full","Full approval, including external actions"]]}/>
           <fieldset className="stack"><legend>Project work hours</legend>
             <label className="check"><input type="checkbox" checked={useCustomHours} onChange={event=>setCustomHours(event.target.checked)}/> Use custom weekday hours</label>
             {useCustomHours?<div className="form-grid"><Field label="Weekday start"><Input type="time" name="weekdayStart" defaultValue={settings.weekdayHours?.start??"09:00"} required/></Field>
@@ -814,11 +1181,44 @@ function SettingsView({accountId,logout,notify,advanced=false}:{accountId:string
         <div><Button type="submit" disabled={busy}>Save settings</Button></div>
       </form>}
     </section>
-    {advanced?<SettingsDiagnostics accountId={accountId}/>:<section className="settings-section stack" id="account"><h2>Account</h2>
+    {models?<aside className="settings-inspector stack" aria-label="Model usage">
+      <h2>Usage today <small>· UTC</small></h2>
+      <ErrorLine error={usage.error}/>
+      {usage.isPending&&<p role="status">Loading usage…</p>}
+      {usage.data?.models&&settings&&<div className="stack">
+        <label htmlFor="cloud-budget">Daily cloud budget · {usage.data.models.reservedCents}¢ / {settings.dailyCents}¢</label>
+        <progress id="cloud-budget" max={Math.max(1,settings.dailyCents)} value={Math.min(usage.data.models.reservedCents,settings.dailyCents)}/>
+      </div>}
+      {usage.data?.models&&<dl className="model-usage">
+        <div><dt>Requests</dt><dd>{usage.data.models.requests}</dd></div>
+        <div><dt>Tokens</dt><dd>{usage.data.models.tokens.toLocaleString()}</dd></div>
+        <div><dt>Reserved cloud budget</dt><dd>{(usage.data.models.reservedCents/100).toLocaleString("en-US",{style:"currency",currency:"USD"})}</dd></div>
+        <div><dt>Failed requests</dt><dd>{usage.data.models.failures}</dd></div>
+      </dl>}
+    </aside>:<section className="settings-section stack" id="account"><h2>Account</h2>
       <div className="inline"><Button variant="outline" onClick={logout}>Sign out</Button><Button variant="danger" onClick={()=>setRemove(true)}>Delete account</Button></div>
     </section>}
     {remove&&<Modal title="Delete local account" close={()=>setRemove(false)}><form className="stack" onSubmit={async e=>{e.preventDefault();const confirmation=new FormData(e.currentTarget).get("confirmation");setBusy(true);try{await api("me","DELETE",{confirmation});client.clear();window.location.assign("/");}catch(e){notify(errorText(e));setBusy(false);}}}><p>This permanently deletes this account and its database records.</p><Field label="Type DELETE to confirm"><Input name="confirmation" required/></Field><Button variant="danger" type="submit" disabled={busy}>Delete account and data</Button></form></Modal>}
-  </>;
+  </div>;
+}
+
+function SystemHealth(){
+  const diagnostics=useQuery({queryKey:["diagnostics","health"],queryFn:()=>api<{models:{failures:number;requests:number};jobs:{active:boolean;error:string;provider?:string}[]}>("diagnostics")});
+  const connections=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections")});
+  const settings=useQuery({queryKey:["settings"],queryFn:()=>api<Settings>("settings")});
+  const active=connections.data?.filter(item=>item.provider!=="demo"&&item.status==="connected");
+  const jobs=diagnostics.data?.jobs;
+  return <section className="settings-section stack" aria-label="System health">
+    <h2>System health</h2><ErrorLine error={diagnostics.error||connections.error||settings.error}/>
+    <dl className="health-grid">
+      <div><dt>Connected sources</dt><dd>{active?.length??"—"}</dd></div>
+      <div><dt>Indexing or syncing</dt><dd>{active?.filter(item=>item.initial_indexing||item.sync_state==="syncing").length??"—"}</dd></div>
+      <div><dt>Failed recent jobs</dt><dd>{jobs?.filter(job=>!job.active&&job.error).length??"—"}</dd></div>
+      <div><dt>Inference</dt><dd>{settings.data?.inference==="off"?"Off":settings.data?.inference==="ollama"?"Local Ollama":settings.data?.inference==="cloud"?"Hosted available":"—"}</dd>
+        {!!diagnostics.data?.models?.requests&&<small>{diagnostics.data.models.failures} failures in {diagnostics.data.models.requests} requests today</small>}</div>
+    </dl>
+    <a href="#advanced">Diagnostics and audit</a>
+  </section>;
 }
 
 function SettingsDiagnostics({accountId}:{accountId:string}){

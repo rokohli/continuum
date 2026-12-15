@@ -19,13 +19,14 @@ import (
 )
 
 type homeInput struct {
-	Message, RecentEntity, Workflow string
-	History                         []homeExchange
-	ReplyTo                         int64
-	CloudConsent                    bool
-	Hosted                          bool
-	CloudApproval, Continuation     string
-	disclosureVersions              map[string]string
+	Message, RecentEntity, Workflow  string
+	Thread, ThreadID, Project, Title string
+	History                          []homeExchange
+	ReplyTo                          int64
+	CloudConsent                     bool
+	Hosted                           bool
+	CloudApproval, Continuation      string
+	disclosureVersions               map[string]string
 }
 
 type homeExchange struct {
@@ -41,6 +42,7 @@ type homeReply struct {
 	Replaces     string            `json:"replaces,omitempty"`
 	Disclosure   *memoryDisclosure `json:"cloudDisclosure,omitempty"`
 	Continuation string            `json:"continuation,omitempty"`
+	Thread       *assistantThread  `json:"thread,omitempty"`
 	TurnID       int64             `json:"turnId,omitempty"`
 	historyScope string
 	checklist    *homeChecklistFollowup
@@ -77,7 +79,17 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Message = strings.TrimSpace(in.Message)
-	if in.Message == "" || len(in.Message) > 3000 || len(in.History) > 8 ||
+	in.Project = strings.ToLower(in.Project)
+	in.Title = strings.TrimSpace(in.Title)
+	if in.Thread == "" {
+		in.Thread = in.ThreadID
+	}
+	if in.Thread != "" && in.Thread != "new" && !uuidRE.MatchString(in.Thread) ||
+		in.Project != "" && !uuidRE.MatchString(in.Project) || !validThreadTitle(in.Title) {
+		fail(w, 400, "Choose a valid thread, project, and title")
+		return
+	}
+	if in.Message == "" || strings.ContainsRune(in.Message, 0) || len(in.Message) > 3000 || len(in.History) > 8 ||
 		slices.ContainsFunc(in.History, func(e homeExchange) bool { return len(e.Question) > 3000 || len(e.Answer) > 3000 }) ||
 		in.Workflow != "" && !uuidRE.MatchString(in.Workflow) || in.RecentEntity != "" && !uuidRE.MatchString(in.RecentEntity) {
 		fail(w, 400, "Enter a valid message of up to 3,000 bytes")
@@ -94,20 +106,46 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	if cfg.Inference == "off" {
-		a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
-		return
-	}
 	var hosted *homeCheckpoint
 	in.disclosureVersions = map[string]string{}
-	if in.Hosted {
+	selector := in.Thread
+	if in.Hosted && cfg.Inference != "off" {
 		hosted, err = a.openHomeCheckpoint(owner, cfg, in, started)
 		if err != nil {
 			encode(w, 200, homeReply{assistantReply: assistantReply{Answer: err.Error()}})
 			return
 		}
+		if hosted.ThreadID != "" {
+			selector = hosted.ThreadID
+		}
 		in.Workflow = ""
-	} else if cfg.Inference == "cloud" {
+	}
+	title := in.Title
+	if title == "" {
+		title = strings.Join(strings.Fields(in.Message), " ")
+		if chars := []rune(title); len(chars) > 64 {
+			title = strings.TrimSpace(string(chars[:63])) + "…"
+		}
+	}
+	thread, err := a.resolveAssistantThread(ctx, owner, selector, title, in.Project)
+	if threadError(w, err) {
+		return
+	}
+	if in.Project != "" && thread.Project != in.Project {
+		fail(w, 400, "This thread belongs to a different project")
+		return
+	}
+	if hosted != nil {
+		hosted.ThreadID = thread.ID
+	}
+	finish := func(reply homeReply) {
+		a.finishHomeTurn(w, ctx, owner, thread, in.Message, reply)
+	}
+	if cfg.Inference == "off" {
+		finish(homeReply{assistantReply: assistantReply{Answer: "Home reasoning is disabled. You can enable local Ollama in Settings or browse your indexed sources in Memory."}, View: "settings"})
+		return
+	}
+	if hosted == nil && cfg.Inference == "cloud" {
 		cfg.Inference, cfg.Model = "ollama", ""
 	}
 	if cfg.Inference == "ollama" {
@@ -115,7 +153,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			cfg.Model, err = a.localChatModel(ctx)
 		}
 		if err != nil || a.localModel(ctx, cfg.Model) != nil {
-			a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: "Local Ollama is unavailable. Start Ollama with an installed chat model, then retry."}, View: "settings"})
+			finish(homeReply{assistantReply: assistantReply{Answer: "Local Ollama is unavailable. Start Ollama with an installed chat model, then retry."}, View: "settings"})
 			return
 		}
 	}
@@ -124,17 +162,33 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	scope, err := a.resolveSearchContext(ctx, owner, in.Message, "", in.RecentEntity)
+	hostedInput := in
+	// Only saved context in this conversation may supply an earlier project or workflow.
+	in.RecentEntity = ""
+	if hosted == nil {
+		err = a.db.QueryRow(ctx, `SELECT coalesce((
+ SELECT reply#>>'{context,projects,0,id}' FROM home_turns WHERE owner=$1 AND thread_id=$2
+ AND jsonb_typeof(reply#>'{context,projects}')='array'
+ AND jsonb_array_length(reply#>'{context,projects}')=1
+ AND coalesce(reply#>>'{context,ambiguous}','false')='false' ORDER BY id DESC LIMIT 1),''),
+ CASE WHEN EXISTS(SELECT FROM home_turns WHERE owner=$1 AND thread_id=$2 AND reply->>'workflow'=$3)
+ THEN $3 ELSE '' END`, owner, thread.ID, in.Workflow).Scan(&in.RecentEntity, &in.Workflow)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	scope, err := a.resolveSearchContext(ctx, owner, in.Message, thread.Project, in.RecentEntity)
 	if err != nil {
 		internal(w, err)
 		return
 	}
 	if hosted == nil && in.ReplyTo > 0 {
-		if reply, err := a.homeChecklistReply(r, in.ReplyTo, in.Message, &scope, started); err != nil {
+		if reply, err := a.homeChecklistReply(r, thread.ID, in.ReplyTo, in.Message, &scope, started); err != nil {
 			internal(w, err)
 			return
 		} else if reply != nil {
-			a.finishHomeTurn(w, ctx, owner, in.Message, *reply)
+			finish(*reply)
 			return
 		}
 	}
@@ -188,7 +242,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		// Reuse assistant text only when all its persistent model inputs can be reproduced.
 		state, _ := json.Marshal([]any{registry, preferences})
 		historyScope = homeHistoryScope(state, scope)
-		history, usesEarlierScope, historyErr := a.homeModelHistory(ctx, owner, state, scope)
+		history, usesEarlierScope, historyErr := a.homeModelHistory(ctx, owner, thread, state, scope)
 		if historyErr != nil {
 			internal(w, historyErr)
 			return
@@ -215,8 +269,9 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			choice, used, err = a.homeInfer(ctx, cfg, input)
 		} else {
 			var review *homeReply
-			choice, used, review, err = a.hostedHomeInfer(ctx, owner, cfg, in, hosted, input, step)
+			choice, used, review, err = a.hostedHomeInfer(ctx, owner, cfg, hostedInput, hosted, input, step)
 			if review != nil {
+				review.Thread = &thread
 				encode(w, 200, review)
 				return
 			}
@@ -249,13 +304,13 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		if !inherited && in.Workflow == "" && !slices.ContainsFunc(observations, func(o homeObservation) bool {
 			return o.Capability != "calculate" && o.Capability != "search"
 		}) {
-			replay = &workflowHomeReplay{Versions: in.disclosureVersions, Scope: homeHistoryScope(nil, scope), Question: in.Message, RecentEntity: in.RecentEntity}
+			replay = &workflowHomeReplay{Versions: in.disclosureVersions, Scope: homeHistoryScope(nil, scope), Question: in.Message, RecentEntity: in.RecentEntity, Project: thread.Project}
 		}
 		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
 			started: started, readVersions: versions, calls: calls, tokens: tokens, manualApproval: hosted != nil, homeReplay: replay})
 		if reply != nil {
 			reply.historyScope = historyScope
-			a.finishHomeTurn(w, ctx, owner, in.Message, *reply)
+			finish(*reply)
 			return
 		}
 		if problem != "" {
@@ -270,27 +325,51 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	if lastFailure == "" {
 		lastFailure = "I reached the limit for this request. Tell me which part you want me to continue with."
 	}
-	a.finishHomeTurn(w, ctx, owner, in.Message, homeReply{assistantReply: assistantReply{Answer: lastFailure}})
+	finish(homeReply{assistantReply: assistantReply{Answer: lastFailure}})
 }
 
-func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner, question string, reply homeReply) {
+func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner string, thread assistantThread, question string, reply homeReply) {
 	raw, err := json.Marshal(struct {
 		homeReply
 		HistoryScope string                 `json:"history_scope,omitempty"`
 		Checklist    *homeChecklistFollowup `json:"checklist_followup,omitempty"`
 	}{reply, reply.historyScope, reply.checklist})
-	if err == nil {
-		if dbErr := a.db.QueryRow(ctx, `INSERT INTO home_turns(owner,question,reply) VALUES($1,$2,$3::jsonb) RETURNING id`, owner, question, raw).Scan(&reply.TurnID); dbErr == nil {
-			_, _ = a.db.Exec(ctx, `DELETE FROM home_turns WHERE owner=$1 AND id NOT IN (SELECT id FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 30)`, owner)
-		}
+	if err != nil {
+		internal(w, err)
+		return
 	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `WITH touched AS (
+ UPDATE assistant_threads SET updated_at=now() WHERE owner=$1 AND id=$2 RETURNING id,title,project
+ ), saved AS (
+ INSERT INTO home_turns(owner,thread_id,question,reply) SELECT $1,id,$3,$4::jsonb FROM touched RETURNING id
+ ) SELECT saved.id,touched.title,coalesce(touched.project::text,'') FROM saved,touched`,
+		owner, thread.ID, question, raw).Scan(&reply.TurnID, &thread.Title, &thread.Project)
+	if threadError(w, err) {
+		return
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM home_turns WHERE owner=$1 AND thread_id=$2 AND id IN (
+ SELECT id FROM home_turns WHERE owner=$1 AND thread_id=$2 ORDER BY id DESC OFFSET 30)`, owner, thread.ID)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply.Thread = &thread
 	encode(w, 200, reply)
 }
 
-func (a *app) homeChecklistReply(r *http.Request, replyTo int64, message string, scope *searchContext, started time.Time) (*homeReply, error) {
+func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, message string, scope *searchContext, started time.Time) (*homeReply, error) {
 	var selection *homeChecklistFollowup
 	err := a.db.QueryRow(r.Context(), `SELECT (SELECT reply->'checklist_followup' FROM home_turns
- WHERE owner=$1 AND id=$2)`, uid(r), replyTo).Scan(&selection)
+ WHERE owner=$1 AND id=$2 AND thread_id=$3)`, uid(r), replyTo, thread).Scan(&selection)
 	if err != nil || selection == nil {
 		return nil, err
 	}
@@ -330,13 +409,13 @@ func homeHistoryScope(state []byte, scope searchContext) string {
 	return digest(append(bytes.Clone(state), project...))
 }
 
-func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, current searchContext) ([]homeExchange, bool, error) {
+func (a *app) homeModelHistory(ctx context.Context, owner string, thread assistantThread, state []byte, current searchContext) ([]homeExchange, bool, error) {
 	type savedExchange struct {
 		homeExchange
 		scope string
 	}
 	rows, err := a.db.Query(ctx, `SELECT question,coalesce(reply->>'answer',''),coalesce(reply->>'history_scope','')
- FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner)
+ FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 AND thread_id=$2 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner, thread.ID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -354,7 +433,7 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, 
 	for _, item := range saved {
 		answer := ""
 		if item.scope != "" {
-			prior, err := a.resolveSearchContext(ctx, owner, item.Question, "", "")
+			prior, err := a.resolveSearchContext(ctx, owner, item.Question, thread.Project, "")
 			if err != nil {
 				return nil, false, err
 			}
@@ -371,7 +450,11 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, state []byte, 
 }
 
 func (a *app) homeTurns(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `SELECT id,question,reply FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 ORDER BY id DESC LIMIT 20) t ORDER BY id`, uid(r))
+	thread, ok := a.requestAssistantThread(w, r)
+	if !ok {
+		return
+	}
+	rows, err := a.db.Query(r.Context(), `SELECT id,question,reply FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 AND thread_id=nullif($2,'')::uuid ORDER BY id DESC LIMIT 20) t ORDER BY id`, uid(r), thread.ID)
 	if err != nil {
 		internal(w, err)
 		return
@@ -404,7 +487,11 @@ func (a *app) homeTurns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) clearHomeTurns(w http.ResponseWriter, r *http.Request) {
-	if _, err := a.db.Exec(r.Context(), `DELETE FROM home_turns WHERE owner=$1`, uid(r)); err != nil {
+	thread, ok := a.requestAssistantThread(w, r)
+	if !ok {
+		return
+	}
+	if _, err := a.db.Exec(r.Context(), `DELETE FROM home_turns WHERE owner=$1 AND thread_id=nullif($2,'')::uuid`, uid(r), thread.ID); err != nil {
 		internal(w, err)
 		return
 	}
@@ -597,7 +684,7 @@ func currentHomeReplay(ctx context.Context, tx pgx.Tx, owner string, replay *wor
 	if replay == nil || replay.Scope == "" || replay.Versions == nil {
 		return false, nil
 	}
-	prior, err := resolveSearchContext(ctx, tx, owner, replay.Question, "", replay.RecentEntity)
+	prior, err := resolveSearchContext(ctx, tx, owner, replay.Question, replay.Project, replay.RecentEntity)
 	if err != nil || replay.Scope != homeHistoryScope(nil, prior) {
 		return false, err
 	}

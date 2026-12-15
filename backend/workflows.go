@@ -61,8 +61,8 @@ type workflowContext struct {
 }
 
 type workflowHomeReplay struct {
-	Versions                      map[string]string
-	Scope, Question, RecentEntity string
+	Versions                               map[string]string
+	Scope, Question, RecentEntity, Project string
 }
 
 func workflowAllowed(tool string) bool {
