@@ -357,11 +357,11 @@ func (a *app) taskDetail(w http.ResponseWriter, r *http.Request) {
  SELECT s.id,s.title,left(s.body,1100) AS body,s.url,s.kind,s.occurred_at FROM sources s
  WHERE t.status='historical_candidate' AND s.owner=t.owner AND NOT s.suppressed
  AND s.occurred_at>(SELECT min(prior.occurred_at) FROM task_evidence pe JOIN sources prior ON (prior.owner,prior.id)=(pe.owner,pe.source)
-   WHERE (pe.owner,pe.task)=(t.owner,t.id) AND prior.metadata->>'Created' IS NOT NULL)
+   WHERE (pe.owner,pe.task)=(t.owner,t.id) AND NOT prior.suppressed AND prior.metadata->>'Created' IS NOT NULL)
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR (s.metadata->>'Created' IS NOT NULL AND NOT coalesce((s.metadata->>'ExcludedBranch')::boolean,false)))
  AND (s.search @@ plainto_tsquery('english',t.title) OR (t.project<>'' AND EXISTS(
   SELECT 1 FROM source_entities x JOIN entities p ON (p.owner,p.id)=(x.owner,x.entity)
-  WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship<>'excluded' AND p.identifier=lower(t.project))))
+  WHERE (x.owner,x.source)=(s.owner,s.id) AND `+activeRelationship+` AND p.identifier=lower(t.project))))
  AND NOT EXISTS(SELECT 1 FROM task_evidence e WHERE (e.owner,e.task,e.source)=(t.owner,t.id,s.id))
  ORDER BY (s.search @@ plainto_tsquery('english',t.title)) DESC,s.occurred_at DESC LIMIT 5)ev),'[]'),
  'related',coalesce((SELECT jsonb_agg(to_jsonb(rel)) FROM

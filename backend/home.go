@@ -62,7 +62,7 @@ type homeChoice struct {
 	Steps                                                   []workflowStepInput
 	Result                                                  int
 	Present                                                 bool
-	Tool                                                    string
+	Tool, Task                                              string
 	Payload                                                 action
 }
 
@@ -70,7 +70,7 @@ const homeSystem = `You are Continuum Home. Return one JSON object. Choose the n
 For a calculation, agenda, work, recap or status lookup that alone answers the request, set present to true so Continuum can display the result immediately. To show a result after investigation use show with its 1-based position in toolResults. Retrieve when a request depends on facts you do not have. Search using short, specific terms and read the actual document before editing existing content. You can use a result to choose another read or combine any supported write steps in dependency order. Use calculate for arithmetic. Use status to check whether the work from the previous proposal ran. Read-only questions about live Calendar and tracked project work should use the relevant read capability. If the user asks to check, review, or inspect their calendar or schedule before creating or deleting an event, call agenda first before calling plan. Never assume an event, file, task, or provider write has happened.
 For a grounded answer, set sources to the IDs of the retrieved memory excerpts you actually used. Use clarify with one short question only if you cannot resolve a necessary detail. Let a user change topics, cancel their request, or correct an earlier request. To revise an unapproved workflow use revise with the complete replacement steps. Only use revise when the user requests a change to the prior proposal. To approve, reject or cancel a pending proposal, use open with view approvals. Approval and rejection take place in the UI.
 When pendingWorkflow says needsFreshContext, retrieve current evidence or ask for the missing details before revising any step.
-Start your JSON object with use. In each plan step write tool before payload. When the user wants to review unfinished work on a project, update its checklist, and schedule work time for it, choose use=project_review (supplying optional project, checklist, calendarTiming, and text as the goal). When the user wants other files, events, email drafts, GitHub issues or coding runs, choose use=plan. Check filesAccess in capabilities before calling read or planning file edits: if readableOnDisk is false or writableFolders is empty, tell the user folder editing is not authorized in Settings rather than claiming you could not read the file, and still prepare any other requested steps (such as calendar.create) if supported. For plan or revise set steps to up to six objects with tool and payload. Include every requested supported write in one ordered plan, preparing only one step per requested action and never adding duplicate or extra Calendar events unless the user explicitly asks for multiple separate events. Do not substitute a tracked task for a document or a Calendar event. Only use task when the user asks to create a task or reminder. Use file.create to leave a new text or Markdown document at a path. Set payload.file.path and copy exact requested text, including punctuation, into payload.body. Use file.mkdir only for a directory. Use file.edit for an existing document and include its complete updated contents in payload.body. Use file.destination for a move or rename. Gmail drafts use to, subject, body. GitHub issues use repository, title, body. Use calendar.create for creating a Calendar event or work block, and use calendar.delete when the user asks to delete or remove an existing Calendar event (supply payload.title and optional RFC3339 payload.start and payload.calendar). Copy a requested event title literally, without adding prefixes or labels. Its payload uses title, start, end (RFC3339), timezone (IANA), and optional calendar, attendees, body. When the user asks for a free, open or available time, put the requested durationMinutes on the step and leave both start and end absent so Continuum can find an opening in the user's weekday hours. For a fixed start and known duration supply start and durationMinutes, leaving end empty. Set durationMinutes to zero when supplying both an exact start and end. Never invent a recipient or an external destination. Use run with tool and payload only for one standalone action listed as standalone. Use coding.run only when the user asks for software development, debugging, or code review. Supply repository, intent (coding, review or triage), and the actual coding task as prompt. For task creation use task with text as the exact task title. Tools prepare reviews. Never tell the user their request has been executed from a proposal.
+Start your JSON object with use. In each plan step write tool before payload. When the user wants to review unfinished work on a project, update its checklist, and schedule work time for it, choose use=project_review (supplying optional project, checklist, calendarTiming, and text as the goal). When the user wants other files, events, email drafts, GitHub issues or coding runs, choose use=plan. Check filesAccess in capabilities before calling read or planning file edits: if readableOnDisk is false or writableFolders is empty, tell the user folder editing is not authorized in Settings rather than claiming you could not read the file, and still prepare any other requested steps (such as calendar.create) if supported. Check codingAccess in capabilities before planning coding.run: if enabled or available is false or the repository is absent, tell the user what needs to be enabled in Settings or the coding runner. For plan or revise set steps to up to six objects with tool and payload. Include every requested supported write in one ordered plan, preparing only one step per requested action and never adding duplicate or extra Calendar events unless the user explicitly asks for multiple separate events. Do not substitute a tracked task for a document or a Calendar event. Only use task when the user asks to create a new task or reminder. When the user asks to update, complete, reopen, block, or dismiss an existing task, look it up with work to obtain its task UUID and use run with tool="task.update", task, and payload (status and body). Use file.create to leave a new text or Markdown document at a path. Set payload.file.path and copy exact requested text, including punctuation, into payload.body. Use file.mkdir only for a directory. Use file.edit for an existing document and include its complete updated contents in payload.body. Use file.destination for a move or rename. Gmail drafts use to, subject, body. GitHub issues use repository, title, body. Use calendar.create for creating a Calendar event or work block, and use calendar.delete when the user asks to delete or remove an existing Calendar event (supply payload.title and optional RFC3339 payload.start and payload.calendar). Copy a requested event title literally, without adding prefixes or labels. Its payload uses title, start, end (RFC3339), timezone (IANA), and optional calendar, attendees, body. When the user asks for a free, open or available time, put the requested durationMinutes on the step and leave both start and end absent so Continuum can find an opening in the user's weekday hours. For a fixed start and known duration supply start and durationMinutes, leaving end empty. Set durationMinutes to zero when supplying both an exact start and end. Never invent a recipient or an external destination. Use run with tool and payload only for one standalone action listed as standalone. Use coding.run only when the user asks for software development, debugging, or code review; do not mix coding.run with non-coding steps in the same plan. Supply repository, intent (coding, review or triage), and the actual coding task as prompt. Use settings.update via run only for safe non-escalating preference updates (timezone, weekdayHours, resetWeekdayHours, syncMinutes, retentionDays, codingMinutes, codingProvider); never change approvalPolicy, inference/model, or monitoring permissions via chat—instead explain that those must be changed in Settings and offer open with view settings. For task creation use task with text as the exact task title. Tools prepare reviews. Never tell the user their request has been executed from a proposal.
 If a tool failed, use its result to repair the plan, investigate, or ask for the missing detail. Never repeat a failed command unchanged. If no capability supports the request, explain what blocked it. The application performs validation, approvals, and execution.`
 
 func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +200,31 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 	if len(workflowStatus) == 0 || string(workflowStatus) == "null" {
 		in.Workflow = ""
 	}
-	preferences := map[string]any{"timezone": cfg.Timezone, "weekdayHours": cfg.WeekdayHours, "approvalPolicy": cfg.ApprovalPolicy}
+	monitorCfg := defaultProactive()
+	var monitorRaw []byte
+	if mErr := a.db.QueryRow(ctx, `SELECT config FROM proactive_monitor WHERE owner=$1`, owner).Scan(&monitorRaw); mErr == nil {
+		_ = json.Unmarshal(monitorRaw, &monitorCfg)
+	}
+	preferences := map[string]any{
+		"timezone":       cfg.Timezone,
+		"weekdayHours":   cfg.WeekdayHours,
+		"approvalPolicy": cfg.ApprovalPolicy,
+		"inference":      cfg.Inference,
+		"model":          cfg.Model,
+		"embeddingModel": cfg.EmbeddingModel,
+		"retentionDays":  cfg.RetentionDays,
+		"syncMinutes":    cfg.SyncMinutes,
+		"dailyCents":     cfg.DailyCents,
+		"codingProvider": cfg.CodingProvider,
+		"codingMinutes":  cfg.CodingMinutes,
+		"monitoring": map[string]any{
+			"enabled":    monitorCfg.Enabled,
+			"mode":       monitorCfg.Mode,
+			"sources":    monitorCfg.Sources,
+			"quietStart": monitorCfg.QuietStart,
+			"quietEnd":   monitorCfg.QuietEnd,
+		},
+	}
 	input := map[string]any{"message": in.Message, "projectContext": scope,
 		"pendingWorkflow": proposal, "workflowStatus": workflowStatus, "capabilities": registry, "preferences": preferences,
 		"now": time.Now().In(homeLocation(cfg.Timezone)).Format(time.RFC3339)}
@@ -210,7 +234,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		for _, key := range []string{"pendingWorkflow", "workflowStatus", "projectContext"} {
 			delete(input, key)
 		}
-		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "connectedSelections", "filesAccess"} {
+		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "connectedSelections", "filesAccess", "codingAccess"} {
 			delete(registry, key)
 		}
 		input["now"] = hosted.Started.In(homeLocation(cfg.Timezone)).Format(time.RFC3339)
@@ -539,6 +563,32 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 			"hostSync":        fc.Config.HostSync,
 		}
 	}
+	codingAccess := map[string]any{
+		"enabled":      false,
+		"available":    false,
+		"repositories": []string{},
+		"providers":    []string{},
+	}
+	if codingOwner(owner) && codingSpool() != "" {
+		repos := codingRepos()
+		if repos == nil {
+			repos = []string{}
+		}
+		providerNames := []string{}
+		available := false
+		if reg := loadCodingRegistry(); !reg.UpdatedAt.IsZero() {
+			available = true
+			for _, p := range reg.Providers {
+				providerNames = append(providerNames, p.Agent)
+			}
+		}
+		codingAccess = map[string]any{
+			"enabled":      true,
+			"available":    available,
+			"repositories": repos,
+			"providers":    providerNames,
+		}
+	}
 	return map[string]any{
 		"search":         "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor). Includes coding-agent handoffs and decisions. Returns source IDs and excerpts.",
 		"read":           "Read the current content of an authorized local document by path.",
@@ -556,12 +606,13 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		"run": runs, "task": "Offer to create a tracked task with text as the title.",
 		"connectedSelections": connections,
 		"filesAccess":         filesAccess,
+		"codingAccess":        codingAccess,
 	}, nil
 }
 
 func homeStandalone(tool string) bool {
 	switch tool {
-	case "email.send", "github.comment", "coding.run":
+	case "task.update", "settings.update", "email.send", "github.comment", "coding.run":
 		return true
 	}
 	return false
@@ -898,9 +949,16 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if !homeStandalone(c.Tool) {
 			return nil, nil, "Choose a registered standalone action."
 		}
+		if c.Tool == "task.update" && !uuidRE.MatchString(c.Task) {
+			return nil, nil, "Look up the task with work first so you have its exact task ID."
+		}
 		var response homeCapture
-		a.planRunInput(&response, r, runInput{Tool: c.Tool, Payload: c.Payload})
-		return response.prepared(true)
+		a.planRunInput(&response, r, runInput{Task: c.Task, Tool: c.Tool, Payload: c.Payload})
+		result, prepared, problem := response.prepared(true)
+		if prepared != nil && prepared.Run != "" {
+			prepared.Context = *lastContext
+		}
+		return result, prepared, problem
 	default:
 		return nil, nil, "Choose a capability from the registry."
 	}
@@ -1104,6 +1162,25 @@ func homeSchema() map[string]any {
 			payload, required = fields("repository number body"), []string{"repository", "number", "body"}
 		case "email.draft", "email.send":
 			payload, required = fields("to subject body"), []string{"to", "subject", "body"}
+		case "task.update":
+			payload = map[string]any{
+				"status": map[string]any{"type": "string", "enum": []string{"open", "in_progress", "waiting", "awaiting_review", "blocked", "completed", "dismissed"}},
+				"body":   text,
+			}
+			required = []string{"status", "body"}
+		case "settings.update":
+			payload = map[string]any{
+				"settings": object(map[string]any{
+					"timezone":          text,
+					"weekdayHours":      object(fields("start end"), "start", "end"),
+					"resetWeekdayHours": boolean,
+					"syncMinutes":       number,
+					"retentionDays":     number,
+					"codingMinutes":     number,
+					"codingProvider":    map[string]any{"type": "string", "enum": []string{"codex", "claude", "grok", "antigravity", "auto"}},
+				}),
+			}
+			required = []string{"settings"}
 		case "coding.run":
 			payload, required = fields("repository intent prompt agent"), []string{"repository", "intent", "prompt"}
 		default:
@@ -1124,7 +1201,12 @@ func homeSchema() map[string]any {
 			stepVariants = append(stepVariants, object(properties, stepFields...))
 		case homeStandalone(tool):
 			properties["use"] = map[string]any{"type": "string", "enum": []string{"run"}}
-			runVariants = append(runVariants, object(properties, "use", "tool", "payload"))
+			properties["task"] = text
+			runRequired := []string{"use", "tool", "payload"}
+			if tool == "task.update" {
+				runRequired = []string{"use", "tool", "task", "payload"}
+			}
+			runVariants = append(runVariants, object(properties, runRequired...))
 		}
 	}
 	sources := map[string]any{"type": "array", "items": text, "maxItems": 8}

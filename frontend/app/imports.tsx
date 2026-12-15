@@ -370,7 +370,8 @@ export function DecisionResolution({id,chosen,onChanged,expanded=false,inline=fa
   async function save() {
     setBusy(true);setError(undefined);
     try {
-      await api(chosen?path:"memory/"+choice+"/resolution",chosen?"DELETE":"POST",chosen?undefined:{supersede:query.data?.filter(item=>item.id!==choice).map(item=>item.id)});
+      const target=chosen?undefined:choice===id?(query.data??[]):await api<{id:string;statement:string;source:string;title:string}[]>("memory/"+choice+"/resolution");
+      await api(chosen?path:"memory/"+choice+"/resolution",chosen?"DELETE":"POST",chosen?undefined:{supersede:target?.filter(item=>item.id!==choice).map(item=>item.id)});
       onChanged();
       setReview(false);
       await client.invalidateQueries();

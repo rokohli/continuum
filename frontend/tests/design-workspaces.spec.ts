@@ -106,6 +106,7 @@ test("the project workspace hands grounded work to Home and exposes settings by 
 test("Memory conflict review shows both sources and confirms the chosen alternative",async ({page})=>{
   const first={id:"first",statement:"Use Postgres",title:"Planning notes",source:"fixture-one"};
   const second={id:"second",statement:"Use MySQL",title:"Decision notes",source:"fixture-two"};
+  const duplicate={id:"third",statement:"Use MySQL",title:"Architecture notes",source:"fixture-three"};
   let reviewed=false;
   await page.route("**/api/**",async route=>{
     const url=new URL(route.request().url());
@@ -114,9 +115,10 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
       ...first,category:"semantic",fact_type:"decision",fact_topic:"database",fact_project:"Atlas",resolution:"needs_review",
       created_at:"2026-12-09T12:00:00Z",provenance:"observed_statement",
     }]});
-    if(url.pathname==="/api/memory/first/resolution")return route.fulfill({json:[first,second]});
+    if(url.pathname==="/api/memory/first/resolution")return route.fulfill({json:[first,second,duplicate]});
     if(url.pathname==="/api/sources/fixture-two")return route.fulfill({json:{occurred_at:"2026-12-10T12:00:00Z"}});
     if(url.pathname==="/api/memory/second/resolution"){
+      if(route.request().method()==="GET")return route.fulfill({json:[first,second]});
       expect(route.request().method()).toBe("POST");
       expect(route.request().postDataJSON()).toEqual({supersede:["first"]});
       reviewed=true;

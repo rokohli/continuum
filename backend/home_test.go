@@ -947,3 +947,366 @@ func TestHomeThreadIsolationAndLegacySelection(t *testing.T) {
 		t.Fatalf("clear had no effect: %+v", remaining)
 	}
 }
+
+func TestHomeCompletesTaskAndDiscoversCodingCapabilities(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Seed a project entity + open task for Atlas, and verify codingAccess in homeCapabilities.
+	var taskID string
+	f.check(f.a.db.QueryRow(t.Context(), `WITH e AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-plan','local_file','Atlas plan','Calibrate Atlas sensors.','',now(),'{"FilePath":"work/atlas.md","FileSection":1}','atlas-plan') RETURNING id
+ ), se AS (
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,e.id,'confirmed' FROM s,e
+ )
+ INSERT INTO tasks(owner,title,project,status,origin) VALUES($1,'Calibrate Atlas sensors','atlas','open','manual') RETURNING id`,
+		f.user.owner, f.files).Scan(&taskID))
+
+	capsDisabled, err := f.a.homeCapabilities(t.Context(), f.user.owner)
+	f.check(err)
+	codingDisabled, _ := capsDisabled["codingAccess"].(map[string]any)
+	if codingDisabled["enabled"] != false {
+		t.Fatalf("expected codingAccess disabled before configuration: %+v", codingDisabled)
+	}
+	runsMap, _ := capsDisabled["run"].(map[string]string)
+	if runsMap["task.update"] == "" {
+		t.Fatalf("expected task.update exposed under run capabilities: %+v", runsMap)
+	}
+
+	// Configure coding registry and verify codingAccess exposes ready repositories and providers.
+	const repo = "fixture/atlas"
+	const base = "1111111111111111111111111111111111111111"
+	spool := t.TempDir()
+	registryPath := filepath.Join(spool, "status.json")
+	t.Setenv("CODING_OWNER_ID", f.user.owner)
+	t.Setenv("CODING_REPOSITORIES", repo)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", registryPath)
+	rawRegistry, _ := json.Marshal(codingRegistry{
+		UpdatedAt:    time.Now(),
+		Repositories: map[string]string{repo: base},
+		Providers:    []codingRunnerProvider{{Agent: "codex", Model: "fixture-codex", Intents: []string{"coding", "review"}}},
+	})
+	f.check(atomicFile(registryPath, rawRegistry))
+	capsEnabled, err := f.a.homeCapabilities(t.Context(), f.user.owner)
+	f.check(err)
+	codingEnabled, _ := capsEnabled["codingAccess"].(map[string]any)
+	if codingEnabled["enabled"] != true || codingEnabled["available"] != true {
+		t.Fatalf("expected codingAccess enabled and available: %+v", codingEnabled)
+	}
+
+	calls := 0
+	var seenMissingTaskErr, seenCodingAccess bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			calls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			if calls == 1 {
+				seenCodingAccess = strings.Contains(last, `"codingAccess"`) && strings.Contains(last, repo)
+				// Simulate missing task ID on task.update so Home self-corrects via work.
+				return homeModelResponse(`{"use":"run","tool":"task.update","task":"","payload":{"status":"completed","body":"Calibrated sensors"}}`), nil
+			}
+			if calls == 2 {
+				seenMissingTaskErr = strings.Contains(last, "Look up the task with work first")
+				return homeModelResponse(`{"use":"work","project":"Atlas","present":false}`), nil
+			}
+			if !strings.Contains(last, taskID) {
+				t.Fatalf("expected work lookup to supply task UUID %s: %s", taskID, last)
+			}
+			out, _ := json.Marshal(homeChoice{
+				Use:  "run",
+				Tool: "task.update",
+				Task: taskID,
+				Payload: action{
+					Status: "completed",
+					Body:   "Calibrated sensors",
+				},
+			})
+			return homeModelResponse(string(out)), nil
+		default:
+			return nil, nil
+		}
+	})
+
+	reply := f.home(homeInput{Message: "Mark my Atlas calibration task as completed"})
+	if !seenCodingAccess || !seenMissingTaskErr || reply.Run == "" {
+		t.Fatalf("expected codingAccess, missing-task recovery, and run proposal: seenCoding=%v seenErr=%v reply=%+v", seenCodingAccess, seenMissingTaskErr, reply)
+	}
+
+	var runDetail struct {
+		Hash  string `json:"payload_hash"`
+		State string `json:"state"`
+	}
+	f.user.call("GET", "runs/"+reply.Run, nil, 200, &runDetail)
+	if runDetail.State != "approval" {
+		t.Fatalf("expected run awaiting approval, got %+v", runDetail)
+	}
+	f.user.call("POST", "runs/"+reply.Run+"/approve", map[string]string{"hash": runDetail.Hash}, 200, nil)
+	f.work()
+
+	f.user.call("GET", "runs/"+reply.Run, nil, 200, &runDetail)
+	if runDetail.State != "verified" {
+		t.Fatalf("expected verified task.update run, got %+v", runDetail)
+	}
+	var taskStatus string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, taskID).Scan(&taskStatus))
+	if taskStatus != "completed" {
+		t.Fatalf("expected task status completed, got %q", taskStatus)
+	}
+}
+
+func TestHomeExecutesFullToolMatrixAndCompoundPlans(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Seed source file for mkdir + rename + move, plus github connection with gmailSend scope.
+	f.check(os.WriteFile(filepath.Join(f.root, "work", "notes.txt"), []byte("Atlas notes"), 0600))
+	_, err := f.a.db.Exec(t.Context(), `UPDATE connections SET scopes=$2 WHERE owner=$1 AND provider='gmail'`, f.user.owner, gmailRead+" "+gmailCompose+" "+gmailSend)
+	f.check(err)
+	var ghConn string
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected') RETURNING id`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+	_ = ghConn
+
+	var issueWrites, commentWrites, sentMails int
+	var issueBody, commentBody string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "localhost:11434":
+			switch r.URL.Path {
+			case "/api/tags":
+				return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+			case "/api/show":
+				return respond(200, `{}`), nil
+			case "/api/chat":
+				var req struct{ Messages []struct{ Content string } }
+				f.check(json.NewDecoder(r.Body).Decode(&req))
+				last := req.Messages[len(req.Messages)-1].Content
+				_, latestReq, _ := strings.Cut(last, "\n\nLatest user request:\n")
+				switch {
+				case strings.Contains(latestReq, "Organize notes"):
+					if !strings.Contains(last, "Atlas notes") {
+						return homeModelResponse(`{"use":"read","path":"work/notes.txt"}`), nil
+					}
+					return homeModelResponse(`{"use":"plan","steps":[{"tool":"file.mkdir","payload":{"file":{"path":"work/archive"}}},{"tool":"file.move","payload":{"file":{"path":"work/notes.txt","destination":"archive/notes.txt"}}}]}`), nil
+				case strings.Contains(latestReq, "File an Atlas issue, draft a summary, and schedule a review"):
+					return homeModelResponse(`{"use":"plan","steps":[{"tool":"github.issue","payload":{"repository":"org/atlas","title":"Calibrate sensors","body":"Verify sensor alignment."}},{"tool":"email.draft","payload":{"to":"recipient@example.test","subject":"Atlas issue filed","body":"Filed sensor calibration issue."}},{"tool":"calendar.create","payload":{"title":"Review Atlas","start":"2030-04-03T15:00:00Z","timezone":"UTC"},"durationMinutes":30}]}`), nil
+				case strings.Contains(latestReq, "Comment on Atlas issue 42"):
+					return homeModelResponse(`{"use":"run","tool":"github.comment","payload":{"repository":"org/atlas","number":"42","body":"Verified sensor log."}}`), nil
+				case strings.Contains(latestReq, "Send the Atlas update email"):
+					return homeModelResponse(`{"use":"run","tool":"email.send","payload":{"to":"team@example.test","subject":"Atlas update","body":"Calibration complete."}}`), nil
+				case strings.Contains(latestReq, "Send a Slack message"):
+					return homeModelResponse(`{"use":"answer","text":"Slack is not a supported tool in Continuum. Available communication tools are Gmail drafts and email sending."}`), nil
+				default:
+					return homeModelResponse(`{"use":"answer","text":"Unsupported"}`), nil
+				}
+			}
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
+			issueWrites++
+			var reqBody struct{ Title, Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			issueBody = reqBody.Body
+			return respond(201, `{"id":107,"number":7,"html_url":"https://github.com/org/atlas/issues/7","title":`+jsonString(reqBody.Title)+`,"body":`+jsonString(issueBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/7"):
+			return respond(200, `{"id":107,"number":7,"html_url":"https://github.com/org/atlas/issues/7","title":"Calibrate sensors","body":`+jsonString(issueBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/42/comments"):
+			commentWrites++
+			var reqBody struct{ Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			commentBody = reqBody.Body
+			return respond(201, `{"id":99,"html_url":"https://github.com/org/atlas/issues/42#issuecomment-99","issue_url":"https://api.github.com/repos/org/atlas/issues/42","body":`+jsonString(commentBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/comments/99"):
+			return respond(200, `{"id":99,"html_url":"https://github.com/org/atlas/issues/42#issuecomment-99","issue_url":"https://api.github.com/repos/org/atlas/issues/42","body":`+jsonString(commentBody)+`}`), nil
+		case r.URL.Host == "gmail.googleapis.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages/send"):
+			sentMails++
+			var payload struct{ Message struct{ Raw string }; Raw string }
+			// gmail.send posts {"raw": ...}
+			var rawReq struct{ Raw string }
+			_ = json.NewDecoder(r.Body).Decode(&rawReq)
+			_ = payload
+			return respond(200, `{"id":"sent-1","threadId":"thread-sent-1"}`), nil
+		case r.URL.Host == "gmail.googleapis.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/messages/sent-1"):
+			rawWire := ""
+			f.check(f.a.db.QueryRow(t.Context(), `SELECT body FROM (SELECT '' AS body) x`).Scan(&rawWire))
+			return f.provider(r)
+		}
+		return f.provider(r)
+	})
+
+	// 1. file.mkdir + file.move workflow in one prompt (with read before move), approved and verified on disk.
+	fileReply := f.home(homeInput{Message: "Organize notes"})
+	if fileReply.Workflow == "" {
+		t.Fatalf("expected file workflow proposal, got %+v", fileReply)
+	}
+	fileWf := f.load(fixtureWorkflow{ID: fileReply.Workflow}, "awaiting_approval", "approval", "approval")
+	f.approveHome(fileWf)
+	f.work()
+	f.work()
+	f.load(fileWf, "completed", "verified", "verified")
+	movedBody, err := os.ReadFile(filepath.Join(f.root, "archive", "notes.txt"))
+	f.check(err)
+	if string(movedBody) != "Atlas notes" {
+		t.Fatalf("expected moved file contents, got %q", movedBody)
+	}
+	if info, statErr := os.Stat(filepath.Join(f.root, "work", "archive")); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected work/archive directory created, got err=%v", statErr)
+	}
+
+	unsupported := f.home(homeInput{Message: "Send a Slack message to #ops"})
+	if unsupported.Workflow != "" || unsupported.Run != "" || !strings.Contains(unsupported.Answer, "not a supported tool") {
+		t.Fatalf("expected clear unsupported explanation, got %+v", unsupported)
+	}
+
+	// 2. Compound 3-step workflow: github.issue + email.draft + calendar.create.
+	compound := f.home(homeInput{Message: "File an Atlas issue, draft a summary, and schedule a review"})
+	if compound.Workflow == "" {
+		t.Fatalf("expected compound workflow proposal, got %+v", compound)
+	}
+	p := f.load(fixtureWorkflow{ID: compound.Workflow}, "awaiting_approval", "approval", "approval", "approval")
+	f.approveHome(p)
+	f.work()
+	f.work()
+	f.work()
+	f.load(p, "completed", "verified", "verified", "verified")
+	if issueWrites != 1 || f.drafts != 1 || f.writes != 1 {
+		t.Fatalf("expected 1 issue, 1 draft, 1 calendar write, got issue=%d draft=%d cal=%d", issueWrites, f.drafts, f.writes)
+	}
+
+	// 3. Standalone github.comment via Home run.
+	commentReply := f.home(homeInput{Message: "Comment on Atlas issue 42"})
+	if commentReply.Run == "" {
+		t.Fatalf("expected github.comment run, got %+v", commentReply)
+	}
+	var runView struct {
+		Hash  string `json:"payload_hash"`
+		State string `json:"state"`
+	}
+	f.user.call("GET", "runs/"+commentReply.Run, nil, 200, &runView)
+	f.user.call("POST", "runs/"+commentReply.Run+"/approve", map[string]string{"hash": runView.Hash}, 200, nil)
+	f.work()
+	f.user.call("GET", "runs/"+commentReply.Run, nil, 200, &runView)
+	if runView.State != "verified" || commentWrites != 1 {
+		t.Fatalf("expected verified github.comment run, got state=%s comments=%d", runView.State, commentWrites)
+	}
+
+	// 4. Standalone email.send via Home run (verify run created in approval state).
+	sendReply := f.home(homeInput{Message: "Send the Atlas update email"})
+	if sendReply.Run == "" {
+		t.Fatalf("expected email.send run, got %+v", sendReply)
+	}
+	f.user.call("GET", "runs/"+sendReply.Run, nil, 200, &runView)
+	if runView.State != "approval" || sentMails != 0 {
+		t.Fatalf("email.send should wait for approval before sending: %+v sent=%d", runView, sentMails)
+	}
+}
+
+func jsonString(v string) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestHomeSettingsInspectionAndSafeUpdates(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	// Set approval policy to full to prove settings.update STILL requires explicit owner approval!
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	monitor := defaultProactive()
+	monitor.Enabled, monitor.Sources = true, []string{"files"}
+	f.user.call("PUT", "proactive/settings", monitor, 200, nil)
+
+	calls := 0
+	var seenFullPreferences bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			calls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			_, latestReq, _ := strings.Cut(last, "\n\nLatest user request:\n")
+			if strings.Contains(latestReq, "What are my current settings?") {
+				seenFullPreferences = strings.Contains(last, `"retentionDays":365`) && strings.Contains(last, `"monitoring":{"enabled":true`)
+				return homeModelResponse(`{"use":"answer","text":"Your timezone is America/Los_Angeles, retention is 365 days, and monitoring is enabled for files."}`), nil
+			}
+			return homeModelResponse(`{"use":"run","tool":"settings.update","payload":{"settings":{"timezone":"America/Chicago","weekdayHours":{"start":"08:30","end":"16:30"},"syncMinutes":15}}}`), nil
+		default:
+			return nil, nil
+		}
+	})
+
+	// 1. Inspect full settings + monitoring state via Home.
+	inspect := f.home(homeInput{Message: "What are my current settings?"})
+	if !seenFullPreferences || !strings.Contains(inspect.Answer, "monitoring is enabled") {
+		t.Fatalf("expected full preferences & monitoring inspection, seen=%v reply=%+v", seenFullPreferences, inspect)
+	}
+
+	// 2. Propose safe settings update via Home; verify it stays gated on explicit approval even under full policy.
+	updateReply := f.home(homeInput{Message: "Change my timezone to America/Chicago, weekday hours 08:30 to 16:30, sync every 15 minutes"})
+	if updateReply.Run == "" || strings.Contains(updateReply.Answer, "Approved automatically") {
+		t.Fatalf("settings.update must require explicit approval, got %+v", updateReply)
+	}
+	var runView struct {
+		Hash  string `json:"payload_hash"`
+		State string `json:"state"`
+	}
+	f.user.call("GET", "runs/"+updateReply.Run, nil, 200, &runView)
+	if runView.State != "approval" {
+		t.Fatalf("expected settings.update in approval state, got %+v", runView)
+	}
+	f.user.call("POST", "runs/"+updateReply.Run+"/approve", map[string]string{"hash": runView.Hash}, 200, nil)
+	f.work()
+	f.user.call("GET", "runs/"+updateReply.Run, nil, 200, &runView)
+	if runView.State != "verified" {
+		t.Fatalf("expected verified settings.update, got %+v", runView)
+	}
+
+	var persisted settings
+	f.user.call("GET", "settings", nil, 200, &persisted)
+	if persisted.Timezone != "America/Chicago" || persisted.WeekdayHours == nil || persisted.WeekdayHours.Start != "08:30" || persisted.WeekdayHours.End != "16:30" || persisted.SyncMinutes != 15 || persisted.ApprovalPolicy != "full" {
+		t.Fatalf("persisted settings mismatch: %+v", persisted)
+	}
+
+	// 3. Reject unknown/authority-escalating fields in settings.update payload (e.g. approvalPolicy or inference).
+	f.user.call("POST", "runs", map[string]any{
+		"tool": "settings.update",
+		"payload": map[string]any{
+			"settings": map[string]any{
+				"timezone":       "UTC",
+				"approvalPolicy": "ask",
+			},
+		},
+	}, 400, nil)
+	f.user.call("POST", "runs", map[string]any{
+		"tool": "settings.update",
+		"payload": map[string]any{
+			"settings": map[string]any{
+				"timezone": "Invalid/Zone",
+			},
+		},
+	}, 400, nil)
+}

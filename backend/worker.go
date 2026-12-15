@@ -455,6 +455,16 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if r.Tool == "task.update" {
 		return a.finishRun(ctx, j, r, "verified", effect{result: map[string]any{"verification": "Local task status updated", "reason": r.Payload.Body}})
 	}
+	if r.Tool == "settings.update" {
+		if r.Payload.Settings == nil || !validateAction(r.Tool, r.Payload) {
+			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Approved settings update is invalid"}})
+		}
+		updated, err := a.applySettingsAction(ctx, r.Owner, *r.Payload.Settings)
+		if err != nil {
+			return err
+		}
+		return a.finishRun(ctx, j, r, "verified", effect{result: map[string]any{"verification": "Persisted updated settings", "settings": updated}})
+	}
 	if c.Provider == "demo" {
 		return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Verified the synthetic receipt locally", "simulation": true}})
 	}

@@ -591,6 +591,57 @@ func TestAgentMemoryCursorCrossAgentHandoff(t *testing.T) {
 	if !strings.Contains(codexMem, "Cursor verified and extended the Codex handoff.") {
 		t.Fatalf("codex could not read cursor handoff: %s", codexMem)
 	}
+
+	var scopedCodex struct{ Token string }
+	user.call("POST", "projects/"+projectID+"/agent-grants/codex", nil, 201, &scopedCodex)
+	req := httptest.NewRequest(http.MethodGet, "/api/agent-memory?binding=true", nil)
+	req.Header.Set("Authorization", "Bearer "+scopedCodex.Token)
+	rec := httptest.NewRecorder()
+	a.routes().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("binding returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var binding struct {
+		Project           string `json:"project"`
+		ProjectID         string `json:"project_id"`
+		ProjectIdentifier string `json:"project_identifier"`
+		Scope             string `json:"scope"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &binding); err != nil {
+		t.Fatal(err)
+	}
+	if binding.Project != "Atlas" || binding.ProjectID != projectID || binding.ProjectIdentifier != "atlas" || binding.Scope != "project" {
+		t.Fatalf("unexpected binding response: %+v", binding)
+	}
+
+	reportedEntries := reviewEntries(nil, []reviewRecord{{
+		reviewSource: reviewSource{ID: "h-1", Title: "Pending handoff"},
+		Kind:         "agent_handoff",
+		State:        "agent_reported",
+		Body:         "Pending codex handoff note with enough detail.",
+	}, {
+		reviewSource: reviewSource{ID: "h-2", Title: "Verified handoff"},
+		Kind:         "agent_handoff",
+		State:        "verified",
+		Body:         "Verified codex handoff note with enough detail.",
+	}, {
+		reviewSource: reviewSource{ID: "d-1", Title: "Proposed decision"},
+		Kind:         "agent_decision",
+		State:        "proposed",
+		Body:         "Proposed architecture choice with enough detail.",
+	}, {
+		reviewSource: reviewSource{ID: "d-2", Title: "Approved decision"},
+		Kind:         "agent_decision",
+		State:        "approved",
+		Body:         "Approved architecture choice with enough detail.",
+	}})
+	if len(reportedEntries) != 4 ||
+		reportedEntries[0].Kind != "agent handoff (reported)" ||
+		reportedEntries[1].Kind != "agent handoff (verified)" ||
+		reportedEntries[2].Kind != "agent decision (proposed)" ||
+		reportedEntries[3].Kind != "agent decision (approved)" {
+		t.Fatalf("unexpected agent review entry labels: %+v", reportedEntries)
+	}
 }
 
 func TestPendingAgentContributionsAcrossOwnerProjects(t *testing.T) {

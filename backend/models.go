@@ -213,6 +213,54 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 	encode(w, 200, p)
 }
 
+func (a *app) applySettingsAction(ctx context.Context, owner string, upd settingsAction) (settings, error) {
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return settings{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		return settings{}, err
+	}
+	patch := map[string]any{}
+	if upd.Timezone != "" {
+		patch["timezone"] = upd.Timezone
+	}
+	if upd.WeekdayHours != nil {
+		patch["weekdayHours"] = upd.WeekdayHours
+	}
+	if upd.SyncMinutes != 0 {
+		patch["syncMinutes"] = upd.SyncMinutes
+	}
+	if upd.RetentionDays != 0 {
+		patch["retentionDays"] = upd.RetentionDays
+	}
+	if upd.CodingMinutes != 0 {
+		patch["codingMinutes"] = upd.CodingMinutes
+	}
+	if upd.CodingProvider != "" {
+		patch["codingProvider"] = upd.CodingProvider
+	}
+	raw, _ := json.Marshal(patch)
+	updated := defaults()
+	if err = tx.QueryRow(ctx, `UPDATE users SET settings=(CASE WHEN $3 THEN settings-'weekdayHours' ELSE settings END)||$2::jsonb,
+ retention_check_at=now() WHERE id=$1 RETURNING settings`, owner, raw, upd.ResetWeekdayHours).Scan(&updated); err != nil {
+		return settings{}, err
+	}
+	if upd.SyncMinutes != 0 {
+		if _, err = tx.Exec(ctx, `UPDATE connections SET next_sync=now() WHERE owner=$1`, owner); err != nil {
+			return settings{}, err
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,'Settings updated via approved action')`, owner); err != nil {
+		return settings{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return settings{}, err
+	}
+	return updated, nil
+}
+
 func chooseLocalChatModel(names []string) string {
 	var plain, any []string
 	for _, name := range names {

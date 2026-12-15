@@ -26,8 +26,8 @@ const importListing = `SELECT i.id,i.provider,i.filename,i.status,i.created_at,i
  (SELECT coalesce(sum(c.messages),0) FROM import_conversations c WHERE (c.owner,c.batch)=(i.owner,i.id) AND c.selected) messages_selected,
  (SELECT count(DISTINCT m.id) FROM import_evidence e JOIN memories m ON (m.owner,m.source)=(e.owner,e.source)
   WHERE (e.owner,e.batch)=(i.owner,i.id) AND m.invalidated_at IS NULL) memories,
- (SELECT count(DISTINCT x.entity) FROM import_evidence e JOIN source_entities x ON (x.owner,x.source)=(e.owner,e.source)
-  WHERE (e.owner,e.batch)=(i.owner,i.id) AND x.relationship<>'excluded') entities,
+ (SELECT count(DISTINCT x.entity) FROM import_evidence e JOIN sources s ON (s.owner,s.id)=(e.owner,e.source) JOIN source_entities x ON (x.owner,x.source)=(e.owner,e.source)
+  WHERE (e.owner,e.batch)=(i.owner,i.id) AND NOT s.suppressed AND `+activeRelationship+`) entities,
  (SELECT count(DISTINCT x.task) FROM import_evidence e JOIN task_evidence x ON (x.owner,x.source)=(e.owner,e.source)
   WHERE (e.owner,e.batch)=(i.owner,i.id)) tasks FROM imports i`
 

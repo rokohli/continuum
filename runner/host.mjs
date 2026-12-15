@@ -1,8 +1,8 @@
 import { codingMilestone } from "./milestones.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { access, appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -55,6 +55,7 @@ const uid = process.getuid?.() || 1000;
 const gid = process.getgid?.() || 1000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+const validRepoSlug = name => repoName.test(name) && !name.split("/").some(part => part === "." || part === "..");
 const commitID = /^[0-9a-f]{40}$/;
 const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
 const providers = {
@@ -149,11 +150,42 @@ async function publish(dir, result) {
   await rename(tmp, join(dir, "result.json"));
 }
 
+async function assertNoEscapingSymlinks(rootDir) {
+  const rootReal = await realpath(rootDir);
+  const stack = [rootReal];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const full = join(current, entry.name);
+      const info = await lstat(full);
+      if (info.isSymbolicLink()) {
+        const rawTarget = await readlink(full);
+        const resolved = resolve(dirname(full), rawTarget);
+        const rel = relative(rootReal, resolved);
+        if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+          throw new Error("External symlinks are not allowed in scratch workspaces");
+        }
+        try {
+          const actual = await realpath(resolved);
+          const actualRel = relative(rootReal, actual);
+          if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
+            throw new Error("External symlinks are not allowed in scratch workspaces");
+          }
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+      } else if (info.isDirectory()) {
+        stack.push(full);
+      }
+    }
+  }
+}
+
 const registry = join(spool,"registry");
 async function publishRegistry() {
   const repositories = {};
   for (const [name, local] of Object.entries(allowlist).slice(0,64)) {
-    if (!repoName.test(name) || typeof local !== "string" || !isAbsolute(local)) continue;
+    if (!validRepoSlug(name) || typeof local !== "string" || !isAbsolute(local)) continue;
     try {
       const repo = await realpath(local);
       if (git(["-C",repo,"rev-parse","--show-toplevel"]).trim() !== repo) continue;
@@ -213,7 +245,7 @@ async function run(dir, id) {
     const request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
     const p = request.action;
     const deadline = Date.parse(request.deadline);
-    if (request.id !== id || !Number.isFinite(deadline) || !repoName.test(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
+    if (request.id !== id || !Number.isFinite(deadline) || !validRepoSlug(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
         !Object.hasOwn(providers,p.agent) || !providers[p.agent].intents.includes(p.intent) ||
         typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base) || !modelName.test(p.model ?? "") ||
         (p.agent === "antigravity" && !modelName.test(p.wireModel ?? "")) ||
@@ -252,6 +284,7 @@ async function run(dir, id) {
     const useLocalCli = runnerMode === "local-cli" && !!cli;
     let result, diff;
     if (useLocalCli) {
+      await assertNoEscapingSymlinks(workspace);
       const executable = findCliExecutable(cli);
       if (!executable) throw new Error(`${selected} CLI is unavailable`);
       if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
@@ -284,6 +317,7 @@ async function run(dir, id) {
       } finally {
         clearInterval(check);
       }
+      await assertNoEscapingSymlinks(workspace);
       await log("diff_ready");
       diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
     } else {

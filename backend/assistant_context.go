@@ -390,8 +390,8 @@ func (a *app) projectWork(ctx context.Context, owner, name string, next bool) (a
  AND NOT `+unqualifiedMailSuggestion+`
  AND (lower(t.project)=ANY($2::text[]) OR EXISTS(
  SELECT 1 FROM task_evidence te JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
- JOIN source_entities se ON (se.owner,se.source)=(s.owner,s.id)
- WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND se.relationship<>'excluded' AND se.entity::text=ANY($3::text[])))
+ JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
+ WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND `+activeRelationship+` AND x.entity::text=ANY($3::text[])))
  ORDER BY (t.origin IN ('github','demo') AND $4),has_blocker,
  CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 ELSE 4 END,
  t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), next)
@@ -450,8 +450,8 @@ func (a *app) projectWork(ctx context.Context, owner, name string, next bool) (a
 	if len(scope.Projects) == 1 {
 		rows, err := a.db.Query(ctx, `SELECT s.id,s.title,s.url,s.kind,c.provider,s.occurred_at FROM sources s
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- JOIN source_entities se ON (se.owner,se.source)=(s.owner,s.id)
- WHERE s.owner=$1 AND NOT s.suppressed AND se.entity=$2 AND se.relationship<>'excluded'
+ JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
+ WHERE s.owner=$1 AND NOT s.suppressed AND x.entity=$2 AND `+activeRelationship+`
  AND (s.kind NOT IN ('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN ('structure','system','tool','developer'))
  ORDER BY CASE WHEN c.provider='github' AND s.metadata->>'State'='open' THEN 0 ELSE 1 END, s.occurred_at DESC,s.id LIMIT 3`, owner, scope.Projects[0].ID)
 		if err != nil {
