@@ -55,6 +55,7 @@ type action struct {
 	Prompt         string          `json:"prompt,omitempty"`
 	Base           string          `json:"base,omitempty"`
 	Minutes        int             `json:"minutes,omitempty"`
+	Expected       string          `json:"expected,omitempty"`
 	File           *fileAction     `json:"file,omitempty"`
 	Settings       *settingsAction `json:"settings,omitempty"`
 }
@@ -115,11 +116,13 @@ func calendarTimesUsable(p action) bool {
 	return startOffset == expectedStart && endOffset == expectedEnd
 }
 
-func validateCalendarFields(p action) bool {
+func validateCalendarFields(p action, requireFutureStart bool) bool {
 	start, e1 := time.Parse(time.RFC3339, p.Start)
 	end, e2 := time.Parse(time.RFC3339, p.End)
 	loc, e3 := time.LoadLocation(p.Timezone)
-	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour || !start.After(time.Now()) || p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
+	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour ||
+		(requireFutureStart && !start.After(time.Now())) || (!requireFutureStart && !end.After(time.Now())) ||
+		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
 		return false
 	}
 	_, startOffset := start.Zone()
@@ -155,10 +158,10 @@ func validateAction(tool string, p action) bool {
 	case "github.comment":
 		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) && p.Body != ""
 	case "calendar.create":
-		return validateCalendarFields(p)
+		return validateCalendarFields(p, true)
 	case "calendar.update":
 		return len(p.Calendar) > 0 && len(p.EventID) > 0 && len(p.EventID) <= 240 &&
-			!strings.ContainsAny(p.EventID, "/?# \t\r\n\x00") && validateCalendarFields(p)
+			!strings.ContainsAny(p.EventID, "/?# \t\r\n\x00") && validateCalendarFields(p, false)
 	case "calendar.delete":
 		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
 	case "coding.run":
@@ -961,6 +964,10 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 	return p, nil
 }
 
+func issueSnapshotHash(issue gitIssue) string {
+	return digest([]byte(issue.Title + "\x00" + issue.Body + "\x00" + strings.ToLower(issue.State) + "\x00" + issue.UpdatedAt))
+}
+
 func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p action) (action, error) {
 	p.Title = strings.TrimSpace(p.Title)
 	p.Repository = strings.ToLower(strings.TrimSpace(p.Repository))
@@ -1003,6 +1010,7 @@ func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p acti
 	if p.Title == current.Title && p.Body == current.Body && strings.EqualFold(p.Status, current.State) {
 		return p, errors.New("No changes requested for the GitHub issue")
 	}
+	p.Expected = issueSnapshotHash(current)
 	return p, nil
 }
 

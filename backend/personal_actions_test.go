@@ -1148,9 +1148,12 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 	newStart := start.Add(15 * time.Minute)
 	newEnd := newStart.Add(30 * time.Minute)
 	conflictSlot := start.Add(2 * time.Hour)
+	ongoingStart := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Second)
+	ongoingEnd := ongoingStart.Add(30 * time.Minute)
 	innerConflict := false
 	lateConflict := false
 	patches := 0
+	ghPatches := 0
 
 	eventState := map[string]any{
 		"id":          "evt-upd-1",
@@ -1224,6 +1227,13 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 			}
 			raw, _ := json.Marshal(map[string]any{"items": items})
 			return respond(200, string(raw)), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-ongoing"):
+			raw, _ := json.Marshal(map[string]any{
+				"id": "evt-ongoing", "status": "confirmed", "summary": "Live check-in",
+				"start": map[string]string{"dateTime": ongoingStart.Format(time.RFC3339), "timeZone": "UTC"},
+				"end":   map[string]string{"dateTime": ongoingEnd.Format(time.RFC3339), "timeZone": "UTC"},
+			})
+			return respond(200, string(raw)), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-upd-1"):
 			raw, _ := json.Marshal(eventState)
 			return respond(200, string(raw)), nil
@@ -1244,6 +1254,7 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 			})
 			return respond(200, string(raw)), nil
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodPatch && r.URL.Path == "/repos/org/atlas/issues/12":
+			ghPatches++
 			var patch struct{ Title, Body, State string }
 			f.check(json.NewDecoder(r.Body).Decode(&patch))
 			issueTitle, issueBody, issueState = patch.Title, patch.Body, patch.State
@@ -1309,6 +1320,33 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 	durView := f.load(durWF, "awaiting_approval", "approval")
 	if durView.Steps[0].Payload.Start != start.Format(time.RFC3339) || durView.Steps[0].Payload.End != start.Add(time.Hour).Format(time.RFC3339) {
 		t.Fatalf("expected durationMinutes-only update to extend from existing start=%s, got %+v", start.Format(time.RFC3339), durView.Steps[0].Payload)
+	}
+
+	// 1d. Ongoing meeting (start in the past, end in the future) allows extending end time; collaborator edit blocks issue PATCH before execution.
+	var ongoingRes struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.update",
+		"payload": map[string]any{"eventId": "evt-ongoing", "end": ongoingEnd.Add(30 * time.Minute).Format(time.RFC3339), "timezone": "UTC"},
+	}, 201, &ongoingRes)
+	var staleIssueRes struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "github.issue.update",
+		"payload": map[string]any{"repository": "org/atlas", "number": "12", "status": "closed"},
+	}, 201, &staleIssueRes)
+	issueTitle = "Atlas launch checklist (collaborator edit)"
+	f.user.call("POST", "runs/"+staleIssueRes.ID+"/approve", map[string]string{"hash": staleIssueRes.Hash}, 200, nil)
+	f.work()
+	var staleIssueView struct{ State string }
+	f.user.call("GET", "runs/"+staleIssueRes.ID, nil, 200, &staleIssueView)
+	if staleIssueView.State != "failed" || ghPatches != 0 {
+		t.Fatalf("expected intervening collaborator issue edit to abort PATCH cleanly, got state=%s patches=%d", staleIssueView.State, ghPatches)
+	}
+	issueTitle = "Atlas launch checklist"
+
+	// 1e. workflowModelSchema advertises calendar.update and github.issue.update for goal-only workflow planning.
+	schemaRaw, _ := json.Marshal(workflowModelSchema(nil))
+	if !strings.Contains(string(schemaRaw), `"calendar.update"`) || !strings.Contains(string(schemaRaw), `"github.issue.update"`) {
+		t.Fatalf("expected goal-only workflowModelSchema to include calendar.update and github.issue.update")
 	}
 
 	// 2. Reschedule Review Atlas onto overlapping newStart (duration preserved) + close GitHub #12 in one workflow.
