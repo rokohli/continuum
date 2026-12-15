@@ -717,11 +717,27 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
  AND ((cur.source=nullif($2,'')::uuid AND cur.source_hash=$3) OR (cur.source IS NULL AND cur.task=nullif($4,'')::uuid))
  AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE prior.owner=p.owner AND prior.task=p.task
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now())))
- AND NOT EXISTS(SELECT 1 FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ AND NOT EXISTS(SELECT 1 FROM proactive_monitor m
+ JOIN sources s ON (s.owner,s.id)=(p.owner,p.source)
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ LEFT JOIN sources rel ON (rel.owner,rel.id)=(p.owner,p.related)
+ LEFT JOIN connections rc ON (rc.owner,rc.id)=(rel.owner,rel.connection)
+ LEFT JOIN tasks t ON (t.owner,t.id)=(p.owner,p.task)
  JOIN run_events re ON re.owner=s.owner JOIN runs rr ON (rr.owner,rr.id)=(re.owner,re.run)
- WHERE s.owner=$1 AND s.id=p.source AND NOT s.suppressed AND c.status='connected'
+ WHERE m.owner=p.owner AND m.config->>'enabled'='true' AND m.config->'sources' ? p.provider AND m.config->'sources' ? c.provider
+ AND (NOT p.observation_trial OR m.config->>'observationTrial'='true')
+ AND (NOT p.observation_trial OR p.trial_feedback_stale OR p.trial_feedback NOT IN('irrelevant','false_positive','resolved'))
+ AND (p.expires_at IS NULL OR p.expires_at>now()) AND p.confidence>=(m.config->>'confidence')::int
+ AND NOT s.suppressed AND c.status='connected'
  AND p.dismissed_at IS NULL AND (p.snoozed_until IS NULL OR p.snoozed_until<=now())
  AND p.source=nullif($2,'')::uuid AND p.source_hash=$3
+ AND (p.related IS NULL AND p.related_hash='' OR rc.status='connected' AND NOT rel.suppressed AND m.config->'sources' ? rc.provider AND `+workflowSourceCurrentSQL("$1", "$6", "p.related_hash", "rel")+`)
+ AND (p.task IS NULL OR t.status NOT IN('dismissed','completed','historical_candidate'))
+ AND CASE p.reason
+  WHEN 'calendar_conflict' THEN p.due_at BETWEEN now() AND now()+interval '7 days'
+  WHEN 'calendar_deadline' THEN p.due_at BETWEEN now() AND now()+interval '7 days'
+  WHEN 'calendar_moved' THEN p.due_at BETWEEN now() AND now()+interval '14 days'
+  ELSE true END
  AND rr.owner=$1 AND rr.workflow=p.workflow AND rr.state IN('verified','observed')
  AND re.stage='receipt_synced' AND re.data->>'source'=s.id::text
  AND re.data->>'old_hash'=p.source_hash AND re.data->>'new_hash'=s.content_hash

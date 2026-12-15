@@ -1887,3 +1887,89 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 		t.Fatalf("expected 404 deletion tombstone + invalidated memory, got title=%q invalidated=%d", goneTitle, goneInvalidated)
 	}
 }
+
+func TestProactiveConflictWorkflowChecksRelatedAfterReceiptMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mutateRelated bool
+	}{
+		{"unchanged", false},
+		{"mutated", true},
+	} {
+		mutateRelated := tc.mutateRelated
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPersonalFixture(t)
+			f.deferProviderSync()
+			ctx := t.Context()
+
+			var calConn string
+			f.check(f.a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+			var wfDeleted bool
+			f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com" {
+					if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "evt-primary") {
+						wfDeleted = true
+						return respond(204, ""), nil
+					}
+					if r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "fields=accessRole") {
+						return respond(200, `{"accessRole":"owner"}`), nil
+					}
+					if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-primary") {
+						if wfDeleted {
+							return respond(404, `{"error":{"message":"Not Found"}}`), nil
+						}
+						return respond(200, `{"id":"evt-primary","status":"confirmed","summary":"Primary Event","start":{"dateTime":"2030-04-06T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-06T15:30:00Z","timeZone":"UTC"}}`), nil
+					}
+				}
+				return f.provider(r)
+			})
+
+			at := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+			tx, err := f.a.db.Begin(ctx)
+			f.check(err)
+			defer tx.Rollback(ctx)
+			f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
+				ID: "primary:evt-primary", Kind: "event", Title: "Primary Event", Body: "Primary conflict.", At: at,
+				Meta: metadata{Calendar: "primary", State: "confirmed", Start: at.Format(time.RFC3339), End: at.Add(30 * time.Minute).Format(time.RFC3339)},
+			}))
+			f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
+				ID: "primary:evt-related", Kind: "event", Title: "Related Event", Body: "Other event.", At: at,
+				Meta: metadata{Calendar: "primary", State: "confirmed", Start: at.Format(time.RFC3339), End: at.Add(30 * time.Minute).Format(time.RFC3339)},
+			}))
+			f.check(tx.Commit(ctx))
+
+			var srcID, srcHash, relID, relHash string
+			f.check(f.a.db.QueryRow(ctx, `SELECT id, content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-primary'`, f.user.owner, calConn).Scan(&srcID, &srcHash))
+			f.check(f.a.db.QueryRow(ctx, `SELECT id, content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-related'`, f.user.owner, calConn).Scan(&relID, &relHash))
+
+			wfPlan := f.request(workflowInput{
+				Goal:   "Resolve calendar conflict",
+				Source: srcID,
+				Steps: []workflowStepInput{
+					{Tool: "calendar.delete", Payload: action{Calendar: "primary", EventID: "evt-primary", Title: "Primary Event"}},
+					documentStep("file.create", "work/conflict-resolved.md", "Resolved conflict."),
+				},
+			})
+			_, err = f.a.db.Exec(ctx, `INSERT INTO proactive_monitor(owner, config)
+ VALUES($1, '{"enabled":true,"confidence":1,"sources":["calendar","files","gmail","github","tasks"]}'::jsonb)
+ ON CONFLICT(owner) DO UPDATE SET config=excluded.config`, f.user.owner)
+			f.check(err)
+			_, err = f.a.db.Exec(ctx, `INSERT INTO proactive_suggestions(owner, key, provider, source, related, source_hash, related_hash, reason, confidence, due_at, observed_at, workflow)
+ VALUES($1, 'cal-conflict-1', 'calendar', $2::uuid, $3::uuid, $4, $5, 'calendar_conflict', 80, $6, now(), $7::uuid)`,
+				f.user.owner, srcID, relID, srcHash, relHash, at, wfPlan.ID)
+			f.check(err)
+
+			f.decide(wfPlan, "approve", 200)
+			f.work()
+			if mutateRelated {
+				_, err = f.a.db.Exec(ctx, `UPDATE sources SET suppressed=true WHERE owner=$1 AND id=$2::uuid`, f.user.owner, relID)
+				f.check(err)
+				f.work()
+				f.load(wfPlan, "partially_completed", "verified", "failed")
+				return
+			}
+			f.work()
+			f.load(wfPlan, "completed", "verified", "verified")
+		})
+	}
+}
