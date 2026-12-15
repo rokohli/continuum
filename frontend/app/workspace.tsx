@@ -628,6 +628,10 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
     const payload={...preview.data.payload};
     for(const [field] of actionFields[actual]){
       const value=String(data.get(field)??"");
+      if(field==="attendees"&&actual==="calendar.update"&&!value.trim()&&!preview.data.payload.attendees?.length){
+        delete payload.attendees;
+        continue;
+      }
       Object.assign(payload,{[field]:field==="attendees"?value.split(",").map(s=>s.trim()).filter(Boolean):value});
     }
     setBusy(true);setError("");

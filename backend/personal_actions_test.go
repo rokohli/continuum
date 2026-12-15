@@ -1148,6 +1148,7 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 	newStart := start.Add(15 * time.Minute)
 	newEnd := newStart.Add(30 * time.Minute)
 	conflictSlot := start.Add(2 * time.Hour)
+	innerConflict := false
 	lateConflict := false
 	patches := 0
 
@@ -1199,7 +1200,29 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 			raw, _ := json.Marshal(map[string]any{"calendars": map[string]any{"owner@example.test": map[string]any{"busy": busy}}})
 			return respond(200, string(raw)), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
-			raw, _ := json.Marshal(map[string]any{"items": []any{eventState}})
+			items := []any{eventState}
+			if innerConflict {
+				items = append(items, map[string]any{
+					"id": "evt-inner", "status": "confirmed", "summary": "Inner Conflict",
+					"start": map[string]string{"dateTime": start.Add(10 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+					"end":   map[string]string{"dateTime": start.Add(25 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+				})
+			}
+			if lateConflict {
+				items = append(items, map[string]any{
+					"id": "evt-late", "status": "confirmed", "summary": "Late Conflict",
+					"start": map[string]string{"dateTime": start.Add(30 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+					"end":   map[string]string{"dateTime": start.Add(45 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+				})
+			}
+			if r.URL.Query().Get("timeMin") == conflictSlot.Format(time.RFC3339) {
+				items = append(items, map[string]any{
+					"id": "evt-busy", "status": "confirmed", "summary": "Busy Slot",
+					"start": map[string]string{"dateTime": conflictSlot.Format(time.RFC3339), "timeZone": "UTC"},
+					"end":   map[string]string{"dateTime": conflictSlot.Add(30 * time.Minute).Format(time.RFC3339), "timeZone": "UTC"},
+				})
+			}
+			raw, _ := json.Marshal(map[string]any{"items": items})
 			return respond(200, string(raw)), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-upd-1"):
 			raw, _ := json.Marshal(eventState)
@@ -1269,6 +1292,24 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 		t.Fatalf("expected execution-time conflict to fail without PATCH, got state=%s patches=%d", endOnlyView.State, patches)
 	}
 	lateConflict = false
+
+	// 1c. Sub-interval inner meeting inside target's original window still blocks reschedule by identity, while durationMinutes-only updates extend from existing start.
+	innerConflict = true
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.update",
+		"payload": map[string]any{"eventId": "evt-upd-1", "start": newStart.Format(time.RFC3339), "end": newEnd.Format(time.RFC3339), "timezone": "UTC"},
+	}, 409, nil)
+	innerConflict = false
+	durWF := f.request(workflowInput{
+		Goal: "Extend meeting duration",
+		Steps: []workflowStepInput{
+			{Tool: "calendar.update", DurationMinutes: 60, Payload: action{EventID: "evt-upd-1", Timezone: "UTC"}},
+		},
+	})
+	durView := f.load(durWF, "awaiting_approval", "approval")
+	if durView.Steps[0].Payload.Start != start.Format(time.RFC3339) || durView.Steps[0].Payload.End != start.Add(time.Hour).Format(time.RFC3339) {
+		t.Fatalf("expected durationMinutes-only update to extend from existing start=%s, got %+v", start.Format(time.RFC3339), durView.Steps[0].Payload)
+	}
 
 	// 2. Reschedule Review Atlas onto overlapping newStart (duration preserved) + close GitHub #12 in one workflow.
 	wf := f.request(workflowInput{

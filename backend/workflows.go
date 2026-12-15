@@ -559,13 +559,14 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		}
 	case "calendar.update":
 		if (strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "") ||
-			(p.Start == "" && p.End == "" && p.Timezone == "" && p.Body == "" && p.Attendees == nil && (p.EventID == "" || strings.TrimSpace(p.Title) == "")) {
+			(p.Start == "" && p.End == "" && p.Timezone == "" && p.Body == "" && p.Attendees == nil &&
+				step.DurationMinutes == 0 && (p.EventID == "" || strings.TrimSpace(p.Title) == "")) {
 			return action{}, errors.New("Specify the target Calendar event and updated fields")
 		}
 		if step.DurationMinutes > 0 {
 			calendarDuration = time.Duration(step.DurationMinutes) * time.Minute
 		}
-		resolved, origStart, origEnd, err := a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
+		resolved, err := a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
 		if err != nil {
 			return action{}, err
 		}
@@ -575,7 +576,7 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		if !selectedCalendar(c, resolved.Calendar) {
 			return action{}, errors.New("Select the calendar in Connections first")
 		}
-		if err = a.checkAvailabilityExclude(ctx, c, resolved, resolved.Calendar+":"+resolved.EventID, origStart, origEnd); err != nil {
+		if err = a.checkAvailabilityExclude(ctx, c, resolved, resolved.Calendar+":"+resolved.EventID); err != nil {
 			return action{}, err
 		}
 		return resolved, nil

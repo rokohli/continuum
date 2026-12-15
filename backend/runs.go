@@ -404,9 +404,8 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 			return
 		}
 	}
-	var origStart, origEnd time.Time
 	if tool == "calendar.update" {
-		p, origStart, origEnd, err = a.resolveCalendarUpdate(ctx, c, cfg, p, 0)
+		p, err = a.resolveCalendarUpdate(ctx, c, cfg, p, 0)
 		if err != nil {
 			fail(w, 409, err.Error())
 			return
@@ -445,7 +444,11 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		return
 	}
 	if tool == "calendar.create" || tool == "calendar.update" {
-		if err = a.checkAvailabilityExclude(ctx, c, p, p.Calendar+":"+p.EventID, origStart, origEnd); err != nil {
+		exclude := ""
+		if tool == "calendar.update" {
+			exclude = p.Calendar + ":" + p.EventID
+		}
+		if err = a.checkAvailabilityExclude(ctx, c, p, exclude); err != nil {
 			fail(w, 409, err.Error())
 			return
 		}
@@ -657,8 +660,7 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 			}
 			return p, nil
 		}
-		resolved, _, _, err := a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
-		return resolved, err
+		return a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
 	case "github.issue", "github.issue.update", "github.comment":
 		if p.Repository == "" {
 			p.Repository = s.Meta.Repository
@@ -900,10 +902,10 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 	return p, nil
 }
 
-func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg settings, p action, duration time.Duration) (action, time.Time, time.Time, error) {
+func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg settings, p action, duration time.Duration) (action, error) {
 	m, err := a.resolveCalendarEvent(ctx, c, cfg, p, false, false)
 	if err != nil {
-		return p, time.Time{}, time.Time{}, err
+		return p, err
 	}
 	origStart, _ := time.Parse(time.RFC3339, m.start)
 	origEnd, _ := time.Parse(time.RFC3339, m.end)
@@ -931,7 +933,10 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 	if p.Timezone == "" {
 		p.Timezone = "UTC"
 	}
-	if p.Start == "" && p.End == "" {
+	if p.Start == "" && p.End == "" && duration > 0 && !origStart.IsZero() {
+		p.Start = m.start
+		p.End = origStart.Add(duration).Format(time.RFC3339)
+	} else if p.Start == "" && p.End == "" {
 		p.Start, p.End = m.start, m.end
 	} else if p.Start == "" && p.End != "" {
 		if duration > 0 && !origStart.IsZero() {
@@ -943,7 +948,7 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 	} else if p.Start != "" && p.End == "" {
 		startAt, err := time.Parse(time.RFC3339, p.Start)
 		if err != nil {
-			return p, origStart, origEnd, errors.New("Use RFC3339 date-time with offset for the updated event start")
+			return p, errors.New("Use RFC3339 date-time with offset for the updated event start")
 		}
 		if duration <= 0 && !origStart.IsZero() && origEnd.After(origStart) {
 			duration = origEnd.Sub(origStart)
@@ -953,11 +958,7 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 		}
 		p.End = startAt.Add(duration).Format(time.RFC3339)
 	}
-	if p.Start == "" && p.End == "" && duration > 0 && !origStart.IsZero() {
-		p.Start = m.start
-		p.End = origStart.Add(duration).Format(time.RFC3339)
-	}
-	return p, origStart, origEnd, nil
+	return p, nil
 }
 
 func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p action) (action, error) {
@@ -1006,10 +1007,10 @@ func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p acti
 }
 
 func (a *app) checkAvailability(ctx context.Context, c connection, p action) error {
-	return a.checkAvailabilityExclude(ctx, c, p, "", time.Time{}, time.Time{})
+	return a.checkAvailabilityExclude(ctx, c, p, "")
 }
 
-func (a *app) checkAvailabilityExclude(ctx context.Context, c connection, p action, excludeRemote string, origStart, origEnd time.Time) error {
+func (a *app) checkAvailabilityExclude(ctx context.Context, c connection, p action, excludeRemote string) error {
 	if c.Provider == "demo" {
 		var conflict bool
 		err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND kind='event' AND NOT suppressed
@@ -1027,21 +1028,58 @@ func (a *app) checkAvailabilityExclude(ctx context.Context, c connection, p acti
 	if err != nil {
 		return err
 	}
+	if len(busy) == 0 {
+		return nil
+	}
+	if excludeRemote == "" {
+		return errBusy
+	}
+	cal, excludeID, _ := strings.Cut(excludeRemote, ":")
+	if cal == "" {
+		cal = p.Calendar
+	}
 	start, startErr := time.Parse(time.RFC3339, p.Start)
 	end, endErr := time.Parse(time.RFC3339, p.End)
-	if !origStart.IsZero() && startErr == nil && endErr == nil {
-		for _, interval := range busy {
-			if interval.End.After(start) && interval.Start.Before(end) &&
-				(interval.Start.Before(origStart) || interval.End.After(origEnd)) {
+	if startErr != nil || endErr != nil {
+		return errBusy
+	}
+	token, err := a.access(ctx, c)
+	if err != nil {
+		return errors.New("Calendar authorization unavailable")
+	}
+	q := url.Values{
+		"singleEvents": {"true"},
+		"maxResults":   {"50"},
+		"timeMin":      {p.Start},
+		"timeMax":      {p.End},
+	}
+	for page := 0; page < 5; page++ {
+		var list struct {
+			Items         []calendarEvent
+			NextPageToken string
+		}
+		if err := a.providerRequest(ctx, token, "GET", calendarBase+"/calendars/"+url.PathEscape(cal)+"/events?"+q.Encode(), nil, &list); err != nil {
+			return errors.New("Could not verify calendar availability")
+		}
+		for _, ev := range list.Items {
+			if ev.Status == "cancelled" || ev.Transparency == "transparent" || ev.ID == excludeID {
+				continue
+			}
+			if ev.Start.Date != "" {
+				return errBusy
+			}
+			evStart, e1 := time.Parse(time.RFC3339, ev.Start.DateTime)
+			evEnd, e2 := time.Parse(time.RFC3339, ev.End.DateTime)
+			if e1 != nil || e2 != nil || (evEnd.After(start) && evStart.Before(end)) {
 				return errBusy
 			}
 		}
-		return nil
+		if list.NextPageToken == "" {
+			return nil
+		}
+		q.Set("pageToken", list.NextPageToken)
 	}
-	if len(busy) > 0 {
-		return errBusy
-	}
-	return nil
+	return errors.New("Could not verify calendar availability")
 }
 
 type calendarBusyInterval struct{ Start, End time.Time }
