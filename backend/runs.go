@@ -631,8 +631,32 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 			return p, errors.New("No available afternoon was found. Choose a time manually.")
 		}
 	case "calendar.delete":
+		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
+			if p.Calendar == "" {
+				p.Calendar = "primary"
+				if len(c.Config.Selected) > 0 && !containsFold(c.Config.Selected, "primary") {
+					p.Calendar = c.Config.Selected[0]
+				}
+			}
+			if p.Timezone == "" {
+				p.Timezone = cfg.Timezone
+			}
+			return p, nil
+		}
 		return a.resolveCalendarDelete(ctx, c, cfg, p)
 	case "calendar.update":
+		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
+			if p.Calendar == "" {
+				p.Calendar = "primary"
+				if len(c.Config.Selected) > 0 && !containsFold(c.Config.Selected, "primary") {
+					p.Calendar = c.Config.Selected[0]
+				}
+			}
+			if p.Timezone == "" {
+				p.Timezone = cfg.Timezone
+			}
+			return p, nil
+		}
 		resolved, _, _, err := a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
 		return resolved, err
 	case "github.issue", "github.issue.update", "github.comment":
@@ -909,6 +933,13 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 	}
 	if p.Start == "" && p.End == "" {
 		p.Start, p.End = m.start, m.end
+	} else if p.Start == "" && p.End != "" {
+		if duration > 0 && !origStart.IsZero() {
+			p.Start = m.start
+			p.End = origStart.Add(duration).Format(time.RFC3339)
+		} else {
+			p.Start = m.start
+		}
 	} else if p.Start != "" && p.End == "" {
 		startAt, err := time.Parse(time.RFC3339, p.Start)
 		if err != nil {
@@ -922,7 +953,7 @@ func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg setti
 		}
 		p.End = startAt.Add(duration).Format(time.RFC3339)
 	}
-	if p.Start == "" && duration > 0 && !origStart.IsZero() {
+	if p.Start == "" && p.End == "" && duration > 0 && !origStart.IsZero() {
 		p.Start = m.start
 		p.End = origStart.Add(duration).Format(time.RFC3339)
 	}

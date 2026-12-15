@@ -474,8 +474,19 @@ func (a *app) execute(ctx context.Context, j job) error {
 		if !validateAction(r.Tool, r.Payload) {
 			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Approved action is no longer valid"}})
 		}
-		if r.Tool == "calendar.create" {
-			if err = a.checkAvailability(callCtx, c, r.Payload); err != nil {
+		if r.Tool == "calendar.create" || r.Tool == "calendar.update" {
+			var origStart, origEnd time.Time
+			exclude := ""
+			if r.Tool == "calendar.update" {
+				exclude = r.Payload.Calendar + ":" + r.Payload.EventID
+				current, err := a.resolveCalendarEvent(callCtx, c, settings{}, action{Calendar: r.Payload.Calendar, EventID: r.Payload.EventID}, false, false)
+				if err != nil {
+					return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
+				}
+				origStart, _ = time.Parse(time.RFC3339, current.start)
+				origEnd, _ = time.Parse(time.RFC3339, current.end)
+			}
+			if err = a.checkAvailabilityExclude(callCtx, c, r.Payload, exclude, origStart, origEnd); err != nil {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
 			}
 		}

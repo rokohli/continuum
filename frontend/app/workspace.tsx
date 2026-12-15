@@ -646,6 +646,8 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
         {actionFields[actual].map(([field,label,long])=>{
           const raw=preview.data.payload[field];const value=Array.isArray(raw)?raw.join(", "):String(raw??"");
           if(field==="repository"&&parentRun)return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
+          if(field==="status"&&actual==="github.issue.update")return <Choices key={field} label={label} name={field} defaultValue={value}
+            options={[["","Unchanged"],["open","Open"],["closed","Closed"]]}/>;
           if(field==="status")return <Choices key={field} label={label} name={field} defaultValue={value}
             options={statuses.filter(status=>status!=="suggested").map(status=>[status,pretty(status)])}/>;
           if(field==="agent")return <Choices key={field} label={label} name={field} defaultValue={value||"codex"}

@@ -1148,6 +1148,8 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 	newStart := start.Add(15 * time.Minute)
 	newEnd := newStart.Add(30 * time.Minute)
 	conflictSlot := start.Add(2 * time.Hour)
+	lateConflict := false
+	patches := 0
 
 	eventState := map[string]any{
 		"id":          "evt-upd-1",
@@ -1186,8 +1188,11 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 			tMin, _ := time.Parse(time.RFC3339, req.TimeMin)
 			// Overlap only against our own original [start, end] vs genuine busy slot [conflictSlot, conflictSlot+30m].
 			var busy []map[string]string
-			if !tMin.Before(conflictSlot.Add(-30 * time.Minute)) {
+			if lateConflict || !tMin.Before(conflictSlot.Add(-30*time.Minute)) {
 				busy = append(busy, map[string]string{"start": conflictSlot.Format(time.RFC3339), "end": conflictSlot.Add(30 * time.Minute).Format(time.RFC3339)})
+				if lateConflict {
+					busy = append(busy, map[string]string{"start": tMin.Format(time.RFC3339), "end": tMin.Add(time.Hour).Format(time.RFC3339)})
+				}
 			} else {
 				busy = append(busy, map[string]string{"start": start.Format(time.RFC3339), "end": end.Format(time.RFC3339)})
 			}
@@ -1200,6 +1205,7 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 			raw, _ := json.Marshal(eventState)
 			return respond(200, string(raw)), nil
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/events/evt-upd-1"):
+			patches++
 			var patch map[string]any
 			f.check(json.NewDecoder(r.Body).Decode(&patch))
 			for k, v := range patch {
@@ -1223,7 +1229,12 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 		return f.provider(r)
 	})
 
-	// 1. Unsupported tool & conflict/PR guards reject cleanly.
+	// 1. Standalone preview works with empty payload; unsupported tools & conflict/PR guards reject cleanly.
+	var previewRes struct{ Tool string }
+	f.user.call("POST", "runs", map[string]any{"tool": "calendar.update", "preview": true, "payload": map[string]any{}}, 200, &previewRes)
+	if previewRes.Tool != "calendar.update" {
+		t.Fatalf("expected calendar.update preview, got %+v", previewRes)
+	}
 	f.user.call("POST", "runs", map[string]any{"tool": "file.delete", "payload": map[string]any{}}, 400, nil)
 	f.user.call("POST", "runs", map[string]any{
 		"tool":    "calendar.update",
@@ -1233,6 +1244,31 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 		"tool":    "github.issue.update",
 		"payload": map[string]any{"repository": "org/atlas", "number": "99", "status": "closed"},
 	}, 409, nil)
+
+	// 1b. End-only calendar.update preserves existing start time during preparation.
+	extendedEnd := end.Add(15 * time.Minute)
+	var endOnlyRes struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.update",
+		"payload": map[string]any{"eventId": "evt-upd-1", "end": extendedEnd.Format(time.RFC3339), "timezone": "UTC"},
+	}, 201, &endOnlyRes)
+	var endOnlyView struct {
+		State   string
+		Payload action
+	}
+	f.user.call("GET", "runs/"+endOnlyRes.ID, nil, 200, &endOnlyView)
+	if endOnlyView.Payload.Start != start.Format(time.RFC3339) || endOnlyView.Payload.End != extendedEnd.Format(time.RFC3339) {
+		t.Fatalf("expected end-only update to preserve start=%s, got %+v", start.Format(time.RFC3339), endOnlyView.Payload)
+	}
+	// If another meeting appears before execution, worker recheck blocks PATCH and marks run failed.
+	lateConflict = true
+	f.user.call("POST", "runs/"+endOnlyRes.ID+"/approve", map[string]string{"hash": endOnlyRes.Hash}, 200, nil)
+	f.work()
+	f.user.call("GET", "runs/"+endOnlyRes.ID, nil, 200, &endOnlyView)
+	if endOnlyView.State != "failed" || patches != 0 {
+		t.Fatalf("expected execution-time conflict to fail without PATCH, got state=%s patches=%d", endOnlyView.State, patches)
+	}
+	lateConflict = false
 
 	// 2. Reschedule Review Atlas onto overlapping newStart (duration preserved) + close GitHub #12 in one workflow.
 	wf := f.request(workflowInput{
