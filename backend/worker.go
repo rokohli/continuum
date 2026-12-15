@@ -279,19 +279,12 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 			return err
 		}
 	}
-	cutoff := time.Now().AddDate(0, 0, -p.RetentionDays)
 	for _, s := range b.Sources {
-		if sourceExcluded(s.Title, s.Body, c.Config.Exclude) {
-			s.Deleted = true
-		}
-		if c.Provider != "files" && !s.At.IsZero() && s.At.Before(cutoff) {
-			s.Deleted = true
-		}
-		if err = ingest(ctx, tx, j.owner, j.target, c.Provider, p.Timezone, s); err != nil {
+		if err = ingestSyncedSource(ctx, tx, j.owner, j.target, c.Provider, c.Config, p, s); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND occurred_at<$3 AND NOT suppressed AND kind<>'local_file'`, j.owner, j.target, cutoff); err != nil {
+	if _, err = tx.Exec(ctx, `DELETE FROM sources WHERE owner=$1 AND connection=$2 AND occurred_at<$3 AND NOT suppressed AND kind<>'local_file'`, j.owner, j.target, time.Now().AddDate(0, 0, -p.RetentionDays)); err != nil {
 		return err
 	}
 	if err = prune(ctx, tx, j.owner); err != nil {
@@ -587,6 +580,11 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
 		return err
 	}
+	if state == "verified" && result.synced != nil && r.Connection != "" {
+		if err = a.reconcileVerifiedReceiptMemory(ctx, tx, r, *result.synced); err != nil {
+			return err
+		}
+	}
 	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
 		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
 			return err
@@ -629,4 +627,68 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 		return err
 	}
 	return nil
+}
+
+func shouldSkipSyncedSource(provider string, cfg connectionConfig, p settings, s source) bool {
+	return sourceExcluded(s.Title, s.Body, cfg.Exclude) ||
+		(provider != "files" && !s.At.IsZero() && s.At.Before(time.Now().AddDate(0, 0, -p.RetentionDays)))
+}
+
+func (a *app) reconcileVerifiedReceiptMemory(ctx context.Context, tx pgx.Tx, r runRecord, synced source) error {
+	var connProvider string
+	var connCfgRaw, userSettingsRaw []byte
+	err := tx.QueryRow(ctx, `SELECT c.provider,c.config,u.settings
+ FROM connections c JOIN users u ON u.id=c.owner WHERE c.owner=$1 AND c.id=$2`, r.Owner, r.Connection).Scan(&connProvider, &connCfgRaw, &userSettingsRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if connProvider == "" || connProvider == "demo" {
+		return nil
+	}
+	var connCfg connectionConfig
+	if len(connCfgRaw) > 0 {
+		if err = json.Unmarshal(connCfgRaw, &connCfg); err != nil {
+			return err
+		}
+	}
+	userCfg := defaults()
+	if len(userSettingsRaw) > 0 {
+		if err = json.Unmarshal(userSettingsRaw, &userCfg); err != nil {
+			return err
+		}
+	}
+	// Never physically delete sources inside run finalization (cascade would erase run/workflow rows).
+	if synced.Deleted || shouldSkipSyncedSource(connProvider, connCfg, userCfg, synced) {
+		return nil
+	}
+	var srcID, oldHash string
+	err = tx.QueryRow(ctx, `SELECT id::text,content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`,
+		r.Owner, r.Connection, synced.ID).Scan(&srcID, &oldHash)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err = ingest(ctx, tx, r.Owner, r.Connection, connProvider, userCfg.Timezone, synced); err != nil {
+		return err
+	}
+	if r.Workflow == "" || oldHash == "" {
+		return nil
+	}
+	var newHash string
+	err = tx.QueryRow(ctx, `SELECT content_hash FROM sources WHERE owner=$1 AND id=$2::uuid`, r.Owner, srcID).Scan(&newHash)
+	if errors.Is(err, pgx.ErrNoRows) || newHash == "" || newHash == oldHash {
+		return err
+	}
+	return event(ctx, tx, r.Owner, r.ID, "receipt_synced", map[string]string{
+		"source": srcID, "old_hash": oldHash, "new_hash": newHash,
+	})
+}
+
+func ingestSyncedSource(ctx context.Context, tx pgx.Tx, owner, connID, provider string, cfg connectionConfig, p settings, s source) error {
+	if shouldSkipSyncedSource(provider, cfg, p, s) {
+		s.Deleted = true
+	}
+	return ingest(ctx, tx, owner, connID, provider, p.Timezone, s)
 }

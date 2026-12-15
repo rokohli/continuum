@@ -1157,6 +1157,7 @@ func calendarID(id string) string { return strings.ReplaceAll(id, "-", "") }
 type effect struct {
 	ref    string
 	result map[string]any
+	synced *source
 }
 
 func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
@@ -1225,11 +1226,8 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		return a.verifyGmailSent(ctx, c.Account, tok, r)
 	case "calendar.create":
 		var v struct {
-			ID, Status, HTMLLink string
-			Summary, Description string
-			Start, End           struct{ DateTime time.Time }
-			Attendees            []struct{ Email string }
-			ExtendedProperties   struct{ Private map[string]string }
+			calendarEvent
+			ExtendedProperties struct{ Private map[string]string }
 		}
 		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+calendarID(r.ID), nil, &v)
 		if err != nil {
@@ -1240,6 +1238,8 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		start, startErr := time.Parse(time.RFC3339, p.Start)
 		end, endErr := time.Parse(time.RFC3339, p.End)
+		evStart, evStartErr := time.Parse(time.RFC3339, v.Start.DateTime)
+		evEnd, evEndErr := time.Parse(time.RFC3339, v.End.DateTime)
 		actual := make([]string, 0, len(v.Attendees))
 		approved := make([]string, 0, len(p.Attendees))
 		for _, attendee := range v.Attendees {
@@ -1250,15 +1250,18 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		slices.Sort(actual)
 		slices.Sort(approved)
-		if startErr != nil || endErr != nil || v.Summary != p.Title || v.Description != p.Body ||
-			!start.Equal(v.Start.DateTime) || !end.Equal(v.End.DateTime) || !slices.Equal(actual, approved) {
+		if startErr != nil || endErr != nil || evStartErr != nil || evEndErr != nil || v.Summary != p.Title || v.Description != p.Body ||
+			!start.Equal(evStart) || !end.Equal(evEnd) || !slices.Equal(actual, approved) {
 			return effect{}, errors.New("Calendar event fields differ from the approved payload")
 		}
-		return effect{ref: v.ID, result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink}}, nil
+		synced := normalizeCalendarEvent(p.Calendar, v.calendarEvent)
+		return effect{
+			ref:    v.ID,
+			result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink},
+			synced: &synced,
+		}, nil
 	case "calendar.delete":
-		var v struct {
-			ID, Status, HTMLLink string
-		}
+		var v calendarEvent
 		events := calendarBase + "/calendars/" + url.PathEscape(p.Calendar) + "/events"
 		err := a.providerRequest(ctx, tok, "GET", events+"/"+url.PathEscape(p.EventID), nil, &v)
 		if isHTTP(err, http.StatusNotFound) || isHTTP(err, http.StatusGone) {
@@ -1267,13 +1270,23 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				(access.AccessRole != "owner" && access.AccessRole != "writer") {
 				return effect{}, errors.New("Access to the approved calendar could not be verified")
 			}
-			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar"}}, nil
+			synced := normalizeCalendarEvent(p.Calendar, calendarEvent{ID: p.EventID, Status: "cancelled"})
+			return effect{
+				ref:    p.EventID,
+				result: map[string]any{"verification": "Event was deleted from the selected calendar"},
+				synced: &synced,
+			}, nil
 		}
 		if err != nil {
 			return effect{}, err
 		}
 		if v.ID == p.EventID && v.Status == "cancelled" {
-			return effect{ref: p.EventID, result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink}}, nil
+			synced := normalizeCalendarEvent(p.Calendar, v)
+			return effect{
+				ref:    p.EventID,
+				result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink},
+				synced: &synced,
+			}, nil
 		}
 		return effect{}, errors.New("Calendar event still exists")
 	case "github.issue", "github.comment":
@@ -1282,9 +1295,29 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			ID          int64
 			Number      int
 			Body, Title string
+			State       string
+			UpdatedAt   string `json:"updated_at"`
+			User        gitUser
+			Assignees   []gitUser
 			HTMLURL     string    `json:"html_url"`
 			IssueURL    string    `json:"issue_url"`
 			PullRequest *struct{} `json:"pull_request"`
+		}
+		githubSource := func(v receipt) *source {
+			if r.Tool == "github.comment" {
+				s := normalizeGitHubComment(p.Repository, "/issues/comments", "discussion", gitComment{
+					ID: v.ID, Body: v.Body, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, User: v.User,
+				})
+				return &s
+			}
+			state := v.State
+			if state == "" {
+				state = "open"
+			}
+			s := normalizeGitHubIssue(p.Repository, c.Account, gitIssue{
+				Number: v.Number, Title: v.Title, Body: v.Body, State: state, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, Assignees: v.Assignees,
+			})
+			return &s
 		}
 		matchRef := func(v receipt) string {
 			if v.ID <= 0 || v.Body != p.Body+"\n\n"+marker(r.ID) {
@@ -1310,7 +1343,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, e
 			}
 			if matchRef(v) == r.Ref {
-				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}}, nil
+				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}, githubSource(v)}, nil
 			}
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
@@ -1356,7 +1389,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, err
 			}
 			if ref := matchRef(candidate); ref != "" {
-				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}}, nil
+				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}, githubSource(candidate)}, nil
 			}
 		}
 	}

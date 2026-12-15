@@ -32,10 +32,14 @@ func (a *app) verifyGmailSent(ctx context.Context, account, tok string, r runRec
 	if m.Id != ref || !containsFold(m.LabelIds, "SENT") || !matchesSentMail(m, r) {
 		return effect{}, errors.New("Gmail Sent does not match the approved action")
 	}
+	var synced *source
+	if normalized, normErr := normalizeMail(m, connection{Account: account}); normErr == nil && !normalized.Deleted {
+		synced = &normalized
+	}
 	return effect{ref: ref, result: map[string]any{
 		"verification": "Gmail confirmed the approved message in Sent",
 		"url":          "https://mail.google.com/mail/u/" + url.PathEscape(account) + "/#all/" + url.PathEscape(m.ThreadId),
-	}}, nil
+	}, synced: synced}, nil
 }
 
 func matchesSentMail(m gmailMessage, r runRecord) bool {

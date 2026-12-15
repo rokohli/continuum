@@ -1641,3 +1641,335 @@ func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
 		t.Fatalf("expected latest standalone run status instead of earlier workflow, got %+v", latestStatus)
 	}
 }
+
+func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	ctx := t.Context()
+
+	var ghConn string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected') RETURNING id`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+	var calConn string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+
+	var calView struct {
+		State string
+		Ref   string `json:"provider_ref"`
+	}
+	var calDesc string
+	var ghIssueBody string
+	var commentID = 901
+	var ghCommentBody string
+	var wfDeleted bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas":
+			return respond(200, `{"full_name":"org/atlas","description":"Atlas repo","html_url":"https://github.com/org/atlas","updated_at":"2030-04-01T10:00:00Z"}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues":
+			return respond(200, `[{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":"Atlas release checklist","body":`+jsonString(ghIssueBody)+`}]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && (r.URL.Path == "/repos/org/atlas/issues/comments" || r.URL.Path == "/repos/org/atlas/pulls/comments"):
+			return respond(200, `[]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/commits":
+			return respond(200, `[]`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/7/comments"):
+			var reqBody struct{ Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			ghCommentBody = reqBody.Body
+			return respond(201, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/comments/901":
+			_ = commentID
+			return respond(200, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
+			var reqBody struct{ Title, Body string }
+			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
+			ghIssueBody = reqBody.Body
+			return respond(201, `{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":`+jsonString(reqBody.Title)+`,"body":`+jsonString(ghIssueBody)+`}`), nil
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/7"):
+			return respond(200, `{"id":307,"number":7,"state":"open","updated_at":"2030-04-01T10:00:00Z","html_url":"https://github.com/org/atlas/issues/7","title":"Atlas release checklist","body":`+jsonString(ghIssueBody)+`}`), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+			if strings.Contains(r.URL.RawQuery, "fields=accessRole") {
+				return respond(200, `{"accessRole":"owner"}`), nil
+			}
+			if calView.Ref == "" {
+				return respond(200, `{"items":[],"nextSyncToken":"sync-empty"}`), nil
+			}
+			return respond(200, `{"items":[{"id":`+jsonString(calView.Ref)+`,"status":"confirmed","summary":"Review Atlas","description":"Verify Atlas launch gates.","start":{"dateTime":"2030-04-04T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-04T15:30:00Z","timeZone":"UTC"}}],"nextSyncToken":"sync-cal-1"}`), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events"):
+			return f.provider(r)
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodDelete:
+			if strings.Contains(r.URL.Path, "evt-wf-404") {
+				wfDeleted = true
+			} else {
+				calDesc = "DELETED"
+			}
+			return respond(204, ""), nil
+		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && !strings.Contains(r.URL.Path, "/events?") && strings.Contains(r.URL.Path, "/events/"):
+			if strings.Contains(r.URL.RawQuery, "fields=") {
+				return respond(200, `{"accessRole":"owner"}`), nil
+			}
+			eventID := filepath.Base(r.URL.Path)
+			if eventID == "evt-wf-404" {
+				if wfDeleted {
+					return respond(404, `{"error":{"message":"Not Found"}}`), nil
+				}
+				return respond(200, `{"id":"evt-wf-404","status":"confirmed","summary":"WF Gone Event","start":{"dateTime":"2030-04-06T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-06T15:30:00Z","timeZone":"UTC"}}`), nil
+			}
+			if calDesc == "DELETED" {
+				return respond(200, `{"id":`+jsonString(eventID)+`,"status":"cancelled","htmlLink":"https://calendar.google.com/event?eid=`+eventID+`"}`), nil
+			}
+			return f.provider(r)
+		}
+		return f.provider(r)
+	})
+
+	// 1. Verified calendar.create ingests into sources + active memories using canonical "primary:<id>".
+	var calRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.create",
+		"payload": map[string]any{"title": "Review Atlas", "body": "Verify Atlas launch gates.", "start": "2030-04-04T15:00:00Z", "end": "2030-04-04T15:30:00Z", "timezone": "UTC"},
+	}, 201, &calRun)
+	f.user.call("POST", "runs/"+calRun.ID+"/approve", map[string]string{"hash": calRun.Hash}, 200, nil)
+	f.work()
+
+	f.user.call("GET", "runs/"+calRun.ID, nil, 200, &calView)
+	if calView.State != "verified" || calView.Ref == "" {
+		t.Fatalf("expected verified calendar.create run, got %+v", calView)
+	}
+	var srcCount, activeMemCount int
+	calRemote := "primary:" + calView.Ref
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&srcCount))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id=$3 AND m.invalidated_at IS NULL`, f.user.owner, calConn, calRemote).Scan(&activeMemCount))
+	if srcCount != 1 || activeMemCount != 1 {
+		t.Fatalf("expected 1 ingested calendar source and 1 active memory, got src=%d mem=%d", srcCount, activeMemCount)
+	}
+
+	// Real calendarConnector.sync on unchanged provider data must create zero duplicate sources or memory revisions.
+	calConnObj, err := f.a.loadConnection(ctx, f.user.owner, calConn)
+	f.check(err)
+	calBatch, err := f.a.connector("calendar").sync(ctx, calConnObj, "cal-tok")
+	f.check(err)
+	cfg, err := f.a.loadSettings(ctx, f.user.owner)
+	f.check(err)
+	tx, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx.Rollback(ctx)
+	for _, s := range calBatch.Sources {
+		f.check(ingestSyncedSource(ctx, tx, f.user.owner, calConn, "calendar", calConnObj.Config, cfg, s))
+	}
+	f.check(tx.Commit(ctx))
+	var totalCalMem int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&srcCount))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id=$3 AND m.invalidated_at IS NULL`, f.user.owner, calConn, calRemote).Scan(&activeMemCount))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&totalCalMem))
+	if srcCount != 1 || activeMemCount != 1 || totalCalMem != 1 {
+		t.Fatalf("periodic calendar sync duplicated source or memory: src=%d active=%d total=%d", srcCount, activeMemCount, totalCalMem)
+	}
+
+	// 2. Verified calendar.delete (cancelled status) updates the same source and invalidates the old derived assertion.
+	var delRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "calendar.delete",
+		"payload": map[string]any{"calendar": "primary", "eventId": calView.Ref, "title": "Review Atlas"},
+	}, 201, &delRun)
+	f.user.call("POST", "runs/"+delRun.ID+"/approve", map[string]string{"hash": delRun.Hash}, 200, nil)
+	f.work()
+	var cancelledTitle string
+	var invalidatedCount int
+	f.check(f.a.db.QueryRow(ctx, `SELECT title FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`, f.user.owner, calConn, calRemote).Scan(&cancelledTitle))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id=$3 AND m.invalidated_at IS NOT NULL AND m.superseded_by IS NOT NULL`, f.user.owner, calConn, calRemote).Scan(&invalidatedCount))
+	if cancelledTitle != "Cancelled calendar event" || invalidatedCount != 1 {
+		t.Fatalf("expected cancelled calendar source + invalidated prior memory, got title=%q invalidated=%d", cancelledTitle, invalidatedCount)
+	}
+
+	// 3. Verified github.issue ingests canonical "org/atlas#7" with real updated_at, deduplicates on unchanged connector sync, and supersedes on revision.
+	var ghRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "github.issue",
+		"payload": map[string]any{"repository": "org/atlas", "title": "Atlas release checklist", "body": "We decided to cut v1 on Friday."},
+	}, 201, &ghRun)
+	f.user.call("POST", "runs/"+ghRun.ID+"/approve", map[string]string{"hash": ghRun.Hash}, 200, nil)
+	f.work()
+
+	var ghSrcCount, ghTotalMem int
+	var ghOccurred time.Time
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*), min(occurred_at) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&ghSrcCount, &ghOccurred))
+	if ghSrcCount != 1 || ghOccurred.UTC().Format(time.RFC3339) != "2030-04-01T10:00:00Z" {
+		t.Fatalf("expected 1 ingested github issue with updated_at 2030-04-01T10:00:00Z, got count=%d at=%s", ghSrcCount, ghOccurred.UTC().Format(time.RFC3339))
+	}
+	ghConnObj, err := f.a.loadConnection(ctx, f.user.owner, ghConn)
+	f.check(err)
+	ghBatch, err := f.a.connector("github").sync(ctx, ghConnObj, "gh-tok")
+	f.check(err)
+	tx2, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx2.Rollback(ctx)
+	for _, s := range ghBatch.Sources {
+		f.check(ingestSyncedSource(ctx, tx2, f.user.owner, ghConn, "github", ghConnObj.Config, cfg, s))
+	}
+	f.check(tx2.Commit(ctx))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&ghTotalMem))
+	if ghTotalMem != 1 {
+		t.Fatalf("unchanged periodic github sync duplicated memory rows: %d", ghTotalMem)
+	}
+
+	ghIssueBody = "We decided to cut v2 next Tuesday."
+	ghBatch2, err := f.a.connector("github").sync(ctx, ghConnObj, "gh-tok")
+	f.check(err)
+	tx3, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx3.Rollback(ctx)
+	for _, s := range ghBatch2.Sources {
+		f.check(ingestSyncedSource(ctx, tx3, f.user.owner, ghConn, "github", ghConnObj.Config, cfg, s))
+	}
+	f.check(tx3.Commit(ctx))
+	var activeStmt string
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*), coalesce(max(m.statement) FILTER (WHERE m.invalidated_at IS NULL),'')
+ FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE s.owner=$1 AND s.connection=$2 AND s.remote_id='org/atlas#7'`, f.user.owner, ghConn).Scan(&srcCount, &activeStmt))
+	if !strings.Contains(activeStmt, "v2 next Tuesday") || strings.Contains(activeStmt, "v1 on Friday") {
+		t.Fatalf("expected updated issue revision to supersede old assertion, got %q (count=%d)", activeStmt, srcCount)
+	}
+
+	// 4. Connection exclusions block verified receipt ingestion into sources and memories.
+	_, err = f.a.db.Exec(ctx, `UPDATE connections SET config='{"selected":["org/atlas"],"exclude":["confidential-term"]}'::jsonb WHERE owner=$1 AND id=$2`, f.user.owner, ghConn)
+	f.check(err)
+	var commentRun struct{ ID, Hash string }
+	f.user.call("POST", "runs", map[string]any{
+		"tool":    "github.comment",
+		"payload": map[string]any{"repository": "org/atlas", "number": "7", "body": "We decided confidential-term stays private."},
+	}, 201, &commentRun)
+	f.user.call("POST", "runs/"+commentRun.ID+"/approve", map[string]string{"hash": commentRun.Hash}, 200, nil)
+	f.work()
+	var commentView struct{ State string }
+	f.user.call("GET", "runs/"+commentRun.ID, nil, 200, &commentView)
+	var excludedSrc int
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='org/atlas:/issues/comments:901'`, f.user.owner, ghConn).Scan(&excludedSrc))
+	if commentView.State != "verified" || excludedSrc != 0 {
+		t.Fatalf("expected verified excluded comment not to ingest into sources, got state=%s count=%d", commentView.State, excludedSrc)
+	}
+
+	// 5. Multi-step workflow deleting its own bound Calendar source on 404 preserves a tombstone & lets subsequent steps run.
+	tx4, err := f.a.db.Begin(ctx)
+	f.check(err)
+	defer tx4.Rollback(ctx)
+	goneAt, _ := time.Parse(time.RFC3339, "2030-04-06T15:00:00Z")
+	f.check(ingest(ctx, tx4, f.user.owner, calConn, "calendar", "UTC", source{
+		ID: "primary:evt-wf-404", Kind: "event", Title: "WF Gone Event", Body: "Cancel then archive.", At: goneAt,
+		Meta: metadata{Calendar: "primary", State: "confirmed", Start: "2030-04-06T15:00:00Z", End: "2030-04-06T15:30:00Z"},
+	}))
+	f.check(tx4.Commit(ctx))
+	var wfSourceID string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-wf-404'`, f.user.owner, calConn).Scan(&wfSourceID))
+	wfPlan := f.request(workflowInput{
+		Goal:   "Cancel event and record local note",
+		Source: wfSourceID,
+		Steps: []workflowStepInput{
+			{Tool: "calendar.delete", Payload: action{Calendar: "primary", EventID: "evt-wf-404", Title: "WF Gone Event"}},
+			documentStep("file.create", "work/cancel-note.md", "Cancelled evt-wf-404."),
+		},
+	})
+	f.decide(wfPlan, "approve", 200)
+	f.work()
+	f.work()
+	f.load(wfPlan, "completed", "verified", "verified")
+	var goneTitle string
+	var goneInvalidated int
+	f.check(f.a.db.QueryRow(ctx, `SELECT title FROM sources WHERE owner=$1 AND id=$2`, f.user.owner, wfSourceID).Scan(&goneTitle))
+	f.check(f.a.db.QueryRow(ctx, `SELECT count(*) FROM memories WHERE owner=$1 AND source=$2 AND invalidated_at IS NOT NULL AND superseded_by IS NOT NULL`, f.user.owner, wfSourceID).Scan(&goneInvalidated))
+	if goneTitle != "Cancelled calendar event" || goneInvalidated != 1 {
+		t.Fatalf("expected 404 deletion tombstone + invalidated memory, got title=%q invalidated=%d", goneTitle, goneInvalidated)
+	}
+}
+
+func TestProactiveConflictWorkflowChecksRelatedAfterReceiptMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mutateRelated bool
+	}{
+		{"unchanged", false},
+		{"mutated", true},
+	} {
+		mutateRelated := tc.mutateRelated
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPersonalFixture(t)
+			f.deferProviderSync()
+			ctx := t.Context()
+
+			var calConn string
+			f.check(f.a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
+			var wfDeleted bool
+			f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com" {
+					if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "evt-primary") {
+						wfDeleted = true
+						return respond(204, ""), nil
+					}
+					if r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "fields=accessRole") {
+						return respond(200, `{"accessRole":"owner"}`), nil
+					}
+					if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/events/evt-primary") {
+						if wfDeleted {
+							return respond(404, `{"error":{"message":"Not Found"}}`), nil
+						}
+						return respond(200, `{"id":"evt-primary","status":"confirmed","summary":"Primary Event","start":{"dateTime":"2030-04-06T15:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2030-04-06T15:30:00Z","timeZone":"UTC"}}`), nil
+					}
+				}
+				return f.provider(r)
+			})
+
+			at := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+			tx, err := f.a.db.Begin(ctx)
+			f.check(err)
+			defer tx.Rollback(ctx)
+			f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
+				ID: "primary:evt-primary", Kind: "event", Title: "Primary Event", Body: "Primary conflict.", At: at,
+				Meta: metadata{Calendar: "primary", State: "confirmed", Start: at.Format(time.RFC3339), End: at.Add(30 * time.Minute).Format(time.RFC3339)},
+			}))
+			f.check(ingest(ctx, tx, f.user.owner, calConn, "calendar", "UTC", source{
+				ID: "primary:evt-related", Kind: "event", Title: "Related Event", Body: "Other event.", At: at,
+				Meta: metadata{Calendar: "primary", State: "confirmed", Start: at.Format(time.RFC3339), End: at.Add(30 * time.Minute).Format(time.RFC3339)},
+			}))
+			f.check(tx.Commit(ctx))
+
+			var srcID, srcHash, relID, relHash string
+			f.check(f.a.db.QueryRow(ctx, `SELECT id, content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-primary'`, f.user.owner, calConn).Scan(&srcID, &srcHash))
+			f.check(f.a.db.QueryRow(ctx, `SELECT id, content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id='primary:evt-related'`, f.user.owner, calConn).Scan(&relID, &relHash))
+
+			wfPlan := f.request(workflowInput{
+				Goal:   "Resolve calendar conflict",
+				Source: srcID,
+				Steps: []workflowStepInput{
+					{Tool: "calendar.delete", Payload: action{Calendar: "primary", EventID: "evt-primary", Title: "Primary Event"}},
+					documentStep("file.create", "work/conflict-resolved.md", "Resolved conflict."),
+				},
+			})
+			_, err = f.a.db.Exec(ctx, `INSERT INTO proactive_monitor(owner, config)
+ VALUES($1, '{"enabled":true,"confidence":1,"sources":["calendar","files","gmail","github","tasks"]}'::jsonb)
+ ON CONFLICT(owner) DO UPDATE SET config=excluded.config`, f.user.owner)
+			f.check(err)
+			_, err = f.a.db.Exec(ctx, `INSERT INTO proactive_suggestions(owner, key, provider, source, related, source_hash, related_hash, reason, confidence, due_at, observed_at, workflow)
+ VALUES($1, 'cal-conflict-1', 'calendar', $2::uuid, $3::uuid, $4, $5, 'calendar_conflict', 80, $6, now(), $7::uuid)`,
+				f.user.owner, srcID, relID, srcHash, relHash, at, wfPlan.ID)
+			f.check(err)
+
+			f.decide(wfPlan, "approve", 200)
+			f.work()
+			if mutateRelated {
+				_, err = f.a.db.Exec(ctx, `UPDATE sources SET suppressed=true WHERE owner=$1 AND id=$2::uuid`, f.user.owner, relID)
+				f.check(err)
+				f.work()
+				f.load(wfPlan, "partially_completed", "verified", "failed")
+				return
+			}
+			f.work()
+			f.load(wfPlan, "completed", "verified", "verified")
+		})
+	}
+}
