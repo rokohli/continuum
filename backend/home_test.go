@@ -810,6 +810,45 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 	if !multiReply.Question || len(searchPrompts) < 2 || strings.Contains(searchPrompts[1], "Gamma release deadline") {
 		t.Fatalf("expected multi-project search to return scope clarification without leaking Gamma: reply=%+v prompts=%v", multiReply, searchPrompts)
 	}
+
+	// Explicit creation commands mentioning action words inside the reminder text must still succeed.
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			return homeModelResponse(`{"use":"task","text":"Finish the onboarding task"}`), nil
+		default:
+			return nil, nil
+		}
+	})
+	createVerbInTitle := f.home(homeInput{Thread: "new", Message: "Create a reminder to finish the onboarding task"})
+	if createVerbInTitle.TaskTitle != "Finish the onboarding task" {
+		t.Fatalf("expected explicit create phrasing to bypass update guard, got %+v", createVerbInTitle)
+	}
+
+	// Projectless next-item work lookup must skip blocked tasks and populate reply.Work for the actionable item.
+	depBlocker := ""
+	blockedChild := ""
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,kind,status,origin,priority) VALUES($1,'Dep root','general','open','manual',2) RETURNING id`, f.user.owner).Scan(&depBlocker))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,kind,status,origin,priority) VALUES($1,'Blocked priority one','general','open','manual',1) RETURNING id`, f.user.owner).Scan(&blockedChild))
+	_, err = f.a.db.Exec(ctx, `INSERT INTO task_dependencies(owner,task,dependency) VALUES($1,$2,$3)`, f.user.owner, blockedChild, depBlocker)
+	f.check(err)
+	nextProjectless, err := f.a.findWork(ctx, f.user.owner, "", "Blocked priority one", true)
+	f.check(err)
+	if len(nextProjectless.Items) != 0 || nextProjectless.Work != nil {
+		t.Fatalf("expected blocked task excluded from projectless next selection, got %+v", nextProjectless)
+	}
+	nextActionable, err := f.a.findWork(ctx, f.user.owner, "", "Dep root", true)
+	f.check(err)
+	if nextActionable.Work == nil || nextActionable.Work.Task != depBlocker || len(nextActionable.Items) != 1 {
+		t.Fatalf("expected unblocked task selected with Work populated on projectless next lookup, got %+v", nextActionable)
+	}
 }
 
 func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {

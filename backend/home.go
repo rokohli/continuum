@@ -333,6 +333,8 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 				msg := "Duplicate " + choice.Use + " call ignored: its output is already in toolResults. Use toolResults now to pick the next capability or finish with answer."
 				if choice.Use == "search" {
 					msg = `Duplicate search ignored: results are already in toolResults. Finish now with {"use":"answer","text":...,"sources":[<id from results>]}.`
+				} else if choice.Use == "work" {
+					msg = `Duplicate work lookup ignored: matching items are already in toolResults. Copy items[0].task (UUID) into {"use":"run","tool":"task.update","task":"<UUID>","payload":{"status":...,"body":...}} or finish with answer/show.`
 				}
 				observations = append(observations, homeObservation{choice.Use, map[string]string{"error": msg}})
 				continue
@@ -785,12 +787,12 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		}
 	}
 	return map[string]any{
-		"search":         "Retrieve indexed memory across sources using query, optional project and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor). Includes coding-agent handoffs and decisions. Returns source IDs and excerpts.",
+		"search":         "Search indexed decisions, issues, notes, emails, files, and coding-agent handoffs across sources using query, optional project, and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor). Returns source IDs and excerpts.",
 		"read":           "Read the current content of an authorized local document by path.",
 		"project_review": "Review unfinished project work and linked evidence, prepare a checklist update, and schedule a work block using optional project, checklist, calendarTiming, and text (goal).",
 		"agenda":         "Check selected calendars using period (today, tomorrow, this week, next week, next 7 days).",
 		"work":           `Look up existing tracked tasks by query (title words) or optional project (use period next for the next open item). Use work FIRST before checking, marking, blocking, completing, reopening, or updating any task; returns item.task UUID.`,
-		"recap":          "Retrieve verified workflow history and recent coding-agent handoffs or coding runs using project.",
+		"recap":          "Retrieve executed Continuum workflow history and recent coding runs for a project.",
 		"status":         "Check the verified or pending outcome of the workflow discussed in this conversation.",
 		"calculate":      "Compute exact arithmetic using operation (add, subtract, multiply or divide), left and right decimal strings.",
 		"show":           "Display an already-fetched agenda, work, recap, or status entry by its 1-based position in toolResults (never use when toolResults is empty and never use for search results).",
@@ -934,19 +936,18 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if title == "" || len(title) > 240 {
 			return nil, nil, "Provide a task title of up to 240 bytes."
 		}
-		if !slices.ContainsFunc(observations, func(o homeObservation) bool { return o.Capability == "work" }) {
+		if !slices.ContainsFunc(observations, func(o homeObservation) bool { return o.Capability == "work" }) &&
+			!homeTaskCreateRE.MatchString(in.Message) {
 			if homeTaskUpdateRE.MatchString(in.Message) {
 				return nil, nil, `Do not repeat "task" for a status change. Call {"use":"work","query":...} to get the item.task UUID, then use "run" with tool="task.update".`
 			}
-			if !homeTaskCreateRE.MatchString(in.Message) {
-				projectFilter := ""
-				if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 {
-					projectFilter = scope.Projects[0].Name
-				}
-				var exists bool
-				if err := a.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=$1 AND lower(title)=lower($2) AND status NOT IN ('completed','dismissed') AND ($3='' OR lower(project)=lower($3)))`, owner, title, projectFilter).Scan(&exists); err == nil && exists {
-					return nil, nil, `Do not repeat "task": an active record matches "` + title + `". Call {"use":"work","query":...} to get its item.task UUID, then use "run" with tool="task.update".`
-				}
+			projectFilter := ""
+			if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 {
+				projectFilter = scope.Projects[0].Name
+			}
+			var exists bool
+			if err := a.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=$1 AND lower(title)=lower($2) AND status NOT IN ('completed','dismissed') AND ($3='' OR lower(project)=lower($3)))`, owner, title, projectFilter).Scan(&exists); err == nil && exists {
+				return nil, nil, `Do not repeat "task": an active record matches "` + title + `". Call {"use":"work","query":...} to get its item.task UUID, then use "run" with tool="task.update".`
 			}
 		}
 		reply.TaskTitle = title
@@ -1232,7 +1233,7 @@ func homeReadResult(result assistantReply, present bool) (any, *homeReply, strin
 var homeDecimal = regexp.MustCompile(`^-?[0-9]{1,15}(\.[0-9]{1,9})?$`)
 var homeCalendarCheckRE = regexp.MustCompile(`(?i)\b(check|see|look\s+at|what'?s\s+on|show|view|review)\b.*\b(calendar|schedule|agenda|week|tomorrow|today)\b|\b(calendar|schedule|agenda)\b.*\b(this\s+week|for\s+the\s+week|today|tomorrow)\b`)
 var homeTaskUpdateRE = regexp.MustCompile(`(?i)\b(mark|update|complete|finish|close|block|reopen|dismiss)\b.*\b(task|reminder|item)\b|\b(task|reminder)\b.*\b(as\s+(?:blocked|completed|done|open|dismissed)|blocked|completed|reopened|dismissed)\b`)
-var homeTaskCreateRE = regexp.MustCompile(`(?i)\b(create|add|new|another|remind)\b`)
+var homeTaskCreateRE = regexp.MustCompile(`(?i)(?:^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:create|add|make|remind\s+me)\b|\b(?:create|add|make)\s+(?:a|an|another|new)\s+(?:task|reminder|to-?do|item)\b)`)
 
 func homeCalculate(operation, left, right string) (string, error) {
 	if !homeDecimal.MatchString(left) || !homeDecimal.MatchString(right) {
