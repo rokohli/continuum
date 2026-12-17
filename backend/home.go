@@ -960,7 +960,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			if err != nil {
 				return nil, nil, "Project context is temporarily unavailable."
 			}
-			if scope.Ambiguous && len(scope.Projects) > 1 {
+			if len(scope.Projects) > 1 {
 				return scope, nil, ""
 			}
 			if len(scope.Projects) == 1 && !scope.Ambiguous {

@@ -775,6 +775,41 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 	if len(scoped.Items) != 0 {
 		t.Fatalf("expected explicit project constraint preserved when query mismatches inside project, got %+v", scoped.Items)
 	}
+
+	// Preserve multi-project scope context on search rather than broadening account-wide.
+	evidenceCorpus(t, f.a, f.user, []evidenceFixture{
+		{"Atlas", "Atlas notes", "Atlas note", "user", "chatgpt", time.Now().UTC()},
+		{"Beta", "Beta notes", "Beta note", "user", "chatgpt", time.Now().UTC()},
+		{"Gamma", "Gamma secret", "Gamma release deadline is May 5.", "user", "chatgpt", time.Now().UTC()},
+	})
+	var searchPrompts []string
+	var multiCalls int
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			multiCalls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			searchPrompts = append(searchPrompts, req.Messages[len(req.Messages)-1].Content)
+			if multiCalls == 1 {
+				return homeModelResponse(`{"use":"search","query":"release deadline","project":"Atlas and Beta"}`), nil
+			}
+			return homeModelResponse(`{"use":"clarify","text":"Did you mean Atlas or Beta?"}`), nil
+		default:
+			return nil, nil
+		}
+	})
+	multiReply := f.home(homeInput{Thread: "new", Message: "What is the release deadline for Atlas and Beta?"})
+	if !multiReply.Question || len(searchPrompts) < 2 || strings.Contains(searchPrompts[1], "Gamma release deadline") {
+		t.Fatalf("expected multi-project search to return scope clarification without leaking Gamma: reply=%+v prompts=%v", multiReply, searchPrompts)
+	}
 }
 
 func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
