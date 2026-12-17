@@ -448,13 +448,15 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 	if err != nil {
 		return reply, err
 	}
-	if len(items) == 0 && len(scope.Projects) == 0 && !next {
-		searchTerm := query
-		if searchTerm == "" {
-			searchTerm = name
+	if len(items) == 0 && len(scope.Projects) == 0 && !next && query == "" {
+		var knownProject bool
+		if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE owner=$1 AND lower(project)=lower($2))`, owner, name).Scan(&knownProject); err != nil {
+			return reply, err
 		}
-		if fallback, fbErr := a.findWork(ctx, owner, "", searchTerm, false); fbErr == nil && len(fallback.Items) > 0 {
-			return fallback, nil
+		if !knownProject {
+			if fallback, fbErr := a.findWork(ctx, owner, "", name, false); fbErr == nil && len(fallback.Items) > 0 {
+				return fallback, nil
+			}
 		}
 	}
 	if !scope.Ambiguous {

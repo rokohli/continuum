@@ -743,6 +743,17 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 	if newTaskReply.TaskTitle != "Order spare bench sensor" {
 		t.Fatalf("expected genuine new task confirmation button, got %+v", newTaskReply)
 	}
+
+	// Preserve explicit task-label project scope during query lookup (do not broaden to unrelated projects).
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,project,kind,status,origin)
+ VALUES($1,'Sensor swap','Atlas','general','open','manual') RETURNING id`, f.user.owner).Scan(new(string)))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,project,kind,status,origin)
+ VALUES($1,'Prepare release','Beta','general','open','manual') RETURNING id`, f.user.owner).Scan(new(string)))
+	scoped, err := f.a.findWork(ctx, f.user.owner, "Atlas", "Prepare release", false)
+	f.check(err)
+	if len(scoped.Items) != 0 {
+		t.Fatalf("expected explicit project constraint preserved when query mismatches inside project, got %+v", scoped.Items)
+	}
 }
 
 func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
