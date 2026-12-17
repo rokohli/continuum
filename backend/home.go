@@ -935,12 +935,18 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return nil, nil, "Provide a task title of up to 240 bytes."
 		}
 		if !slices.ContainsFunc(observations, func(o homeObservation) bool { return o.Capability == "work" }) {
-			var exists bool
-			if err := a.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=$1 AND lower(title)=lower($2))`, owner, title).Scan(&exists); err == nil && exists {
-				return nil, nil, `Do not repeat "task": an existing record matches "` + title + `". Call {"use":"work","query":...} to get its item.task UUID, then use "run" with tool="task.update".`
-			}
 			if homeTaskUpdateRE.MatchString(in.Message) {
 				return nil, nil, `Do not repeat "task" for a status change. Call {"use":"work","query":...} to get the item.task UUID, then use "run" with tool="task.update".`
+			}
+			if !homeTaskCreateRE.MatchString(in.Message) {
+				projectFilter := ""
+				if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 {
+					projectFilter = scope.Projects[0].Name
+				}
+				var exists bool
+				if err := a.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=$1 AND lower(title)=lower($2) AND status NOT IN ('completed','dismissed') AND ($3='' OR lower(project)=lower($3)))`, owner, title, projectFilter).Scan(&exists); err == nil && exists {
+					return nil, nil, `Do not repeat "task": an active record matches "` + title + `". Call {"use":"work","query":...} to get its item.task UUID, then use "run" with tool="task.update".`
+				}
 			}
 		}
 		reply.TaskTitle = title
@@ -1225,7 +1231,8 @@ func homeReadResult(result assistantReply, present bool) (any, *homeReply, strin
 
 var homeDecimal = regexp.MustCompile(`^-?[0-9]{1,15}(\.[0-9]{1,9})?$`)
 var homeCalendarCheckRE = regexp.MustCompile(`(?i)\b(check|see|look\s+at|what'?s\s+on|show|view|review)\b.*\b(calendar|schedule|agenda|week|tomorrow|today)\b|\b(calendar|schedule|agenda)\b.*\b(this\s+week|for\s+the\s+week|today|tomorrow)\b`)
-var homeTaskUpdateRE = regexp.MustCompile(`(?i)\b(mark|update|complete|finish|close|block|reopen|dismiss)\b.*\btask\b|\btask\b.*\b(as\s+(?:blocked|completed|done|open|dismissed)|blocked|completed|reopened|dismissed)\b`)
+var homeTaskUpdateRE = regexp.MustCompile(`(?i)\b(mark|update|complete|finish|close|block|reopen|dismiss)\b.*\b(task|reminder|item)\b|\b(task|reminder)\b.*\b(as\s+(?:blocked|completed|done|open|dismissed)|blocked|completed|reopened|dismissed)\b`)
+var homeTaskCreateRE = regexp.MustCompile(`(?i)\b(create|add|new|another|remind)\b`)
 
 func homeCalculate(operation, left, right string) (string, error) {
 	if !homeDecimal.MatchString(left) || !homeDecimal.MatchString(right) {

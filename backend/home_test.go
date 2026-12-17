@@ -706,7 +706,7 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 				seenEmptyShowErr = strings.Contains(last, "toolResults is empty")
 				return homeModelResponse(`{"use":"task","text":"Calibrate tide pressure gauge"}`), nil
 			case 3:
-				seenTaskExistsErr = strings.Contains(last, "an existing record matches")
+				seenTaskExistsErr = strings.Contains(last, "for a status change")
 				return homeModelResponse(`{"use":"work","query":"tide pressure"}`), nil
 			case 4:
 				if !strings.Contains(last, taskID) {
@@ -725,8 +725,10 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 					},
 				})
 				return homeModelResponse(string(out)), nil
-			default:
+			case 6:
 				return homeModelResponse(`{"use":"task","text":"Order spare bench sensor"}`), nil
+			default:
+				return homeModelResponse(`{"use":"task","text":"Submit timesheet"}`), nil
 			}
 		default:
 			return nil, nil
@@ -742,6 +744,25 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 	newTaskReply := f.home(homeInput{Thread: "new", Message: "Add a reminder to order spare bench sensor"})
 	if newTaskReply.TaskTitle != "Order spare bench sensor" {
 		t.Fatalf("expected genuine new task confirmation button, got %+v", newTaskReply)
+	}
+
+	// Preserve explicit task creation even when a completed task with the same title exists, and allow explicit query lookups to find completed tasks.
+	var completedID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,project,kind,status,origin)
+ VALUES($1,'Submit timesheet','Atlas','general','completed','manual') RETURNING id`, f.user.owner).Scan(&completedID))
+	duplicateCreate := f.home(homeInput{Thread: "new", Message: "Create another Submit timesheet reminder"})
+	if duplicateCreate.TaskTitle != "Submit timesheet" {
+		t.Fatalf("expected explicit create request allowed alongside existing completed title, got %+v", duplicateCreate)
+	}
+	reopenLookup, err := f.a.findWork(ctx, f.user.owner, "", "Submit timesheet", false)
+	f.check(err)
+	if len(reopenLookup.Items) != 1 || reopenLookup.Items[0].Task != completedID {
+		t.Fatalf("expected explicit query lookup to return completed task %s, got %+v", completedID, reopenLookup.Items)
+	}
+	projectReopenLookup, err := f.a.findWork(ctx, f.user.owner, "Atlas", "Submit timesheet", false)
+	f.check(err)
+	if len(projectReopenLookup.Items) != 1 || projectReopenLookup.Items[0].Task != completedID {
+		t.Fatalf("expected project-scoped query lookup to return completed task %s, got %+v", completedID, projectReopenLookup.Items)
 	}
 
 	// Preserve explicit task-label project scope during query lookup (do not broaden to unrelated projects).

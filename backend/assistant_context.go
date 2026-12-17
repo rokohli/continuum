@@ -357,11 +357,11 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 		rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,
  EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
  WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_blocker
- FROM tasks t WHERE t.owner=$1 AND t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested')
+ FROM tasks t WHERE t.owner=$1 AND (t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested') OR ($3 AND t.status IN ('completed','dismissed')))
  AND NOT `+unqualifiedMailSuggestion+`
  AND ($2='' OR strpos(lower(t.title),lower($2))>0 OR strpos(lower(t.description),lower($2))>0)
- ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 ELSE 4 END,
- t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 6`, owner, query)
+ ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 6`, owner, query, query != "" && !next)
 		if err != nil {
 			return assistantReply{}, err
 		}
@@ -431,7 +431,7 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,
  EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
  WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_blocker
- FROM tasks t WHERE t.owner=$1 AND t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested')
+ FROM tasks t WHERE t.owner=$1 AND (t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested') OR ($4<>'' AND NOT $5 AND t.status IN ('completed','dismissed')))
  AND NOT `+unqualifiedMailSuggestion+`
  AND ($4='' OR strpos(lower(t.title),lower($4))>0 OR strpos(lower(t.description),lower($4))>0)
  AND (lower(t.project)=ANY($2::text[]) OR EXISTS(
@@ -439,7 +439,7 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
  WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND `+activeRelationship+` AND x.entity::text=ANY($3::text[])))
  ORDER BY (t.origin IN ('github','demo') AND $5),has_blocker,
- CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 ELSE 4 END,
+ CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
  t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), query, next)
 	if err != nil {
 		return reply, err
