@@ -25,7 +25,7 @@ const outcomeLabels:Record<string,string> = {
   patchUnavailable:"Suggested changes",
 };
 const confirmations:Record<string,string> = {
-  "github.issue":"Issue confirmed on GitHub.", "github.comment":"Comment confirmed on GitHub.",
+  "github.issue":"Issue confirmed on GitHub.", "github.issue.update":"Issue update confirmed on GitHub.", "github.comment":"Comment confirmed on GitHub.",
 };
 function calendarTime(value:string,timezone?:string) {
   try {
@@ -56,9 +56,9 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   const extraFields=(["agent","model","fallbackAgent","fallbackModel","projectContext","minutes","prompt"] as const)
     .filter(field=>p[field]!==undefined);
   const target = p.file ? (p.file.displayPath ?? p.file.path) + ((p.file.displayDestination || p.file.destination) ? " → " + (p.file.displayDestination || p.file.destination) : "")
-    : (step.tool === "calendar.create" || step.tool === "calendar.delete") ? p.title
+    : (step.tool === "calendar.create" || step.tool === "calendar.update" || step.tool === "calendar.delete") ? p.title
     : (step.tool === "email.draft" || step.tool === "email.send") ? p.subject
-    : (step.tool === "github.issue" || step.tool === "github.comment") && p.repository ? p.repository + (p.number ? " #" + p.number : "") + (p.title ? " · " + p.title : "")
+    : (step.tool === "github.issue" || step.tool === "github.issue.update" || step.tool === "github.comment") && p.repository ? p.repository + (p.number ? " #" + p.number : "") + (p.title ? " · " + p.title : "")
     : step.tool === "coding.run" && p.repository ? p.repository + (p.intent ? " · " + pretty(p.intent) : "") + (p.agent ? " · " + p.agent : "")
     : "";
   return <li className="chat-step">
@@ -67,10 +67,10 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
       {target&&<strong>{target}</strong>}
       {showState && <>{" "}<small className="chat-step-state">{actionStatus(step.state)}</small></>}
     </div>
-    {(step.tool === "calendar.create" || step.tool === "calendar.delete") && <p className="chat-step-meta">
+    {(step.tool === "calendar.create" || step.tool === "calendar.update" || step.tool === "calendar.delete") && <p className="chat-step-meta">
       {calName}
       {p.start && <> · <time dateTime={p.start}>{calendarTime(p.start,p.timezone)}</time>{p.end && <> – <time dateTime={p.end}>{endTime(p.end,p.timezone)}</time></>}</>}
-      {step.tool === "calendar.create" && !!p.attendees?.length && <> · Attendees: {p.attendees.join(", ")}</>}
+      {(step.tool === "calendar.create" || step.tool === "calendar.update") && !!p.attendees?.length && <> · Attendees: {p.attendees.join(", ")}</>}
     </p>}
     {(step.tool === "email.draft" || step.tool === "email.send") && <p className="chat-step-meta">
       To {p.to}
@@ -186,17 +186,17 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
         </>}
         {step.tool==="email.draft"&&<p>Gmail will save this message as a draft.</p>}
         <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")).map(([key,value])=><div key={key}>
-          <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="github.issue"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
+          <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="github.issue"||step.tool==="github.issue.update"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
           <dd className="preline">{key==="status"||key==="intent"?pretty(valueText(value)):valueText(value)}</dd></div>)}
-          {(step.tool==="calendar.create"||step.tool==="calendar.delete")&&<>
+          {(step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="calendar.delete")&&<>
             <div><dt>Calendar</dt><dd>{!step.payload.calendar||step.payload.calendar==="primary"?"Primary calendar":step.payload.calendar}</dd></div>
             {step.payload.start&&<div><dt>Starts</dt><dd><time dateTime={step.payload.start}>{calendarTime(step.payload.start,step.payload.timezone)}</time></dd></div>}
             {step.payload.end&&<div><dt>Ends</dt><dd><time dateTime={step.payload.end}>{calendarTime(step.payload.end,step.payload.timezone)}</time></dd></div>}
-            {step.tool==="calendar.create"&&<>
+            {(step.tool==="calendar.create"||step.tool==="calendar.update")&&<>
               <div><dt>Attendees</dt><dd>{step.payload.attendees?.join(", ")||"None"}</dd></div>
               <div><dt>Notifications</dt><dd>{step.payload.attendees?.length?"Google Calendar will notify the listed attendees.":"No attendee notifications"}</dd></div>
             </>}
-            {step.tool==="calendar.delete"&&step.payload.eventId&&<div><dt>Event ID</dt><dd><code>{step.payload.eventId}</code></dd></div>}
+            {(step.tool==="calendar.delete"||step.tool==="calendar.update")&&step.payload.eventId&&<div><dt>Event ID</dt><dd><code>{step.payload.eventId}</code></dd></div>}
           </>}
         </dl>
         {step.payload.thread&&<p>Gmail will place this message in the <a href={safeLink("https://mail.google.com/mail/u/"+encodeURIComponent(step.account||"0")+"/#all/"+encodeURIComponent(step.payload.thread))}>original conversation</a>.</p>}
@@ -230,7 +230,7 @@ function ActionOutcome({step}:{step:ReviewedStep}) {
 function destination(step:ReviewedStep) {
   const p=step.payload;
   if(p.file)return actionLabel(step.tool)+" · "+(p.file.displayPath??p.file.path);
-  if(step.tool==="calendar.create"||step.tool==="calendar.delete")return actionLabel(step.tool)+" · "+(p.title??"Calendar");
+  if(step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="calendar.delete")return actionLabel(step.tool)+" · "+(p.title??"Calendar");
   if(p.repository)return actionLabel(step.tool)+" · "+p.repository+(p.number?" #"+p.number:"");
   if(p.to)return actionLabel(step.tool)+" · "+p.to;
   return actionLabel(step.tool);

@@ -67,7 +67,7 @@ func policyAllowsStep(policy, tool string) bool {
 	case "local":
 		return isLocalPolicyTool(tool)
 	case "full":
-		return isLocalPolicyTool(tool) || tool == "calendar.create" || tool == "calendar.delete" || tool == "github.issue" || tool == "github.comment" || tool == "email.send" || tool == "coding.run"
+		return isLocalPolicyTool(tool) || tool == "calendar.create" || tool == "calendar.update" || tool == "calendar.delete" || tool == "github.issue" || tool == "github.issue.update" || tool == "github.comment" || tool == "email.send" || tool == "coding.run"
 	default:
 		return false
 	}

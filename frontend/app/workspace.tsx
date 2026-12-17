@@ -610,8 +610,10 @@ const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
   "email.draft":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
   "email.send":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
   "calendar.create":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
+  "calendar.update":[["title","Event title"],["calendar","Calendar ID"],["eventId","Event ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
   "calendar.delete":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["eventId","Event ID"]],
   "github.issue":[["repository","Repository (owner/name)"],["title","Issue title"],["body","Description",true]],
+  "github.issue.update":[["repository","Repository (owner/name)"],["number","Issue number"],["status","State (open or closed)"],["title","Issue title"],["body","Description",true]],
   "github.comment":[["repository","Repository (owner/name)"],["number","Issue or PR number"],["body","Comment",true]],
   "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (defaults to the runner’s registered commit)"],["prompt","Task instructions",true]],
 };
@@ -626,6 +628,10 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
     const payload={...preview.data.payload};
     for(const [field] of actionFields[actual]){
       const value=String(data.get(field)??"");
+      if(field==="attendees"&&actual==="calendar.update"&&!value.trim()&&!preview.data.payload.attendees?.length){
+        delete payload.attendees;
+        continue;
+      }
       Object.assign(payload,{[field]:field==="attendees"?value.split(",").map(s=>s.trim()).filter(Boolean):value});
     }
     setBusy(true);setError("");
@@ -644,6 +650,8 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
         {actionFields[actual].map(([field,label,long])=>{
           const raw=preview.data.payload[field];const value=Array.isArray(raw)?raw.join(", "):String(raw??"");
           if(field==="repository"&&parentRun)return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
+          if(field==="status"&&actual==="github.issue.update")return <Choices key={field} label={label} name={field} defaultValue={value}
+            options={[["","Unchanged"],["open","Open"],["closed","Closed"]]}/>;
           if(field==="status")return <Choices key={field} label={label} name={field} defaultValue={value}
             options={statuses.filter(status=>status!=="suggested").map(status=>[status,pretty(status)])}/>;
           if(field==="agent")return <Choices key={field} label={label} name={field} defaultValue={value||"codex"}

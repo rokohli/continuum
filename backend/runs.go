@@ -55,6 +55,7 @@ type action struct {
 	Prompt         string          `json:"prompt,omitempty"`
 	Base           string          `json:"base,omitempty"`
 	Minutes        int             `json:"minutes,omitempty"`
+	Expected       string          `json:"expected,omitempty"`
 	File           *fileAction     `json:"file,omitempty"`
 	Settings       *settingsAction `json:"settings,omitempty"`
 }
@@ -72,10 +73,12 @@ var toolRegistry = map[string]toolSpec{
 	"settings.update": {"", "", "Update safe Continuum preferences"},
 	"email.draft":     {"gmail", gmailCompose, "Save one draft in Gmail"},
 	"email.send":      {"gmail", gmailSend, "Send one email"},
-	"calendar.create": {"calendar", calendarWrite, "Create one event and notify listed attendees"},
-	"calendar.delete": {"calendar", calendarWrite, "Delete one Calendar event"},
-	"github.issue":    {"github", "", "Create one GitHub issue"},
-	"github.comment":  {"github", "", "Post one GitHub comment"},
+	"calendar.create":     {"calendar", calendarWrite, "Create one event and notify listed attendees"},
+	"calendar.update":     {"calendar", calendarWrite, "Reschedule or update one Calendar event"},
+	"calendar.delete":     {"calendar", calendarWrite, "Delete one Calendar event"},
+	"github.issue":        {"github", "", "Create one GitHub issue"},
+	"github.issue.update": {"github", "", "Update or close one GitHub issue"},
+	"github.comment":      {"github", "", "Post one GitHub comment"},
 	"coding.run":      {"", "", "Delegate a technical task to the selected coding agent"},
 	"file.create":     {"files", "", "Create a text document"},
 	"file.edit":       {"files", "", "Apply reviewed text edits"},
@@ -113,6 +116,30 @@ func calendarTimesUsable(p action) bool {
 	return startOffset == expectedStart && endOffset == expectedEnd
 }
 
+func validateCalendarFields(p action, requireFutureStart bool) bool {
+	start, e1 := time.Parse(time.RFC3339, p.Start)
+	end, e2 := time.Parse(time.RFC3339, p.End)
+	loc, e3 := time.LoadLocation(p.Timezone)
+	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour ||
+		(requireFutureStart && !start.After(time.Now())) || (!requireFutureStart && !end.After(time.Now())) ||
+		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
+		return false
+	}
+	_, startOffset := start.Zone()
+	_, expectedStart := start.In(loc).Zone()
+	_, endOffset := end.Zone()
+	_, expectedEnd := end.In(loc).Zone()
+	if startOffset != expectedStart || endOffset != expectedEnd {
+		return false
+	}
+	for _, email := range p.Attendees {
+		if !safeMailbox(email) {
+			return false
+		}
+	}
+	return true
+}
+
 func validateAction(tool string, p action) bool {
 	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 || strings.ContainsAny(p.Subject, "\r\n\x00") {
 		return false
@@ -124,28 +151,17 @@ func validateAction(tool string, p action) bool {
 		return safeMailbox(p.To) && strings.TrimSpace(p.Subject) != "" && strings.TrimSpace(p.Body) != "" && (p.ReplyTo == "" || messageID.MatchString(p.ReplyTo)) && len(p.Thread) <= 100
 	case "github.issue":
 		return validRepo(p.Repository) && p.Title != "" && p.Body != ""
+	case "github.issue.update":
+		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) &&
+			(p.Status == "" || p.Status == "open" || p.Status == "closed") &&
+			(p.Status != "" || strings.TrimSpace(p.Title) != "" || strings.TrimSpace(p.Body) != "")
 	case "github.comment":
 		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) && p.Body != ""
 	case "calendar.create":
-		start, e1 := time.Parse(time.RFC3339, p.Start)
-		end, e2 := time.Parse(time.RFC3339, p.End)
-		loc, e3 := time.LoadLocation(p.Timezone)
-		if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour || !start.After(time.Now()) || p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
-			return false
-		}
-		_, startOffset := start.Zone()
-		_, expectedStart := start.In(loc).Zone()
-		_, endOffset := end.Zone()
-		_, expectedEnd := end.In(loc).Zone()
-		if startOffset != expectedStart || endOffset != expectedEnd {
-			return false
-		}
-		for _, email := range p.Attendees {
-			if !safeMailbox(email) {
-				return false
-			}
-		}
-		return true
+		return validateCalendarFields(p, true)
+	case "calendar.update":
+		return len(p.Calendar) > 0 && len(p.EventID) > 0 && len(p.EventID) <= 240 &&
+			!strings.ContainsAny(p.EventID, "/?# \t\r\n\x00") && validateCalendarFields(p, false)
 	case "calendar.delete":
 		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
 	case "coding.run":
@@ -360,6 +376,12 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 			fail(w, 400, "Review the proposed action fields")
 			return
 		}
+	} else if tool == "calendar.update" {
+		if (strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "") ||
+			(p.Start == "" && p.End == "" && p.Timezone == "" && p.Body == "" && p.Attendees == nil && (p.EventID == "" || strings.TrimSpace(p.Title) == "")) {
+			fail(w, 400, "Specify the target Calendar event and updated fields")
+			return
+		}
 	} else if !validateAction(tool, p) {
 		fail(w, 400, "Review the proposed action fields")
 		return
@@ -385,6 +407,17 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 			return
 		}
 	}
+	if tool == "calendar.update" {
+		p, err = a.resolveCalendarUpdate(ctx, c, cfg, p, 0)
+		if err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+		if !validateAction(tool, p) {
+			fail(w, 400, "Review the proposed action fields")
+			return
+		}
+	}
 	if tool == "coding.run" {
 		if status, err := a.sealCodingAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
 			codingPlanError(w, status, err)
@@ -398,12 +431,27 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		fail(w, 403, "Select the repository in Connections first")
 		return
 	}
+	if tool == "github.issue.update" {
+		p, err = a.resolveGitHubIssueUpdate(ctx, c, p)
+		if err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
+		if !validateAction(tool, p) {
+			fail(w, 400, "Review the proposed action fields")
+			return
+		}
+	}
 	if c.Provider == "calendar" && !selectedCalendar(c, p.Calendar) {
 		fail(w, 403, "Select the calendar in Connections first")
 		return
 	}
-	if tool == "calendar.create" {
-		if err = a.checkAvailability(ctx, c, p); err != nil {
+	if tool == "calendar.create" || tool == "calendar.update" {
+		exclude := ""
+		if tool == "calendar.update" {
+			exclude = p.Calendar + ":" + p.EventID
+		}
+		if err = a.checkAvailabilityExclude(ctx, c, p, exclude); err != nil {
 			fail(w, 409, err.Error())
 			return
 		}
@@ -589,18 +637,44 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 			return p, errors.New("No available afternoon was found. Choose a time manually.")
 		}
 	case "calendar.delete":
+		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
+			if p.Calendar == "" {
+				p.Calendar = "primary"
+				if len(c.Config.Selected) > 0 && !containsFold(c.Config.Selected, "primary") {
+					p.Calendar = c.Config.Selected[0]
+				}
+			}
+			if p.Timezone == "" {
+				p.Timezone = cfg.Timezone
+			}
+			return p, nil
+		}
 		return a.resolveCalendarDelete(ctx, c, cfg, p)
-	case "github.issue", "github.comment":
+	case "calendar.update":
+		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
+			if p.Calendar == "" {
+				p.Calendar = "primary"
+				if len(c.Config.Selected) > 0 && !containsFold(c.Config.Selected, "primary") {
+					p.Calendar = c.Config.Selected[0]
+				}
+			}
+			if p.Timezone == "" {
+				p.Timezone = cfg.Timezone
+			}
+			return p, nil
+		}
+		return a.resolveCalendarUpdate(ctx, c, cfg, p, calendarDuration)
+	case "github.issue", "github.issue.update", "github.comment":
 		if p.Repository == "" {
 			p.Repository = s.Meta.Repository
 		}
-		if p.Title == "" {
+		if p.Title == "" && tool != "github.issue.update" {
 			p.Title = t.Title
 		}
 		if p.Number == "" {
 			p.Number = s.Meta.Number
 		}
-		if p.Body == "" {
+		if p.Body == "" && tool != "github.issue.update" {
 			p.Body = t.Description
 		}
 	case "coding.run":
@@ -626,17 +700,22 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 
 var errBusy = errors.New("This time conflicts with a calendar event")
 
-func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg settings, p action) (action, error) {
+type calendarMatch struct {
+	cal, id, title, start, end, tz, description string
+	attendees                                   []string
+}
+
+func (a *app) resolveCalendarEvent(ctx context.Context, c connection, cfg settings, p action, matchTitleWithID, matchWindow bool) (calendarMatch, error) {
 	p.Title = strings.TrimSpace(p.Title)
 	p.EventID = strings.TrimSpace(p.EventID)
 	p.Calendar = strings.TrimSpace(p.Calendar)
 	if p.Title == "" && p.EventID == "" {
-		return p, errors.New("Specify the Calendar event title or ID to delete")
+		return calendarMatch{}, errors.New("Specify the Calendar event title or ID")
 	}
 	var calendars []string
 	if p.Calendar != "" {
 		if !selectedCalendar(c, p.Calendar) {
-			return p, errors.New("Select the calendar in Connections first")
+			return calendarMatch{}, errors.New("Select the calendar in Connections first")
 		}
 		calendars = []string{p.Calendar}
 	} else {
@@ -654,10 +733,10 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 	}
 	var hasStart bool
 	var targetStart time.Time
-	if p.Start != "" {
+	if matchWindow && p.Start != "" {
 		parsed, err := time.Parse(time.RFC3339, p.Start)
 		if err != nil {
-			return p, errors.New("Use RFC3339 date-time with offset when specifying an event start time")
+			return calendarMatch{}, errors.New("Use RFC3339 date-time with offset when specifying an event start time")
 		}
 		hasStart, targetStart = true, parsed
 	}
@@ -672,22 +751,22 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 		diff := cs.Sub(targetStart)
 		return diff >= -15*time.Minute && diff <= 15*time.Minute
 	}
-	type candidate struct {
-		cal, id, title, start, end, tz string
-	}
-	var matches []candidate
+	var matches []calendarMatch
 	if c.Provider == "demo" {
-		rows, err := a.db.Query(ctx, `SELECT remote_id,title,coalesce(metadata->>'Calendar','primary'),coalesce(metadata->>'Start',''),coalesce(metadata->>'End',''),coalesce(metadata->>'Timezone','')
+		rows, err := a.db.Query(ctx, `SELECT remote_id,title,body,coalesce(metadata->>'Calendar','primary'),coalesce(metadata->>'Start',''),coalesce(metadata->>'End',''),coalesce(metadata->>'Timezone',''),coalesce(metadata->'People','[]'::jsonb)
  FROM sources WHERE owner=$1 AND connection=$2 AND kind='event' AND NOT suppressed`, c.Owner, c.ID)
 		if err != nil {
-			return p, errors.New("Could not look up demo Calendar events")
+			return calendarMatch{}, errors.New("Could not look up demo Calendar events")
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var remote, title, cal, start, end, tz string
-			if err := rows.Scan(&remote, &title, &cal, &start, &end, &tz); err != nil {
-				return p, err
+			var remote, title, desc, cal, start, end, tz string
+			var peopleRaw []byte
+			if err := rows.Scan(&remote, &title, &desc, &cal, &start, &end, &tz, &peopleRaw); err != nil {
+				return calendarMatch{}, err
 			}
+			var attendees []string
+			_ = json.Unmarshal(peopleRaw, &attendees)
 			eventID := remote
 			if prefix, after, ok := strings.Cut(remote, ":"); ok && prefix != "" {
 				cal, eventID = prefix, after
@@ -698,40 +777,36 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 			if p.EventID != "" && eventID != p.EventID && remote != p.EventID {
 				continue
 			}
-			if p.Title != "" && !strings.EqualFold(strings.TrimSpace(title), p.Title) {
+			if (p.EventID == "" || matchTitleWithID) && p.Title != "" && !strings.EqualFold(strings.TrimSpace(title), p.Title) {
 				continue
 			}
 			if !withinWindow(start) {
 				continue
 			}
-			matches = append(matches, candidate{cal, eventID, title, start, end, tz})
+			matches = append(matches, calendarMatch{cal, eventID, title, start, end, tz, desc, attendees})
 		}
 		if rows.Err() != nil {
-			return p, rows.Err()
+			return calendarMatch{}, rows.Err()
 		}
 	} else {
 		if c.Provider != "calendar" {
-			return p, errors.New("Connect Google Calendar first")
+			return calendarMatch{}, errors.New("Connect Google Calendar first")
 		}
 		token, err := a.access(ctx, c)
 		if err != nil {
-			return p, errors.New("Calendar authorization unavailable")
-		}
-		type calEvent struct {
-			ID, Status, Summary string
-			Start, End          struct{ DateTime, Date, TimeZone string }
+			return calendarMatch{}, errors.New("Calendar authorization unavailable")
 		}
 		if p.EventID != "" {
 			for _, cal := range calendars {
-				var ev calEvent
+				var ev calendarEvent
 				err := a.providerRequest(ctx, token, "GET", calendarBase+"/calendars/"+url.PathEscape(cal)+"/events/"+url.PathEscape(p.EventID), nil, &ev)
 				if isHTTP(err, http.StatusNotFound) || isHTTP(err, http.StatusGone) {
 					continue
 				}
 				if err != nil {
-					return p, errors.New("Could not look up the Calendar event")
+					return calendarMatch{}, errors.New("Could not look up the Calendar event")
 				}
-				if ev.Status == "cancelled" || p.Title != "" && !strings.EqualFold(strings.TrimSpace(ev.Summary), p.Title) {
+				if ev.Status == "cancelled" || matchTitleWithID && p.Title != "" && !strings.EqualFold(strings.TrimSpace(ev.Summary), p.Title) {
 					continue
 				}
 				start := ev.Start.DateTime
@@ -746,7 +821,13 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 				if tz == "" {
 					tz = cfg.Timezone
 				}
-				matches = append(matches, candidate{cal, ev.ID, ev.Summary, start, end, tz})
+				attendees := make([]string, 0, len(ev.Attendees))
+				for _, att := range ev.Attendees {
+					if att.Email != "" {
+						attendees = append(attendees, att.Email)
+					}
+				}
+				matches = append(matches, calendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees})
 				break
 			}
 		} else {
@@ -764,9 +845,9 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 					"timeMax":      {timeMax},
 					"q":            {p.Title},
 				}.Encode()
-				var list struct{ Items []calEvent }
+				var list struct{ Items []calendarEvent }
 				if err := a.providerRequest(ctx, token, "GET", calendarBase+"/calendars/"+url.PathEscape(cal)+"/events?"+q, nil, &list); err != nil {
-					return p, errors.New("Could not search Google Calendar events")
+					return calendarMatch{}, errors.New("Could not search Google Calendar events")
 				}
 				for _, ev := range list.Items {
 					if ev.Status == "cancelled" || !strings.EqualFold(strings.TrimSpace(ev.Summary), p.Title) {
@@ -787,18 +868,31 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 					if tz == "" {
 						tz = cfg.Timezone
 					}
-					matches = append(matches, candidate{cal, ev.ID, ev.Summary, start, end, tz})
+					attendees := make([]string, 0, len(ev.Attendees))
+					for _, att := range ev.Attendees {
+						if att.Email != "" {
+							attendees = append(attendees, att.Email)
+						}
+					}
+					matches = append(matches, calendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees})
 				}
 			}
 		}
 	}
 	if len(matches) == 0 {
-		return p, errors.New("No matching active Calendar event was found")
+		return calendarMatch{}, errors.New("No matching active Calendar event was found")
 	}
 	if len(matches) > 1 {
-		return p, errors.New("Multiple matching Calendar events found; specify the event start time or calendar")
+		return calendarMatch{}, errors.New("Multiple matching Calendar events found; specify the event start time or calendar")
 	}
-	m := matches[0]
+	return matches[0], nil
+}
+
+func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg settings, p action) (action, error) {
+	m, err := a.resolveCalendarEvent(ctx, c, cfg, p, true, true)
+	if err != nil {
+		return p, err
+	}
 	p.Calendar, p.EventID, p.Title, p.Start, p.End = m.cal, m.id, m.title, m.start, m.end
 	if m.tz != "" {
 		p.Timezone = m.tz
@@ -811,11 +905,139 @@ func (a *app) resolveCalendarDelete(ctx context.Context, c connection, cfg setti
 	return p, nil
 }
 
+func calendarSnapshotHash(m calendarMatch) string {
+	att := make([]string, len(m.attendees))
+	for i, a := range m.attendees {
+		att[i] = strings.ToLower(a)
+	}
+	slices.Sort(att)
+	raw, _ := json.Marshal(struct {
+		Cal, ID, Title, Start, End, TZ, Desc string
+		Att                                  []string
+	}{m.cal, m.id, m.title, m.start, m.end, m.tz, m.description, att})
+	return digest(raw)
+}
+
+func (a *app) resolveCalendarUpdate(ctx context.Context, c connection, cfg settings, p action, duration time.Duration) (action, error) {
+	m, err := a.resolveCalendarEvent(ctx, c, cfg, p, false, false)
+	if err != nil {
+		return p, err
+	}
+	p.Expected = calendarSnapshotHash(m)
+	origStart, _ := time.Parse(time.RFC3339, m.start)
+	origEnd, _ := time.Parse(time.RFC3339, m.end)
+	p.Calendar, p.EventID = m.cal, m.id
+	if strings.TrimSpace(p.Title) == "" {
+		p.Title = m.title
+	}
+	if p.Body == "" {
+		p.Body = m.description
+	}
+	if p.Attendees == nil {
+		if m.attendees != nil {
+			p.Attendees = m.attendees
+		} else {
+			p.Attendees = []string{}
+		}
+	}
+	if p.Timezone == "" {
+		if m.tz != "" {
+			p.Timezone = m.tz
+		} else {
+			p.Timezone = cfg.Timezone
+		}
+	}
+	if p.Timezone == "" {
+		p.Timezone = "UTC"
+	}
+	if p.Start == "" && p.End == "" && duration > 0 && !origStart.IsZero() {
+		p.Start = m.start
+		p.End = origStart.Add(duration).Format(time.RFC3339)
+	} else if p.Start == "" && p.End == "" {
+		p.Start, p.End = m.start, m.end
+	} else if p.Start == "" && p.End != "" {
+		if duration > 0 && !origStart.IsZero() {
+			p.Start = m.start
+			p.End = origStart.Add(duration).Format(time.RFC3339)
+		} else {
+			p.Start = m.start
+		}
+	} else if p.Start != "" && p.End == "" {
+		startAt, err := time.Parse(time.RFC3339, p.Start)
+		if err != nil {
+			return p, errors.New("Use RFC3339 date-time with offset for the updated event start")
+		}
+		if duration <= 0 && !origStart.IsZero() && origEnd.After(origStart) {
+			duration = origEnd.Sub(origStart)
+		}
+		if duration <= 0 {
+			duration = 30 * time.Minute
+		}
+		p.End = startAt.Add(duration).Format(time.RFC3339)
+	}
+	return p, nil
+}
+
+func issueSnapshotHash(issue gitIssue) string {
+	return digest([]byte(issue.Title + "\x00" + issue.Body + "\x00" + strings.ToLower(issue.State) + "\x00" + issue.UpdatedAt))
+}
+
+func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p action) (action, error) {
+	p.Title = strings.TrimSpace(p.Title)
+	p.Repository = strings.ToLower(strings.TrimSpace(p.Repository))
+	p.Number = strings.TrimSpace(p.Number)
+	if !validRepo(p.Repository) || !issueNumber.MatchString(p.Number) {
+		return p, errors.New("Specify a valid GitHub repository and issue number")
+	}
+	if c.Provider == "demo" {
+		if p.Status == "" {
+			p.Status = "closed"
+		}
+		return p, nil
+	}
+	if c.Provider != "github" {
+		return p, errors.New("Connect GitHub first")
+	}
+	if !containsFold(c.Config.Selected, p.Repository) {
+		return p, errors.New("Select the repository in Connections first")
+	}
+	tok, err := a.access(ctx, c)
+	if err != nil {
+		return p, errors.New("GitHub authorization unavailable")
+	}
+	var current gitIssue
+	if err := a.providerRequest(ctx, tok, "GET", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, nil, &current); err != nil {
+		return p, errors.New("Could not look up the GitHub issue")
+	}
+	if current.Number <= 0 || current.PullRequest != nil {
+		return p, errors.New("Target must be a GitHub issue, not a pull request")
+	}
+	if p.Title == "" {
+		p.Title = current.Title
+	}
+	if p.Body == "" {
+		p.Body = current.Body
+	}
+	if p.Status == "" {
+		p.Status = current.State
+	}
+	if p.Title == current.Title && p.Body == current.Body && strings.EqualFold(p.Status, current.State) {
+		return p, errors.New("No changes requested for the GitHub issue")
+	}
+	p.Expected = issueSnapshotHash(current)
+	return p, nil
+}
+
 func (a *app) checkAvailability(ctx context.Context, c connection, p action) error {
+	return a.checkAvailabilityExclude(ctx, c, p, "")
+}
+
+func (a *app) checkAvailabilityExclude(ctx context.Context, c connection, p action, excludeRemote string) error {
 	if c.Provider == "demo" {
 		var conflict bool
 		err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND connection=$2 AND kind='event' AND NOT suppressed
-  AND metadata->>'Start'<>'' AND metadata->>'End'<>'' AND (metadata->>'Start')::timestamptz<$4 AND (metadata->>'End')::timestamptz>$3)`, c.Owner, c.ID, p.Start, p.End).Scan(&conflict)
+  AND ($5='' OR remote_id<>$5)
+  AND metadata->>'Start'<>'' AND metadata->>'End'<>'' AND (metadata->>'Start')::timestamptz<$4 AND (metadata->>'End')::timestamptz>$3)`, c.Owner, c.ID, p.Start, p.End, excludeRemote).Scan(&conflict)
 		if err != nil {
 			return errors.New("Could not check demo availability")
 		}
@@ -828,10 +1050,58 @@ func (a *app) checkAvailability(ctx context.Context, c connection, p action) err
 	if err != nil {
 		return err
 	}
-	if len(busy) > 0 {
+	if len(busy) == 0 {
+		return nil
+	}
+	if excludeRemote == "" {
 		return errBusy
 	}
-	return nil
+	cal, excludeID, _ := strings.Cut(excludeRemote, ":")
+	if cal == "" {
+		cal = p.Calendar
+	}
+	start, startErr := time.Parse(time.RFC3339, p.Start)
+	end, endErr := time.Parse(time.RFC3339, p.End)
+	if startErr != nil || endErr != nil {
+		return errBusy
+	}
+	token, err := a.access(ctx, c)
+	if err != nil {
+		return errors.New("Calendar authorization unavailable")
+	}
+	q := url.Values{
+		"singleEvents": {"true"},
+		"maxResults":   {"50"},
+		"timeMin":      {p.Start},
+		"timeMax":      {p.End},
+	}
+	for page := 0; page < 5; page++ {
+		var list struct {
+			Items         []calendarEvent
+			NextPageToken string
+		}
+		if err := a.providerRequest(ctx, token, "GET", calendarBase+"/calendars/"+url.PathEscape(cal)+"/events?"+q.Encode(), nil, &list); err != nil {
+			return errors.New("Could not verify calendar availability")
+		}
+		for _, ev := range list.Items {
+			if ev.Status == "cancelled" || ev.Transparency == "transparent" || ev.ID == excludeID {
+				continue
+			}
+			if ev.Start.Date != "" {
+				return errBusy
+			}
+			evStart, e1 := time.Parse(time.RFC3339, ev.Start.DateTime)
+			evEnd, e2 := time.Parse(time.RFC3339, ev.End.DateTime)
+			if e1 != nil || e2 != nil || (evEnd.After(start) && evStart.Before(end)) {
+				return errBusy
+			}
+		}
+		if list.NextPageToken == "" {
+			return nil
+		}
+		q.Set("pageToken", list.NextPageToken)
+	}
+	return errors.New("Could not verify calendar availability")
 }
 
 type calendarBusyInterval struct{ Start, End time.Time }
@@ -1175,17 +1445,36 @@ func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRe
 		}
 		err := a.providerRequest(ctx, tok, "POST", gmailBase+"/messages/send", payload, &receipt)
 		return effect{ref: receipt.ID}, err
-	case "calendar.create":
+	case "calendar.create", "calendar.update":
 		emails := []map[string]string{}
 		for _, email := range p.Attendees {
 			emails = append(emails, map[string]string{"email": email})
 		}
-		payload := map[string]any{"id": calendarID(r.ID), "summary": p.Title, "description": p.Body, "attendees": emails,
+		payload := map[string]any{"summary": p.Title, "description": p.Body, "attendees": emails,
 			"start": map[string]string{"dateTime": p.Start, "timeZone": p.Timezone}, "end": map[string]string{"dateTime": p.End, "timeZone": p.Timezone},
 			"extendedProperties": map[string]any{"private": map[string]string{"continuum": r.ID}}}
 		var receipt struct{ ID string }
+		if r.Tool == "calendar.update" {
+			err := a.providerRequest(ctx, tok, "PATCH", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+url.PathEscape(p.EventID)+"?sendUpdates=all", payload, &receipt)
+			if receipt.ID == "" && err == nil {
+				receipt.ID = p.EventID
+			}
+			return effect{ref: receipt.ID}, err
+		}
+		payload["id"] = calendarID(r.ID)
 		err := a.providerRequest(ctx, tok, "POST", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events?sendUpdates=all", payload, &receipt)
 		return effect{ref: receipt.ID}, err
+	case "github.issue.update":
+		payload := map[string]string{"title": p.Title, "body": p.Body, "state": p.Status}
+		var receipt struct{ Number int }
+		err := a.providerRequest(ctx, tok, "PATCH", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, payload, &receipt)
+		ref := ""
+		if receipt.Number > 0 {
+			ref = fmt.Sprint(receipt.Number)
+		} else if err == nil {
+			ref = p.Number
+		}
+		return effect{ref: ref}, err
 	case "calendar.delete":
 		err := a.providerRequest(ctx, tok, "DELETE", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+url.PathEscape(p.EventID)+"?sendUpdates=all", nil, nil)
 		if err != nil {
@@ -1224,16 +1513,22 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		return a.verifyGmailDraft(ctx, c.Account, tok, r)
 	case "email.send":
 		return a.verifyGmailSent(ctx, c.Account, tok, r)
-	case "calendar.create":
+	case "calendar.create", "calendar.update":
+		expectedID := calendarID(r.ID)
+		msg := "Event exists in the selected calendar"
+		if r.Tool == "calendar.update" {
+			expectedID = p.EventID
+			msg = "Event update exists in the selected calendar"
+		}
 		var v struct {
 			calendarEvent
 			ExtendedProperties struct{ Private map[string]string }
 		}
-		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+calendarID(r.ID), nil, &v)
+		err := a.providerRequest(ctx, tok, "GET", calendarBase+"/calendars/"+url.PathEscape(p.Calendar)+"/events/"+url.PathEscape(expectedID), nil, &v)
 		if err != nil {
 			return effect{}, err
 		}
-		if v.ID != calendarID(r.ID) || v.Status == "cancelled" || v.ExtendedProperties.Private["continuum"] != r.ID {
+		if v.ID != expectedID || v.Status == "cancelled" || v.ExtendedProperties.Private["continuum"] != r.ID {
 			return effect{}, errors.New("Calendar event identity could not be verified")
 		}
 		start, startErr := time.Parse(time.RFC3339, p.Start)
@@ -1257,7 +1552,21 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		synced := normalizeCalendarEvent(p.Calendar, v.calendarEvent)
 		return effect{
 			ref:    v.ID,
-			result: map[string]any{"verification": "Event exists in the selected calendar", "url": v.HTMLLink},
+			result: map[string]any{"verification": msg, "url": v.HTMLLink},
+			synced: &synced,
+		}, nil
+	case "github.issue.update":
+		var v gitIssue
+		if err := a.providerRequest(ctx, tok, "GET", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, nil, &v); err != nil {
+			return effect{}, err
+		}
+		if v.Number <= 0 || v.PullRequest != nil || v.Title != p.Title || v.Body != p.Body || !strings.EqualFold(v.State, p.Status) {
+			return effect{}, errors.New("GitHub issue fields differ from the approved update")
+		}
+		synced := normalizeGitHubIssue(p.Repository, c.Account, v)
+		return effect{
+			ref:    fmt.Sprint(v.Number),
+			result: map[string]any{"verification": "GitHub confirmed the updated issue", "url": v.HTMLURL},
 			synced: &synced,
 		}, nil
 	case "calendar.delete":

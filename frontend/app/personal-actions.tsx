@@ -8,7 +8,7 @@ import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
 import { api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
 
-const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.delete", "email.draft", "github.issue"];
+const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.update", "calendar.delete", "email.draft", "github.issue", "github.issue.update"];
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
 type Step = Run & {workflow_step:number; workflow_retries:number; started_at?:string; finished_at?:string};
 type Workflow = {
@@ -74,8 +74,14 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       } else if(step.tool==="calendar.create") {
         Object.assign(payload,{title:get("title"),calendar:get("calendar"),timezone:get("timezone"),start:get("start"),end:get("end"),body:get("body"),
           attendees:get("attendees").split(",").map(addr=>addr.trim()).filter(Boolean)});
+      } else if(step.tool==="calendar.update") {
+        Object.assign(payload,{title:get("title"),calendar:get("calendar"),timezone:get("timezone"),start:get("start"),end:get("end"),eventId:get("eventId"),body:get("body")});
+        const attendees=get("attendees").split(",").map(addr=>addr.trim()).filter(Boolean);
+        if(attendees.length)payload.attendees=attendees;
       } else if(step.tool==="calendar.delete") {
         Object.assign(payload,{title:get("title"),calendar:get("calendar"),start:get("start"),eventId:get("eventId")});
+      } else if(step.tool==="github.issue.update") {
+        Object.assign(payload,{repository:get("repository"),number:get("number"),status:get("status")||undefined,title:get("title"),body:get("body")});
       } else if(step.tool==="coding.run") {
         Object.assign(payload,{repository:get("repository"),intent:get("intent"),agent:get("agent"),prompt:get("prompt")});
       } else if(step.tool==="email.draft") {
@@ -147,7 +153,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
         {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&
-          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
         {["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
           <Button key={step.id} variant="outline" disabled={busy} onClick={()=>void restore(step)}>Review restore{step.payload.file?.displayPath?" · "+step.payload.file.displayPath:""}</Button>)}
@@ -224,14 +230,21 @@ function StepFields({id,tool,initial}:{id:number;tool:string;initial?:Action}) {
     {input(tool==="file.mkdir"?"Directory path":"File path","path","project/brief.md",true)}
     {["file.rename","file.move"].includes(tool)?input("Destination path","destination","project/review.md",true):tool!=="file.mkdir"&&area("Proposed contents")}
   </>;
-  if(tool==="calendar.create")return <>
+  if(tool==="calendar.create"||tool==="calendar.update")return <>
     {input("Event title","title")}{input("Calendar ID","calendar","Selected calendar")}
+    {tool==="calendar.update"&&input("Event ID","eventId","Optional exact ID")}
     <div className="form-grid">{input("Start with UTC offset","start","2026-12-01T14:00:00-08:00")}{input("End with UTC offset","end","2026-12-01T14:30:00-08:00")}
       {input("Time zone","timezone","America/Los_Angeles")}{input("Attendee emails","attendees","Optional, comma-separated")}</div>{area("Event description")}
   </>;
   if(tool==="calendar.delete")return <>
     {input("Event title","title","Exact event title",true)}
     <div className="form-grid">{input("Calendar ID","calendar","Optional, e.g. primary")}{input("Start with UTC offset","start","Optional, e.g. 2026-12-07T15:00:00-06:00")}{input("Event ID","eventId","Optional exact ID")}</div>
+  </>;
+  if(tool==="github.issue.update")return <>
+    {input("Repository","repository","owner/repository",true)}
+    <div className="form-grid">{input("Issue number","number","7",true)}<Choices label="Issue state" name={id+"-status"} defaultValue={initial?.status??""}
+      options={[["","Unchanged"],["open","Open"],["closed","Closed"]]}/></div>
+    {input("Issue title","title","Optional updated title")}{area("Issue description")}
   </>;
   return <>{tool==="email.draft"?input("Recipient","to","name@example.com"):input("Repository","repository","owner/repository")}
     {input(tool==="email.draft"?"Subject":"Issue title","title")}{area(tool==="email.draft"?"Draft message":"Issue description")}</>;

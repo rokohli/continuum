@@ -474,9 +474,33 @@ func (a *app) execute(ctx context.Context, j job) error {
 		if !validateAction(r.Tool, r.Payload) {
 			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Approved action is no longer valid"}})
 		}
-		if r.Tool == "calendar.create" {
-			if err = a.checkAvailability(callCtx, c, r.Payload); err != nil {
+		if r.Tool == "calendar.create" || r.Tool == "calendar.update" {
+			exclude := ""
+			if r.Tool == "calendar.update" {
+				exclude = r.Payload.Calendar + ":" + r.Payload.EventID
+				userCfg, cfgErr := a.loadSettings(callCtx, r.Owner)
+				if cfgErr != nil {
+					userCfg = defaults()
+				}
+				current, err := a.resolveCalendarEvent(callCtx, c, userCfg, action{Calendar: r.Payload.Calendar, EventID: r.Payload.EventID}, false, false)
+				if err != nil {
+					return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
+				}
+				if r.Payload.Expected != "" && calendarSnapshotHash(current) != r.Payload.Expected {
+					return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Calendar event changed after approval", "retryable": false}})
+				}
+			}
+			if err = a.checkAvailabilityExclude(callCtx, c, r.Payload, exclude); err != nil {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": err.Error()}})
+			}
+		}
+		if r.Tool == "github.issue.update" && r.Payload.Expected != "" {
+			var current gitIssue
+			if err := a.providerRequest(callCtx, tok, "GET", ghBase+"/repos/"+r.Payload.Repository+"/issues/"+r.Payload.Number, nil, &current); err != nil {
+				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Could not verify the target GitHub issue"}})
+			}
+			if current.Number <= 0 || current.PullRequest != nil || issueSnapshotHash(current) != r.Payload.Expected {
+				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "GitHub issue changed after approval", "retryable": false}})
 			}
 		}
 		receipt, writeErr := a.writeEffectWithApproval(callCtx, c, tok, r)
@@ -606,7 +630,13 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			next = "waiting"
 		case "calendar.delete":
 			next = "awaiting_review"
-		case "calendar.create":
+		case "github.issue.update":
+			if r.Payload.Status == "closed" {
+				next = "awaiting_review"
+			} else {
+				next = "in_progress"
+			}
+		case "calendar.create", "calendar.update":
 			if len(r.Payload.Attendees) > 0 {
 				next = "waiting"
 			}
