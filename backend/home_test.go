@@ -849,6 +849,20 @@ func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
 	if nextActionable.Work == nil || nextActionable.Work.Task != depBlocker || len(nextActionable.Items) != 1 {
 		t.Fatalf("expected unblocked task selected with Work populated on projectless next lookup, got %+v", nextActionable)
 	}
+
+	// Ensure >12 in-progress general tasks never fill the limit before finding an eligible open task on next-item selection.
+	for i := range 13 {
+		_, err = f.a.db.Exec(ctx, `INSERT INTO tasks(owner,title,kind,status,origin,priority) VALUES($1,$2,'general','in_progress','manual',1)`,
+			f.user.owner, "Batch item active "+string(rune('A'+i)))
+		f.check(err)
+	}
+	var overflowOpenID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,kind,status,origin,priority) VALUES($1,'Batch item open','general','open','manual',3) RETURNING id`, f.user.owner).Scan(&overflowOpenID))
+	batchNext, err := f.a.findWork(ctx, f.user.owner, "", "Batch item", true)
+	f.check(err)
+	if batchNext.Work == nil || batchNext.Work.Task != overflowOpenID || len(batchNext.Items) != 1 {
+		t.Fatalf("expected eligible open task %s selected after 13 in_progress general tasks, got %+v", overflowOpenID, batchNext)
+	}
 }
 
 func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {

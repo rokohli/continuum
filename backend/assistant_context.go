@@ -387,13 +387,15 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
  FROM tasks t WHERE t.owner=$1
  AND (
   (NOT $3 AND (t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested') OR ($4 AND t.status IN ('completed','dismissed'))))
-  OR ($3 AND t.status IN ('in_progress','open') AND t.origin NOT IN ('demo','github')
+  OR ($3 AND t.origin NOT IN ('demo','github')
+   AND ((t.kind='general' AND t.status='open')
+    OR (t.kind IN ('coding','triage','review') AND t.status IN ('in_progress','open') AND position('/' in coalesce(t.project,''))>0))
    AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency) WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))
  )
  AND NOT `+unqualifiedMailSuggestion+`
  AND ($2='' OR strpos(lower(t.title),lower($2))>0 OR strpos(lower(t.description),lower($2))>0)
  ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
- t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 12`, owner, query, next, query != "" && !next)
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT CASE WHEN $3 THEN NULL::int ELSE 6 END`, owner, query, next, query != "" && !next)
 		if err != nil {
 			return assistantReply{}, err
 		}
