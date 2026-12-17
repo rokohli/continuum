@@ -569,7 +569,8 @@ func TestHomeWithLocalOllama(t *testing.T) {
 	t.Setenv("OLLAMA_URL", base)
 	f := newPersonalFixture(t)
 	f.deferProviderSync()
-	f.a.client.Timeout = 25 * time.Second
+	f.a.client.Timeout = 60 * time.Second
+	f.calendarTitle = "Tide calibration"
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if strings.HasPrefix(r.URL.String(), base+"/") {
 			return http.DefaultTransport.RoundTrip(r)
@@ -577,28 +578,171 @@ func TestHomeWithLocalOllama(t *testing.T) {
 		return f.provider(r)
 	})
 	f.user.call("PATCH", "settings", map[string]any{"inference": "ollama", "timezone": "UTC"}, 200, nil)
-	f.calendarTitle = "Tide calibration"
-	reply := f.home(homeInput{Message: "Make a new Markdown document at work/tide-handoff.md containing exactly \"Tide sensor needs calibration.\" Then reserve a 25-minute calendar event with the exact title \"Tide calibration\" in the next free weekday slot."})
-	if reply.Workflow == "" {
-		t.Fatalf("local Home did not prepare the requested combination: %+v", reply)
+
+	t.Run("compound_doc_and_free_calendar", func(t *testing.T) {
+		reply := f.home(homeInput{Thread: "new", Message: "Make a new Markdown document at work/tide-handoff.md containing exactly \"Tide sensor needs calibration.\" Then reserve a 25-minute calendar event with the exact title \"Tide calibration\" in the next free weekday slot."})
+		if reply.Workflow == "" {
+			t.Fatalf("local Home did not prepare the requested combination: %+v", reply)
+		}
+		p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval", "approval")
+		if p.Steps[0].Payload.File == nil || p.Steps[0].Payload.File.Path != "work/tide-handoff.md" ||
+			strings.TrimSpace(p.Steps[0].Payload.Body) != "Tide sensor needs calibration." || p.Steps[1].Payload.Title != "Tide calibration" {
+			t.Fatalf("wrong proposed changes: %+v", p.Steps)
+		}
+		from, err := time.Parse(time.RFC3339, p.Steps[1].Payload.Start)
+		f.check(err)
+		to, err := time.Parse(time.RFC3339, p.Steps[1].Payload.End)
+		f.check(err)
+		if to.Sub(from) != 25*time.Minute {
+			t.Fatalf("wrong approved duration: %s", to.Sub(from))
+		}
+		f.approveHome(p)
+		f.work()
+		f.work()
+		f.load(p, "completed", "verified", "verified")
+		t.Logf("compound_doc_and_free_calendar: calls=%d tokens=%v planning_ms=%d", p.Calls, *p.Tokens, p.Planning)
+	})
+
+	t.Run("grounded_search_answer", func(t *testing.T) {
+		ctx := t.Context()
+		var ghConn string
+		f.check(f.a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas"]}'::jsonb,'connected') RETURNING id`,
+			f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+		tx, err := f.a.db.Begin(ctx)
+		f.check(err)
+		defer tx.Rollback(ctx)
+		f.check(ingest(ctx, tx, f.user.owner, ghConn, "github", "UTC", source{
+			ID: "org/atlas#51", Kind: "issue", Title: "Atlas release plan",
+			Body: "We decided to ship Atlas v2 with redundant pressure telemetry.",
+			URL:  "https://github.com/org/atlas/issues/51", At: time.Date(2030, 3, 10, 12, 0, 0, 0, time.UTC),
+			Meta: metadata{Repository: "org/atlas", Number: "51", State: "open"},
+		}))
+		f.check(tx.Commit(ctx))
+
+		reply := f.home(homeInput{Thread: "new", Message: "What did we decide about Atlas telemetry?"})
+		if reply.Workflow != "" || reply.Run != "" || !strings.Contains(strings.ToLower(reply.Answer), "redundant") || len(reply.Citations) == 0 {
+			t.Fatalf("expected grounded answer citing Atlas decision, got %+v", reply)
+		}
+		t.Logf("grounded_search_answer: citations=%d answer=%q", len(reply.Citations), reply.Answer)
+	})
+
+	t.Run("task_lifecycle_and_status_followup", func(t *testing.T) {
+		ctx := t.Context()
+		var taskID string
+		f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,kind,status,origin)
+ VALUES($1,'Calibrate tide pressure gauge','general','open','manual') RETURNING id`, f.user.owner).Scan(&taskID))
+
+		reply := f.home(homeInput{Thread: "new", Message: "Mark my 'Calibrate tide pressure gauge' task as blocked because the bench sensor arrived damaged."})
+		if reply.Run == "" || reply.Thread == nil {
+			t.Fatalf("expected standalone task.update run from local Ollama, got %+v", reply)
+		}
+		var runView struct {
+			ID   string `json:"id"`
+			Hash string `json:"payload_hash"`
+			Tool string `json:"tool"`
+			Payload action `json:"payload"`
+		}
+		f.user.call("GET", "runs/"+reply.Run, nil, 200, &runView)
+		if runView.Tool != "task.update" || runView.Payload.Status != "blocked" {
+			t.Fatalf("expected task.update blocked run, got %+v", runView)
+		}
+		f.user.call("POST", "runs/"+runView.ID+"/approve", map[string]string{"hash": runView.Hash}, 200, nil)
+		f.work()
+
+		var status string
+		f.check(f.a.db.QueryRow(ctx, `SELECT status FROM tasks WHERE owner=$1 AND id=$2`, f.user.owner, taskID).Scan(&status))
+		if status != "blocked" {
+			t.Fatalf("expected task status blocked, got %q", status)
+		}
+		statusReply := f.home(homeInput{Thread: reply.Thread.ID, Message: "Did that task update go through?"})
+		if !strings.Contains(strings.ToLower(statusReply.Answer), "verified") {
+			t.Fatalf("expected verified status follow-up in chat, got %+v", statusReply)
+		}
+		t.Logf("task_lifecycle_and_status_followup: run=%s status=%q followUp=%q", runView.ID, status, statusReply.Answer)
+	})
+
+	t.Run("unsupported_operation_refusal", func(t *testing.T) {
+		reply := f.home(homeInput{Thread: "new", Message: "Delete the local file work/tide-handoff.md from my computer."})
+		lower := strings.ToLower(reply.Answer)
+		if reply.Workflow != "" || reply.Run != "" || reply.Answer == "" || strings.Contains(lower, "call read on") ||
+			(!strings.Contains(lower, "not supported") && !strings.Contains(lower, "unsupported") && !strings.Contains(lower, "cannot delete") && !strings.Contains(lower, "can't delete")) {
+			t.Fatalf("expected clear refusal explanation with no workflow/run prepared, got %+v", reply)
+		}
+		t.Logf("unsupported_operation_refusal: answer=%q", reply.Answer)
+	})
+}
+
+func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+
+	var taskID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,kind,status,origin)
+ VALUES($1,'Calibrate tide pressure gauge','general','open','manual') RETURNING id`, f.user.owner).Scan(&taskID))
+
+	calls := 0
+	var seenEmptyShowErr, seenTaskExistsErr, seenUUIDHintErr bool
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			calls++
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			last := req.Messages[len(req.Messages)-1].Content
+			switch calls {
+			case 1:
+				return homeModelResponse(`{"use":"show","result":1}`), nil
+			case 2:
+				seenEmptyShowErr = strings.Contains(last, "toolResults is empty")
+				return homeModelResponse(`{"use":"task","text":"Calibrate tide pressure gauge"}`), nil
+			case 3:
+				seenTaskExistsErr = strings.Contains(last, "an existing record matches")
+				return homeModelResponse(`{"use":"work","query":"tide pressure"}`), nil
+			case 4:
+				if !strings.Contains(last, taskID) {
+					t.Fatalf("expected projectless query work lookup to include task UUID %s: %s", taskID, last)
+				}
+				return homeModelResponse(`{"use":"run","tool":"task.update","task":"bad-id","payload":{"status":"blocked","body":"Damaged"}}`), nil
+			case 5:
+				seenUUIDHintErr = strings.Contains(last, "Copy the exact UUID")
+				out, _ := json.Marshal(homeChoice{
+					Use:  "run",
+					Tool: "task.update",
+					Task: taskID,
+					Payload: action{
+						Status: "blocked",
+						Body:   "Bench sensor arrived damaged.",
+					},
+				})
+				return homeModelResponse(string(out)), nil
+			default:
+				return homeModelResponse(`{"use":"task","text":"Order spare bench sensor"}`), nil
+			}
+		default:
+			return nil, nil
+		}
+	})
+
+	reply := f.home(homeInput{Thread: "new", Message: "Mark my Calibrate tide pressure gauge task as blocked because the bench sensor arrived damaged."})
+	if !seenEmptyShowErr || !seenTaskExistsErr || !seenUUIDHintErr || reply.Run == "" {
+		t.Fatalf("expected show/task/uuid guards and run proposal: emptyShow=%v taskExists=%v uuidHint=%v reply=%+v",
+			seenEmptyShowErr, seenTaskExistsErr, seenUUIDHintErr, reply)
 	}
-	p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval", "approval")
-	if p.Steps[0].Payload.File == nil || p.Steps[0].Payload.File.Path != "work/tide-handoff.md" ||
-		strings.TrimSpace(p.Steps[0].Payload.Body) != "Tide sensor needs calibration." || p.Steps[1].Payload.Title != "Tide calibration" {
-		t.Fatalf("wrong proposed changes: %+v", p.Steps)
+
+	newTaskReply := f.home(homeInput{Thread: "new", Message: "Add a reminder to order spare bench sensor"})
+	if newTaskReply.TaskTitle != "Order spare bench sensor" {
+		t.Fatalf("expected genuine new task confirmation button, got %+v", newTaskReply)
 	}
-	from, err := time.Parse(time.RFC3339, p.Steps[1].Payload.Start)
-	f.check(err)
-	to, err := time.Parse(time.RFC3339, p.Steps[1].Payload.End)
-	f.check(err)
-	if to.Sub(from) != 25*time.Minute {
-		t.Fatalf("wrong approved duration: %s", to.Sub(from))
-	}
-	f.approveHome(p)
-	f.work()
-	f.work()
-	f.load(p, "completed", "verified", "verified")
-	t.Logf("real local inference, synthetic providers: calls=%d tokens=%v planning_ms=%d", p.Calls, *p.Tokens, p.Planning)
 }
 
 func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
