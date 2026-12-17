@@ -138,6 +138,41 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
   expect(reviewed).toBeTruthy();
 });
 
+test("Memory search refreshes displayed answer in place when a memory is corrected",async ({page})=>{
+  let corrected=false;
+  const before={id:"mem-1",statement:"Use MySQL for storage.",source:"src-1",source_title:"Storage note",category:"semantic",created_at:"2026-12-09T12:00:00Z",provenance:"user",confidence:1};
+  const after={...before,id:"mem-2",statement:"Use PostgreSQL 17 for storage."};
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"refresh@example.test"}});
+    if(url.pathname==="/api/memory"&&url.searchParams.get("view")==="review")return route.fulfill({json:[]});
+    if(url.pathname==="/api/memory")return route.fulfill({json:[corrected?after:before]});
+    if(url.pathname==="/api/memory/mem-1"&&route.request().method()==="PATCH"){
+      corrected=true;
+      return route.fulfill({json:after});
+    }
+    if(url.pathname==="/api/memory/search"&&route.request().method()==="POST"){
+      return route.fulfill({json:{
+        answer:corrected?"We use PostgreSQL 17 for storage. [1]":"We use MySQL for storage. [1]",
+        citations:[{id:"src-1",title:"Storage note",body:corrected?"Use PostgreSQL 17 for storage.":"Use MySQL for storage.",occurred_at:"2026-12-09T12:00:00Z",evidence:[{text:corrected?"Use PostgreSQL 17 for storage.":"Use MySQL for storage.",category:"direct"}]}],
+        results:[],status:"supported",warning:"",context:{projects:[]},
+      }});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:[]});
+  });
+  await page.goto("/?view=memory");
+  await page.getByRole("searchbox",{name:"Ask your memory"}).fill("What storage engine do we use?");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await expect(page.getByText("We use MySQL for storage. [1]")).toBeVisible();
+  await page.getByRole("button",{name:/Use MySQL for storage\./}).click();
+  const inspector=page.getByRole("region",{name:"Selected memory"});
+  await inspector.getByRole("button",{name:"Correct"}).click();
+  await inspector.getByRole("textbox").fill("Use PostgreSQL 17 for storage.");
+  await inspector.getByRole("button",{name:"Save memory"}).click();
+  await expect(page.getByRole("searchbox",{name:"Ask your memory"})).toHaveValue("What storage engine do we use?");
+  await expect(page.getByText("We use PostgreSQL 17 for storage. [1]")).toBeVisible();
+});
+
 
 test("standalone run inspector shows recorded events and file targets",async ({page})=>{
   await page.route("**/api/**",route=>{

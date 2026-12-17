@@ -48,9 +48,10 @@ type homeReply struct {
 	Continuation string            `json:"continuation,omitempty"`
 	Thread       *assistantThread  `json:"thread,omitempty"`
 	TurnID       int64             `json:"turnId,omitempty"`
-	historyScope string
-	requestID    string
-	checklist    *homeChecklistFollowup
+	historyScope     string
+	requestID        string
+	checklist        *homeChecklistFollowup
+	citationVersions map[string]string
 }
 type homeChecklistFollowup struct {
 	Request  workflowInput
@@ -360,6 +361,18 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			started: started, readVersions: versions, calls: calls, tokens: tokens, manualApproval: hosted != nil, homeReplay: replay})
 		if reply != nil {
 			reply.historyScope = historyScope
+			if historyScope != "" && len(in.disclosureVersions) > 0 {
+				pinned := map[string]string{}
+				for _, c := range reply.Citations {
+					if v, ok := in.disclosureVersions[c.ID]; ok {
+						pinned[c.ID] = v
+					}
+				}
+				if len(pinned) == 0 {
+					pinned = maps.Clone(in.disclosureVersions)
+				}
+				reply.citationVersions = pinned
+			}
 			finish(*reply)
 			return
 		}
@@ -446,10 +459,11 @@ func (a *app) findHomeTurnByRequest(ctx context.Context, owner, requestID string
 func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner string, thread assistantThread, question string, reply homeReply) {
 	raw, err := json.Marshal(struct {
 		homeReply
-		HistoryScope string                 `json:"history_scope,omitempty"`
-		RequestID    string                 `json:"request_id,omitempty"`
-		Checklist    *homeChecklistFollowup `json:"checklist_followup,omitempty"`
-	}{reply, reply.historyScope, reply.requestID, reply.checklist})
+		HistoryScope     string                 `json:"history_scope,omitempty"`
+		RequestID        string                 `json:"request_id,omitempty"`
+		Checklist        *homeChecklistFollowup `json:"checklist_followup,omitempty"`
+		CitationVersions map[string]string      `json:"citation_versions,omitempty"`
+	}{reply, reply.historyScope, reply.requestID, reply.checklist, reply.citationVersions})
 	if err != nil {
 		internal(w, err)
 		return
@@ -578,7 +592,20 @@ func homeTurnSourceIDs(citationsRaw, resultsRaw []byte) []string {
 	return seen
 }
 
-func (a *app) homeCitationsActive(ctx context.Context, owner string, sourceIDs, projectIDs []string) (bool, error) {
+func (a *app) homeCitationsActive(ctx context.Context, owner string, sourceIDs, projectIDs []string, citationVersions map[string]string) (bool, error) {
+	if len(citationVersions) > 0 {
+		var current bool
+		err := a.db.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM jsonb_each_text($2::jsonb) evidence WHERE
+ NOT EXISTS (SELECT 1 FROM sources s WHERE (s.owner,s.id)=($1,evidence.key::uuid) AND NOT s.suppressed
+  AND (coalesce(cardinality($3::uuid[]),0)=0 OR NOT EXISTS(
+   SELECT 1 FROM source_entities ex WHERE (ex.owner,ex.source)=(s.owner,s.id)
+   AND ex.entity=ANY($3::uuid[]) AND ex.relationship='excluded'))
+  AND s.xmin::text||':'||`+memoryProjectionVersion+`=evidence.value)
+ AND NOT EXISTS (SELECT 1 FROM memories m WHERE (m.owner,m.id)=($1,evidence.key::uuid)
+  AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND m.xmin::text=evidence.value))`,
+			owner, citationVersions, projectIDs).Scan(&current)
+		return current && err == nil, err
+	}
 	if len(sourceIDs) == 0 {
 		return true, nil
 	}
@@ -594,21 +621,25 @@ func (a *app) homeCitationsActive(ctx context.Context, owner string, sourceIDs, 
 func (a *app) homeModelHistory(ctx context.Context, owner string, thread assistantThread, state []byte, current searchContext) ([]homeExchange, bool, error) {
 	type savedExchange struct {
 		homeExchange
-		scope     string
-		sourceIDs []string
+		scope            string
+		sourceIDs        []string
+		citationVersions map[string]string
 	}
 	rows, err := a.db.Query(ctx, `SELECT question,coalesce(reply->>'answer',''),coalesce(reply->>'history_scope',''),
- coalesce(reply->'citations','[]'::jsonb),coalesce(reply->'results','[]'::jsonb)
+ coalesce(reply->'citations','[]'::jsonb),coalesce(reply->'results','[]'::jsonb),coalesce(reply->'citation_versions','{}'::jsonb)
  FROM (SELECT id,question,reply FROM home_turns WHERE owner=$1 AND thread_id=$2 ORDER BY id DESC LIMIT 8) recent ORDER BY id`, owner, thread.ID)
 	if err != nil {
 		return nil, false, err
 	}
 	saved, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (savedExchange, error) {
 		var item savedExchange
-		var citationsRaw, resultsRaw []byte
-		err := row.Scan(&item.Question, &item.Answer, &item.scope, &citationsRaw, &resultsRaw)
+		var citationsRaw, resultsRaw, versionsRaw []byte
+		err := row.Scan(&item.Question, &item.Answer, &item.scope, &citationsRaw, &resultsRaw, &versionsRaw)
 		if err == nil {
 			item.sourceIDs = homeTurnSourceIDs(citationsRaw, resultsRaw)
+			if len(versionsRaw) > 0 && string(versionsRaw) != "{}" {
+				_ = json.Unmarshal(versionsRaw, &item.citationVersions)
+			}
 		}
 		return item, err
 	})
@@ -628,7 +659,7 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, thread assista
 			// Short follow-ups can inherit a verified prior context. An explicit switch cannot.
 			if item.scope == homeHistoryScope(state, prior) &&
 				(len(current.Projects) == 0 || slices.Equal(current.ids(), prior.ids())) {
-				active, activeErr := a.homeCitationsActive(ctx, owner, item.sourceIDs, prior.ids())
+				active, activeErr := a.homeCitationsActive(ctx, owner, item.sourceIDs, prior.ids(), item.citationVersions)
 				if activeErr != nil {
 					return nil, false, activeErr
 				}

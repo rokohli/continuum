@@ -857,10 +857,48 @@ func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Enter a corrected statement")
 		return
 	}
-	a.mutateMemory(w, r, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
- new AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
- SELECT owner,source,category,$3,'user',1,'manual',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at FROM old RETURNING *)
- SELECT to_jsonb(new)-'owner' FROM new`, uid(r), sqlID(r), p.Statement)
+	ctx, owner, id := r.Context(), uid(r), sqlID(r)
+	if !uuidRE.MatchString(id) {
+		fail(w, 404, "Record not found")
+		return
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if err := lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
+	var newID string
+	var result json.RawMessage
+	err = tx.QueryRow(ctx, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
+ inserted AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by)
+ SELECT owner,source,category,$3,'user',1,'manual',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by FROM old RETURNING *)
+ SELECT id, to_jsonb(inserted)-'owner' FROM inserted`, owner, id, p.Statement).Scan(&newID, &result)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 404, "Record not found")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if _, err = tx.Exec(ctx, `UPDATE memories SET superseded_by=$3 WHERE owner=$1 AND id=$2`, owner, id, newID); err != nil {
+		internal(w, err)
+		return
+	}
+	if _, err = tx.Exec(ctx, `UPDATE memories SET owner_superseded_by=$3 WHERE owner=$1 AND owner_superseded_by=$2`, owner, id, newID); err != nil {
+		internal(w, err)
+		return
+	}
+	if err = tx.Commit(ctx); err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, result)
 }
 func (a *app) deleteMemory(w http.ResponseWriter, r *http.Request) {
 	a.mutateMemory(w, r, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),

@@ -399,14 +399,29 @@ func storeImportFact(ctx context.Context, tx pgx.Tx, owner, sourceID, modelID st
 			effective = &date
 		}
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
- SELECT $1,s.id,$3,$4,'observed_statement',.75,$9,s.content_hash,
- md5(regexp_replace(lower(btrim($4)),'[[:space:][:punct:]]+',' ','g')),$5,$6,CASE WHEN coalesce((s.metadata->>'ProjectReviewed')::boolean,false) THEN coalesce(
+	tag, err := tx.Exec(ctx, `WITH resolved_project AS (
+ SELECT s.id, CASE WHEN coalesce((s.metadata->>'ProjectReviewed')::boolean,false) THEN coalesce(
  (SELECT ent.identifier FROM source_entities x JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity)
- WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship='confirmed' LIMIT 1),'') ELSE lower($7) END,$8,
- coalesce($10,CASE WHEN s.kind='ai_conversation' AND s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END) FROM sources s
- WHERE s.owner=$1 AND s.id=$2 AND NOT s.suppressed AND NOT EXISTS(SELECT 1 FROM memory_suppressions x
+ WHERE (x.owner,x.source)=(s.owner,s.id) AND x.relationship='confirmed' LIMIT 1),'') ELSE lower($7) END AS project_name,
+ md5(regexp_replace(lower(btrim($4)),'[[:space:][:punct:]]+',' ','g')) AS key_hash,
+ coalesce($10,CASE WHEN s.kind='ai_conversation' AND s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END) AS effective_at
+ FROM sources s WHERE s.owner=$1 AND s.id=$2 AND NOT s.suppressed
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions x
  WHERE (x.owner,x.source)=(s.owner,s.id) AND x.fact_key IN('',md5(regexp_replace(lower(btrim($4)),'[[:space:][:punct:]]+',' ','g'))))
+ )
+ INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by)
+ SELECT $1,s.id,$3,$4,'observed_statement',.75,$9,s.content_hash,
+ rp.key_hash,$5,$6,rp.project_name,$8,rp.effective_at,
+ CASE WHEN $5='decision' AND $8<>'replacement' AND rp.project_name<>'' AND $6<>'' THEN (
+  SELECT existing.owner_superseded_by FROM memories existing
+  JOIN memories kept ON (kept.owner,kept.id)=(existing.owner,existing.owner_superseded_by)
+  JOIN sources ks ON (ks.owner,ks.id)=(kept.owner,kept.source)
+  WHERE existing.owner=$1 AND existing.fact_type='decision' AND existing.invalidated_at IS NULL
+  AND existing.fact_project=rp.project_name AND existing.fact_topic=$6 AND existing.fact_key=rp.key_hash
+  AND kept.invalidated_at IS NULL AND kept.owner_superseded_by IS NULL AND NOT ks.suppressed
+  ORDER BY existing.created_at DESC, existing.id LIMIT 1
+ ) END
+ FROM resolved_project rp JOIN sources s ON (s.owner,s.id)=($1,rp.id)
  ON CONFLICT DO NOTHING`, owner, sourceID, category, f.Quote, f.Type, f.Topic, f.Project, f.State, modelID, effective)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err

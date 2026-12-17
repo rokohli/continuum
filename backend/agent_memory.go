@@ -255,7 +255,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE m.owner=$1 AND m.invalidated_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
- ORDER BY (m.provenance='user') DESC,m.created_at DESC,m.id LIMIT 12)m),
+ ORDER BY coalesce(d.owner_confirmed,false) DESC, (coalesce(d.resolution,'')='superseded') ASC, (m.provenance='user') DESC, m.created_at DESC, m.id LIMIT 12)m),
  (SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY occurred_at DESC,id),'[]') FROM (
  SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,s.metadata->'State' AS state,s.metadata->'Handoff' AS handoff
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
@@ -271,16 +271,17 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.id,s.kind,c.provider,s.title,coalesce(s.metadata->>'FilePath','') AS file_path,left(s.body,800) AS excerpt,
  coalesce(s.metadata->>'State','') AS state,s.occurred_at,
- coalesce((SELECT m.statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id)
-  AND m.invalidated_at IS NULL AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
+ coalesce((SELECT m.statement FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
+  AND m.invalidated_at IS NULL AND coalesce(d.resolution,'')<>'superseded'
+  AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
   AND ($3='' OR to_tsvector('english',m.statement) @@ websearch_to_tsquery('english',$3))
-  ORDER BY (m.provenance='user') DESC,m.created_at DESC,m.id LIMIT 1),'') AS matched_memory,
+  ORDER BY coalesce(d.owner_confirmed,false) DESC, (m.provenance='user') DESC,m.created_at DESC,m.id LIMIT 1),'') AS matched_memory,
  (SELECT coalesce(jsonb_agg(to_jsonb(item)),'[]') FROM (
  SELECT m.statement,d.resolution,d.owner_confirmed FROM memories m
  JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE (m.owner,m.source)=(s.owner,s.id)
- AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,m.fact_key))
- ORDER BY d.owner_confirmed DESC,m.fact_at DESC NULLS LAST,m.id LIMIT 8
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE (ms.owner,ms.source,ms.fact_key)=(m.owner,m.source,ms.fact_key))
+ ORDER BY d.owner_confirmed DESC,(d.resolution='superseded') ASC,m.fact_at DESC NULLS LAST,m.id LIMIT 8
  ) item) AS decisions
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE ($3='' OR s.search @@ websearch_to_tsquery('english',$3)
