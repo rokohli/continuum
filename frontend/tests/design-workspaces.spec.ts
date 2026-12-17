@@ -138,7 +138,7 @@ test("Memory conflict review shows both sources and confirms the chosen alternat
   expect(reviewed).toBeTruthy();
 });
 
-test("Memory search refreshes displayed answer in place when a memory is corrected",async ({page})=>{
+test("Memory search clears stale answer after correction and shows updated fact on search",async ({page})=>{
   let corrected=false;
   const before={id:"mem-1",statement:"Use MySQL for storage.",source:"src-1",source_title:"Storage note",category:"semantic",created_at:"2026-12-09T12:00:00Z",provenance:"user",confidence:1};
   const after={...before,id:"mem-2",statement:"Use PostgreSQL 17 for storage."};
@@ -161,7 +161,8 @@ test("Memory search refreshes displayed answer in place when a memory is correct
     return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:[]});
   });
   await page.goto("/?view=memory");
-  await page.getByRole("searchbox",{name:"Ask your memory"}).fill("What storage engine do we use?");
+  const box=page.getByRole("searchbox",{name:"Ask your memory"});
+  await box.fill("What storage engine do we use?");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByText("We use MySQL for storage. [1]")).toBeVisible();
   await page.getByRole("button",{name:/Use MySQL for storage\./}).click();
@@ -169,7 +170,9 @@ test("Memory search refreshes displayed answer in place when a memory is correct
   await inspector.getByRole("button",{name:"Correct"}).click();
   await inspector.getByRole("textbox").fill("Use PostgreSQL 17 for storage.");
   await inspector.getByRole("button",{name:"Save memory"}).click();
-  await expect(page.getByRole("searchbox",{name:"Ask your memory"})).toHaveValue("What storage engine do we use?");
+  await expect(page.locator(".answer")).toHaveCount(0);
+  await box.fill("What storage engine do we use?");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByText("We use PostgreSQL 17 for storage. [1]")).toBeVisible();
 });
 

@@ -169,6 +169,10 @@ func TestDecisionResolutionAndCorrectionPropagation(t *testing.T) {
 		Matches []struct {
 			ID            string `json:"id"`
 			MatchedMemory string `json:"matched_memory"`
+			Decisions     []struct {
+				Statement  string `json:"statement"`
+				Resolution string `json:"resolution"`
+			} `json:"decisions"`
 		} `json:"matches"`
 	}
 	agentCall("agent-memory?view=search&q=storage", &searchView)
@@ -195,5 +199,32 @@ func TestDecisionResolutionAndCorrectionPropagation(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT resolution FROM memory_decisions WHERE owner=$1 AND id=$2`, f.user.owner, corrected.ID).Scan(&restoredPG))
 	if restoredMySQL != "needs_review" || restoredPG != "needs_review" {
 		t.Fatalf("expected restore to return competing decisions to needs_review, got mysql=%s pg=%s", restoredMySQL, restoredPG)
+	}
+
+	// 7. Deleting one suppressed fact on a multi-fact source must not hide sibling current decisions in agent search.
+	var mixedSuppressedMem string
+	f.check(f.a.db.QueryRow(ctx, `SELECT id FROM memories WHERE owner=$1 AND source=$2 AND fact_topic='storage'`, f.user.owner, mixedSrc).Scan(&mixedSuppressedMem))
+	f.user.call("DELETE", "memory/"+mixedSuppressedMem, nil, 200, nil)
+	var afterDeleteSearch struct {
+		Matches []struct {
+			ID        string `json:"id"`
+			Decisions []struct {
+				Statement string `json:"statement"`
+			} `json:"decisions"`
+		} `json:"matches"`
+	}
+	agentCall("agent-memory?view=search&q=storage", &afterDeleteSearch)
+	var keptSibling bool
+	for _, m := range afterDeleteSearch.Matches {
+		if m.ID == mixedSrc {
+			for _, d := range m.Decisions {
+				if strings.Contains(d.Statement, "HNSW") {
+					keptSibling = true
+				}
+			}
+		}
+	}
+	if !keptSibling {
+		t.Fatalf("expected deleting one fact to preserve sibling decisions in agent search: %+v", afterDeleteSearch.Matches)
 	}
 }

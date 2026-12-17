@@ -55,17 +55,17 @@ export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:strin
     {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={changed}/>}
     {showingProject?<ProjectTimelines open={open} project={project} onProject={setProject} view="Timeline" onChanged={changed}
       initialPanel={location.project?new URLSearchParams(window.location.search).get("panel")==="overview"?"overview":"timeline":undefined}
-      ask={ask} search={scope=><MemorySearch project={scope} initialQuery={initialQuery} revision={memoryRevision}/>}/>:
+      ask={ask} search={scope=><MemorySearch key={memoryRevision} project={scope} initialQuery={initialQuery}/>}/>:
       view==="Agent memory"?<AgentMemoryPanel project={agentProject} setProject={setAgentProject}/>:
       view==="Review"?<MemoryRecords notify={notify} onMutation={changed} review/>:<>
-        <MemorySearch project={project} initialQuery={initialQuery} revision={memoryRevision}/>
+        <MemorySearch key={memoryRevision} project={project} initialQuery={initialQuery}/>
         {view==="Timeline"?<MemoryRecords notify={notify} onMutation={changed}/>:
           <ProjectTimelines open={open} project={project} onProject={setProject} view="Graph" onChanged={changed} ask={ask}/>}
       </>}
   </div>;
 }
 
-function MemorySearch({project,initialQuery,revision}:{project:string;initialQuery:string;revision:number}) {
+function MemorySearch({project,initialQuery}:{project:string;initialQuery:string}) {
   const [question,setQuestion]=useState(initialQuery),[filters,setFilters]=useState(false);
   const [provider,setProvider]=useState(""),[entity,setEntity]=useState(project),[from,setFrom]=useState(""),[to,setTo]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
@@ -76,11 +76,8 @@ function MemorySearch({project,initialQuery,revision}:{project:string;initialQue
   const scopedProject=projects.data?.find(item=>item.id===entity);
   const filterCount=Number(!!provider)+Number(!!entity)+Number(!!from)+Number(!!to);
   const searchGeneration=useRef(0);
-  const lastQuery=useRef<MemoryQuery|undefined>(undefined);
-  const lastRevision=useRef(revision);
   useLayoutEffect(()=>{
     searchGeneration.current++;
-    lastQuery.current=undefined;
     setEntity(project);
     setAnswer(undefined);
     setReview(undefined);
@@ -89,7 +86,6 @@ function MemorySearch({project,initialQuery,revision}:{project:string;initialQue
   },[project]);
   async function search(input:MemoryQuery, cloudApproval?:string) {
     if (busy) return;
-    lastQuery.current=input;
     const generation=++searchGeneration.current;
     setBusy(true);
     setError(undefined);
@@ -106,12 +102,6 @@ function MemorySearch({project,initialQuery,revision}:{project:string;initialQue
       if (generation===searchGeneration.current) setBusy(false);
     }
   }
-  useEffect(()=>{
-    if(revision===lastRevision.current) return;
-    lastRevision.current=revision;
-    if(!lastQuery.current||busy||review) return;
-    void search(lastQuery.current);
-  },[revision]);
   function submit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void search({
