@@ -330,6 +330,100 @@ func (a *app) calendarAgenda(ctx context.Context, owner string, from, to time.Ti
 }
 
 func (a *app) projectWork(ctx context.Context, owner, name string, next bool) (assistantReply, error) {
+	return a.findWork(ctx, owner, name, "", next)
+}
+
+func (a *app) findWork(ctx context.Context, owner, name, query string, next bool) (assistantReply, error) {
+	name = strings.TrimSpace(name)
+	query = strings.TrimSpace(query)
+	type trackedWork struct {
+		item                          assistantItem
+		status, kind, origin, project string
+		blocked                       bool
+	}
+	scanWork := func(rows pgx.Rows) ([]trackedWork, error) {
+		defer rows.Close()
+		return pgx.CollectRows(rows, func(row pgx.CollectableRow) (trackedWork, error) {
+			var work trackedWork
+			err := row.Scan(&work.item.Task, &work.item.Title, &work.status, &work.kind, &work.origin, &work.project, &work.blocked)
+			work.item.Detail = strings.ReplaceAll(work.status, "_", " ")
+			if work.blocked && work.status != "blocked" {
+				work.item.Detail += " · unresolved dependency"
+			}
+			return work, err
+		})
+	}
+	selectWork := func(items []trackedWork, repoName string) (*assistantWork, assistantItem, bool) {
+		for _, item := range items {
+			if item.blocked || (item.status != "open" && item.status != "in_progress") || item.origin == "demo" || next && item.origin == "github" {
+				continue
+			}
+			work := assistantWork{Title: item.item.Title, Task: item.item.Task}
+			project := repoName
+			if project == "" {
+				project = item.project
+			}
+			switch item.kind {
+			case "coding", "triage", "review":
+				if !validRepo(project) {
+					continue
+				}
+				work.Repository, work.Intent = project, item.kind
+			case "general":
+				if item.status == "in_progress" {
+					continue
+				}
+			default:
+				continue
+			}
+			return &work, item.item, true
+		}
+		return nil, assistantItem{}, false
+	}
+	if name == "" {
+		rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,coalesce(t.project,''),
+ EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
+ WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_blocker
+ FROM tasks t WHERE t.owner=$1
+ AND (
+  (NOT $3 AND (t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested') OR ($4 AND t.status IN ('completed','dismissed'))))
+  OR ($3 AND t.origin NOT IN ('demo','github')
+   AND ((t.kind='general' AND t.status='open')
+    OR (t.kind IN ('coding','triage','review') AND t.status IN ('in_progress','open') AND position('/' in coalesce(t.project,''))>0))
+   AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency) WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))
+ )
+ AND NOT `+unqualifiedMailSuggestion+`
+ AND ($2='' OR strpos(lower(t.title),lower($2))>0 OR strpos(lower(t.description),lower($2))>0)
+ ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT CASE WHEN $3 THEN NULL::int ELSE 6 END`, owner, query, next, query != "" && !next)
+		if err != nil {
+			return assistantReply{}, err
+		}
+		items, err := scanWork(rows)
+		if err != nil {
+			return assistantReply{}, err
+		}
+		reply := assistantReply{}
+		if next {
+			if work, chosen, ok := selectWork(items, ""); ok {
+				reply.Answer = "Here’s the next tracked item."
+				reply.Items = []assistantItem{chosen}
+				reply.Work = work
+				return reply, nil
+			}
+			reply.Answer = "There is no open unblocked task ready to work on."
+			return reply, nil
+		}
+		if len(items) == 0 {
+			reply.Answer = "There are no active tracked tasks matching that request."
+			return reply, nil
+		}
+		reply.Answer = "Here are the matching tracked tasks."
+		for _, item := range items[:min(6, len(items))] {
+			reply.Items = append(reply.Items, item.item)
+		}
+		return reply, nil
+	}
 	scope, err := a.resolveSearchContext(ctx, owner, name, "", "")
 	if err != nil {
 		return assistantReply{}, err
@@ -378,63 +472,44 @@ func (a *app) projectWork(ctx context.Context, owner, name string, next bool) (a
 			labels = append(labels, strings.ToLower(name))
 		}
 	}
-	type trackedWork struct {
-		item                 assistantItem
-		status, kind, origin string
-		blocked              bool
-	}
-	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,
+	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,coalesce(t.project,''),
  EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
  WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_blocker
- FROM tasks t WHERE t.owner=$1 AND t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested')
+ FROM tasks t WHERE t.owner=$1 AND (t.status IN ('in_progress','open','awaiting_review','blocked','waiting','suggested') OR ($4<>'' AND NOT $5 AND t.status IN ('completed','dismissed')))
  AND NOT `+unqualifiedMailSuggestion+`
+ AND ($4='' OR strpos(lower(t.title),lower($4))>0 OR strpos(lower(t.description),lower($4))>0)
  AND (lower(t.project)=ANY($2::text[]) OR EXISTS(
  SELECT 1 FROM task_evidence te JOIN sources s ON (s.owner,s.id)=(te.owner,te.source)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id)
  WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND `+activeRelationship+` AND x.entity::text=ANY($3::text[])))
- ORDER BY (t.origin IN ('github','demo') AND $4),has_blocker,
- CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 ELSE 4 END,
- t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), next)
+ ORDER BY (t.origin IN ('github','demo') AND $5),has_blocker,
+ CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), query, next)
 	if err != nil {
 		return reply, err
 	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (trackedWork, error) {
-		var work trackedWork
-		err := row.Scan(&work.item.Task, &work.item.Title, &work.status, &work.kind, &work.origin, &work.blocked)
-		work.item.Detail = strings.ReplaceAll(work.status, "_", " ")
-		if work.blocked && work.status != "blocked" {
-			work.item.Detail += " · unresolved dependency"
-		}
-		return work, err
-	})
+	items, err := scanWork(rows)
 	if err != nil {
 		return reply, err
+	}
+	if len(items) == 0 && len(scope.Projects) == 0 && !next && query == "" {
+		var knownProject bool
+		if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE owner=$1 AND lower(project)=lower($2))`, owner, name).Scan(&knownProject); err != nil {
+			return reply, err
+		}
+		if !knownProject {
+			if fallback, fbErr := a.findWork(ctx, owner, "", name, false); fbErr == nil && len(fallback.Items) > 0 {
+				return fallback, nil
+			}
+		}
 	}
 	if !scope.Ambiguous {
-		for _, item := range items {
-			if item.blocked || (item.status != "open" && item.status != "in_progress") || item.origin == "demo" || next && item.origin == "github" {
-				continue
-			}
-			work := assistantWork{Title: item.item.Title, Task: item.item.Task}
-			switch item.kind {
-			case "coding", "triage", "review":
-				if !validRepo(name) {
-					continue
-				}
-				work.Repository, work.Intent = name, item.kind
-			case "general":
-				if item.status == "in_progress" {
-					continue
-				}
-			default:
-				continue
-			}
-			reply.Work = &work
+		if work, chosen, ok := selectWork(items, name); ok {
+			reply.Work = work
 			if next {
-				reply.Answer, reply.Items = "Here’s the next tracked item for "+name+".", []assistantItem{item.item}
+				reply.Answer, reply.Items = "Here’s the next tracked item for "+name+".", []assistantItem{chosen}
 				return reply, nil
 			}
-			break
 		}
 	}
 	if next && validRepo(name) {
