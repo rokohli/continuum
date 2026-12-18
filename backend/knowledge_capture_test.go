@@ -143,6 +143,29 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 		t.Fatalf("corrected note did not update search answer: %+v", found)
 	}
 
+	plan, err := f.a.planningEvidence(ctx, f.user.owner, "Draft the Atlas deployment update")
+	f.check(err)
+	if !strings.Contains(string(plan), "January 5") || strings.Contains(string(plan), "December 20") {
+		t.Fatalf("planning did not use the current note: %s", plan)
+	}
+
+	f.user.call("POST", "memory", map[string]string{
+		"kind": "note", "project": "Atlas", "statement": "ATLAS deploy freeze starts  January 5.",
+	}, 200, &dupNote)
+	if dupNote.ID != corrected.ID || dupNote.Source != note.Source {
+		t.Fatalf("expected capture to deduplicate against the corrected note, got %+v", dupNote)
+	}
+
+	var recaptured struct{ ID, Source, Statement string }
+	f.user.call("POST", "memory", map[string]string{
+		"kind": "note", "project": "Atlas", "statement": note.Statement,
+	}, 200, &recaptured)
+	if recaptured.ID == "" || recaptured.ID == corrected.ID || recaptured.Source == note.Source ||
+		recaptured.Statement != note.Statement {
+		t.Fatalf("recapturing the original statement should create a new note, got %+v", recaptured)
+	}
+	f.user.call("DELETE", "memory/"+recaptured.ID, nil, 200, nil)
+
 	// 5. Deleting the memory also suppresses and blanks its synthetic user_note source.
 	f.user.call("DELETE", "memory/"+corrected.ID, nil, 200, nil)
 	f.user.call("POST", "memory/search", map[string]string{"question": "When does the Atlas deploy freeze start?"}, 200, &found)
@@ -156,7 +179,7 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT id::text FROM connections WHERE owner=$1 AND provider='gmail'`, f.user.owner).Scan(&mailConn))
 	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
  VALUES($1,$2,'old-mail','mail','Old Mail','Old message','',now()-interval '400 days','{}','h-old-mail') RETURNING id::text`, f.user.owner, mailConn).Scan(&oldMailID))
-	_, err := f.a.db.Exec(ctx, `UPDATE sources SET occurred_at=now()-interval '400 days' WHERE owner=$1 AND id=$2`, f.user.owner, pref.Source)
+	_, err = f.a.db.Exec(ctx, `UPDATE sources SET occurred_at=now()-interval '400 days' WHERE owner=$1 AND id=$2`, f.user.owner, pref.Source)
 	f.check(err)
 	f.check(f.a.enforceRetention(ctx, job{owner: f.user.owner}))
 	var prefExists, mailExists bool
@@ -311,7 +334,13 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 	}
 
 	// 6. Conversation-to-memory promotion & unconfirmed assistant claim isolation.
-	chatTurn := callHome(homeInput{Thread: "new", Message: "Atlas beta ships this Friday."})
+	var atlasID string
+	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas')
+ ON CONFLICT(owner,kind,identifier) DO UPDATE SET name=entities.name RETURNING id::text`, f.user.owner).Scan(&atlasID))
+	chatTurn := callHome(homeInput{Thread: "new", Project: atlasID, Message: "Atlas beta ships this Friday."})
+	if chatTurn.Thread.Project == "" {
+		t.Fatal("expected a project-scoped thread")
+	}
 	// Before promotion, Home turn is not searchable in Memory.
 	var beforePromote evaluatedSearch
 	f.user.call("POST", "memory/search", map[string]string{"question": "When does Atlas beta ship?"}, 200, &beforePromote)
@@ -334,12 +363,38 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 	}
 	f.user.call("POST", fmt.Sprintf("assistant/turns/%d/promote", chatTurn.TurnID), map[string]any{
 		"kind":             "decision",
-		"project":          "Atlas",
 		"includeAssistant": true,
 	}, 200, &promoted)
 	if promoted.Provenance != "user" || promoted.Source == "" ||
 		promoted.AssistantMemory.Provenance != "assistant_claim" || promoted.AssistantMemory.Confidence >= 1 {
 		t.Fatalf("unexpected turn promotion provenance split: %+v", promoted)
+	}
+
+	// An omitted project inherits the thread project. An explicit empty project saves both notes as personal.
+	var personal struct {
+		Source          string
+		AssistantMemory struct{ Source string }
+	}
+	f.user.call("POST", fmt.Sprintf("assistant/turns/%d/promote", chatTurn.TurnID), map[string]any{
+		"statement":        "Personal reminder to prepare slides",
+		"project":          "",
+		"includeAssistant": true,
+	}, 200, &personal)
+	for _, tc := range []struct {
+		source  string
+		project string
+	}{
+		{promoted.Source, "Atlas"},
+		{promoted.AssistantMemory.Source, "Atlas"},
+		{personal.Source, ""},
+		{personal.AssistantMemory.Source, ""},
+	} {
+		var source struct{ Projects []string }
+		f.user.call("GET", "sources/"+tc.source, nil, 200, &source)
+		if tc.project == "" && len(source.Projects) != 0 || tc.project != "" &&
+			(len(source.Projects) != 1 || source.Projects[0] != tc.project) {
+			t.Fatalf("source %s has projects %v, expected %q", tc.source, source.Projects, tc.project)
+		}
 	}
 
 	// Unsupported assistant claim must NOT become confirmed truth.

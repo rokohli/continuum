@@ -297,6 +297,7 @@ test("Home Retry preserves requestId after a dropped submission response",async 
 test("Knowledge capture distinguishes provenance, promotes thread turns, and confirms forget",async ({page})=>{
   const threadId="22222222-2222-4222-8222-222222222222";
   const projectId="33333333-3333-4333-8333-333333333333";
+  const thread={id:threadId,title:"Capture thread",project:projectId,turn_count:1};
   let memories=[
     {id:"mem-inferred",statement:"May prefer Friday syncs",category:"preference",provenance:"inference",confidence:0.65,created_at:"2026-12-10T12:00:00Z"},
     {id:"mem-claim",statement:"Assistant suggested MongoDB",category:"semantic",provenance:"assistant_claim",confidence:0.5,created_at:"2026-12-10T13:00:00Z"},
@@ -321,11 +322,10 @@ test("Knowledge capture distinguishes provenance, promotes thread turns, and con
       memories=memories.filter(item=>item.id!=="mem-note-1");
       return route.fulfill({json:1});
     }
-    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:[thread]});
     if(url.pathname==="/api/assistant/turns")return route.fulfill({json:[]});
     if(url.pathname==="/api/assistant/turn"&&method==="POST"){
       const body=route.request().postDataJSON() as {message:string};
-      const thread={id:threadId,title:"Capture thread",turn_count:1};
       if(body.message.toLowerCase().includes("forget")){
         return route.fulfill({json:{
           answer:"Forget this saved memory: “Atlas freeze starts Dec 20.”?",
@@ -353,7 +353,7 @@ test("Knowledge capture distinguishes provenance, promotes thread turns, and con
   await page.getByRole("button",{name:"Save memory",exact:true}).click();
   await expect(page.getByRole("region",{name:"Selected memory"})).toContainText("Added by you · Release freeze · atlas");
 
-  await page.getByRole("button",{name:"Home",exact:true}).click();
+  await page.goto("/?view=threads&thread="+threadId);
   const input=page.getByLabel("Ask Continuum");
   await input.fill("Atlas beta ships Friday.");
   await page.getByRole("button",{name:"Ask",exact:true}).click();
@@ -361,9 +361,11 @@ test("Knowledge capture distinguishes provenance, promotes thread turns, and con
   await page.getByRole("button",{name:"Save to memory",exact:true}).click();
   const promoteForm=page.getByRole("form",{name:"Save turn to memory"});
   await expect(promoteForm.getByLabel("Include assistant reply as unconfirmed note")).not.toBeChecked();
+  await expect(promoteForm.getByRole("combobox",{name:"Project",exact:true})).toHaveValue(projectId);
+  await promoteForm.getByRole("combobox",{name:"Project",exact:true}).selectOption({label:"Personal / All"});
   await promoteForm.getByRole("button",{name:"Save to Memory",exact:true}).click();
   await expect(page.getByRole("link",{name:"Saved to Memory"})).toBeVisible();
-  expect(promotedPayload).toMatchObject({statement:"Atlas beta ships Friday.",kind:"note",includeAssistant:false});
+  expect(promotedPayload).toMatchObject({statement:"Atlas beta ships Friday.",kind:"note",project:"",includeAssistant:false});
 
   await input.fill("Forget my note about Atlas freeze");
   await page.getByRole("button",{name:"Ask",exact:true}).click();
