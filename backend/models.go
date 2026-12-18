@@ -261,53 +261,150 @@ func (a *app) applySettingsAction(ctx context.Context, owner string, upd setting
 	return updated, nil
 }
 
-func chooseLocalChatModel(names []string) string {
-	var plain, any []string
-	for _, name := range names {
-		lower := strings.ToLower(strings.TrimSpace(name))
-		if lower == "" || strings.Contains(lower, "embed") || strings.Contains(lower, "minilm") || strings.Contains(lower, "bge-") {
-			continue
-		}
-		any = append(any, name)
-		if !strings.Contains(lower, "vl") {
-			plain = append(plain, name)
+type ollamaModelInfo struct {
+	Name    string `json:"name"`
+	Size    int64  `json:"size"`
+	Details struct {
+		ParameterSize     string `json:"parameter_size"`
+		Family            string `json:"family"`
+		QuantizationLevel string `json:"quantization_level"`
+	} `json:"details"`
+}
+
+func availableOllamaMemoryBudget() int64 {
+	if raw := strings.TrimSpace(os.Getenv("OLLAMA_MAX_MODEL_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return n
 		}
 	}
-	for _, preferred := range []string{"qwen3:4b", "qwen2.5:3b"} {
-		for _, name := range plain {
-			if strings.EqualFold(name, preferred) {
-				return name
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	var availableKB, totalKB int64
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "MemAvailable:":
+			availableKB, _ = strconv.ParseInt(fields[1], 10, 64)
+		case "MemTotal:":
+			totalKB, _ = strconv.ParseInt(fields[1], 10, 64)
+		}
+	}
+	kb := availableKB
+	if kb <= 0 {
+		kb = totalKB
+	}
+	if kb <= 0 {
+		return 0
+	}
+	// Reserve ~35% of available host RAM for OS/PostgreSQL/KV-cache overhead.
+	return (kb * 1024 * 65) / 100
+}
+
+func isLocalChatCandidate(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || strings.Contains(lower, ":cloud") || strings.HasSuffix(lower, "-cloud") {
+		return false
+	}
+	for _, embed := range []string{"embed", "minilm", "bge-", "nomic", "mxbai"} {
+		if strings.Contains(lower, embed) {
+			return false
+		}
+	}
+	return true
+}
+
+func chooseLocalChatModelForHardware(models []ollamaModelInfo, maxBytes int64) string {
+	var fitPlain, fitAny, allPlain, allAny []ollamaModelInfo
+	for _, m := range models {
+		if !isLocalChatCandidate(m.Name) {
+			continue
+		}
+		lower := strings.ToLower(m.Name)
+		isVL := strings.Contains(lower, "vl")
+		allAny = append(allAny, m)
+		if !isVL {
+			allPlain = append(allPlain, m)
+		}
+		if maxBytes <= 0 || m.Size <= 0 || m.Size <= maxBytes {
+			fitAny = append(fitAny, m)
+			if !isVL {
+				fitPlain = append(fitPlain, m)
 			}
 		}
 	}
-	if len(plain) > 0 {
-		return plain[0]
+	pick := func(pool []ollamaModelInfo) string {
+		if len(pool) == 0 {
+			return ""
+		}
+		for _, preferred := range []string{"qwen3:4b", "qwen3:8b", "qwen2.5:7b", "qwen2.5:3b", "llama3.1:8b", "gemma3:4b", "llama3.2:3b", "mistral:7b"} {
+			for _, m := range pool {
+				if strings.EqualFold(m.Name, preferred) {
+					return m.Name
+				}
+			}
+		}
+		return pool[0].Name
 	}
-	if len(any) > 0 {
-		return any[0]
+	for _, pool := range [][]ollamaModelInfo{fitPlain, fitAny} {
+		if selected := pick(pool); selected != "" {
+			return selected
+		}
+	}
+	// If every installed model exceeds the soft budget, pick the smallest chat model instead of failing blindly.
+	for _, pool := range [][]ollamaModelInfo{allPlain, allAny} {
+		if len(pool) == 0 {
+			continue
+		}
+		smallest := pool[0]
+		for _, m := range pool[1:] {
+			if m.Size > 0 && (smallest.Size <= 0 || m.Size < smallest.Size) {
+				smallest = m
+			}
+		}
+		return smallest.Name
 	}
 	return ""
 }
 
-func (a *app) localChatModel(ctx context.Context) (string, error) {
+func chooseLocalChatModel(names []string) string {
+	models := make([]ollamaModelInfo, 0, len(names))
+	for _, name := range names {
+		models = append(models, ollamaModelInfo{Name: name})
+	}
+	return chooseLocalChatModelForHardware(models, 0)
+}
+
+func (a *app) localInstalledChatModels(ctx context.Context) ([]ollamaModelInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(env("OLLAMA_URL", "http://127.0.0.1:11434"), "/")+"/api/tags", nil)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Models []ollamaModelInfo
+	}
+	if err = a.do(req, &list); err != nil {
+		return nil, err
+	}
+	out := make([]ollamaModelInfo, 0, len(list.Models))
+	for _, item := range list.Models {
+		if isLocalChatCandidate(item.Name) {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func (a *app) localChatModel(ctx context.Context) (string, error) {
+	models, err := a.localInstalledChatModels(ctx)
 	if err != nil {
 		return "", err
 	}
-	var list struct {
-		Models []struct{ Name string }
-	}
-	if err = a.do(req, &list); err != nil {
-		return "", err
-	}
-	names := make([]string, 0, len(list.Models))
-	for _, item := range list.Models {
-		name := strings.ToLower(item.Name)
-		if !strings.Contains(name, ":cloud") && !strings.HasSuffix(name, "-cloud") {
-			names = append(names, item.Name)
-		}
-	}
-	if model := chooseLocalChatModel(names); model != "" {
+	if model := chooseLocalChatModelForHardware(models, availableOllamaMemoryBudget()); model != "" {
 		return model, nil
 	}
 	return "", errors.New("Local Ollama is not available to prepare this review")
@@ -468,7 +565,7 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 	}
 	var id int64
 	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,model,reserved_cents)
- SELECT $1,$2,$3 WHERE $3::numeric+(SELECT coalesce(sum(reserved_cents),0) FROM ai_usage WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')) <= $4::numeric RETURNING id`,
+ SELECT $1,$2,$3 WHERE $3::numeric=0 OR $3::numeric+(SELECT coalesce(sum(reserved_cents),0) FROM ai_usage WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')) <= $4::numeric RETURNING id`,
 		owner, p.Model, reserve, p.DailyCents).Scan(&id)
 	if err != nil {
 		return 0, err
