@@ -1108,7 +1108,7 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	f.check(err)
 
 	calls := 0
-	var seenAgendaErr, seenDupErr bool
+	var seenAgendaErr, seenDupLookup, seenDupErr bool
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
 			raw, _ := json.Marshal(map[string]any{"items": []map[string]any{{
@@ -1139,6 +1139,9 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 				seenAgendaErr = strings.Contains(last, "Call agenda first")
 				return homeModelResponse(`{"use":"agenda","period":"this week","present":false}`), nil
 			case 3:
+				return homeModelResponse(`{"use":"agenda","period":"this week","present":false}`), nil
+			case 4:
+				seenDupLookup = strings.Contains(last, `toolResults[1]. Call {\"use\":\"show\",\"result\":2}`)
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T16:00:00Z","timezone":"UTC"},"durationMinutes":60},{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T17:00:00Z","timezone":"UTC"},"durationMinutes":60}]}`), nil
 			default:
 				seenDupErr = strings.Contains(last, "duplicate calendar event")
@@ -1150,8 +1153,8 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	})
 
 	reply := f.home(homeInput{Message: "check my calendar for the week and create an event tomorrow for study time"})
-	if !seenAgendaErr || !seenDupErr || reply.Workflow == "" {
-		t.Fatalf("expected agenda-first and duplicate guards to fire and recover, got agenda=%v dup=%v reply=%+v", seenAgendaErr, seenDupErr, reply)
+	if !seenAgendaErr || !seenDupLookup || !seenDupErr || reply.Workflow == "" {
+		t.Fatalf("expected agenda-first and duplicate guards to fire and recover, got agenda=%v duplicate lookup=%v duplicate event=%v reply=%+v", seenAgendaErr, seenDupLookup, seenDupErr, reply)
 	}
 	if len(reply.Items) == 0 || reply.Items[0].Title != "Existing sync" {
 		t.Fatalf("expected agenda items attached to Home reply, got %+v", reply.Items)

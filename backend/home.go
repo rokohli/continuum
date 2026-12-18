@@ -387,7 +387,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 							break
 						}
 					}
-					msg = `Duplicate ` + choice.Use + ` lookup ignored: the result is already in toolResults[` + strconv.Itoa(idx) + `]. Call {"use":"show","result":` + strconv.Itoa(idx) + `} or finish now with {"use":"answer","text":...}.`
+					msg = `Duplicate ` + choice.Use + ` lookup ignored: the result is already in toolResults[` + strconv.Itoa(idx) + `]. Call {"use":"show","result":` + strconv.Itoa(idx+1) + `} or finish now with {"use":"answer","text":...}.`
 				} else if choice.Use == "calculate" {
 					idx := len(observations) - 1
 					for i := len(observations) - 1; i >= 0; i-- {
