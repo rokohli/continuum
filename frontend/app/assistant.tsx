@@ -15,7 +15,8 @@ type Work = {title:string; task?:string; repository?:string; intent?:string; url
 type Answer = {answer:string; status?:string; citations?:Source[]; results?:Source[]; warning?:string; connectCalendar?:boolean; connectGitHub?:boolean; work?:Work; workflow?:string;
   items?:{title:string; detail?:string; url?:string; task?:string}[];
   context?:{ambiguous?:boolean; projects?:{id:string;name?:string}[]}};
-type HomeReply = Answer & {run?:string; taskTitle?:string; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string; turnId?:number; thread?:AssistantThread;
+type HomeForget = {id:string; source?:string; statement:string; sourceTitle?:string};
+type HomeReply = Answer & {run?:string; taskTitle?:string; forget?:HomeForget; view?:Exclude<View,"home">|"approvals"; question?:boolean; replaces?:string; turnId?:number; thread?:AssistantThread;
   cloudDisclosure?:{endpoint:string;payload:string;token:string}; continuation?:string};
 type HomeRequest = {message:string;thread:string;project?:string;workflow?:string;replyTo?:number;requestId?:string;hosted:boolean;
   continuation?:string;cloudApproval?:string};
@@ -144,6 +145,9 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
   const [hosted,setHosted] = useState(false);
   const [showContext,setShowContext] = useState(false);
   const [inspectedTurn,setInspectedTurn] = useState<Turn>();
+  const [promoting,setPromoting] = useState<{turnId:number; statement:string; kind:string; project:string; includeAssistant:boolean; busy:boolean; error?:string}>();
+  const [promoted,setPromoted] = useState<Record<number,{source:string;url:string}>>({});
+  const {data:projects} = useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects"),enabled:thread});
   const {data:connections}=useQuery({queryKey:["connections"],queryFn:()=>api<Connection[]>("connections"),enabled:thread});
   const githubInstallation=connections?.some(item=>item.status==="connected"&&!item.needs_reconnect&&item.provider==="github"&&item.scopes==="GitHub App installation permissions");
   const grantedTools=connections?.filter(item=>item.status==="connected"&&!item.needs_reconnect).flatMap(item=>{
@@ -172,6 +176,8 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
     setCloudReview(undefined);
     setShowContext(false);
     setInspectedTurn(undefined);
+    setPromoting(undefined);
+    setPromoted({});
     setThreadEdit(undefined);
   },[initialQuestion,threadKey]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -262,6 +268,10 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
         void client.invalidateQueries({queryKey:[reply.workflow?"workflows":"runs"]});
         void client.invalidateQueries({queryKey:["overview"]});
       }
+      if (reply.citations?.some(item=>item.kind==="user_note")) {
+        void client.invalidateQueries({queryKey:["memory"]});
+        void client.invalidateQueries({queryKey:["projects"]});
+      }
       if (reply.replaces) {
         setTurns(previous=>previous.map(turn=>turn.workflow===reply.replaces?{...turn,workflow:undefined,text:"This proposal was replaced."}:turn));
       }
@@ -279,6 +289,25 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
           if (preparing.current) return;
           setTurns(previous=>previous.map(turn=>turn.action===action?{...turn,action:undefined}:turn));
           void stage("tasks",{title});
+        }};
+      } else if (reply.forget) {
+        const target = reply.forget;
+        action = {label:"Forget memory",run:()=>{
+          if (preparing.current) return;
+          preparing.current = true;
+          setBusy(true);
+          setProblem("");
+          void api("memory/"+target.id,"DELETE").then(()=>{
+            setTurns(previous=>previous.map(turn=>turn.action===action?{...turn,action:undefined,clarification:false,text:"Forgot: “"+target.statement+"”."}:turn));
+            void client.invalidateQueries({queryKey:["memory"]});
+            void client.invalidateQueries({queryKey:["projects"]});
+            void client.invalidateQueries({queryKey:["overview"]});
+          }).catch(e=>{
+            setProblem(e instanceof Error?e.message:"Could not forget that memory.");
+          }).finally(()=>{
+            preparing.current = false;
+            setBusy(false);
+          });
         }};
       } else if (reply.work) {
         const work = reply.work;
@@ -374,7 +403,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
           }catch(e){setProblem(e instanceof Error?e.message:"Could not update the thread.");}
           finally{setEditingThread(false);}
         }}>
-          {threadEdit==="rename"?<label>Thread title <input name="title" required maxLength={120} defaultValue={activeThread?.title}/></label>:<p>Delete this thread and all its messages?</p>}
+          {threadEdit==="rename"?<label>Thread title <input name="title" required maxLength={120} defaultValue={activeThread?.title}/></label>:<p>Delete this thread and its chat messages? Saved memories stay in Memory.</p>}
           <Button type="submit" disabled={editingThread}>{threadEdit==="rename"?"Save title":"Confirm delete"}</Button>
           <Button type="button" variant="ghost" disabled={editingThread} onClick={()=>setThreadEdit(undefined)}>Cancel</Button>
         </form>}
@@ -431,8 +460,55 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
                 </li>;
               })}</ul>}
               {answer?.warning&&<p className="muted">{answer.warning}</p>}
-              <button type="button" className="turn-context-link" aria-label={"Inspect reply "+(index+1)+" context"} aria-controls="thread-context" aria-expanded={showContext&&contextTurn===turn}
-                onClick={()=>{setInspectedTurn(turn);setShowContext(true);}}>▸ Recalled {new Set([...(answer?.citations??[]),...(answer?.results??[])].map(item=>item.id)).size} sources · Inspect context →</button>
+              <div className="inline">
+                <button type="button" className="turn-context-link" aria-label={"Inspect reply "+(index+1)+" context"} aria-controls="thread-context" aria-expanded={showContext&&contextTurn===turn}
+                  onClick={()=>{setInspectedTurn(turn);setShowContext(true);}}>▸ Recalled {new Set([...(answer?.citations??[]),...(answer?.results??[])].map(item=>item.id)).size} sources · Inspect context →</button>
+                {turn.turnId!==undefined&&turn.question&&!promoted[turn.turnId]&&<Button variant="ghost" disabled={busy||offline}
+                  onClick={()=>setPromoting({turnId:turn.turnId!,statement:turn.question,kind:"note",project:activeThread?.project??projectScope??"",includeAssistant:false,busy:false})}>Save to memory</Button>}
+                {turn.turnId!==undefined&&promoted[turn.turnId]&&<a href={promoted[turn.turnId].url}>Saved to Memory</a>}
+              </div>
+              {turn.turnId!==undefined&&promoting?.turnId===turn.turnId&&<form className="stack" aria-label="Save turn to memory" onSubmit={async event=>{
+                event.preventDefault();
+                setPromoting(current=>current?{...current,busy:true,error:undefined}:current);
+                try {
+                  const res=await api<{source:string;url:string}>("assistant/turns/"+promoting.turnId+"/promote","POST",{
+                    statement:promoting.statement,
+                    kind:promoting.kind,
+                    project:promoting.project||undefined,
+                    includeAssistant:promoting.includeAssistant,
+                  });
+                  setPromoted(prev=>({...prev,[promoting.turnId]:{source:res.source,url:res.url||"/?view=memory&source="+res.source}}));
+                  setPromoting(undefined);
+                  void client.invalidateQueries({queryKey:["memory"]});
+                  void client.invalidateQueries({queryKey:["projects"]});
+                  void client.invalidateQueries({queryKey:["overview"]});
+                } catch(e) {
+                  setPromoting(current=>current?{...current,busy:false,error:e instanceof Error?e.message:"Could not save to Memory."}:current);
+                }
+              }}>
+                <label className="field">Statement to save<Textarea value={promoting.statement} maxLength={3000} required disabled={promoting.busy}
+                  onChange={event=>setPromoting(current=>current?{...current,statement:event.target.value}:current)}/></label>
+                <div className="inline">
+                  <label className="field">Type<select value={promoting.kind} disabled={promoting.busy} onChange={event=>setPromoting(current=>current?{...current,kind:event.target.value}:current)}>
+                    <option value="note">Fact / Note</option>
+                    <option value="preference">Preference</option>
+                    <option value="decision">Decision</option>
+                    <option value="commitment">Work / Commitment</option>
+                  </select></label>
+                  {!!projects?.length&&<label className="field">Project<select value={promoting.project} disabled={promoting.busy} onChange={event=>setPromoting(current=>current?{...current,project:event.target.value}:current)}>
+                    <option value="">Personal / All</option>
+                    {projects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+                  </select></label>}
+                </div>
+                {!!answer?.answer&&<label className="check"><input type="checkbox" checked={promoting.includeAssistant} disabled={promoting.busy}
+                  onChange={event=>setPromoting(current=>current?{...current,includeAssistant:event.target.checked}:current)}/> Include assistant reply as unconfirmed note</label>}
+                <p className="muted">Saved memories persist even if you clear or delete this conversation.</p>
+                {promoting.error&&<p role="alert" className="form-error">{promoting.error}</p>}
+                <div className="inline">
+                  <Button type="submit" disabled={promoting.busy}>Save to Memory</Button>
+                  <Button type="button" variant="ghost" disabled={promoting.busy} onClick={()=>setPromoting(undefined)}>Cancel</Button>
+                </div>
+              </form>}
               {!!sources.length&&<details open={showRanked||undefined}>
                 <summary>{related?"Related sources":"Supporting sources"}</summary>
                 <ul className="stack">{sources.map(item=>{

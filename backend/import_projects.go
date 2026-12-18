@@ -168,7 +168,7 @@ func (a *app) correctImportProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var exists bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=$2 AND kind IN('ai_conversation','ai_summary','local_file') AND NOT suppressed)`, owner, id).Scan(&exists)
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=$2 AND kind IN('ai_conversation','ai_summary','local_file','user_note') AND NOT suppressed)`, owner, id).Scan(&exists)
 	if err != nil {
 		internal(w, err)
 		return

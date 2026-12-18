@@ -25,7 +25,7 @@ func (a *app) enforceRetention(ctx context.Context, j job) error {
 	}
 	cutoff := time.Now().AddDate(0, 0, -cfg.RetentionDays)
 	tag, err := tx.Exec(ctx, `DELETE FROM sources s WHERE s.owner=$1 AND s.id IN(
- SELECT id FROM sources x WHERE x.owner=$1 AND x.occurred_at<$2 AND NOT x.suppressed AND x.kind NOT IN('ai_conversation','ai_summary','local_file')
+ SELECT id FROM sources x WHERE x.owner=$1 AND x.occurred_at<$2 AND NOT x.suppressed AND x.kind NOT IN('ai_conversation','ai_summary','local_file','user_note')
  AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.owner=x.owner AND r.source=x.id AND r.state='executing')
  ORDER BY x.occurred_at LIMIT 2000)`, j.owner, cutoff)
 	if err != nil {

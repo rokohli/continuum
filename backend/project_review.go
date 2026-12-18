@@ -119,7 +119,7 @@ const projectReviewTaskScope = `t.owner=e.owner AND t.origin NOT IN('demo','gmai
  JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
  JOIN entities linked_project ON (linked_project.owner,linked_project.id)=(x.owner,x.entity)
  WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND linked_project.kind IN('project','repository')
- AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary','user_note')
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
  AND ` + activeRelationship + `
  AND (x.entity=e.id OR (lower(t.project)=lower(e.identifier) AND NOT EXISTS (SELECT 1 FROM source_entities excluded
@@ -433,7 +433,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  SELECT s.id,s.kind,s.title,CASE WHEN length(s.body)>1500 THEN regexp_replace(left(s.body,1500),E'[^\\n]*$','') ELSE s.body END AS body,
  s.state,s.content_hash AS hash,decisions.statements AS superseded,`+projectReviewDecisionHash+` AS decision_hash
  FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
- WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision')
+ WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision','user_note')
  AND coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=e.id AND `+activeRelationship+`)
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3

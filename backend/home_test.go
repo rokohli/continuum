@@ -671,6 +671,31 @@ func TestHomeWithLocalOllama(t *testing.T) {
 		}
 		t.Logf("unsupported_operation_refusal: answer=%q", reply.Answer)
 	})
+
+	t.Run("remember_recall_and_forget", func(t *testing.T) {
+		remembered := f.home(homeInput{Thread: "new", Message: "Remember that I prefer morning standups before 10am."})
+		if len(remembered.Citations) != 1 || remembered.Citations[0].Kind != "user_note" || !strings.Contains(strings.ToLower(remembered.Answer), "standup") {
+			t.Fatalf("expected remembered note citation from local Ollama, got %+v", remembered)
+		}
+		recalled := f.home(homeInput{Thread: "new", Message: "What did I ask you to remember about standups?"})
+		if len(recalled.Citations) == 0 || !strings.Contains(strings.ToLower(recalled.Answer), "10am") {
+			t.Fatalf("expected recalled standup preference with citation from local Ollama, got %+v", recalled)
+		}
+		forgetPrompt := f.home(homeInput{Thread: "new", Message: "Forget my saved preference about morning standups."})
+		if !forgetPrompt.Question || forgetPrompt.Forget == nil || forgetPrompt.Thread == nil {
+			t.Fatalf("expected forget confirmation from local Ollama, got %+v", forgetPrompt)
+		}
+		forgotten := f.home(homeInput{Thread: forgetPrompt.Thread.ID, ReplyTo: forgetPrompt.TurnID, Message: "Yes"})
+		if !strings.Contains(forgotten.Answer, "Forgot") {
+			t.Fatalf("expected forget confirmation completion, got %+v", forgotten)
+		}
+		var afterForget evaluatedSearch
+		f.user.call("POST", "memory/search", map[string]string{"question": "morning standups"}, 200, &afterForget)
+		if strings.Contains(strings.ToLower(afterForget.Answer), "10am") {
+			t.Fatalf("forgotten standup preference resurfaced: %+v", afterForget)
+		}
+		t.Logf("remember_recall_and_forget: cited=%s forgotten=%q", remembered.Citations[0].ID, forgotten.Answer)
+	})
 }
 
 func TestHomeFindWorkWithoutProjectAndGuards(t *testing.T) {

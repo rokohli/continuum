@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -173,4 +175,106 @@ func (a *app) requestAssistantThread(w http.ResponseWriter, r *http.Request) (as
 	}
 	thread, err := a.resolveAssistantThread(r.Context(), uid(r), id, "", "")
 	return thread, !threadError(w, err)
+}
+
+func (a *app) promoteHomeTurn(w http.ResponseWriter, r *http.Request) {
+	turnID, err := strconv.ParseInt(r.PathValue("turn"), 10, 64)
+	if err != nil || turnID <= 0 {
+		fail(w, 404, "Conversation turn not found")
+		return
+	}
+	var in struct {
+		Statement        string `json:"statement,omitempty"`
+		Title            string `json:"title,omitempty"`
+		Category         string `json:"category,omitempty"`
+		Kind             string `json:"kind,omitempty"`
+		Project          string `json:"project,omitempty"`
+		IncludeAssistant bool   `json:"includeAssistant,omitempty"`
+	}
+	if r.ContentLength != 0 && !decode(w, r, &in) {
+		return
+	}
+	ctx, owner := r.Context(), uid(r)
+	var question, answer, threadID, threadTitle, threadProject string
+	err = a.db.QueryRow(ctx, `SELECT h.question,coalesce(h.reply->>'answer',''),t.id::text,t.title,coalesce(t.project::text,'')
+ FROM home_turns h JOIN assistant_threads t ON (t.owner,t.id)=(h.owner,h.thread_id)
+ WHERE h.owner=$1 AND h.id=$2`, owner, turnID).Scan(&question, &answer, &threadID, &threadTitle, &threadProject)
+	if errors.Is(err, pgx.ErrNoRows) {
+		fail(w, 404, "Conversation turn not found")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	statement := strings.TrimSpace(in.Statement)
+	if statement == "" {
+		statement = strings.TrimSpace(question)
+	}
+	project := strings.TrimSpace(in.Project)
+	if project == "" {
+		project = threadProject
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" && threadTitle != "" && threadTitle != "Conversation" && threadTitle != "New thread" {
+		title = threadTitle
+	}
+	kind := strings.TrimSpace(in.Kind)
+	category := strings.TrimSpace(in.Category)
+	if kind == "" && category == "" {
+		kind, category = "note", "semantic"
+	}
+	primary, status, err := a.captureUserKnowledge(ctx, owner, knowledgeCaptureInput{
+		Statement: statement,
+		Title:     title,
+		Category:  category,
+		Kind:      kind,
+		Project:   project,
+		Origin:    "home_promote",
+		Extractor: "home/promote",
+		Role:      "user",
+		ThreadID:  threadID,
+		TurnID:    turnID,
+	})
+	if err != nil {
+		if status >= 500 {
+			internal(w, err)
+			return
+		}
+		fail(w, status, err.Error())
+		return
+	}
+	out := map[string]any{
+		"id":         primary.ID,
+		"source":     primary.SourceID,
+		"url":        primary.URL,
+		"statement":  primary.Statement,
+		"category":   primary.Category,
+		"provenance": primary.Provenance,
+		"memory":     json.RawMessage(primary.Raw),
+	}
+	if in.IncludeAssistant && strings.TrimSpace(answer) != "" {
+		assistantNote, aStatus, aErr := a.captureUserKnowledge(ctx, owner, knowledgeCaptureInput{
+			Statement: truncate(strings.TrimSpace(answer), 3000),
+			Title:     "Assistant reply (unconfirmed)",
+			Category:  "semantic",
+			Kind:      "fact",
+			Project:   project,
+			Origin:    "home_promote",
+			Extractor: "home/promote/assistant",
+			Role:      "assistant",
+			ThreadID:  threadID,
+			TurnID:    turnID,
+		})
+		if aErr != nil {
+			if aStatus >= 500 {
+				internal(w, aErr)
+				return
+			}
+			fail(w, aStatus, aErr.Error())
+			return
+		}
+		out["assistantMemory"] = json.RawMessage(assistantNote.Raw)
+	}
+	encode(w, 200, out)
 }

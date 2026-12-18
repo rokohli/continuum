@@ -234,7 +234,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  SELECT id,identifier FROM entities WHERE owner=$1 AND id=$2::uuid AND kind IN('project','repository')
  ), visible_sources AS NOT MATERIALIZED (
  SELECT s.* FROM sources s WHERE s.owner=$1 AND NOT s.suppressed
- AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary','user_note')
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
  AND coalesce(s.metadata->>'State','')<>'rejected'
  AND EXISTS(SELECT 1 FROM source_entities x JOIN project p ON p.id=x.entity WHERE (x.owner,x.source)=(s.owner,s.id)
