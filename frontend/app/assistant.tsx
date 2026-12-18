@@ -474,7 +474,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
                   const res=await api<{source:string;url:string}>("assistant/turns/"+promoting.turnId+"/promote","POST",{
                     statement:promoting.statement,
                     kind:promoting.kind,
-                    project:promoting.project||undefined,
+                    project:projects?.length?promoting.project:promoting.project||undefined,
                     includeAssistant:promoting.includeAssistant,
                   });
                   setPromoted(prev=>({...prev,[promoting.turnId]:{source:res.source,url:res.url||"/?view=memory&source="+res.source}}));

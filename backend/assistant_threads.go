@@ -184,12 +184,12 @@ func (a *app) promoteHomeTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Statement        string `json:"statement,omitempty"`
-		Title            string `json:"title,omitempty"`
-		Category         string `json:"category,omitempty"`
-		Kind             string `json:"kind,omitempty"`
-		Project          string `json:"project,omitempty"`
-		IncludeAssistant bool   `json:"includeAssistant,omitempty"`
+		Statement        string  `json:"statement,omitempty"`
+		Title            string  `json:"title,omitempty"`
+		Category         string  `json:"category,omitempty"`
+		Kind             string  `json:"kind,omitempty"`
+		Project          *string `json:"project,omitempty"`
+		IncludeAssistant bool    `json:"includeAssistant,omitempty"`
 	}
 	if r.ContentLength != 0 && !decode(w, r, &in) {
 		return
@@ -211,9 +211,9 @@ func (a *app) promoteHomeTurn(w http.ResponseWriter, r *http.Request) {
 	if statement == "" {
 		statement = strings.TrimSpace(question)
 	}
-	project := strings.TrimSpace(in.Project)
-	if project == "" {
-		project = threadProject
+	project := threadProject
+	if in.Project != nil {
+		project = strings.TrimSpace(*in.Project)
 	}
 	title := strings.TrimSpace(in.Title)
 	if title == "" && threadTitle != "" && threadTitle != "Conversation" && threadTitle != "New thread" {
