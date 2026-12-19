@@ -188,7 +188,7 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	}
 
 	f.user.call("POST", "memory", map[string]string{
-		"kind": "note", "project": "Atlas", "statement": "ATLAS deploy freeze starts  January 5.",
+		"kind": "note", "project": "Atlas", "statement": "Atlas deploy freeze starts  January 5.",
 	}, 200, &dupNote)
 	if dupNote.ID != corrected.ID || dupNote.Source != note.Source {
 		t.Fatalf("expected capture to deduplicate against the corrected note, got %+v", dupNote)
@@ -225,6 +225,18 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=$2)`, f.user.owner, oldMailID).Scan(&mailExists))
 	if !prefExists || mailExists {
 		t.Fatalf("retention violated user_note preservation: prefExists=%v mailExists=%v", prefExists, mailExists)
+	}
+
+	seen := map[string]bool{}
+	for _, statement := range []string{"Use C++ for Atlas.", "Use C# for Atlas.", "Use ABC for Atlas.", "Use abc for Atlas."} {
+		var saved struct{ ID, Statement string }
+		f.user.call("POST", "memory", map[string]string{
+			"kind": "note", "project": "Atlas", "statement": statement,
+		}, 200, &saved)
+		if saved.ID == "" || seen[saved.ID] || saved.Statement != statement {
+			t.Fatalf("expected distinct capture for %q, got %+v", statement, saved)
+		}
+		seen[saved.ID] = true
 	}
 }
 
