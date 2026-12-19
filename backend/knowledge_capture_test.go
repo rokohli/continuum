@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -148,6 +149,35 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	f.user.call("POST", "memory/search", map[string]string{"question": "When does the Atlas deploy freeze start?"}, 200, &found)
 	if found.Status != "supported" || !strings.Contains(found.Answer, "January 5") || strings.Contains(found.Answer, "December 20") {
 		t.Fatalf("corrected note did not update search answer: %+v", found)
+	}
+
+	type agentMatch struct {
+		ID            string
+		Excerpt       string
+		MatchedMemory string `json:"matched_memory"`
+	}
+	agentSearch := func(query string) []agentMatch {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/agent-memory?view=search&project="+atlasID+"&q="+url.QueryEscape(query), nil)
+		req.Header.Set("Authorization", "Bearer "+grant.Token)
+		rec := httptest.NewRecorder()
+		f.a.routes().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("agent search returned %d: %s", rec.Code, rec.Body.String())
+		}
+		var result struct{ Matches []agentMatch }
+		f.check(json.NewDecoder(rec.Body).Decode(&result))
+		return result.Matches
+	}
+	if old := agentSearch("December 20"); len(old) != 0 {
+		t.Fatalf("superseded text still matched agent search: %+v", old)
+	}
+	for _, query := range []string{"January 5", "deploy freeze"} {
+		matches := agentSearch(query)
+		if len(matches) != 1 || matches[0].ID != note.Source || matches[0].Excerpt != corrected.Statement ||
+			matches[0].MatchedMemory != corrected.Statement {
+			t.Fatalf("agent search for %q did not return the current saved note: %+v", query, matches)
+		}
 	}
 
 	plan, err := f.a.planningEvidence(ctx, f.user.owner, "Draft the Atlas deployment update")
@@ -323,8 +353,26 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 		t.Fatalf("expected ambiguous forget clarification without target deletion: %+v", ambiguousForget)
 	}
 
-	// Confirm forgetting the morning meetings memory.
-	confirmed := callHome(homeInput{Thread: r4.Thread.ID, ReplyTo: r4.TurnID, Message: "Yes"})
+	firstChoice := callHome(homeInput{Thread: ambiguousForget.Thread.ID, ReplyTo: ambiguousForget.TurnID, Message: "the first one"})
+	if !firstChoice.Question || firstChoice.Forget == nil ||
+		firstChoice.Forget.Statement != "Afternoon meetings are reserved for design reviews." {
+		t.Fatalf("expected a confirmation for the first displayed match, got %+v", firstChoice)
+	}
+	morningChoice := callHome(homeInput{
+		Thread: ambiguousForget.Thread.ID, ReplyTo: ambiguousForget.TurnID, Message: "“" + r4.Forget.Statement + "”",
+	})
+	if !morningChoice.Question || morningChoice.Forget == nil || morningChoice.Forget.ID != r4.Forget.ID {
+		t.Fatalf("expected the quoted statement to select the morning memory, got %+v", morningChoice)
+	}
+	var active int
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT count(*) FROM memories WHERE owner=$1 AND id IN($2,$3) AND invalidated_at IS NULL`,
+		f.user.owner, firstChoice.Forget.ID, morningChoice.Forget.ID).Scan(&active))
+	if active != 2 {
+		t.Fatalf("expected both memories to remain until confirmation, found %d", active)
+	}
+
+	// Confirm forgetting only the selected memory.
+	confirmed := callHome(homeInput{Thread: morningChoice.Thread.ID, ReplyTo: morningChoice.TurnID, Message: "Yes"})
 	if !strings.Contains(confirmed.Answer, "Forgot") {
 		t.Fatalf("expected forget completion reply, got %+v", confirmed)
 	}

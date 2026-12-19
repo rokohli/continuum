@@ -60,6 +60,7 @@ type homeReply struct {
 	historyScope     string
 	requestID        string
 	checklist        *homeChecklistFollowup
+	forgetChoices    []string
 	citationVersions map[string]string
 }
 type homeChecklistFollowup struct {
@@ -568,8 +569,9 @@ func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner s
 		HistoryScope     string                 `json:"history_scope,omitempty"`
 		RequestID        string                 `json:"request_id,omitempty"`
 		Checklist        *homeChecklistFollowup `json:"checklist_followup,omitempty"`
+		ForgetChoices    []string               `json:"forget_choices,omitempty"`
 		CitationVersions map[string]string      `json:"citation_versions,omitempty"`
-	}{reply, reply.historyScope, reply.requestID, reply.checklist, reply.citationVersions})
+	}{reply, reply.historyScope, reply.requestID, reply.checklist, reply.forgetChoices, reply.citationVersions})
 	if err != nil {
 		internal(w, err)
 		return
@@ -678,12 +680,28 @@ func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, 
 
 func (a *app) homeForgetReply(ctx context.Context, owner, thread string, replyTo int64, message string) (*homeReply, error) {
 	var target *homeForget
-	err := a.db.QueryRow(ctx, `SELECT (SELECT reply->'forget' FROM home_turns
- WHERE owner=$1 AND id=$2 AND thread_id=$3)`, owner, replyTo, thread).Scan(&target)
-	if err != nil || target == nil || !uuidRE.MatchString(target.ID) {
+	var choices []string
+	err := a.db.QueryRow(ctx, `SELECT reply->'forget',reply->'forget_choices' FROM home_turns
+ WHERE owner=$1 AND id=$2 AND thread_id=$3`, owner, replyTo, thread).Scan(&target, &choices)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	msg := strings.TrimSpace(message)
+	if target == nil {
+		if len(choices) == 0 {
+			return nil, nil
+		}
+		if homeConfirmNoRE.MatchString(msg) {
+			return &homeReply{assistantReply: assistantReply{Answer: "Kept those memories."}}, nil
+		}
+		return a.homeForgetSelection(ctx, owner, choices, msg)
+	}
+	if !uuidRE.MatchString(target.ID) {
+		return nil, nil
+	}
 	switch {
 	case homeConfirmYesRE.MatchString(msg):
 		tx, err := a.db.Begin(ctx)
@@ -710,6 +728,64 @@ func (a *app) homeForgetReply(ctx context.Context, owner, thread string, replyTo
 	default:
 		return nil, nil
 	}
+}
+
+var homeForgetNumberRE = regexp.MustCompile(`(?i)^(?:(?:the|option|number)\s+)?([1-5]|first|second|third|fourth|fifth)(?:st|nd|rd|th)?(?:\s+one)?[.!]*$`)
+
+func (a *app) homeForgetSelection(ctx context.Context, owner string, choices []string, message string) (*homeReply, error) {
+	numbered := homeForgetNumberRE.FindStringSubmatch(message)
+	if numbered != nil {
+		option := strings.ToLower(numbered[1])
+		index := slices.Index([]string{"first", "second", "third", "fourth", "fifth"}, option)
+		if len(option) == 1 {
+			index = int(option[0] - '1')
+		}
+		if index < 0 || index >= len(choices) {
+			return nil, nil
+		}
+		choices = choices[index : index+1]
+	}
+
+	rows, err := a.db.Query(ctx, `SELECT m.id::text,coalesce(m.source::text,''),m.statement,coalesce(s.title,'')
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE m.owner=$1 AND m.id=ANY(($2::text[])::uuid[]) AND m.invalidated_at IS NULL
+ AND (s.id IS NULL OR NOT s.suppressed)`, owner, choices)
+	if err != nil {
+		return nil, err
+	}
+	matches, err := pgx.CollectRows(rows, scanHomeForget)
+	if err != nil {
+		return nil, err
+	}
+	if numbered == nil {
+		message = strings.TrimSpace(strings.Trim(message, "\"“”"))
+		matches = slices.DeleteFunc(matches, func(item homeForget) bool {
+			return !strings.EqualFold(message, strings.TrimSpace(item.Statement)) &&
+				!strings.EqualFold(message, truncate(item.Statement, 120))
+		})
+	}
+	if len(matches) != 1 {
+		return nil, nil
+	}
+	return homeForgetConfirmation(matches[0], nil), nil
+}
+
+func homeForgetConfirmation(item homeForget, scope *searchContext) *homeReply {
+	origin := ""
+	if item.SourceTitle != "" && item.SourceTitle != "Saved preference" {
+		origin = " from " + item.SourceTitle
+	}
+	return &homeReply{
+		assistantReply: assistantReply{Answer: "Forget this saved memory" + origin + ": “" + item.Statement + "”?", Context: scope},
+		Question:       true,
+		Forget:         &item,
+	}
+}
+
+func scanHomeForget(row pgx.CollectableRow) (homeForget, error) {
+	var item homeForget
+	err := row.Scan(&item.ID, &item.Source, &item.Statement, &item.SourceTitle)
+	return item, err
 }
 
 func homeHistoryScope(state []byte, scope searchContext) string {
@@ -1541,9 +1617,11 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if len(matches) == 0 {
 			return nil, nil, "No active saved memory matched \"" + query + "\"."
 		}
-		if len(matches) > 1 && !strings.EqualFold(strings.TrimSpace(matches[0].Statement), query) {
-			var lines []string
+		if len(matches) > 1 && (!strings.EqualFold(strings.TrimSpace(matches[0].Statement), query) ||
+			strings.EqualFold(strings.TrimSpace(matches[1].Statement), query)) {
+			var lines, choices []string
 			for i, m := range matches {
+				choices = append(choices, m.ID)
 				label := "\"" + truncate(m.Statement, 120) + "\""
 				if m.SourceTitle != "" && m.SourceTitle != "Saved preference" {
 					label += " (" + m.SourceTitle + ")"
@@ -1553,18 +1631,10 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return nil, &homeReply{
 				assistantReply: assistantReply{Answer: "I found multiple saved memories matching that. Which one should I forget?\n\n" + strings.Join(lines, "\n"), Context: *lastContext},
 				Question:       true,
+				forgetChoices:  choices,
 			}, ""
 		}
-		m := matches[0]
-		answer := "Forget this saved memory: “" + m.Statement + "”?"
-		if m.SourceTitle != "" && m.SourceTitle != "Saved preference" {
-			answer = "Forget this saved memory from " + m.SourceTitle + ": “" + m.Statement + "”?"
-		}
-		return nil, &homeReply{
-			assistantReply: assistantReply{Answer: answer, Context: *lastContext},
-			Question:       true,
-			Forget:         &homeForget{ID: m.ID, Source: m.Source, Statement: m.Statement, SourceTitle: m.SourceTitle},
-		}, ""
+		return nil, homeForgetConfirmation(matches[0], *lastContext), ""
 	default:
 		return nil, nil, "Choose a capability from the registry."
 	}
@@ -1608,11 +1678,7 @@ func (a *app) findForgetCandidates(ctx context.Context, owner, query, projectID 
 		if err != nil {
 			return nil, err
 		}
-		return pgx.CollectRows(rows, func(row pgx.CollectableRow) (homeForget, error) {
-			var item homeForget
-			err := row.Scan(&item.ID, &item.Source, &item.Statement, &item.SourceTitle)
-			return item, err
-		})
+		return pgx.CollectRows(rows, scanHomeForget)
 	}
 	items, err := runQuery("")
 	if err != nil || len(items) > 0 {
