@@ -992,8 +992,8 @@ func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowled
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE m.owner=$1 AND c.provider='continuum' AND s.kind='user_note' AND NOT s.suppressed
  AND m.invalidated_at IS NULL AND m.category=$2 AND m.fact_type=$5
- AND regexp_replace(lower(btrim(m.statement)),'[[:space:][:punct:]]+',' ','g')
-    =regexp_replace(lower(btrim($3)),'[[:space:][:punct:]]+',' ','g')
+ AND btrim(regexp_replace(m.statement,'[[:space:]]+',' ','g'))
+    =btrim(regexp_replace($3,'[[:space:]]+',' ','g'))
  AND (($4='' AND NOT EXISTS(SELECT 1 FROM source_entities se JOIN entities e ON (e.owner,e.id)=(se.owner,se.entity)
    WHERE (se.owner,se.source)=(s.owner,s.id) AND e.kind IN('project','repository') AND se.relationship<>'excluded'))
   OR ($4<>'' AND EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source,se.entity)=(s.owner,s.id,$4::uuid) AND se.relationship='confirmed')))

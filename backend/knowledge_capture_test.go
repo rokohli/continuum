@@ -188,7 +188,7 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	}
 
 	f.user.call("POST", "memory", map[string]string{
-		"kind": "note", "project": "Atlas", "statement": "ATLAS deploy freeze starts  January 5.",
+		"kind": "note", "project": "Atlas", "statement": "Atlas deploy freeze starts  January 5.",
 	}, 200, &dupNote)
 	if dupNote.ID != corrected.ID || dupNote.Source != note.Source {
 		t.Fatalf("expected capture to deduplicate against the corrected note, got %+v", dupNote)
@@ -225,6 +225,18 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 	f.check(f.a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sources WHERE owner=$1 AND id=$2)`, f.user.owner, oldMailID).Scan(&mailExists))
 	if !prefExists || mailExists {
 		t.Fatalf("retention violated user_note preservation: prefExists=%v mailExists=%v", prefExists, mailExists)
+	}
+
+	seen := map[string]bool{}
+	for _, statement := range []string{"Use C++ for Atlas.", "Use C# for Atlas.", "Use ABC for Atlas.", "Use abc for Atlas."} {
+		var saved struct{ ID, Statement string }
+		f.user.call("POST", "memory", map[string]string{
+			"kind": "note", "project": "Atlas", "statement": statement,
+		}, 200, &saved)
+		if saved.ID == "" || seen[saved.ID] || saved.Statement != statement {
+			t.Fatalf("expected distinct capture for %q, got %+v", statement, saved)
+		}
+		seen[saved.ID] = true
 	}
 }
 
@@ -329,11 +341,21 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 		t.Fatalf("fresh Home thread failed to cite remembered fact: %+v", r2)
 	}
 
-	// 3. Remember a project decision for Atlas.
+	// 3. Remember a project decision for Atlas before the project has any evidence.
+	var atlasExists bool
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT EXISTS(SELECT 1 FROM entities WHERE owner=$1 AND identifier='atlas')`,
+		f.user.owner).Scan(&atlasExists))
+	if atlasExists {
+		t.Fatal("expected Atlas to be new to Memory")
+	}
 	r3 := callHome(homeInput{Thread: "new", Message: "Remember for Atlas that we chose Go for the backend."})
-	if len(r3.Citations) != 1 || !strings.Contains(r3.Answer, "Atlas") {
+	if len(r3.Citations) != 1 || !strings.HasPrefix(r3.Answer, "Saved to Memory for Atlas:") {
 		t.Fatalf("expected Atlas-scoped remember reply: %+v", r3)
 	}
+	var atlasID string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT e.id::text FROM entities e JOIN source_entities se ON (se.owner,se.entity)=(e.owner,e.id)
+ WHERE e.owner=$1 AND e.identifier='atlas' AND se.source=$2::uuid AND se.relationship='confirmed'`,
+		f.user.owner, r3.Citations[0].ID).Scan(&atlasID))
 
 	// 4. Forget flow requires confirmation: "No" keeps memory, "Yes" removes memory and source.
 	r4 := callHome(homeInput{Thread: "new", Message: "Forget my preference about morning meetings."})
@@ -391,9 +413,6 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 	}
 
 	// 6. Conversation-to-memory promotion & unconfirmed assistant claim isolation.
-	var atlasID string
-	f.check(f.a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas')
- ON CONFLICT(owner,kind,identifier) DO UPDATE SET name=entities.name RETURNING id::text`, f.user.owner).Scan(&atlasID))
 	chatTurn := callHome(homeInput{Thread: "new", Project: atlasID, Message: "Atlas beta ships this Friday."})
 	if chatTurn.Thread.Project == "" {
 		t.Fatal("expected a project-scoped thread")
