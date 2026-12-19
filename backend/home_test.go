@@ -1141,7 +1141,7 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 			case 3:
 				return homeModelResponse(`{"use":"agenda","period":"this week","present":false}`), nil
 			case 4:
-				seenDupLookup = strings.Contains(last, `toolResults[1]. Call {\"use\":\"show\",\"result\":2}`)
+				seenDupLookup = strings.Contains(last, "toolResults[1]") && strings.Contains(last, `{\"use\":\"show\",\"result\":2}`)
 				return homeModelResponse(`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T16:00:00Z","timezone":"UTC"},"durationMinutes":60},{"tool":"calendar.create","payload":{"title":"Study time","start":"2030-04-09T17:00:00Z","timezone":"UTC"},"durationMinutes":60}]}`), nil
 			default:
 				seenDupErr = strings.Contains(last, "duplicate calendar event")
@@ -1165,6 +1165,68 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	}
 }
 
+func TestHomeDuplicateLookupRecoversBothPartsOfReadRequest(t *testing.T) {
+	const agenda = `{"use":"agenda","period":"today","present":false}`
+	const search = `{"use":"search","query":"Who supplies the Atlas battery?"}`
+	for _, tc := range []struct{ name, first, second, duplicate string }{
+		{"agenda first", agenda, search, "Duplicate agenda lookup ignored"},
+		{"search first", search, agenda, "Duplicate search ignored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPersonalFixture(t)
+			f.deferProviderSync()
+			t.Setenv("OLLAMA_URL", "http://localhost:11434")
+			evidenceCorpus(t, f.a, f.user, []evidenceFixture{
+				{"Atlas", "Battery vendor", "The Atlas battery supplier is Meridian Power.", "user", "chatgpt", time.Now()},
+			})
+			today := time.Now().In(homeLocation(defaults().Timezone))
+			eventStart := time.Date(today.Year(), today.Month(), today.Day(), 15, 0, 0, 0, today.Location())
+			steps := []string{tc.first, tc.first, tc.second, `{"use":"answer","text":"Calendar: Atlas sync. Battery supplier: Meridian Power."}`}
+			calls := 0
+			f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "localhost:11434" {
+					if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events") {
+						raw, err := json.Marshal(map[string]any{"items": []map[string]any{{
+							"id": "atlas-sync", "status": "confirmed", "summary": "Atlas sync",
+							"start": map[string]string{"dateTime": eventStart.Format(time.RFC3339)},
+							"end":   map[string]string{"dateTime": eventStart.Add(time.Hour).Format(time.RFC3339)},
+						}}})
+						f.check(err)
+						return respond(200, string(raw)), nil
+					}
+					return f.provider(r)
+				}
+				switch r.URL.Path {
+				case "/api/tags":
+					return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+				case "/api/show":
+					return respond(200, `{}`), nil
+				case "/api/chat":
+					var req struct{ Messages []struct{ Content string } }
+					f.check(json.NewDecoder(r.Body).Decode(&req))
+					prompt := req.Messages[len(req.Messages)-1].Content
+					if calls == 2 && !strings.Contains(prompt, tc.duplicate) {
+						t.Fatalf("expected duplicate lookup guidance on call %d", calls+1)
+					}
+					if calls == 3 && (!strings.Contains(prompt, "Atlas sync") || !strings.Contains(prompt, "Meridian Power")) {
+						t.Fatalf("expected both lookup results on call %d: %s", calls+1, prompt)
+					}
+					if calls >= len(steps) {
+						t.Fatalf("unexpected model call %d", calls+1)
+					}
+					calls++
+					return homeModelResponse(steps[calls-1]), nil
+				}
+				return f.provider(r)
+			})
+			reply := f.home(homeInput{Message: "What is on my calendar today, and who supplies the Atlas battery?"})
+			if calls != len(steps) || reply.Answer != "Calendar: Atlas sync. Battery supplier: Meridian Power." {
+				t.Fatalf("compound request stopped after %d model calls: %+v", calls, reply)
+			}
+		})
+	}
+}
+
 func TestHomeSearchFallbackKeepsRequestedWritesPending(t *testing.T) {
 	observations := []homeObservation{{Capability: "search", Result: homeSearchObservation{
 		assistantReply: assistantReply{
@@ -1184,8 +1246,8 @@ func TestHomeSearchFallbackKeepsRequestedWritesPending(t *testing.T) {
 		}
 	}
 	for _, request := range []string{"When is the Atlas release?", "Remind me what date the Atlas release is."} {
-		if _, ok := homeSearchFallback(observations, nil, request); !ok {
-			t.Errorf("expected the lookup to answer %q", request)
+		if reply, ok := homeSearchFallback(observations, nil, request); !ok || reply.Status != "partial" || reply.Warning == "" {
+			t.Errorf("expected a partial lookup result for %q, got %+v", request, reply)
 		}
 	}
 }

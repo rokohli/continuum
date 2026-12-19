@@ -357,29 +357,11 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		key, _ := json.Marshal(choiceForKey)
 		if previousChoice == string(key) {
-			if (choice.Use == "calculate" || choice.Use == "agenda") && !homeWriteIntent(in.Message) {
-				for i := len(observations) - 1; i >= 0; i-- {
-					if observations[i].Capability != choice.Use {
-						continue
-					}
-					if prevReply, ok := observations[i].Result.(assistantReply); ok && strings.TrimSpace(prevReply.Answer) != "" {
-						prevReply.Context = lastContext
-						finish(homeReply{assistantReply: prevReply})
-						return
-					}
-				}
-			}
-			if choice.Use == "search" {
-				if reply, ok := homeSearchFallback(observations, lastContext, in.Message); ok {
-					finish(reply)
-					return
-				}
-			}
 			if lastFailure == "" && hosted == nil {
 				lastFailure = "I couldn’t make further progress after the last result."
-				msg := "Duplicate " + choice.Use + " call ignored: its output is already in toolResults. Use toolResults now to pick the next capability or finish with answer."
+				msg := "Duplicate " + choice.Use + " call ignored: its output is already in toolResults. Call any capability still needed, or finish with answer if the request is fully covered."
 				if choice.Use == "search" {
-					msg = `Duplicate search ignored: results are already in toolResults. Use them now to either call {"use":"plan","steps":[...]} if an action was requested, or finish with {"use":"answer","text":...,"sources":[<id from results>]}.`
+					msg = `Duplicate search ignored: results are already in toolResults. Call any remaining capability or propose requested actions. Once the full request can be answered, use {"use":"answer","text":...,"sources":[<id from results>]}.`
 				} else if choice.Use == "agenda" || choice.Use == "recap" || choice.Use == "status" {
 					idx := len(observations) - 1
 					for i := len(observations) - 1; i >= 0; i-- {
@@ -388,7 +370,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 							break
 						}
 					}
-					msg = `Duplicate ` + choice.Use + ` lookup ignored: the result is already in toolResults[` + strconv.Itoa(idx) + `]. Call {"use":"show","result":` + strconv.Itoa(idx+1) + `} or finish now with {"use":"answer","text":...}.`
+					msg = `Duplicate ` + choice.Use + ` lookup ignored: the result is already in toolResults[` + strconv.Itoa(idx) + `]. Call any remaining capability. If this result alone answers the whole request, call {"use":"show","result":` + strconv.Itoa(idx+1) + `} or finish with {"use":"answer","text":...}.`
 				} else if choice.Use == "calculate" {
 					idx := len(observations) - 1
 					for i := len(observations) - 1; i >= 0; i-- {
@@ -397,7 +379,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 							break
 						}
 					}
-					msg = `Duplicate calculate ignored: the exact calculation result is already in toolResults[` + strconv.Itoa(idx) + `]. Finish now with {"use":"answer","text":"..."} and an empty "sources":[] array.`
+					msg = `Duplicate calculate ignored: the exact calculation result is already in toolResults[` + strconv.Itoa(idx) + `]. Call any remaining capability, or finish with answer if the request is fully covered.`
 				} else if choice.Use == "work" {
 					msg = `Duplicate work lookup ignored: matching items are already in toolResults. Call {"use":"run","tool":"task.update","task":"<UUID>","payload":{"status":...,"body":...}} or finish with answer/show.`
 					for i := len(observations) - 1; i >= 0; i-- {
@@ -490,6 +472,8 @@ func homeSearchFallback(observations []homeObservation, lastContext *searchConte
 			(prevSearch.Status == "supported" || prevSearch.Status == "partial" || prevSearch.Status == "attributed" || prevSearch.Status == "sources") {
 			reply := prevSearch.assistantReply
 			reply.Context = lastContext
+			reply.Status = "partial"
+			reply.Warning = "Home could not finish the request. These are the Memory results it found."
 			snippet := strings.TrimSpace(prevSearch.Citations[0].Body)
 			if snippet != "" && !strings.Contains(strings.ToLower(reply.Answer), strings.ToLower(truncate(snippet, 60))) {
 				reply.Answer = strings.TrimSpace(reply.Answer) + "\n\n" + truncate(snippet, 500)
