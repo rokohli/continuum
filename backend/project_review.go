@@ -131,7 +131,15 @@ const projectReviewSupersessions = `SELECT coalesce(jsonb_agg(DISTINCT m.stateme
  FROM memories m JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE (m.owner,m.source,m.fact_project)=(s.owner,s.id,e.identifier) AND d.resolution='superseded'`
 
-const projectReviewDecisionHash = `encode(sha256(convert_to(decisions.statements::text,'UTF8')),'hex')`
+const currentAuthoredNote = `SELECT m.statement FROM memories m WHERE s.kind='user_note'
+ AND (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND m.provenance='user'
+ ORDER BY m.created_at DESC,m.id LIMIT 1`
+
+// Preserve existing evidence seals when the effective note body still matches the source.
+const projectReviewDecisionHash = `encode(sha256(convert_to(CASE
+ WHEN note.statement IS NOT NULL AND note.statement<>s.body
+ THEN jsonb_build_array(decisions.statements,note.statement)::text
+ ELSE decisions.statements::text END,'UTF8')),'hex')`
 
 func (s *reviewRecord) omitSuperseded() {
 	if len(s.Superseded) == 0 {
@@ -430,7 +438,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  WHERE `+projectReviewTaskScope+`
  ORDER BY (status='completed'),priority,due_at NULLS LAST,updated_at DESC,id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
- SELECT s.id,s.kind,s.title,CASE WHEN length(s.body)>1500 THEN regexp_replace(left(s.body,1500),E'[^\\n]*$','') ELSE s.body END AS body,
+ SELECT s.id,s.kind,s.title,CASE WHEN length(text.body)>1500 THEN regexp_replace(left(text.body,1500),E'[^\\n]*$','') ELSE text.body END AS body,
  s.state,s.content_hash AS hash,decisions.statements AS superseded,`+projectReviewDecisionHash+` AS decision_hash
  FROM (SELECT s.owner,s.id,s.kind,s.title,s.body,s.metadata->>'State' AS state,s.content_hash FROM sources s
  WHERE s.owner=e.owner AND NOT s.suppressed AND s.kind IN('local_file','ai_conversation','ai_summary','issue','pull','agent_handoff','agent_decision','user_note')
@@ -439,6 +447,8 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  AND s.metadata->>'FilePath' IS DISTINCT FROM $3
  ORDER BY row_number() OVER (PARTITION BY CASE WHEN s.kind IN('ai_conversation','ai_summary') THEN 'discussion' ELSE s.kind END
  ORDER BY s.occurred_at DESC,s.id),s.occurred_at DESC,s.id LIMIT 10)s
+ LEFT JOIN LATERAL (`+currentAuthoredNote+`) note ON true
+ CROSS JOIN LATERAL (SELECT coalesce(note.statement,s.body) AS body) text
  CROSS JOIN LATERAL (`+projectReviewSupersessions+`) decisions)s)
  FROM entities e WHERE e.owner=$1 AND e.id=$2`, owner, project.ID, file.path).Scan(&taskJSON, &sourceJSON)
 	if err != nil {

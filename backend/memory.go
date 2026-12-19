@@ -977,6 +977,11 @@ func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowled
 		}
 	}
 
+	var factType string
+	if in.Kind == "decision" {
+		factType = "decision"
+	}
+
 	var out capturedKnowledge
 	if role == "user" {
 		err = tx.QueryRow(ctx, `SELECT m.id::text,s.id::text,s.title,s.url,m.statement,m.category,m.provenance,
@@ -984,13 +989,13 @@ func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowled
  FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE m.owner=$1 AND c.provider='continuum' AND s.kind='user_note' AND NOT s.suppressed
- AND m.invalidated_at IS NULL AND m.category=$2
+ AND m.invalidated_at IS NULL AND m.category=$2 AND m.fact_type=$5
  AND regexp_replace(lower(btrim(m.statement)),'[[:space:][:punct:]]+',' ','g')
     =regexp_replace(lower(btrim($3)),'[[:space:][:punct:]]+',' ','g')
  AND (($4='' AND NOT EXISTS(SELECT 1 FROM source_entities se JOIN entities e ON (e.owner,e.id)=(se.owner,se.entity)
    WHERE (se.owner,se.source)=(s.owner,s.id) AND e.kind IN('project','repository') AND se.relationship<>'excluded'))
   OR ($4<>'' AND EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source,se.entity)=(s.owner,s.id,$4::uuid) AND se.relationship='confirmed')))
- ORDER BY m.created_at DESC,m.id LIMIT 1`, owner, category, in.Statement, projectID).
+ ORDER BY m.created_at DESC,m.id LIMIT 1`, owner, category, in.Statement, projectID, factType).
 			Scan(&out.ID, &out.SourceID, &out.SourceTitle, &out.URL, &out.Statement, &out.Category, &out.Provenance, &out.Raw)
 		if err == nil {
 			out.ProjectID, out.ProjectName = projectID, projectLabel
@@ -1041,10 +1046,9 @@ func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowled
 			return capturedKnowledge{}, 500, err
 		}
 	}
-	var factType, factTopic, factProject, decisionState string
+	var factTopic, factProject, decisionState string
 	var factAt *time.Time
-	if in.Kind == "decision" {
-		factType = "decision"
+	if factType == "decision" {
 		decisionState = "approved"
 		if role == "assistant" {
 			decisionState = "proposal"

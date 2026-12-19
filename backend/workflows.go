@@ -751,6 +751,7 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
  AND `+projectReviewTaskScope+` AND `+projectReviewTaskHash+`=evidence.hash))
  AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Decisions') evidence(id,hash)
  WHERE NOT EXISTS(SELECT 1 FROM sources s JOIN entities e ON e.owner=s.owner
+ LEFT JOIN LATERAL (`+currentAuthoredNote+`) note ON true
  CROSS JOIN LATERAL (`+projectReviewSupersessions+`) decisions
  WHERE e.owner=$1 AND e.id=(($7::jsonb)->>'Project')::uuid AND s.id=evidence.id::uuid
  AND `+projectReviewDecisionHash+`=evidence.hash))
@@ -858,12 +859,9 @@ func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.Ra
  WHERE e.owner=$1 AND `+projectReviewTaskScope+`
  ORDER BY (t.status='completed'),t.updated_at DESC,t.id LIMIT 6)t),
  'sources',(SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
- SELECT s.kind,s.title,left(coalesce(CASE WHEN s.kind='user_note' THEN (
-   SELECT m.statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id)
-   AND m.invalidated_at IS NULL AND m.provenance='user'
-   ORDER BY m.created_at DESC,m.id LIMIT 1
- ) END,s.body),400) AS excerpt,coalesce(s.metadata->>'State','') AS state
- FROM sources s WHERE s.owner=$1 AND NOT s.suppressed
+ SELECT s.kind,s.title,left(coalesce(note.statement,s.body),400) AS excerpt,coalesce(s.metadata->>'State','') AS state
+ FROM sources s LEFT JOIN LATERAL (`+currentAuthoredNote+`) note ON true
+ WHERE s.owner=$1 AND NOT s.suppressed
  AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','user_note')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=$2 AND `+activeRelationship+`)
  ORDER BY s.occurred_at DESC,s.id LIMIT 6)s))`, owner, project.ID, project.Name).Scan(&raw)

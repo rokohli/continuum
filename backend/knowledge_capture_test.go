@@ -55,13 +55,20 @@ func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
 		t.Fatalf("expected deduplicated capture, got %+v vs %+v", dupNote, note)
 	}
 
+	const decisionStatement = "We decided to use PostgreSQL 17 for the database."
+	var plainDecisionNote struct{ ID string }
 	f.user.call("POST", "memory", map[string]string{
-		"kind":      "decision",
-		"project":   "Atlas",
-		"statement": "We decided to use PostgreSQL 17 for the database.",
-	}, 200, &dec)
-	if dec.ID == "" || dec.Source == "" {
-		t.Fatalf("failed to capture project decision: %+v", dec)
+		"kind": "note", "project": "Atlas", "statement": decisionStatement,
+	}, 200, &plainDecisionNote)
+	decisionInput := map[string]string{"kind": "decision", "project": "Atlas", "statement": decisionStatement}
+	f.user.call("POST", "memory", decisionInput, 200, &dec)
+	var repeatedDecision struct{ ID string }
+	f.user.call("POST", "memory", decisionInput, 200, &repeatedDecision)
+	var decisions []struct{ ID, Statement string }
+	f.user.call("GET", "memory?view=decisions", nil, 200, &decisions)
+	if dec.ID == "" || dec.Source == "" || dec.ID == plainDecisionNote.ID || dec.ID != repeatedDecision.ID ||
+		len(decisions) != 1 || decisions[0].ID != dec.ID || decisions[0].Statement != decisionStatement {
+		t.Fatalf("expected a distinct, deduplicated project decision: capture=%+v, list=%+v", dec, decisions)
 	}
 
 	// Continuum's internal connection stays hidden from external Settings -> Connections.
