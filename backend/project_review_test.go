@@ -111,6 +111,16 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.deferProviderSync()
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other"}, 422, nil)
 	f.user.call("POST", "workflows", workflowInput{Goal: "Review the wrong project", ProjectReview: true, Project: "Other", Steps: []workflowStepInput{eventStep()}}, 400, nil)
+	const originalNote = "The Atlas deployment freeze starts December 20."
+	const correctedNote = "The Atlas deployment freeze starts January 5."
+	var note struct{ ID string }
+	f.user.call("POST", "memory", map[string]string{
+		"kind": "note", "project": "Atlas", "statement": originalNote,
+	}, 200, &note)
+	correctNote := func(statement string) {
+		f.user.call("PATCH", "memory/"+note.ID, map[string]string{"statement": statement}, 200, &note)
+	}
+	correctNote(correctedNote)
 	badSelection, superseded := true, false
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host != "localhost:11434" {
@@ -126,6 +136,9 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 				t.Fatalf("project context did not contain %q", text)
 			}
 		}
+		if !strings.Contains(string(raw), correctedNote) || strings.Contains(string(raw), originalNote) {
+			t.Fatal("planner did not receive the current saved note")
+		}
 		if strings.Contains(string(raw), "Unrelated private task") || strings.Contains(string(raw), "Unlinked notes contents") {
 			t.Fatal("unrelated or revoked project evidence reached the planner")
 		}
@@ -138,7 +151,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 		f.check(json.Unmarshal([]byte(request.Messages[1].Content), &data))
 		var ids []string
 		for _, entry := range data.ProjectEvidence {
-			if entry.State == "open" || strings.Contains(entry.Passage, "Pagination remains a concern.") || entry.Passage == "The parser is ready for regression coverage." {
+			if entry.State == "open" || strings.Contains(entry.Passage, "Pagination remains a concern.") || entry.Passage == "The parser is ready for regression coverage." || entry.Passage == correctedNote {
 				ids = append(ids, entry.ID)
 			}
 		}
@@ -158,6 +171,9 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.user.call("POST", "workflows", input, 409, nil)
 	badSelection = false
 	unresolved := f.request(input)
+	correctNote("The Atlas deployment freeze starts January 6.")
+	f.decide(unresolved, "approve", 409)
+	correctNote(correctedNote)
 	_, err = f.a.db.Exec(ctx, `UPDATE memories SET decision_state='replacement' WHERE owner=$1 AND statement='We decided to use PostgreSQL for the database.'`, f.user.owner)
 	f.check(err)
 	superseded = true
@@ -196,7 +212,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	}
 	view := f.load(plan, "awaiting_approval", "approval", "approval")
 	sources, _ := view.Evidence["projectSources"].([]any)
-	if view.Evidence["project"] != "Atlas" || view.Evidence["sourceID"] != sourceID || len(sources) != 2 ||
+	if view.Evidence["project"] != "Atlas" || view.Evidence["sourceID"] != sourceID || len(sources) != 3 ||
 		view.Calls != 1 || view.Tokens == nil || *view.Tokens != 330 || f.writes != 0 {
 		t.Fatalf("unexpected proposal: %+v", view)
 	}
@@ -213,6 +229,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	revised := view.Steps[0].Payload.Body
 	if !strings.HasPrefix(revised, original) || !strings.Contains(revised, "- [ ] Test the quartz importer (Tracked task · open)") ||
 		!strings.Contains(revised, "Atlas discussion") || !strings.Contains(revised, "Pagination remains a concern.") ||
+		!strings.Contains(revised, correctedNote) || strings.Contains(revised, originalNote) ||
 		!strings.Contains(revised, "The target speed grade is unverified.") || strings.Contains(revised, "speed grade is confirmed") || strings.Contains(revised, "MySQL") {
 		t.Fatalf("wrong evidence-bound checklist: %s", revised)
 	}
