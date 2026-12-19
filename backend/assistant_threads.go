@@ -253,9 +253,17 @@ func (a *app) promoteHomeTurn(w http.ResponseWriter, r *http.Request) {
 		"provenance": primary.Provenance,
 		"memory":     json.RawMessage(primary.Raw),
 	}
-	if in.IncludeAssistant && strings.TrimSpace(answer) != "" {
+	answer = strings.TrimSpace(strings.ReplaceAll(answer, "\x00", ""))
+	if in.IncludeAssistant && answer != "" {
+		if len(answer) > maxKnowledgeStatementBytes {
+			end := maxKnowledgeStatementBytes
+			for !utf8.RuneStart(answer[end]) {
+				end--
+			}
+			answer = answer[:end]
+		}
 		assistantNote, aStatus, aErr := a.captureUserKnowledge(ctx, owner, knowledgeCaptureInput{
-			Statement: truncate(strings.TrimSpace(answer), 3000),
+			Statement: answer,
 			Title:     "Assistant reply (unconfirmed)",
 			Category:  "semantic",
 			Kind:      "fact",
