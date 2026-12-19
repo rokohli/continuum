@@ -133,6 +133,7 @@ const projectReviewSupersessions = `SELECT coalesce(jsonb_agg(DISTINCT m.stateme
 
 const currentAuthoredNote = `SELECT m.statement FROM memories m WHERE s.kind='user_note'
  AND (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND m.provenance='user'
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=m.owner AND ms.source=m.source AND ms.fact_key IN('',m.fact_key))
  ORDER BY m.created_at DESC,m.id LIMIT 1`
 
 // Preserve existing evidence seals when the effective note body still matches the source.
