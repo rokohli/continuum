@@ -171,8 +171,8 @@ func TestHomeUnavailableFallbackAndRetries(t *testing.T) {
 		ollamaDown := true
 		var calConn string
 		f.check(f.a.db.QueryRow(t.Context(), `SELECT id FROM connections WHERE owner=$1 AND provider='calendar'`, f.user.owner).Scan(&calConn))
-		nowUTC := time.Now().UTC()
-		eventStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 15, 0, 0, 0, time.UTC)
+		today := time.Now().In(homeLocation(defaults().Timezone))
+		eventStart := time.Date(today.Year(), today.Month(), today.Day(), 15, 0, 0, 0, today.Location())
 		eventEnd := eventStart.Add(30 * time.Minute)
 		_, err := f.a.db.Exec(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
  VALUES($1,$2,'primary:evt-today','event','Standup sync','','https://calendar.google.com/event?eid=today',$3::timestamptz,

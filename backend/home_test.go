@@ -1152,7 +1152,7 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 		}
 	})
 
-	reply := f.home(homeInput{Message: "check my calendar for the week and create an event tomorrow for study time"})
+	reply := f.home(homeInput{Message: "check my calendar for the week and add a meeting tomorrow for study time"})
 	if !seenAgendaErr || !seenDupLookup || !seenDupErr || reply.Workflow == "" {
 		t.Fatalf("expected agenda-first and duplicate guards to fire and recover, got agenda=%v duplicate lookup=%v duplicate event=%v reply=%+v", seenAgendaErr, seenDupLookup, seenDupErr, reply)
 	}
@@ -1162,6 +1162,31 @@ func TestHomeChecksAgendaBeforePlanningAndDeduplicates(t *testing.T) {
 	p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval")
 	if len(p.Steps) != 1 || p.Steps[0].Tool != "calendar.create" {
 		t.Fatalf("expected single calendar.create step, got %+v", p.Steps)
+	}
+}
+
+func TestHomeSearchFallbackKeepsRequestedWritesPending(t *testing.T) {
+	observations := []homeObservation{{Capability: "search", Result: homeSearchObservation{
+		assistantReply: assistantReply{
+			Answer:    "The Atlas release is on Friday.",
+			Status:    "supported",
+			Citations: []searchResult{{Body: "The Atlas release is on Friday."}},
+		},
+	}}}
+	for _, request := range []string{
+		"Look up the Atlas release and add a task for its deadline.",
+		"Look up the Atlas release and remind me to prepare slides.",
+		"Look up the Atlas release and remind me tomorrow about the deadline.",
+		"Look up the Atlas release and save its date to Memory.",
+	} {
+		if reply, ok := homeSearchFallback(observations, nil, request); ok {
+			t.Errorf("read-only fallback ended the write request %q: %+v", request, reply)
+		}
+	}
+	for _, request := range []string{"When is the Atlas release?", "Remind me what date the Atlas release is."} {
+		if _, ok := homeSearchFallback(observations, nil, request); !ok {
+			t.Errorf("expected the lookup to answer %q", request)
+		}
 	}
 }
 

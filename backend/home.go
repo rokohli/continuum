@@ -1915,7 +1915,7 @@ func homeSchema() map[string]any {
 	return map[string]any{"oneOf": append(variants, runVariants...)}
 }
 
-var homeWriteVerbRE = regexp.MustCompile(`(?i)\b(create|make|write|edit|update|change|rename|move|delete|remove|schedule|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set)\b`)
+var homeWriteVerbRE = regexp.MustCompile(`(?i)\b(create|add|make|save|write|edit|update|change|rename|move|delete|remove|schedule|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set|remind\s+me\s+(?:to|today|tomorrow|tonight|later|at|in|on|this|next|every))\b`)
 var homeRememberWriteRE = regexp.MustCompile(`(?i)^\s*(please\s+)?remember\b|\bremember\s+(that|this|my)\b`)
 
 func homeWriteIntent(message string) bool {
