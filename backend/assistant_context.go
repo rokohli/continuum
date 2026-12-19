@@ -393,7 +393,7 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
    AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency) WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))
  )
  AND NOT `+unqualifiedMailSuggestion+`
- AND ($2='' OR strpos(lower(t.title),lower($2))>0 OR strpos(lower(t.description),lower($2))>0)
+ AND ($2='' OR strpos(lower(t.title),lower($2))>0 OR strpos(lower(t.description),lower($2))>0 OR (length(t.title)>=4 AND strpos(lower($2),lower(t.title))>0))
  ORDER BY CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
  t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT CASE WHEN $3 THEN NULL::int ELSE 6 END`, owner, query, next, query != "" && !next)
 		if err != nil {

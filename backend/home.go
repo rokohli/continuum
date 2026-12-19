@@ -37,10 +37,18 @@ type homeExchange struct {
 	Question, Answer string
 }
 
+type homeForget struct {
+	ID          string `json:"id"`
+	Source      string `json:"source,omitempty"`
+	Statement   string `json:"statement"`
+	SourceTitle string `json:"sourceTitle,omitempty"`
+}
+
 type homeReply struct {
 	assistantReply
 	Run          string            `json:"run,omitempty"`
 	TaskTitle    string            `json:"taskTitle,omitempty"`
+	Forget       *homeForget       `json:"forget,omitempty"`
 	View         string            `json:"view,omitempty"`
 	Question     bool              `json:"question,omitempty"`
 	Replaces     string            `json:"replaces,omitempty"`
@@ -51,6 +59,7 @@ type homeReply struct {
 	historyScope     string
 	requestID        string
 	checklist        *homeChecklistFollowup
+	forgetChoices    []string
 	citationVersions map[string]string
 }
 type homeChecklistFollowup struct {
@@ -62,6 +71,7 @@ type homeChecklistFollowup struct {
 
 type homeChoice struct {
 	Use, Text, Query, Project, Provider, Path, Period, View string
+	Title, Category                                         string
 	Checklist, CalendarTiming                               string
 	Operation, Left, Right                                  string
 	Sources                                                 []string
@@ -76,7 +86,7 @@ const homeSystem = `You are Continuum Home. Return one JSON object. Choose the n
 Always call search, work, agenda, read, or recap immediately when a request depends on information you do not yet have in toolResults—never use answer, clarify, or show when toolResults is empty and facts are missing. Once toolResults contains search results that answer the question, finish with answer (putting the exact result id strings in sources) rather than calling search or show again. For a calculation, agenda, work, recap or status lookup that alone answers the request, set present to true so Continuum can display the result immediately; only use show afterward for an agenda, work, recap, or status entry already in toolResults (never for search or read). Search using short, specific terms and read the actual document before editing existing content. You can use a result to choose another read or combine any supported write steps in dependency order. Use calculate for arithmetic. Use status to check whether the work from the previous proposal ran. Read-only questions about live Calendar and tracked project work should use the relevant read capability. If the user asks to check, review, or inspect their calendar or schedule before creating or deleting an event, call agenda first before calling plan. Never assume an event, file, task, or provider write has happened.
 For a grounded answer after calling search, always include sources set to the exact id strings of the search results you used. Use clarify with one short question only if you cannot resolve a necessary detail. Let a user change topics, cancel their request, or correct an earlier request. To revise an unapproved workflow use revise with the complete replacement steps. Only use revise when the user requests a change to the prior proposal. To approve, reject or cancel a pending proposal, use open with view approvals. Approval and rejection take place in the UI.
 When pendingWorkflow says needsFreshContext, retrieve current evidence or ask for the missing details before revising any step.
-Start your JSON object with use. In each plan step write tool before payload. When the user wants to review unfinished work on a project, update its checklist, and schedule work time for it, choose use=project_review (supplying optional project, checklist, calendarTiming, and text as the goal). When the user wants other files, events, email drafts, GitHub issues or coding runs, choose use=plan. Check filesAccess in capabilities before calling read or planning file edits: if readableOnDisk is false or writableFolders is empty, tell the user folder editing is not authorized in Settings rather than claiming you could not read the file, and still prepare any other requested steps (such as calendar.create) if supported. Check codingAccess in capabilities before planning coding.run: if enabled or available is false or the repository is absent, tell the user what needs to be enabled in Settings or the coding runner. For plan or revise set steps to up to six objects with tool and payload. Include every requested supported write in one ordered plan, preparing only one step per requested action and never adding duplicate or extra Calendar events unless the user explicitly asks for multiple separate events. Do not substitute a tracked task for a document or a Calendar event. Only use task to add a brand-new reminder item. Never use task when changing a task's status; call work first, read items[i].task (the task UUID), and then call use=run with tool="task.update", top-level task=items[i].task, and payload={"status":..., "body":...}. Use file.create to leave a new text or Markdown document at a path. Set payload.file.path and copy exact requested text, including punctuation, into payload.body. Use file.mkdir only for a directory. Use file.edit or file.replace only to update existing file content (never to delete a file—deleting files on disk is unsupported; explain that clearly with answer). Include complete updated contents in payload.body. Use file.destination for a move or rename. Gmail drafts use to, subject, body. GitHub issues use repository, title, body; use github.issue.update to update, close, or reopen an existing issue (repository, number, and status open/closed, title, or body). Use calendar.create for creating a Calendar event or work block, calendar.update to reschedule or update an existing Calendar event (supply title or eventId plus updated start, end, timezone, title, attendees, or body), and use calendar.delete when the user asks to delete or remove an existing Calendar event (supply payload.title and optional RFC3339 payload.start and payload.calendar). Copy a requested event title literally, without adding prefixes or labels. Its payload uses title, start, end (RFC3339), timezone (IANA), and optional calendar, attendees, body. When the user asks for a free, open or available time, put the requested durationMinutes on the step and leave both start and end absent so Continuum can find an opening in the user's weekday hours. For a fixed start and known duration supply start and durationMinutes, leaving end empty. Set durationMinutes to zero when supplying both an exact start and end. Never invent a recipient or an external destination. Use run with tool and payload only for one standalone action listed as standalone. Use coding.run only when the user asks for software development, debugging, or code review; do not mix coding.run with non-coding steps in the same plan. Supply repository, intent (coding, review or triage), and the actual coding task as prompt. Use settings.update via run only for safe non-escalating preference updates (timezone, weekdayHours, resetWeekdayHours, syncMinutes, retentionDays, codingMinutes, codingProvider); never change approvalPolicy, inference/model, or monitoring permissions via chat—instead explain that those must be changed in Settings and offer open with view settings. For task creation use task with text as the exact task title. If the user asks for an unsupported action not in capabilities (such as deleting local files on disk, merging pull requests, or editing sent emails), use answer directly to explain that it is not supported rather than substituting another tool. Tools prepare reviews. Never tell the user their request has been executed from a proposal.
+Start your JSON object with use. In each plan step write tool before payload. When the user wants to review unfinished work on a project, update its checklist, and schedule work time for it, choose use=project_review (supplying optional project, checklist, calendarTiming, and text as the goal). When the user wants other files, events, email drafts, GitHub issues or coding runs, choose use=plan. Check filesAccess in capabilities before calling read or planning file edits: if readableOnDisk is false or writableFolders is empty, tell the user folder editing is not authorized in Settings rather than claiming you could not read the file, and still prepare any other requested steps (such as calendar.create) if supported. Check codingAccess in capabilities before planning coding.run: if enabled or available is false or the repository is absent, tell the user what needs to be enabled in Settings or the coding runner. For plan or revise set steps to up to six objects with tool and payload. Include every requested supported write in one ordered plan, preparing only one step per requested action and never adding duplicate or extra Calendar events unless the user explicitly asks for multiple separate events. Do not substitute a tracked task for a document or a Calendar event. Only use task to add a brand-new reminder item. Never use task when changing a task's status; call work first, read items[i].task (the task UUID), and then call use=run with tool="task.update", top-level task=items[i].task, and payload={"status":..., "body":...}. Use file.create to leave a new text or Markdown document at a path. Set payload.file.path and copy exact requested text, including punctuation, into payload.body. Use file.mkdir only for a directory. Use file.edit or file.replace only to update existing file content (never to delete a file—deleting files on disk is unsupported; explain that clearly with answer). Include complete updated contents in payload.body. Use file.destination for a move or rename. Gmail drafts use to, subject, body. GitHub issues use repository, title, body; use github.issue.update to update, close, or reopen an existing issue (repository, number, and status open/closed, title, or body). Use calendar.create for creating a Calendar event or work block, calendar.update to reschedule or update an existing Calendar event (supply title or eventId plus updated start, end, timezone, title, attendees, or body), and use calendar.delete when the user asks to delete or remove an existing Calendar event (supply payload.title and optional RFC3339 payload.start and payload.calendar). Copy a requested event title literally, without adding prefixes or labels. Its payload uses title, start, end (RFC3339), timezone (IANA), and optional calendar, attendees, body. When the user asks for a free, open or available time, put the requested durationMinutes on the step and leave both start and end absent so Continuum can find an opening in the user's weekday hours. For a fixed start and known duration supply start and durationMinutes, leaving end empty. Set durationMinutes to zero when supplying both an exact start and end. Never invent a recipient or an external destination. Use run with tool and payload only for one standalone action listed as standalone. Use coding.run only when the user asks for software development, debugging, or code review; do not mix coding.run with non-coding steps in the same plan. Supply repository, intent (coding, review or triage), and the actual coding task as prompt. Use settings.update via run only for safe non-escalating preference updates (timezone, weekdayHours, resetWeekdayHours, syncMinutes, retentionDays, codingMinutes, codingProvider); never change approvalPolicy, inference/model, or monitoring permissions via chat—instead explain that those must be changed in Settings and offer open with view settings. Use remember only when the user asks to save a new preference, fact, or decision to Memory (text, optional title, project, category); when they ask what they told you to remember, use search instead. Use forget only when the user asks to remove a saved memory (query, optional project). If the user asks for an unsupported action not in capabilities (such as deleting local files on disk, merging pull requests, or editing sent emails), use answer directly to explain that it is not supported rather than substituting another tool. Tools prepare reviews. Never tell the user their request has been executed from a proposal.
 If a tool failed, use its result to repair the plan, investigate, or ask for the missing detail. Never repeat a failed command unchanged. If no capability supports the request, explain what blocked it. The application performs validation, approvals, and execution.`
 
 func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +241,13 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			finish(*reply)
 			return
 		}
+		if reply, err := a.homeForgetReply(ctx, owner, thread.ID, in.ReplyTo, in.Message); err != nil {
+			internal(w, err)
+			return
+		} else if reply != nil {
+			finish(*reply)
+			return
+		}
 	}
 	proposal, workflowStatus, err := a.homeProposal(ctx, owner, in.Workflow)
 	if err != nil {
@@ -274,7 +291,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		for _, key := range []string{"pendingWorkflow", "workflowStatus", "projectContext"} {
 			delete(input, key)
 		}
-		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "connectedSelections", "filesAccess", "codingAccess"} {
+		for _, key := range []string{"read", "agenda", "work", "recap", "status", "project_review", "revise", "run", "remember", "forget", "connectedSelections", "filesAccess", "codingAccess"} {
 			delete(registry, key)
 		}
 		input["now"] = hosted.Started.In(homeLocation(cfg.Timezone)).Format(time.RFC3339)
@@ -335,7 +352,16 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 				if choice.Use == "search" {
 					msg = `Duplicate search ignored: results are already in toolResults. Finish now with {"use":"answer","text":...,"sources":[<id from results>]}.`
 				} else if choice.Use == "work" {
-					msg = `Duplicate work lookup ignored: matching items are already in toolResults. Copy items[0].task (UUID) into {"use":"run","tool":"task.update","task":"<UUID>","payload":{"status":...,"body":...}} or finish with answer/show.`
+					msg = `Duplicate work lookup ignored: matching items are already in toolResults. Call {"use":"run","tool":"task.update","task":"<UUID>","payload":{"status":...,"body":...}} or finish with answer/show.`
+					for i := len(observations) - 1; i >= 0; i-- {
+						if observations[i].Capability != "work" {
+							continue
+						}
+						if workReply, ok := observations[i].Result.(assistantReply); ok && len(workReply.Items) > 0 && workReply.Items[0].Task != "" {
+							msg = `Duplicate work lookup ignored: the task UUID is ` + workReply.Items[0].Task + `. Call {"use":"run","tool":"task.update","task":"` + workReply.Items[0].Task + `","payload":{"status":...,"body":...}} now.`
+							break
+						}
+					}
 				}
 				observations = append(observations, homeObservation{choice.Use, map[string]string{"error": msg}})
 				continue
@@ -462,8 +488,9 @@ func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner s
 		HistoryScope     string                 `json:"history_scope,omitempty"`
 		RequestID        string                 `json:"request_id,omitempty"`
 		Checklist        *homeChecklistFollowup `json:"checklist_followup,omitempty"`
+		ForgetChoices    []string               `json:"forget_choices,omitempty"`
 		CitationVersions map[string]string      `json:"citation_versions,omitempty"`
-	}{reply, reply.historyScope, reply.requestID, reply.checklist, reply.citationVersions})
+	}{reply, reply.historyScope, reply.requestID, reply.checklist, reply.forgetChoices, reply.citationVersions})
 	if err != nil {
 		internal(w, err)
 		return
@@ -568,6 +595,116 @@ func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, 
 		reply = &homeReply{assistantReply: assistantReply{Answer: problem}}
 	}
 	return reply, nil
+}
+
+func (a *app) homeForgetReply(ctx context.Context, owner, thread string, replyTo int64, message string) (*homeReply, error) {
+	var target *homeForget
+	var choices []string
+	err := a.db.QueryRow(ctx, `SELECT reply->'forget',reply->'forget_choices' FROM home_turns
+ WHERE owner=$1 AND id=$2 AND thread_id=$3`, owner, replyTo, thread).Scan(&target, &choices)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	msg := strings.TrimSpace(message)
+	if target == nil {
+		if len(choices) == 0 {
+			return nil, nil
+		}
+		if homeConfirmNoRE.MatchString(msg) {
+			return &homeReply{assistantReply: assistantReply{Answer: "Kept those memories."}}, nil
+		}
+		return a.homeForgetSelection(ctx, owner, choices, msg)
+	}
+	if !uuidRE.MatchString(target.ID) {
+		return nil, nil
+	}
+	switch {
+	case homeConfirmYesRE.MatchString(msg):
+		tx, err := a.db.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(ctx)
+		if err = lockOwner(ctx, tx, owner); err != nil {
+			return nil, err
+		}
+		count, err := forgetMemoryTx(ctx, tx, owner, target.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			return &homeReply{assistantReply: assistantReply{Answer: "That memory was already removed."}}, nil
+		}
+		return &homeReply{assistantReply: assistantReply{Answer: "Forgot: “" + target.Statement + "”."}}, nil
+	case homeConfirmNoRE.MatchString(msg):
+		return &homeReply{assistantReply: assistantReply{Answer: "Kept that memory."}}, nil
+	default:
+		return nil, nil
+	}
+}
+
+var homeForgetNumberRE = regexp.MustCompile(`(?i)^(?:(?:the|option|number)\s+)?([1-5]|first|second|third|fourth|fifth)(?:st|nd|rd|th)?(?:\s+one)?[.!]*$`)
+
+func (a *app) homeForgetSelection(ctx context.Context, owner string, choices []string, message string) (*homeReply, error) {
+	numbered := homeForgetNumberRE.FindStringSubmatch(message)
+	if numbered != nil {
+		option := strings.ToLower(numbered[1])
+		index := slices.Index([]string{"first", "second", "third", "fourth", "fifth"}, option)
+		if len(option) == 1 {
+			index = int(option[0] - '1')
+		}
+		if index < 0 || index >= len(choices) {
+			return nil, nil
+		}
+		choices = choices[index : index+1]
+	}
+
+	rows, err := a.db.Query(ctx, `SELECT m.id::text,coalesce(m.source::text,''),m.statement,coalesce(s.title,'')
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE m.owner=$1 AND m.id=ANY(($2::text[])::uuid[]) AND m.invalidated_at IS NULL
+ AND (s.id IS NULL OR NOT s.suppressed)`, owner, choices)
+	if err != nil {
+		return nil, err
+	}
+	matches, err := pgx.CollectRows(rows, scanHomeForget)
+	if err != nil {
+		return nil, err
+	}
+	if numbered == nil {
+		message = strings.TrimSpace(strings.Trim(message, "\"“”"))
+		matches = slices.DeleteFunc(matches, func(item homeForget) bool {
+			return !strings.EqualFold(message, strings.TrimSpace(item.Statement)) &&
+				!strings.EqualFold(message, truncate(item.Statement, 120))
+		})
+	}
+	if len(matches) != 1 {
+		return nil, nil
+	}
+	return homeForgetConfirmation(matches[0], nil), nil
+}
+
+func homeForgetConfirmation(item homeForget, scope *searchContext) *homeReply {
+	origin := ""
+	if item.SourceTitle != "" && item.SourceTitle != "Saved preference" {
+		origin = " from " + item.SourceTitle
+	}
+	return &homeReply{
+		assistantReply: assistantReply{Answer: "Forget this saved memory" + origin + ": “" + item.Statement + "”?", Context: scope},
+		Question:       true,
+		Forget:         &item,
+	}
+}
+
+func scanHomeForget(row pgx.CollectableRow) (homeForget, error) {
+	var item homeForget
+	err := row.Scan(&item.ID, &item.Source, &item.Statement, &item.SourceTitle)
+	return item, err
 }
 
 func homeHistoryScope(state []byte, scope searchContext) string {
@@ -818,7 +955,7 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		}
 	}
 	return map[string]any{
-		"search":         "Search indexed decisions, issues, notes, emails, files, and coding-agent handoffs across sources using query, optional project, and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor). Returns source IDs and excerpts.",
+		"search":         "Search indexed decisions, issues, notes, preferences, emails, files, and coding-agent handoffs across sources using query, optional project, and optional provider (files, github, gmail, calendar, chatgpt, claude, codex, claude-code, cursor, continuum). Omit project and provider unless the user named a specific project or source. Returns source IDs and excerpts.",
 		"read":           "Read the current content of an authorized local document by path.",
 		"project_review": "Review unfinished project work and linked evidence, prepare a checklist update, and schedule a work block using optional project, checklist, calendarTiming, and text (goal).",
 		"agenda":         "Check selected calendars using period (today, tomorrow, this week, next week, next 7 days).",
@@ -831,7 +968,9 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 		"clarify":        "Ask one question in text to resolve an essential missing detail.",
 		"open":           "Offer a link using view (approvals, agent, coding, connections, loops, memory, settings).",
 		"plan":           stepTools, "revise": "Replace the pending workflow with complete updated steps for fresh approval.",
-		"run": runs, "task": "Add a brand-new standalone reminder button (cannot change status or existing tasks).",
+		"run": runs, "task": "Add a brand-new standalone reminder button (never for marking, blocking, completing, or updating an existing task).",
+		"remember":            "Save an explicit user fact, preference, decision, or note to persistent Memory using text, optional title, optional project, and optional category (preference, fact, decision, commitment). Never save unverified assistant assumptions or edit disk files.",
+		"forget":              "Find a saved memory, preference, or note matching query (and optional project), then ask the user to confirm forgetting that exact item.",
 		"connectedSelections": connections,
 		"filesAccess":         filesAccess,
 		"codingAccess":        codingAccess,
@@ -970,7 +1109,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if !slices.ContainsFunc(observations, func(o homeObservation) bool { return o.Capability == "work" }) &&
 			!homeTaskCreateRE.MatchString(in.Message) {
 			if homeTaskUpdateRE.MatchString(in.Message) {
-				return nil, nil, `Do not repeat "task" for a status change. Call {"use":"work","query":...} to get the item.task UUID, then use "run" with tool="task.update".`
+				return nil, nil, `Do not repeat "task" for a status change. Call {"use":"work"} with short title keywords (or empty query) to look up the task UUID, then call use="run" with tool="task.update".`
 			}
 			projectFilter := ""
 			if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 {
@@ -987,8 +1126,35 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 	case "search":
 		var entity, priorProject string
 		var priorProjectOnlyRanks bool
-		if c.Project != "" {
-			scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
+		project := strings.TrimSpace(c.Project)
+		switch strings.ToLower(project) {
+		case "unresolved", "projectcontext", "none", "all", "null":
+			project = ""
+		}
+		provider := strings.ToLower(strings.TrimSpace(c.Provider))
+		msgLower := strings.ToLower(in.Message)
+		switch provider {
+		case "github", "gmail", "calendar", "chatgpt", "claude", "codex", "claude-code", "cursor", "grok", "antigravity", "demo":
+			if provider == "gmail" && !strings.Contains(msgLower, "gmail") && !strings.Contains(msgLower, "email") && !strings.Contains(msgLower, "mail") {
+				provider = ""
+			} else if provider != "gmail" && !strings.Contains(msgLower, provider) && !(provider == "claude-code" && strings.Contains(msgLower, "claude code")) {
+				provider = ""
+			}
+		case "files":
+			if !strings.Contains(msgLower, "file") && !strings.Contains(msgLower, "doc") && !strings.Contains(msgLower, "note") {
+				provider = ""
+			}
+		case "continuum", "notes", "user_note":
+			if strings.Contains(msgLower, "continuum") || strings.Contains(msgLower, "remember") || strings.Contains(msgLower, "saved note") || strings.Contains(msgLower, "preference") {
+				provider = "continuum"
+			} else {
+				provider = ""
+			}
+		default:
+			provider = ""
+		}
+		if project != "" {
+			scope, err := a.resolveSearchContext(ctx, owner, project, "", "")
 			if err != nil {
 				return nil, nil, "Project context is temporarily unavailable."
 			}
@@ -1016,7 +1182,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		var response homeCapture
 		a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
-			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: c.Provider, priorProject: priorProject, priorProjectOnlyRanks: priorProjectOnlyRanks, disclosureVersions: in.disclosureVersions})
+			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: provider, priorProject: priorProject, priorProjectOnlyRanks: priorProjectOnlyRanks, disclosureVersions: in.disclosureVersions})
 		var result struct {
 			assistantReply
 			Results []searchResult `json:"results"`
@@ -1144,6 +1310,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if result.Context != nil {
 			*lastContext = result.Context
 		}
+		if !c.Present && len(result.Items) == 1 && result.Items[0].Task != "" && homeTaskUpdateRE.MatchString(in.Message) {
+			result.Warning = `Task UUID is "` + result.Items[0].Task + `". Next call {"use":"run","tool":"task.update","task":"` + result.Items[0].Task + `","payload":{"status":...,"body":...}}.`
+		}
 		return homeReadResult(result, c.Present)
 	case "recap":
 		if strings.TrimSpace(c.Project) == "" || len(c.Project) > 240 {
@@ -1155,6 +1324,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		if result.Context != nil {
 			*lastContext = result.Context
+		}
+		if !c.Present && len(result.Items) == 1 && result.Items[0].Task != "" && homeTaskUpdateRE.MatchString(in.Message) {
+			result.Warning = `Task UUID is "` + result.Items[0].Task + `". Next call {"use":"run","tool":"task.update","task":"` + result.Items[0].Task + `","payload":{"status":...,"body":...}}.`
 		}
 		return homeReadResult(result, c.Present)
 	case "plan", "revise":
@@ -1249,6 +1421,115 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			prepared.Context = *lastContext
 		}
 		return result, prepared, problem
+	case "remember":
+		statement := strings.TrimSpace(c.Text)
+		if statement == "" || len(statement) > 3000 {
+			return nil, nil, "Provide a concise statement of up to 3,000 bytes to remember."
+		}
+		if !homeRememberRE.MatchString(in.Message) || homeRecallQuestionRE.MatchString(in.Message) || homeRecallQuestionRE.MatchString(statement) {
+			return nil, nil, "The user is asking a question, not saving a new memory. Call search with short terms to look up saved memories and notes."
+		}
+		project := strings.TrimSpace(c.Project)
+		if scope := *lastContext; project == "" && !scope.Ambiguous && len(scope.Projects) == 1 && scope.Method != "recent_context" {
+			project = scope.Projects[0].ID
+		}
+		kind, category := "fact", "semantic"
+		switch strings.ToLower(strings.TrimSpace(c.Category)) {
+		case "preference":
+			kind, category = "preference", "preference"
+		case "decision":
+			kind, category = "decision", "semantic"
+		case "commitment":
+			kind, category = "commitment", "operational"
+		case "fact":
+			kind, category = "fact", "semantic"
+		case "":
+			if preferenceLine.MatchString(statement) {
+				kind, category = "preference", "preference"
+			} else if committedDecision.MatchString(statement) {
+				kind, category = "decision", "semantic"
+			}
+		default:
+			return nil, nil, "Choose preference, fact, decision, or commitment as category."
+		}
+		captured, _, err := a.captureUserKnowledge(ctx, owner, knowledgeCaptureInput{
+			Statement: statement,
+			Title:     c.Title,
+			Category:  category,
+			Kind:      kind,
+			Project:   project,
+			Origin:    "home_remember",
+			Extractor: "home/remember",
+			Role:      "user",
+			ThreadID:  in.Thread,
+		})
+		if err != nil {
+			return nil, nil, err.Error()
+		}
+		reply.Answer = "Saved to Memory: “" + captured.Statement + "”."
+		if captured.ProjectName != "" {
+			reply.Answer = "Saved to Memory for " + captured.ProjectName + ": “" + captured.Statement + "”."
+		}
+		now := time.Now().UTC()
+		reply.Citations = []searchResult{{
+			ID:       captured.SourceID,
+			Title:    captured.SourceTitle,
+			Body:     captured.Statement,
+			URL:      captured.URL,
+			Kind:     "user_note",
+			Provider: "continuum",
+			At:       &now,
+		}}
+		reply.Context = *lastContext
+		return nil, &reply, ""
+	case "forget":
+		query := strings.TrimSpace(c.Query)
+		if query == "" || len(query) > 240 {
+			return nil, nil, "Specify which saved memory or preference to forget."
+		}
+		if !homeForgetRE.MatchString(in.Message) {
+			return nil, nil, "Only use forget when the user explicitly asks to forget or delete a saved memory."
+		}
+		var projectID string
+		if strings.TrimSpace(c.Project) != "" {
+			scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
+			if err != nil {
+				return nil, nil, "Project context is temporarily unavailable."
+			}
+			if len(scope.Projects) > 1 {
+				return nil, nil, "Multiple projects matched \"" + c.Project + "\". Clarify which project."
+			}
+			if len(scope.Projects) == 1 && !scope.Ambiguous {
+				projectID = scope.Projects[0].ID
+			}
+		} else if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 && scope.Method != "recent_context" {
+			projectID = scope.Projects[0].ID
+		}
+		matches, err := a.findForgetCandidates(ctx, owner, query, projectID)
+		if err != nil {
+			return nil, nil, "Memory lookup is temporarily unavailable."
+		}
+		if len(matches) == 0 {
+			return nil, nil, "No active saved memory matched \"" + query + "\"."
+		}
+		if len(matches) > 1 && (!strings.EqualFold(strings.TrimSpace(matches[0].Statement), query) ||
+			strings.EqualFold(strings.TrimSpace(matches[1].Statement), query)) {
+			var lines, choices []string
+			for i, m := range matches {
+				choices = append(choices, m.ID)
+				label := "\"" + truncate(m.Statement, 120) + "\""
+				if m.SourceTitle != "" && m.SourceTitle != "Saved preference" {
+					label += " (" + m.SourceTitle + ")"
+				}
+				lines = append(lines, string(rune('1'+i))+". "+label)
+			}
+			return nil, &homeReply{
+				assistantReply: assistantReply{Answer: "I found multiple saved memories matching that. Which one should I forget?\n\n" + strings.Join(lines, "\n"), Context: *lastContext},
+				Question:       true,
+				forgetChoices:  choices,
+			}, ""
+		}
+		return nil, homeForgetConfirmation(matches[0], *lastContext), ""
 	default:
 		return nil, nil, "Choose a capability from the registry."
 	}
@@ -1265,6 +1546,54 @@ var homeDecimal = regexp.MustCompile(`^-?[0-9]{1,15}(\.[0-9]{1,9})?$`)
 var homeCalendarCheckRE = regexp.MustCompile(`(?i)\b(check|see|look\s+at|what'?s\s+on|show|view|review)\b.*\b(calendar|schedule|agenda|week|tomorrow|today)\b|\b(calendar|schedule|agenda)\b.*\b(this\s+week|for\s+the\s+week|today|tomorrow)\b`)
 var homeTaskUpdateRE = regexp.MustCompile(`(?i)\b(mark|update|complete|finish|close|block|reopen|dismiss)\b.*\b(task|reminder|item)\b|\b(task|reminder)\b.*\b(as\s+(?:blocked|completed|done|open|dismissed)|blocked|completed|reopened|dismissed)\b`)
 var homeTaskCreateRE = regexp.MustCompile(`(?i)(?:^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:create|add|make|remind\s+me)\b|\b(?:create|add|make)\s+(?:a|an|another|new)\s+(?:task|reminder|to-?do|item)\b)`)
+var homeRememberRE = regexp.MustCompile(`(?i)\b(?:remember|note|save|record|capture|keep\s+in\s+mind|don'?t\s+forget|prefer|preference)\b`)
+var homeRecallQuestionRE = regexp.MustCompile(`(?i)^\s*(?:what|which|when|where|who|how|did|do|have|are|is)\b.*\?\s*$`)
+var homeForgetRE = regexp.MustCompile(`(?i)\b(?:forget|remove|delete|erase|drop|clear|unsave)\b`)
+var homeConfirmYesRE = regexp.MustCompile(`(?i)^(?:yes|yeah|yep|confirm|confirmed|forget\s+it|delete\s+it|remove\s+it|do\s+it|ok|okay|sure|please\s+do)(?:[,\s]+(?:confirm|forget\s+it|delete\s+it|remove\s+it|do\s+it|please|thanks))?[.!]*$`)
+var homeConfirmNoRE = regexp.MustCompile(`(?i)^(?:no|nope|cancel|keep\s+it|never\s*mind|don'?t)(?:[,\s]+(?:keep\s+it|cancel|thanks|please))?[.!]*$`)
+
+func (a *app) findForgetCandidates(ctx context.Context, owner, query, projectID string) ([]homeForget, error) {
+	runQuery := func(tsQuery string) ([]homeForget, error) {
+		rows, err := a.db.Query(ctx, `SELECT m.id::text,coalesce(m.source::text,''),m.statement,coalesce(s.title,'')
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE m.owner=$1 AND m.invalidated_at IS NULL
+ AND (s.id IS NULL OR NOT s.suppressed)
+ AND ($3='' OR (s.id IS NOT NULL AND EXISTS(
+   SELECT 1 FROM source_entities se WHERE (se.owner,se.source,se.entity)=(m.owner,s.id,$3::uuid) AND se.relationship<>'excluded'
+ )))
+ AND (($4<>'' AND to_tsvector('english',m.statement||' '||coalesce(s.title,'')) @@ to_tsquery('english',$4))
+   OR ($4='' AND to_tsvector('english',m.statement||' '||coalesce(s.title,'')) @@ websearch_to_tsquery('english',$2))
+   OR strpos(lower(m.statement||' '||coalesce(s.title,'')),lower($2))>0)
+ ORDER BY (lower(btrim(m.statement))=lower(btrim($2))) DESC,
+          (m.provenance='user') DESC,
+          (coalesce(s.kind,'')='user_note') DESC,
+          m.created_at DESC,m.id
+ LIMIT 5`, owner, query, projectID, tsQuery)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, scanHomeForget)
+	}
+	items, err := runQuery("")
+	if err != nil || len(items) > 0 {
+		return items, err
+	}
+	const stop = " a an the i my me we our you your about for of with in by as to on from and or that this preference preferences note notes memory memories saved remembered "
+	var useful []string
+	for _, term := range words.FindAllString(strings.ToLower(query), -1) {
+		if !strings.Contains(stop, " "+term+" ") && !slices.Contains(useful, term) {
+			useful = append(useful, term)
+		}
+	}
+	if len(useful) == 0 {
+		return nil, nil
+	}
+	items, err = runQuery(strings.Join(useful, " & "))
+	if err != nil || len(items) > 0 || len(useful) == 1 {
+		return items, err
+	}
+	return runQuery(strings.Join(useful, " | "))
+}
 
 func homeCalculate(operation, left, right string) (string, error) {
 	if !homeDecimal.MatchString(left) || !homeDecimal.MatchString(right) {
@@ -1534,6 +1863,13 @@ func homeSchema() map[string]any {
 	add("show", map[string]any{"result": number}, "result")
 	add("open", map[string]any{"view": text, "text": text}, "view")
 	add("task", map[string]any{"text": text}, "text")
+	add("remember", map[string]any{
+		"text":     text,
+		"title":    text,
+		"project":  text,
+		"category": map[string]any{"type": "string", "enum": []string{"preference", "fact", "decision", "commitment"}},
+	}, "text")
+	add("forget", map[string]any{"query": text, "project": text}, "query")
 	add("answer", map[string]any{"text": text, "sources": sources}, "text")
 	add("clarify", map[string]any{"text": text}, "text")
 	return map[string]any{"oneOf": append(variants, runVariants...)}

@@ -234,7 +234,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  SELECT id,identifier FROM entities WHERE owner=$1 AND id=$2::uuid AND kind IN('project','repository')
  ), visible_sources AS NOT MATERIALIZED (
  SELECT s.* FROM sources s WHERE s.owner=$1 AND NOT s.suppressed
- AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary')
+ AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','ai_conversation','ai_summary','user_note')
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
  AND coalesce(s.metadata->>'State','')<>'rejected'
  AND EXISTS(SELECT 1 FROM source_entities x JOIN project p ON p.id=x.entity WHERE (x.owner,x.source)=(s.owner,s.id)
@@ -269,7 +269,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  WHERE s.kind='agent_decision' AND x.entity=$2::uuid
  ORDER BY s.occurred_at DESC,s.id LIMIT 8)d),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
- SELECT s.id,s.kind,c.provider,s.title,coalesce(s.metadata->>'FilePath','') AS file_path,left(s.body,800) AS excerpt,
+ SELECT s.id,s.kind,c.provider,s.title,coalesce(s.metadata->>'FilePath','') AS file_path,left(coalesce(note.statement,s.body),800) AS excerpt,
  coalesce(s.metadata->>'State','') AS state,s.occurred_at,
  coalesce((SELECT m.statement FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
   AND m.invalidated_at IS NULL AND coalesce(d.resolution,'')<>'superseded'
@@ -279,12 +279,15 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  (SELECT coalesce(jsonb_agg(to_jsonb(item)),'[]') FROM (
  SELECT m.statement,d.resolution,d.owner_confirmed FROM memories m
  JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
- WHERE (m.owner,m.source)=(s.owner,s.id)
+ WHERE (m.owner,m.source)=(s.owner,s.id) AND (s.kind<>'user_note' OR m.invalidated_at IS NULL)
  AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=m.owner AND ms.source=m.source AND ms.fact_key IN('',m.fact_key))
  ORDER BY d.owner_confirmed DESC,(d.resolution='superseded') ASC,m.fact_at DESC NULLS LAST,m.id LIMIT 8
  ) item) AS decisions
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- WHERE ($3='' OR s.search @@ websearch_to_tsquery('english',$3)
+ LEFT JOIN LATERAL (`+currentAuthoredNote+`) note ON true
+ WHERE (s.kind<>'user_note' OR note.statement IS NOT NULL)
+ AND ($3='' OR (s.kind<>'user_note' AND s.search @@ websearch_to_tsquery('english',$3))
+  OR to_tsvector('english',s.title||' '||note.statement) @@ websearch_to_tsquery('english',$3)
   OR EXISTS(SELECT 1 FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id)
    AND m.invalidated_at IS NULL AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=m.owner AND ms.source=m.source AND ms.fact_key IN('',m.fact_key))
    AND to_tsvector('english',m.statement) @@ websearch_to_tsquery('english',$3)))

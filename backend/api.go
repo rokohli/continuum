@@ -58,6 +58,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/assistant/threads": a.assistantThreads, "POST /api/assistant/threads": a.createAssistantThread,
 		"PATCH /api/assistant/threads/{id}": a.renameAssistantThread, "DELETE /api/assistant/threads/{id}": a.deleteAssistantThread,
 		"GET /api/assistant/turns": a.homeTurns, "DELETE /api/assistant/turns": a.clearHomeTurns,
+		"POST /api/assistant/turns/{turn}/promote": a.promoteHomeTurn,
 		"POST /api/memory": a.createPreference, "PATCH /api/memory/{id}": a.correctMemory,
 		"GET /api/memory/{id}/resolution": a.decisionResolution, "POST /api/memory/{id}/resolution": a.decisionResolution,
 		"DELETE /api/memory/{id}/resolution": a.decisionResolution,

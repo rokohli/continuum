@@ -18,7 +18,7 @@ type ImportItem = {
   created_at?: string; updated_at?: string; selected: boolean;
 };
 type ImportMemory = Memory & {fact_type: string; decision_state: string; resolution?: string; corroboration: number; similar?: string};
-type ImportedSource = Source & {conversation_id: string; projects: string[]; metadata: {FilePath?:string; FileType?:string; FileSection?:number; FilePage?:number}};
+type ImportedSource = Source & {conversation_id: string; projects: string[]; metadata: {FilePath?:string; FileType?:string; FileSection?:number; FilePage?:number; Origin?:string; Role?:string; ThreadID?:string; TurnID?:number}};
 type NoteLink = {id:string;path:string};
 type NoteDetails = {properties:Record<string,string[]>|null;links:NoteLink[];backlinks:NoteLink[];attachments:string[]|null};
 type Message = {
@@ -250,7 +250,8 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
           </div>)}
           {!!note.attachments?.length&&<div><h3>Attachment references</h3><ul>{note.attachments.map(path=><li key={path}>{path}</li>)}</ul></div>}
         </details>}
-        {(selected.kind.startsWith("ai_")||selected.kind==="local_file")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Related project</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
+        {selected.kind==="user_note"&&selected.metadata.Origin&&<p className="muted">{selected.metadata.Origin==="home_remember"?"Remembered in Home":selected.metadata.Origin==="home_promote"?"Saved from conversation":"Authored note"}</p>}
+        {(selected.kind.startsWith("ai_")||selected.kind==="local_file"||selected.kind==="user_note")&&<form className="inline" onSubmit={correctProject}><label className="field"><span>Related project</span><Input key={selected.projects.join(",")} name="project" maxLength={120}
           defaultValue={selected.projects.join(", ")} placeholder="Leave blank to clear"/></label><Button disabled={busy} type="submit" variant="outline">Save project</Button></form>}</>}
       {c&&<><h3>Messages</h3><ul className="source-list">{c.messages.map(m=><li key={m.id} className="stack">
         <strong>{pretty(m.metadata.Role||"unknown")} · {date(m.metadata.Created,true)}{m.metadata.ExcludedBranch&&" · Alternate reply"}</strong>

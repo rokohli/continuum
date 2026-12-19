@@ -293,3 +293,84 @@ test("Home Retry preserves requestId after a dropped submission response",async 
   expect(requestIds.length).toBe(2);
   expect(requestIds[0]).toBe(requestIds[1]);
 });
+
+test("Knowledge capture distinguishes provenance, promotes thread turns, and confirms forget",async ({page})=>{
+  const threadId="22222222-2222-4222-8222-222222222222";
+  const projectId="33333333-3333-4333-8333-333333333333";
+  const thread={id:threadId,title:"Capture thread",project:projectId,turn_count:1};
+  let memories=[
+    {id:"mem-inferred",statement:"May prefer Friday syncs",category:"preference",provenance:"inference",confidence:0.65,created_at:"2026-12-10T12:00:00Z"},
+    {id:"mem-claim",statement:"Assistant suggested MongoDB",category:"semantic",provenance:"assistant_claim",confidence:0.5,created_at:"2026-12-10T13:00:00Z"},
+  ];
+  let forgotten=false;
+  let promotedPayload:Record<string,unknown>|undefined;
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"capture@example.test"}});
+    if(url.pathname==="/api/projects")return route.fulfill({json:[{id:projectId,name:"Atlas",evidence_count:1}]});
+    if(url.pathname==="/api/memory"&&url.searchParams.get("view")==="review")return route.fulfill({json:[]});
+    if(url.pathname==="/api/memory"&&method==="GET")return route.fulfill({json:memories});
+    if(url.pathname==="/api/memory"&&method==="POST"){
+      const body=route.request().postDataJSON() as {statement:string;title?:string;kind?:string;project?:string};
+      const created={id:"mem-note-1",source:"src-note-1",source_title:body.title||"Saved note",url:"/?view=memory&source=src-note-1",statement:body.statement,category:"semantic",provenance:"user",confidence:1,fact_project:"atlas",created_at:"2026-12-18T12:00:00Z"};
+      memories=[created,...memories];
+      return route.fulfill({json:created});
+    }
+    if(url.pathname==="/api/memory/mem-note-1"&&method==="DELETE"){
+      forgotten=true;
+      memories=memories.filter(item=>item.id!=="mem-note-1");
+      return route.fulfill({json:1});
+    }
+    if(url.pathname==="/api/assistant/threads")return route.fulfill({json:[thread]});
+    if(url.pathname==="/api/assistant/turns")return route.fulfill({json:[]});
+    if(url.pathname==="/api/assistant/turn"&&method==="POST"){
+      const body=route.request().postDataJSON() as {message:string};
+      if(body.message.toLowerCase().includes("forget")){
+        return route.fulfill({json:{
+          answer:"Forget this saved memory: “Atlas freeze starts Dec 20.”?",
+          question:true,
+          forget:{id:"mem-note-1",source:"src-note-1",statement:"Atlas freeze starts Dec 20."},
+          turnId:42,thread,
+        }});
+      }
+      return route.fulfill({json:{answer:"Noted that topic in this chat.",turnId:41,thread}});
+    }
+    if(url.pathname==="/api/assistant/turns/41/promote"&&method==="POST"){
+      promotedPayload=route.request().postDataJSON() as Record<string,unknown>;
+      return route.fulfill({json:{id:"mem-turn-1",source:"src-turn-1",url:"/?view=memory&source=src-turn-1"}});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:url.pathname==="/api/settings"?{}:[]});
+  });
+
+  await page.goto("/?view=memory");
+  await expect(page.getByText(/Inferred/)).toBeVisible();
+  await expect(page.getByText(/Assistant note \(unconfirmed\)/)).toBeVisible();
+  await page.getByRole("button",{name:"Add note",exact:true}).click();
+  await page.getByLabel("Title (optional)").fill("Release freeze");
+  await page.getByLabel("Project (optional)").selectOption(projectId);
+  await page.getByLabel("Statement",{exact:true}).fill("Atlas freeze starts Dec 20.");
+  await page.getByRole("button",{name:"Save memory",exact:true}).click();
+  await expect(page.getByRole("region",{name:"Selected memory"})).toContainText("Added by you · Release freeze · atlas");
+
+  await page.goto("/?view=threads&thread="+threadId);
+  const input=page.getByLabel("Ask Continuum");
+  await input.fill("Atlas beta ships Friday.");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page.getByText("Noted that topic in this chat.",{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Save to memory",exact:true}).click();
+  const promoteForm=page.getByRole("form",{name:"Save turn to memory"});
+  await expect(promoteForm.getByLabel("Include assistant reply as unconfirmed note")).not.toBeChecked();
+  await expect(promoteForm.getByRole("combobox",{name:"Project",exact:true})).toHaveValue(projectId);
+  await promoteForm.getByRole("combobox",{name:"Project",exact:true}).selectOption({label:"Personal / All"});
+  await promoteForm.getByRole("button",{name:"Save to Memory",exact:true}).click();
+  await expect(page.getByRole("link",{name:"Saved to Memory"})).toBeVisible();
+  expect(promotedPayload).toMatchObject({statement:"Atlas beta ships Friday.",kind:"note",project:"",includeAssistant:false});
+
+  await input.fill("Forget my note about Atlas freeze");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  await expect(page.getByRole("button",{name:"Forget memory",exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Forget memory",exact:true}).click();
+  await expect(page.getByText("Forgot: “Atlas freeze starts Dec 20.”.",{exact:true})).toBeVisible();
+  expect(forgotten).toBeTruthy();
+});

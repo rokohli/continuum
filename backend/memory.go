@@ -565,7 +565,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	question := strings.ToLower(p.Question)
 	sixMonths := p.From == nil && p.To == nil && sixMonthPeriod.MatchString(question)
 	terms := words.FindAllString(sixMonthPeriod.ReplaceAllString(question, ""), -1)
-	stop := " what did i about the a an my was were happened who when where is how of do you know tell me last week month yesterday today chatgpt claude discuss discussed recommend recommended find conversation architectural decide decision decisions made search show whose have had has we with from to for and can which over worked on "
+	stop := " what did i about the a an my was were happened who when where is how of do you know tell me last week month yesterday today chatgpt claude discuss discussed recommend recommended find conversation architectural decide decision decisions made search show whose have had has we with from to for and can which over worked on remember remembered save saved ask asked told captured "
 	useful := []string{}
 	for _, term := range terms {
 		if !strings.Contains(stop, " "+term+" ") {
@@ -671,7 +671,9 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
  LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text),'{}') ids
  FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND `+activeRelationship+`) linked ON true
- LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user' ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
+ LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user'
+  AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+  ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
  LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,max(m.fact_at) fact_at,
  jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
  FILTER(WHERE d.resolution IS NOT NULL) decisions
@@ -821,7 +823,7 @@ func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH visible AS (
  SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,d.resolution,d.owner_confirmed,coalesce(d.replacement,m.superseded_by) AS replacement
  FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
- WHERE m.owner=$1 AND (m.invalidated_at IS NULL OR $3::boolean) AND ($2='' OR m.category=$2)
+ WHERE m.owner=$1 AND (s.id IS NULL OR NOT s.suppressed) AND (m.invalidated_at IS NULL OR $3::boolean) AND ($2='' OR m.category=$2)
  AND (NOT $4::boolean OR (d.resolution='needs_review' AND m.fact_project<>'' AND m.fact_topic<>''))
  AND (NOT $5::boolean OR m.fact_type='decision')
  ), items AS (
@@ -837,16 +839,313 @@ func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
 func (a *app) entities(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'),'[]') FROM (SELECT ent.*, count(DISTINCT x.source) evidence_count FROM entities ent JOIN source_entities x ON (x.owner,x.entity)=(ent.owner,ent.id) JOIN sources src ON (src.owner,src.id)=(x.owner,x.source) WHERE ent.owner=$1 AND NOT src.suppressed AND `+activeRelationship+` GROUP BY ent.id ORDER BY ent.kind,ent.name LIMIT 100)e`, uid(r))
 }
+type knowledgeCaptureInput struct {
+	Statement string
+	Title     string
+	Category  string
+	Kind      string
+	Project   string
+	Origin    string
+	Extractor string
+	Role      string
+	ThreadID  string
+	TurnID    int64
+}
+
+type capturedKnowledge struct {
+	ID          string          `json:"id"`
+	SourceID    string          `json:"source"`
+	SourceTitle string          `json:"source_title"`
+	URL         string          `json:"url"`
+	Statement   string          `json:"statement"`
+	Category    string          `json:"category"`
+	Provenance  string          `json:"provenance"`
+	ProjectID   string          `json:"project_id,omitempty"`
+	ProjectName string          `json:"project_name,omitempty"`
+	Raw         json.RawMessage `json:"-"`
+}
+
+const maxKnowledgeStatementBytes = 3000
+
+func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowledgeCaptureInput) (capturedKnowledge, int, error) {
+	in.Statement = strings.TrimSpace(in.Statement)
+	in.Title = strings.TrimSpace(in.Title)
+	in.Category = strings.ToLower(strings.TrimSpace(in.Category))
+	in.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
+	in.Project = strings.TrimSpace(in.Project)
+	if in.Statement == "" || len(in.Statement) > maxKnowledgeStatementBytes || strings.ContainsRune(in.Statement, 0) ||
+		len(in.Title) > 240 || strings.ContainsRune(in.Title, 0) ||
+		len(in.Project) > 240 || strings.ContainsRune(in.Project, 0) {
+		return capturedKnowledge{}, 400, errors.New("Enter a statement of up to 3,000 bytes")
+	}
+	switch in.Category {
+	case "", "preference", "semantic", "operational", "episodic":
+	default:
+		return capturedKnowledge{}, 400, errors.New("Choose a valid memory category")
+	}
+	switch in.Kind {
+	case "", "note", "preference", "decision", "fact", "commitment":
+	default:
+		return capturedKnowledge{}, 400, errors.New("Choose a valid memory type")
+	}
+	role := in.Role
+	if role == "" {
+		role = "user"
+	}
+	if role != "user" && role != "assistant" {
+		return capturedKnowledge{}, 400, errors.New("Invalid knowledge role")
+	}
+	category, defaultTitle := "preference", "Saved preference"
+	switch {
+	case in.Kind == "preference" || in.Category == "preference":
+		category, defaultTitle = "preference", "Saved preference"
+	case in.Kind == "decision":
+		category, defaultTitle = "semantic", "Decision note"
+	case in.Kind == "commitment" || in.Category == "operational":
+		category, defaultTitle = "operational", "Work note"
+	case in.Category == "episodic":
+		category, defaultTitle = "episodic", "Event note"
+	case in.Category == "semantic" || in.Kind == "note" || in.Kind == "fact":
+		category, defaultTitle = "semantic", "Saved note"
+	}
+	if role == "assistant" {
+		defaultTitle = "Assistant reply (unconfirmed)"
+	}
+	title := defaultTitle
+	if in.Title != "" {
+		title = truncate(in.Title, 160)
+	}
+	sourceKind, provenance, confidence := "user_note", "user", float32(1)
+	if role == "assistant" {
+		sourceKind, provenance, confidence = "ai_conversation", "assistant_claim", 0.5
+	}
+	extractor := in.Extractor
+	if extractor == "" {
+		extractor = "manual"
+	}
+	origin := in.Origin
+	if origin == "" {
+		origin = "manual"
+	}
+
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	var projectID, projectLabel, projectIdentifier string
+	if in.Project != "" {
+		if uuidRE.MatchString(in.Project) {
+			err = tx.QueryRow(ctx, `SELECT id::text,name,identifier FROM entities WHERE owner=$1 AND id=$2::uuid AND kind IN('project','repository')`, owner, in.Project).
+				Scan(&projectID, &projectLabel, &projectIdentifier)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return capturedKnowledge{}, 404, errors.New("Project not found")
+			}
+			if err != nil {
+				return capturedKnowledge{}, 500, err
+			}
+		} else {
+			scope, scopeErr := resolveSearchContext(ctx, tx, owner, in.Project, "", "")
+			if scopeErr != nil {
+				return capturedKnowledge{}, 500, scopeErr
+			}
+			if len(scope.Projects) > 1 {
+				return capturedKnowledge{}, 409, errors.New("Multiple projects match that name; specify which project")
+			}
+			if len(scope.Projects) == 1 && !scope.Ambiguous {
+				projectID = scope.Projects[0].ID
+				if err = tx.QueryRow(ctx, `SELECT name,identifier FROM entities WHERE owner=$1 AND id=$2::uuid`, owner, projectID).
+					Scan(&projectLabel, &projectIdentifier); err != nil {
+					return capturedKnowledge{}, 500, err
+				}
+			} else if projectName.MatchString(in.Project) {
+				projectLabel = in.Project
+				projectIdentifier = strings.ToLower(in.Project)
+				kind := "project"
+				if validRepo(in.Project) {
+					kind = "repository"
+				}
+				if err = tx.QueryRow(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,$2,$3,$4)
+ ON CONFLICT(owner,kind,identifier) DO UPDATE SET name=entities.name RETURNING id::text,name,identifier`,
+					owner, kind, projectIdentifier, projectLabel).Scan(&projectID, &projectLabel, &projectIdentifier); err != nil {
+					return capturedKnowledge{}, 500, err
+				}
+			} else {
+				return capturedKnowledge{}, 400, errors.New("Enter a valid project name")
+			}
+		}
+	}
+
+	var factType string
+	if in.Kind == "decision" {
+		factType = "decision"
+	}
+
+	var out capturedKnowledge
+	if role == "user" {
+		err = tx.QueryRow(ctx, `SELECT m.id::text,s.id::text,s.title,s.url,m.statement,m.category,m.provenance,
+ to_jsonb(m)-'owner'||jsonb_build_object('source_title',s.title,'url',s.url,'occurred_at',coalesce(m.fact_at,s.occurred_at,m.created_at))
+ FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE m.owner=$1 AND c.provider='continuum' AND s.kind='user_note' AND NOT s.suppressed
+ AND m.invalidated_at IS NULL AND m.category=$2 AND m.fact_type=$5
+ AND btrim(regexp_replace(m.statement,'[[:space:]]+',' ','g'))
+    =btrim(regexp_replace($3,'[[:space:]]+',' ','g'))
+ AND (($4='' AND NOT EXISTS(SELECT 1 FROM source_entities se JOIN entities e ON (e.owner,e.id)=(se.owner,se.entity)
+   WHERE (se.owner,se.source)=(s.owner,s.id) AND e.kind IN('project','repository') AND se.relationship<>'excluded'))
+  OR ($4<>'' AND EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source,se.entity)=(s.owner,s.id,$4::uuid) AND se.relationship='confirmed')))
+ ORDER BY m.created_at DESC,m.id LIMIT 1`, owner, category, in.Statement, projectID, factType).
+			Scan(&out.ID, &out.SourceID, &out.SourceTitle, &out.URL, &out.Statement, &out.Category, &out.Provenance, &out.Raw)
+		if err == nil {
+			out.ProjectID, out.ProjectName = projectID, projectLabel
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return capturedKnowledge{}, 500, commitErr
+			}
+			return out, 200, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return capturedKnowledge{}, 500, err
+		}
+	}
+
+	if _, err = tx.Exec(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,'continuum','Continuum','paused') ON CONFLICT(owner,provider) DO NOTHING`, owner); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	var connID string
+	if err = tx.QueryRow(ctx, `SELECT id::text FROM connections WHERE owner=$1 AND provider='continuum'`, owner).Scan(&connID); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	now := time.Now().UTC()
+	metaMap := map[string]any{"Role": role, "Origin": origin, "Category": category}
+	if role == "assistant" {
+		metaMap["Created"] = now.Format(time.RFC3339)
+		metaMap["AssistantAttributed"] = true
+	}
+	if in.ThreadID != "" {
+		metaMap["ThreadID"] = in.ThreadID
+	}
+	if in.TurnID > 0 {
+		metaMap["TurnID"] = in.TurnID
+	}
+	metaRaw, _ := json.Marshal(metaMap)
+	contentHash := digest([]byte(sourceKind + "\x00" + title + "\x00" + in.Statement + "\x00" + string(metaRaw)))
+	var srcID, srcURL string
+	if err = tx.QueryRow(ctx, `INSERT INTO sources(id,owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT id,$1,$2,$3||':'||id::text,$4,$5,$6,'/?view=memory&source='||id::text,$7,$8::jsonb,$9
+ FROM (SELECT gen_random_uuid() id) fresh RETURNING id::text,url`,
+		owner, connID, origin, sourceKind, title, in.Statement, now, metaRaw, contentHash).Scan(&srcID, &srcURL); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO source_events(owner,source,content_hash) VALUES($1,$2,$3)`, owner, srcID, contentHash); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	if projectID != "" {
+		if _, err = tx.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,'confirmed') ON CONFLICT DO NOTHING`,
+			owner, srcID, projectID); err != nil {
+			return capturedKnowledge{}, 500, err
+		}
+	}
+	var factTopic, factProject, decisionState string
+	var factAt *time.Time
+	if factType == "decision" {
+		decisionState = "approved"
+		if role == "assistant" {
+			decisionState = "proposal"
+		}
+		factProject = projectIdentifier
+		if databaseTopic.MatchString(in.Statement) {
+			factTopic = "database"
+		}
+		factAt = &now
+	}
+	err = tx.QueryRow(ctx, `WITH inserted AS (
+ INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,md5(regexp_replace(lower(btrim($4)),'[[:space:][:punct:]]+',' ','g')),$9,$10,$11,$12,$13)
+ RETURNING *)
+ SELECT id::text,source::text,$14::text,$15::text,statement,category,provenance,
+ to_jsonb(inserted)-'owner'||jsonb_build_object('source_title',$14::text,'url',$15::text,'occurred_at',coalesce(fact_at,$16::timestamptz,created_at))
+ FROM inserted`,
+		owner, srcID, category, in.Statement, provenance, confidence, extractor, contentHash,
+		factType, factTopic, factProject, decisionState, factAt, title, srcURL, now).
+		Scan(&out.ID, &out.SourceID, &out.SourceTitle, &out.URL, &out.Statement, &out.Category, &out.Provenance, &out.Raw)
+	if err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return capturedKnowledge{}, 500, err
+	}
+	out.ProjectID, out.ProjectName = projectID, projectLabel
+	a.embedCapturedSource(ctx, owner, srcID, contentHash, title+" "+in.Statement)
+	return out, 200, nil
+}
+
+func (a *app) embedCapturedSource(ctx context.Context, owner, sourceID, contentHash, text string) {
+	cfg, err := a.loadSettings(ctx, owner)
+	if err != nil {
+		return
+	}
+	model := "demo-hash-v1"
+	vector := demoVector(text)
+	if cfg.EmbeddingModel != "" {
+		embedCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		id, idErr := a.localModelIdentity(embedCtx, cfg.EmbeddingModel)
+		if idErr != nil {
+			return
+		}
+		v, vecErr := a.embedding(embedCtx, cfg.EmbeddingModel, text)
+		if vecErr != nil {
+			return
+		}
+		model, vector = id, v
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	if storeVector(ctx, tx, owner, sourceID, contentHash, model, vector) == nil {
+		_ = tx.Commit(ctx)
+	}
+}
+
 func (a *app) createPreference(w http.ResponseWriter, r *http.Request) {
-	var p struct{ Statement string }
+	var p struct {
+		Statement string `json:"statement"`
+		Title     string `json:"title,omitempty"`
+		Category  string `json:"category,omitempty"`
+		Kind      string `json:"kind,omitempty"`
+		Project   string `json:"project,omitempty"`
+	}
 	if !decode(w, r, &p) {
 		return
 	}
-	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > 3000 {
-		fail(w, 400, "Enter a preference")
+	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > maxKnowledgeStatementBytes {
+		fail(w, 400, "Enter a preference or note")
 		return
 	}
-	a.query(w, r, `WITH m AS(INSERT INTO memories(owner,category,statement,provenance,confidence,extractor) VALUES($1,'preference',$2,'user',1,'manual') RETURNING *) SELECT to_jsonb(m)-'owner' FROM m`, uid(r), p.Statement)
+	out, status, err := a.captureUserKnowledge(r.Context(), uid(r), knowledgeCaptureInput{
+		Statement: p.Statement,
+		Title:     p.Title,
+		Category:  p.Category,
+		Kind:      p.Kind,
+		Project:   p.Project,
+		Origin:    "manual",
+		Extractor: "manual",
+		Role:      "user",
+	})
+	if err != nil {
+		if status >= 500 {
+			internal(w, err)
+			return
+		}
+		fail(w, status, err.Error())
+		return
+	}
+	encode(w, 200, out.Raw)
 }
 func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
 	var p struct{ Statement string }
@@ -876,7 +1175,7 @@ func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
 	var result json.RawMessage
 	err = tx.QueryRow(ctx, `WITH old AS(UPDATE memories SET invalidated_at=now() WHERE owner=$1 AND id=$2 AND invalidated_at IS NULL RETURNING *),
  inserted AS(INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by)
- SELECT owner,source,category,$3,'user',1,'manual',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by FROM old RETURNING *)
+ SELECT owner,source,category,$3,'user',1,'correction',content_hash,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,owner_superseded_by FROM old RETURNING *)
  SELECT id, to_jsonb(inserted)-'owner' FROM inserted`, owner, id, p.Statement).Scan(&newID, &result)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Record not found")
@@ -900,40 +1199,92 @@ func (a *app) correctMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	encode(w, 200, result)
 }
-func (a *app) deleteMemory(w http.ResponseWriter, r *http.Request) {
-	a.mutateMemory(w, r, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),
+func forgetMemoryTx(ctx context.Context, tx pgx.Tx, owner, id string) (int64, error) {
+	if !uuidRE.MatchString(id) {
+		return 0, nil
+	}
+	var count int64
+	var sources []string
+	rows, err := tx.Query(ctx, `WITH m AS(SELECT source,category,fact_key FROM memories WHERE owner=$1 AND id=$2),
  suppress AS(INSERT INTO memory_suppressions(owner,source,fact_key) SELECT $1,source,fact_key FROM m WHERE source IS NOT NULL ON CONFLICT DO NOTHING),
  removed AS(DELETE FROM memories WHERE owner=$1 AND (id=$2 OR (source,category,fact_key) IN (SELECT source,category,fact_key FROM m)) RETURNING source),
  vectors AS(DELETE FROM embeddings WHERE owner=$1 AND source IN(SELECT source FROM m WHERE fact_key='') AND EXISTS(SELECT 1 FROM removed))
- SELECT to_jsonb(count(*)) FROM removed`, uid(r), sqlID(r))
+ SELECT coalesce(source::text,'') FROM removed`, owner, id)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var src string
+		if err := rows.Scan(&src); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		count++
+		if src != "" && !slices.Contains(sources, src) {
+			sources = append(sources, src)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(sources) > 0 {
+		// When a user-captured note or promoted turn loses its last memory, blank and suppress that synthetic source too.
+		var suppressed int64
+		err = tx.QueryRow(ctx, `WITH victim AS (
+ SELECT s.id FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.owner=$1 AND s.id=ANY($2::uuid[]) AND NOT s.suppressed
+ AND (s.kind='user_note' OR c.provider='continuum')
+ AND NOT EXISTS(SELECT 1 FROM memories rem WHERE (rem.owner,rem.source)=(s.owner,s.id))
+), blanked AS (
+ UPDATE sources SET suppressed=true,title='',body='',url='',metadata='{}',content_hash='',prior_schedule='',schedule_changed_at=NULL
+ FROM victim WHERE sources.owner=$1 AND sources.id=victim.id RETURNING sources.id
+), del_te AS (DELETE FROM task_evidence WHERE owner=$1 AND source IN(SELECT id FROM blanked)),
+ del_se AS (DELETE FROM source_entities WHERE owner=$1 AND source IN(SELECT id FROM blanked)),
+ del_em AS (DELETE FROM embeddings WHERE owner=$1 AND source IN(SELECT id FROM blanked)),
+ del_ev AS (DELETE FROM source_events WHERE owner=$1 AND source IN(SELECT id FROM blanked))
+ SELECT count(*) FROM blanked`, owner, sources).Scan(&suppressed)
+		if err != nil {
+			return 0, err
+		}
+		if suppressed > 0 {
+			if err = prune(ctx, tx, owner); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return count, nil
 }
 
-func (a *app) mutateMemory(w http.ResponseWriter, r *http.Request, query string, args ...any) {
-	ctx := r.Context()
+func (a *app) deleteMemory(w http.ResponseWriter, r *http.Request) {
+	ctx, owner, id := r.Context(), uid(r), sqlID(r)
+	if !uuidRE.MatchString(id) {
+		fail(w, 404, "Record not found")
+		return
+	}
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		internal(w, err)
 		return
 	}
 	defer tx.Rollback(ctx)
-	if err := lockOwner(ctx, tx, uid(r)); err != nil {
+	if err := lockOwner(ctx, tx, owner); err != nil {
 		internal(w, err)
 		return
 	}
-	var result json.RawMessage
-	err = tx.QueryRow(ctx, query, args...).Scan(&result)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(result) == 0) {
-		fail(w, 404, "Record not found")
-		return
-	}
-	if err == nil {
-		err = tx.Commit(ctx)
-	}
+	count, err := forgetMemoryTx(ctx, tx, owner, id)
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	encode(w, 200, result)
+	if count == 0 {
+		fail(w, 404, "Record not found")
+		return
+	}
+	if err = tx.Commit(ctx); err != nil {
+		internal(w, err)
+		return
+	}
+	encode(w, 200, count)
 }
 func (a *app) deleteSource(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()

@@ -20,7 +20,14 @@ type SearchAnswer={
 const conflicts=(items:Memory[])=>[...new Map(items.map(item=>[JSON.stringify([item.fact_project,item.fact_topic]),item])).values()];
 const conflictKey=["memory","","false","review",0] as const;
 const conflictPath="memory?category=&history=false&view=review&offset=0";
-const providers={files:"Local files",chatgpt:"ChatGPT",claude:"Claude",github:"GitHub",gmail:"Gmail",calendar:"Calendar"};
+const providers={files:"Local files",chatgpt:"ChatGPT",claude:"Claude",github:"GitHub",gmail:"Gmail",calendar:"Calendar",continuum:"Saved notes"};
+const provenanceLabel = (provenance?: string) => ({
+  user: "Added by you",
+  provider: "Verified outcome",
+  observed_statement: "Observed in source",
+  inference: "Inferred",
+  assistant_claim: "Assistant note (unconfirmed)",
+}[provenance ?? ""] ?? "Saved memory");
 
 function Problem({error}:{error:unknown}) {
   return error?<p role="alert" className="form-error">{error instanceof Error?error.message:"Memory is unavailable"}</p>:null;
@@ -170,13 +177,14 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
   const [selected,setSelected]=useState("");
   const [offset,setOffset]=useState(0);
   const [evidence,setEvidence]=useState(false);
-  const [mode,setMode]=useState<"add"|"correct"|"delete"|"deleteSource">();
+  const [mode,setMode]=useState<"add"|"addNote"|"correct"|"delete"|"deleteSource">();
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>();
   const client=useQueryClient();
   const recordView=review?"review":category==="decisions"?"decisions":"";
   const records=useQuery({queryKey:["memory",category,String(history),recordView,offset],queryFn:()=>api<Memory[]>("memory?"+new URLSearchParams({
     category:category==="decisions"?"":category,history:String(history),view:recordView,offset:String(offset),
   })),enabled:category!=="entities"});
+  const projects=useQuery({queryKey:["project-filter"],queryFn:()=>api<{id:string;name:string}[]>("projects"),enabled:mode==="add"||mode==="addNote"});
   const entities=useQuery({
     queryKey:["entities"],queryFn:()=>api<{id:string;kind:string;name:string;evidence_count:number}[]>("entities"),enabled:category==="entities",
   });
@@ -194,12 +202,20 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
   }
   async function save(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const statement=new FormData(event.currentTarget).get("statement");
+    const form=new FormData(event.currentTarget);
+    const statement=form.get("statement");
+    const adding=mode==="add"||mode==="addNote";
+    const payload=adding?{
+      statement,
+      title:String(form.get("title")??"").trim()||undefined,
+      kind:String(form.get("kind")??"").trim()||undefined,
+      project:String(form.get("project")??"").trim()||undefined,
+    }:{statement};
     setBusy(true);
     setError(undefined);
     try {
-      const result=await api<Memory>(mode==="add"?"memory":"memory/"+current?.id,mode==="add"?"POST":"PATCH",{statement});
-      if(mode==="add")setCategory("");
+      const result=await api<Memory>(adding?"memory":"memory/"+current?.id,adding?"POST":"PATCH",payload);
+      if(adding)setCategory("");
       select(result?.id??"");
       onMutation();
       await client.invalidateQueries();
@@ -218,8 +234,22 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
       notify("Data deleted");
     } catch(error) {setError(error);} finally {setBusy(false);}
   }
+  const adding=mode==="add"||mode==="addNote";
   const statementEditor=<form className="stack" onSubmit={save}>
-    <label className="field">Statement<Textarea key={mode} name="statement" maxLength={3000} defaultValue={mode==="add"?"":current?.statement} required autoFocus/></label>
+    {adding&&<div className="inline">
+      <label className="field">Type<select name="kind" defaultValue={mode==="add"?"preference":"note"}>
+        <option value="preference">Preference</option>
+        <option value="note">Fact / Note</option>
+        <option value="decision">Decision</option>
+        <option value="commitment">Work / Commitment</option>
+      </select></label>
+      <label className="field">Title (optional)<Input name="title" maxLength={160} placeholder={mode==="add"?"Saved preference":"Note title"}/></label>
+      {!!projects.data?.length&&<label className="field">Project (optional)<select name="project" defaultValue="">
+        <option value="">Personal / All</option>
+        {projects.data.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>}
+    </div>}
+    <label className="field">Statement<Textarea key={mode} name="statement" maxLength={3000} defaultValue={adding?"":current?.statement} required autoFocus/></label>
     <div className="inline"><Button disabled={busy} type="submit">Save memory</Button><Button variant="ghost" disabled={busy} type="button" onClick={()=>setMode(undefined)}>Cancel</Button></div>
   </form>;
   const today=new Date();
@@ -239,6 +269,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
       {!review&&<div className="inline">
         {category!=="entities"&&<label className="check"><input type="checkbox" checked={history} onChange={event=>{setHistory(event.target.checked);setOffset(0);select("");}}/> Include history</label>}
         <Button variant="ghost" disabled={busy} onClick={()=>{select("");setMode("add");}}>Add preference</Button>
+        <Button variant="ghost" disabled={busy} onClick={()=>{select("");setMode("addNote");}}>Add note</Button>
       </div>}
     </div>
     {review?<p className="muted">Compare competing decisions and choose which statement should stay current.</p>:
@@ -246,7 +277,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
       {[["","All"],["decisions","Decisions"],["entities","Entities"],["preference","Preferences"],["operational","Work"],["semantic","Facts"],["episodic","Events"]].map(([value,label])=>
         <Button key={value} variant="ghost" aria-pressed={category===value} onClick={()=>{setCategory(value);setOffset(0);select("");}}>{label}</Button>)}
     </div>}
-    {mode==="add"&&<div className="memory-detail stack">{statementEditor}</div>}
+    {adding&&<div className="memory-detail stack">{statementEditor}</div>}
     <Problem error={error||(category==="entities"?entities.error:records.error)}/>
     {category==="entities"?<>
       {entities.isPending&&<p role="status">Loading entities…</p>}
@@ -272,7 +303,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
             }}>
             <span className="eyebrow memory-kind">{memory.fact_type==="decision"?"Decision":memory.category==="preference"?"Preference":memory.category==="operational"?"Operational":"Fact"}</span>
             <span>{review&&memory.fact_topic?memory.fact_topic:memory.statement}</span>
-            <small>{review?memory.fact_project:memory.source_title??(memory.provenance==="user"?"Added by you":"Saved memory")}{memory.invalidated_at?" · Historical":""}</small>
+            <small>{review?memory.fact_project:[memory.source_title,provenanceLabel(memory.provenance)].filter(Boolean).join(" · ")}{memory.invalidated_at?" · Historical":""}</small>
           </button>
         </li>)}</ul>
         {current&&<aside className="memory-inspector stack" ref={inspector} id="memory-inspector" tabIndex={-1} role="region" aria-label="Selected memory">
@@ -281,7 +312,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
             <Button variant="ghost" disabled={busy} onClick={()=>{select("");selectionTrigger.current?.focus();}}>Close details</Button>
           </div>
           <h3 className="preline">{current.statement}</h3>
-          {current.source_title&&<p className="muted">{current.source_title}</p>}
+          <p className="muted">{[provenanceLabel(current.provenance),current.source_title,current.fact_project].filter(Boolean).join(" · ")}</p>
           {mode==="correct"?statementEditor:mode==="delete"||mode==="deleteSource"?<div className="stack">
             <p>{mode==="deleteSource"?"Delete the source and its derived data from Continuum?":"Delete this memory from Continuum?"}</p>
             <div className="inline"><Button variant="danger" disabled={busy} onClick={()=>void remove()}>Confirm deletion</Button>
