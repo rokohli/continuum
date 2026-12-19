@@ -1430,20 +1430,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return nil, nil, "The user is asking a question, not saving a new memory. Call search with short terms to look up saved memories and notes."
 		}
 		project := strings.TrimSpace(c.Project)
-		if project != "" {
-			scope, err := a.resolveSearchContext(ctx, owner, project, "", "")
-			if err != nil {
-				return nil, nil, "Project context is temporarily unavailable."
-			}
-			if len(scope.Projects) > 1 {
-				return nil, nil, "Multiple projects matched \"" + project + "\". Clarify which project to associate with this note."
-			}
-			if len(scope.Projects) == 1 && !scope.Ambiguous {
-				project = scope.Projects[0].ID
-			} else {
-				project = ""
-			}
-		} else if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 && scope.Method != "recent_context" {
+		if scope := *lastContext; project == "" && !scope.Ambiguous && len(scope.Projects) == 1 && scope.Method != "recent_context" {
 			project = scope.Projects[0].ID
 		}
 		kind, category := "fact", "semantic"
