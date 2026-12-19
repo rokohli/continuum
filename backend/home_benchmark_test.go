@@ -211,9 +211,16 @@ func TestHomeUnavailableFallbackAndRetries(t *testing.T) {
 			return f.provider(r)
 		})
 
-		calReply := f.home(homeInput{Thread: "new", Message: "What is on my calendar today?"})
-		if !strings.Contains(calReply.Warning, "Local Ollama is unavailable") || len(calReply.Items) == 0 {
-			t.Fatalf("expected deterministic calendar lookup fallback when Ollama is down: %+v", calReply)
+		for _, message := range []string{"What is on my calendar today?", "Show my schedule today"} {
+			calReply := f.home(homeInput{Thread: "new", Message: message})
+			if !strings.Contains(calReply.Warning, "Local Ollama is unavailable") || len(calReply.Items) == 0 {
+				t.Fatalf("expected deterministic calendar lookup for %q when Ollama is down: %+v", message, calReply)
+			}
+		}
+
+		recap := f.home(homeInput{Thread: "new", Message: "What did you complete for Phoenix?"})
+		if !strings.Contains(recap.Warning, "Local Ollama is unavailable") || !strings.Contains(recap.Answer, "verified workflow for Phoenix") {
+			t.Fatalf("expected deterministic project recap when Ollama is down: %+v", recap)
 		}
 
 		memReply := f.home(homeInput{Thread: "new", Message: "What did we record about the Phoenix battery vendor?"})
@@ -221,11 +228,17 @@ func TestHomeUnavailableFallbackAndRetries(t *testing.T) {
 			t.Fatalf("expected local Memory fallback with citations when Ollama is down: %+v", memReply)
 		}
 
-		actionReply := f.home(homeInput{Thread: "new", Message: "Schedule a Phoenix review meeting tomorrow"})
-		if actionReply.Workflow != "" || actionReply.View != "settings" ||
-			!strings.Contains(actionReply.Answer, "Local Ollama is unavailable") ||
-			!strings.Contains(actionReply.Answer, "hosted request") {
-			t.Fatalf("expected explicit refusal mentioning Settings & opt-in hosted option for offline write: %+v", actionReply)
+		for _, message := range []string{
+			"Schedule a Phoenix review meeting tomorrow",
+			"Show my schedule today and add a Phoenix meeting tomorrow",
+			"What did you complete for Phoenix? Add a follow-up task.",
+		} {
+			actionReply := f.home(homeInput{Thread: "new", Message: message})
+			if actionReply.Workflow != "" || actionReply.View != "settings" ||
+				!strings.Contains(actionReply.Answer, "Local Ollama is unavailable") ||
+				!strings.Contains(actionReply.Answer, "hosted request") {
+				t.Fatalf("expected offline write refusal for %q: %+v", message, actionReply)
+			}
 		}
 
 		ollamaDown = false

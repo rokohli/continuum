@@ -1956,7 +1956,15 @@ var homeWriteVerbRE = regexp.MustCompile(`(?i)\b(create|add|make|save|write|edit
 var homeRememberWriteRE = regexp.MustCompile(`(?i)^\s*(please\s+)?remember\b|\bremember\s+(that|this|my)\b`)
 
 func homeWriteIntent(message string) bool {
-	return homeWriteVerbRE.MatchString(message) || homeRememberWriteRE.MatchString(message)
+	prompt := assistantPrompt(message)
+	if calendarQuestion.MatchString(prompt) {
+		return false
+	}
+	if recap := projectRecapQuestion.FindStringSubmatch(prompt); recap != nil {
+		// The recap wording is read-only. Check the remainder for appended actions.
+		prompt = recap[1]
+	}
+	return homeWriteVerbRE.MatchString(prompt) || homeRememberWriteRE.MatchString(prompt)
 }
 
 func cloudModelConfigured() bool {

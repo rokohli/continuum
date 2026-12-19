@@ -48,8 +48,12 @@ var projectWorkQuestion = regexp.MustCompile(`(?i)^(?:i (?:need|want) to work on
 var nextProjectItem = regexp.MustCompile(`(?i)^(?:the )?next (?:open )?(?:item|task|issue) (?:for|on|in) (.{1,220})$`)
 var projectRecapQuestion = regexp.MustCompile(`(?i)^(?:what (?:did you (?:do|finish|complete)|have you (?:done|finished|completed))|(?:show (?:me )?)?(?:the )?execution history) (?:for|on|in) (.{1,240})$`)
 
+func assistantPrompt(question string) string {
+	return strings.Join(strings.Fields(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(question), "’", "'"), ".!?")), " ")
+}
+
 func (a *app) assistantContext(ctx context.Context, owner, question, zone string, now time.Time) (assistantReply, bool, error) {
-	prompt := strings.Join(strings.Fields(strings.TrimRight(strings.ReplaceAll(question, "’", "'"), ".!?")), " ")
+	prompt := assistantPrompt(question)
 	if match := calendarQuestion.FindStringSubmatch(prompt); match != nil {
 		loc, err := time.LoadLocation(zone)
 		if err != nil {
