@@ -865,13 +865,15 @@ type capturedKnowledge struct {
 	Raw         json.RawMessage `json:"-"`
 }
 
+const maxKnowledgeStatementBytes = 3000
+
 func (a *app) captureUserKnowledge(ctx context.Context, owner string, in knowledgeCaptureInput) (capturedKnowledge, int, error) {
 	in.Statement = strings.TrimSpace(in.Statement)
 	in.Title = strings.TrimSpace(in.Title)
 	in.Category = strings.ToLower(strings.TrimSpace(in.Category))
 	in.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
 	in.Project = strings.TrimSpace(in.Project)
-	if in.Statement == "" || len(in.Statement) > 3000 || strings.ContainsRune(in.Statement, 0) ||
+	if in.Statement == "" || len(in.Statement) > maxKnowledgeStatementBytes || strings.ContainsRune(in.Statement, 0) ||
 		len(in.Title) > 240 || strings.ContainsRune(in.Title, 0) ||
 		len(in.Project) > 240 || strings.ContainsRune(in.Project, 0) {
 		return capturedKnowledge{}, 400, errors.New("Enter a statement of up to 3,000 bytes")
@@ -1121,7 +1123,7 @@ func (a *app) createPreference(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &p) {
 		return
 	}
-	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > 3000 {
+	if strings.TrimSpace(p.Statement) == "" || len(p.Statement) > maxKnowledgeStatementBytes {
 		fail(w, 400, "Enter a preference or note")
 		return
 	}

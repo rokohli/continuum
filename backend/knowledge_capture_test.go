@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestKnowledgeCaptureNoteLifecycleAndProvenance(t *testing.T) {
@@ -232,6 +233,7 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 	f.deferProviderSync()
 	t.Setenv("OLLAMA_URL", "http://localhost:11434")
 
+	assistantReplyText := "Also, we decided to migrate Atlas to MongoDB. " + strings.Repeat("資料", 600)
 	var step int
 	var lastCapabilities map[string]any
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
@@ -293,7 +295,7 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 			case 8:
 				return homeModelResponse(`{"use":"answer","text":"I did not save anything."}`), nil
 			case 9:
-				return homeModelResponse(`{"use":"answer","text":"Also, we decided to migrate Atlas to MongoDB."}`), nil
+				return homeModelResponse(fmt.Sprintf(`{"use":"answer","text":%q}`, assistantReplyText)), nil
 			default:
 				return homeModelResponse(`{"use":"answer","text":"Done."}`), nil
 			}
@@ -413,6 +415,7 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 			ID         string  `json:"id"`
 			Source     string  `json:"source"`
 			Provenance string  `json:"provenance"`
+			Statement  string  `json:"statement"`
 			Confidence float32 `json:"confidence"`
 		} `json:"assistantMemory"`
 	}
@@ -423,6 +426,11 @@ func TestHomeRememberForgetAndTurnPromotion(t *testing.T) {
 	if promoted.Provenance != "user" || promoted.Source == "" ||
 		promoted.AssistantMemory.Provenance != "assistant_claim" || promoted.AssistantMemory.Confidence >= 1 {
 		t.Fatalf("unexpected turn promotion provenance split: %+v", promoted)
+	}
+
+	savedReply := promoted.AssistantMemory.Statement
+	if len(savedReply) > 3000 || len(savedReply) < 2997 || !utf8.ValidString(savedReply) || !strings.HasPrefix(assistantReplyText, savedReply) {
+		t.Fatalf("assistant reply was not truncated to a valid UTF-8 prefix within the byte limit (bytes=%d)", len(savedReply))
 	}
 
 	// An omitted project inherits the thread project. An explicit empty project saves both notes as personal.
