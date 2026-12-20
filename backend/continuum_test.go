@@ -494,6 +494,13 @@ func TestUncertainWriteRecovery(t *testing.T) {
 	}
 }
 
+func githubRepositoryFixture(req *http.Request, repo string, id int64) *http.Response {
+	if req.Method == http.MethodGet && (req.URL.String() == ghBase+"/repos/"+repo || req.URL.String() == githubRepositoryByID(id)) {
+		return respond(http.StatusOK, fmt.Sprintf(`{"id":%d,"full_name":%q,"owner":{"id":12}}`, id, repo))
+	}
+	return nil
+}
+
 func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 	for _, tool := range []string{"calendar.create", "github.issue", "github.comment"} {
 		t.Run(tool, func(t *testing.T) {
@@ -521,6 +528,9 @@ func TestCalendarAndGitHubApprovalRecovery(t *testing.T) {
 			var run struct{ ID, Hash string }
 			writes, readbacks, fallbackReads := 0, 0, 0
 			a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+				if res := githubRepositoryFixture(r, "org/repo", 1202); res != nil {
+					return res, nil
+				}
 				if strings.HasSuffix(r.URL.Path, "/freeBusy") {
 					return respond(200, `{"calendars":{"owner@example.test":{"busy":[]}}}`), nil
 				}

@@ -1469,6 +1469,9 @@ func TestHomeExecutesFullToolMatrixAndCompoundPlans(t *testing.T) {
 	var issueWrites, commentWrites, sentMails int
 	var issueBody, commentBody string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434":
 			switch r.URL.Path {
@@ -1906,6 +1909,9 @@ func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
 
 	var commentBody string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434":
 			switch r.URL.Path {
@@ -2043,6 +2049,9 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	var ghCommentBody string
 	var wfDeleted bool
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas":
 			return respond(200, `{"full_name":"org/atlas","description":"Atlas repo","html_url":"https://github.com/org/atlas","updated_at":"2030-04-01T10:00:00Z"}`), nil
@@ -2057,7 +2066,7 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
 			ghCommentBody = reqBody.Body
 			return respond(201, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/comments/901":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/comments/901":
 			_ = commentID
 			return respond(200, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
@@ -2375,6 +2384,9 @@ func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testin
 	}
 	modelCalls := 0
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434" && r.URL.Path == "/api/tags":
 			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
@@ -2393,7 +2405,7 @@ func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testin
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			raw, _ := json.Marshal(map[string]any{"items": []any{eventState}})
 			return respond(200, string(raw)), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/7":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/7":
 			return respond(200, `{"id":77,"number":7,"state":"open","title":"Release blockers","body":"Track launch blockers.","html_url":"https://github.com/org/atlas/issues/7"}`), nil
 		}
 		return f.provider(r)

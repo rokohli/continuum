@@ -1086,16 +1086,8 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
  (SELECT jsonb_build_object('needsFreshContext',true,'steps',(SELECT jsonb_agg(jsonb_build_object('tool',r.tool) ORDER BY r.workflow_step)
   FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id))) FROM workflows w WHERE w.owner=$1 AND w.id=$2),
  (SELECT w.evidence->'homeReplay' FROM workflows w WHERE w.owner=$1 AND w.id=$2),
- (SELECT jsonb_build_object('id',w.id,'state',CASE
-  WHEN w.cancelled_at IS NOT NULL THEN 'cancelled'
-  WHEN w.approved_at IS NULL AND w.expires_at<=now() THEN 'expired'
-  WHEN w.approved_at IS NULL THEN 'awaiting_approval'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state='uncertain') THEN 'waiting'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state='failed') THEN 'failed'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state IN('queued','executing')) THEN 'running'
-  WHEN NOT EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state NOT IN('verified','observed')) THEN 'completed'
-  ELSE 'running' END)
-  FROM workflows w WHERE w.owner=$1 AND w.id=$2)`, owner, id).Scan(&proposal, &summary, &replay, &status)
+ (SELECT jsonb_build_object('id',s.id,'state',s.state)
+  FROM workflow_status s WHERE s.owner=$1 AND s.id=$2)`, owner, id).Scan(&proposal, &summary, &replay, &status)
 	if err == nil && len(proposal) != 0 && string(proposal) != "null" {
 		plan, err := loadWorkflowPlan(ctx, tx, owner, id)
 		if err != nil {
