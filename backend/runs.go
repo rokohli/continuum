@@ -58,6 +58,9 @@ type action struct {
 	Expected       string          `json:"expected,omitempty"`
 	File           *fileAction     `json:"file,omitempty"`
 	Settings       *settingsAction `json:"settings,omitempty"`
+
+	RepositoryID      int64 `json:"repositoryId,omitempty"`
+	RepositoryOwnerID int64 `json:"repositoryOwnerId,omitempty"`
 }
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
@@ -371,6 +374,8 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		p.Minutes = cfg.CodingMinutes
 	}
 	p.Repository = strings.ToLower(p.Repository)
+	p.RepositoryID = 0
+	p.RepositoryOwnerID = 0
 	if tool == "calendar.delete" {
 		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
 			fail(w, 400, "Review the proposed action fields")
@@ -430,6 +435,12 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	if c.Provider == "github" && !containsFold(c.Config.Selected, p.Repository) {
 		fail(w, 403, "Select the repository in Connections first")
 		return
+	}
+	if c.Provider == "github" {
+		if err = a.sealGitHubRepository(ctx, c, &p); err != nil {
+			fail(w, 409, err.Error())
+			return
+		}
 	}
 	if tool == "github.issue.update" {
 		p, err = a.resolveGitHubIssueUpdate(ctx, c, p)
@@ -982,6 +993,10 @@ func issueSnapshotHash(issue gitIssue) string {
 	return digest([]byte(issue.Title + "\x00" + issue.Body + "\x00" + strings.ToLower(issue.State) + "\x00" + issue.UpdatedAt))
 }
 
+func isGitHubIssueTarget(issue gitIssue, number string) bool {
+	return issue.Number > 0 && fmt.Sprint(issue.Number) == number && issue.PullRequest == nil
+}
+
 func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p action) (action, error) {
 	p.Title = strings.TrimSpace(p.Title)
 	p.Repository = strings.ToLower(strings.TrimSpace(p.Repository))
@@ -1006,11 +1021,11 @@ func (a *app) resolveGitHubIssueUpdate(ctx context.Context, c connection, p acti
 		return p, errors.New("GitHub authorization unavailable")
 	}
 	var current gitIssue
-	if err := a.providerRequest(ctx, tok, "GET", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, nil, &current); err != nil {
+	if err := a.githubActionRequest(ctx, tok, http.MethodGet, githubActionIssues(p)+"/"+p.Number, nil, &current); err != nil {
 		return p, errors.New("Could not look up the GitHub issue")
 	}
-	if current.Number <= 0 || current.PullRequest != nil {
-		return p, errors.New("Target must be a GitHub issue, not a pull request")
+	if !isGitHubIssueTarget(current, p.Number) {
+		return p, errors.New("Could not confirm the selected GitHub issue")
 	}
 	if p.Title == "" {
 		p.Title = current.Title
@@ -1266,7 +1281,11 @@ func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	result["can_reconcile"], _ = json.Marshal(canReconcile && providerRunAllowed(tool, c, payload))
+	eligible := providerRunAllowed(tool, c, payload)
+	if c.Provider == "github" {
+		eligible = githubRecoveryCandidate(c, payload)
+	}
+	result["can_reconcile"], _ = json.Marshal(canReconcile && eligible)
 	encode(w, 200, result)
 }
 func (a *app) decide(w http.ResponseWriter, r *http.Request) {
@@ -1328,18 +1347,13 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "This action has no matching uncertain outcome")
 			return
 		}
-		var c connection
-		var payload action
-		err = tx.QueryRow(ctx, `SELECT c.provider,c.status,c.scopes,c.config,r.payload
- FROM runs r JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
- WHERE r.owner=$1 AND r.id=$2 AND r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
- AND c.provider IN('gmail','calendar','github')`, owner, id).Scan(&c.Provider, &c.Status, &c.Scopes, &c.Config, &payload)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && !providerRunAllowed(tool, c, payload) {
-			fail(w, 409, "The originally reviewed account or destination is unavailable")
-			return
-		}
+		allowed, err := a.providerRecoveryAllowed(ctx, tx, owner, id, tool)
 		if err != nil {
 			internal(w, err)
+			return
+		}
+		if !allowed {
+			fail(w, 409, "The originally reviewed account or destination is unavailable")
 			return
 		}
 		reserved, err := reserveRunRecovery(ctx, tx, owner, id)
@@ -1390,6 +1404,36 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encode(w, 200, map[string]string{"state": stage})
+}
+
+func (a *app) providerRecoveryAllowed(ctx context.Context, tx pgx.Tx, owner, id, tool string) (bool, error) {
+	c := connection{Owner: owner}
+	var payload action
+	err := tx.QueryRow(ctx, `SELECT c.id,c.account,c.provider,c.status,c.scopes,c.config,c.credential,r.payload
+ FROM runs r JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
+ WHERE r.owner=$1 AND r.id=$2 AND r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
+ AND c.provider IN('gmail','calendar','github')`, owner, id).
+		Scan(&c.ID, &c.Account, &c.Provider, &c.Status, &c.Scopes, &c.Config, &c.Credential, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if c.Provider != "github" {
+		return providerRunAllowed(tool, c, payload), nil
+	}
+	if toolRegistry[tool].provider != c.Provider || !githubRecoveryCandidate(c, payload) {
+		return false, nil
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tok, err := a.access(checkCtx, c)
+	if err != nil {
+		return false, nil
+	}
+	_, err = a.githubRecoveryRepository(checkCtx, c, tok, payload, true)
+	return err == nil, nil
 }
 
 func reserveRunRecovery(ctx context.Context, tx pgx.Tx, owner, id string) (bool, error) {
@@ -1467,11 +1511,9 @@ func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRe
 	case "github.issue.update":
 		payload := map[string]string{"title": p.Title, "body": p.Body, "state": p.Status}
 		var receipt struct{ Number int }
-		err := a.providerRequest(ctx, tok, "PATCH", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, payload, &receipt)
+		err := a.githubActionRequest(ctx, tok, http.MethodPatch, githubActionIssues(p)+"/"+p.Number, payload, &receipt)
 		ref := ""
-		if receipt.Number > 0 {
-			ref = fmt.Sprint(receipt.Number)
-		} else if err == nil {
+		if fmt.Sprint(receipt.Number) == p.Number || receipt.Number == 0 && err == nil {
 			ref = p.Number
 		}
 		return effect{ref: ref}, err
@@ -1482,7 +1524,7 @@ func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRe
 		}
 		return effect{ref: p.EventID}, nil
 	case "github.issue", "github.comment":
-		endpoint := ghBase + "/repos/" + p.Repository + "/issues"
+		endpoint := githubActionIssues(p)
 		payload := map[string]string{"body": p.Body + "\n\n" + marker(r.ID)}
 		if r.Tool == "github.issue" {
 			payload["title"] = p.Title
@@ -1493,7 +1535,7 @@ func (a *app) writeEffect(ctx context.Context, c connection, tok string, r runRe
 			ID     int64
 			Number int
 		}
-		err := a.providerRequest(ctx, tok, "POST", endpoint, payload, &receipt)
+		err := a.githubActionRequest(ctx, tok, http.MethodPost, endpoint, payload, &receipt)
 		ref := ""
 		if receipt.ID > 0 {
 			ref = fmt.Sprint(receipt.ID)
@@ -1557,11 +1599,11 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}, nil
 	case "github.issue.update":
 		var v gitIssue
-		if err := a.providerRequest(ctx, tok, "GET", ghBase+"/repos/"+p.Repository+"/issues/"+p.Number, nil, &v); err != nil {
+		if err := a.githubActionRequest(ctx, tok, http.MethodGet, githubActionIssues(p)+"/"+p.Number, nil, &v); err != nil {
 			return effect{}, err
 		}
-		if v.Number <= 0 || v.PullRequest != nil || v.Title != p.Title || v.Body != p.Body || !strings.EqualFold(v.State, p.Status) {
-			return effect{}, errors.New("GitHub issue fields differ from the approved update")
+		if !isGitHubIssueTarget(v, p.Number) || v.Title != p.Title || v.Body != p.Body || !strings.EqualFold(v.State, p.Status) {
+			return effect{}, errors.New("GitHub issue or its fields differ from the approved update")
 		}
 		synced := normalizeGitHubIssue(p.Repository, c.Account, v)
 		return effect{
@@ -1599,7 +1641,8 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		return effect{}, errors.New("Calendar event still exists")
 	case "github.issue", "github.comment":
-		root := ghBase + "/repos/" + p.Repository + "/issues"
+		root := githubActionIssues(p)
+		slugRoot := ghBase + "/repos/" + p.Repository + "/issues"
 		type receipt struct {
 			ID          int64
 			Number      int
@@ -1633,7 +1676,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return ""
 			}
 			if r.Tool == "github.comment" {
-				if strings.EqualFold(v.IssueURL, root+"/"+p.Number) {
+				if strings.EqualFold(v.IssueURL, root+"/"+p.Number) || strings.EqualFold(v.IssueURL, slugRoot+"/"+p.Number) {
 					return fmt.Sprint(v.ID)
 				}
 			} else if v.Number > 0 && v.PullRequest == nil && v.Title == p.Title {
@@ -1647,7 +1690,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				endpoint = root + "/comments/" + r.Ref
 			}
 			var v receipt
-			e := a.providerRequest(ctx, tok, "GET", endpoint, nil, &v)
+			e := a.githubActionRequest(ctx, tok, http.MethodGet, endpoint, nil, &v)
 			if e != nil {
 				return effect{}, e
 			}
@@ -1663,7 +1706,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				var candidate receipt
 				for page := 1; page <= 4; page++ {
 					var list []receipt
-					if err := a.providerRequest(ctx, tok, "GET", fmt.Sprintf("%s&page=%d", listURL, page), nil, &list); err != nil {
+					if err := a.githubActionRequest(ctx, tok, http.MethodGet, fmt.Sprintf("%s&page=%d", listURL, page), nil, &list); err != nil {
 						return receipt{}, err
 					}
 					for _, v := range list {

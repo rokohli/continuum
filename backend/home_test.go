@@ -1018,6 +1018,130 @@ func TestHomeProjectReviewAndUnwritableAndSingleCodingStep(t *testing.T) {
 	})
 }
 
+func TestHomeCodingSequenceReports(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	spool := t.TempDir()
+	const parserBase = "1111111111111111111111111111111111111111"
+	const docsBase = "2222222222222222222222222222222222222222"
+	t.Setenv("CODING_OWNER_ID", f.user.owner)
+	t.Setenv("CODING_REPOSITORIES", "fixture/parser,fixture/docs")
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "status.json"))
+	registry, err := json.Marshal(codingRegistry{
+		UpdatedAt: time.Now(), Repositories: map[string]string{"fixture/parser": parserBase, "fixture/docs": docsBase},
+		Providers: []codingRunnerProvider{
+			{Agent: "codex", Model: "fixture-codex", Intents: []string{"review"}},
+			{Agent: "claude", Model: "fixture-claude", Intents: []string{"review"}},
+		},
+	})
+	f.check(err)
+	f.check(atomicFile(filepath.Join(spool, "status.json"), registry))
+	other := register(t, f.a)
+	_, err = f.a.db.Exec(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
+ VALUES ($1,'coding.run','{"repository":"fixture/parser"}','prior','observed','{"provider":"codex","summary":"Earlier parser handoff"}'),
+ ($2,'coding.run','{"repository":"fixture/parser"}','other','observed','{"provider":"codex","summary":"Other owner handoff"}')`, f.user.owner, other.owner)
+	f.check(err)
+
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	const planResponse = `{"use":"plan","steps":[
+ {"tool":"coding.run","payload":{"repository":"fixture/parser","intent":"review","prompt":"Review parser test coverage","agent":"codex"}},
+ {"tool":"coding.run","payload":{"repository":"fixture/docs","intent":"review","prompt":"Review the documentation examples","agent":"claude"}}
+]}`
+	modelOutput := planResponse
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			t.Fatalf("fixture attempted a live request to %s", r.URL.Host)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			return homeModelResponse(modelOutput), nil
+		default:
+			t.Fatalf("unexpected model path %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	reply := f.home(homeInput{Message: "Ask Codex to review parser test coverage in fixture/parser, then ask Claude to review examples in fixture/docs."})
+	if reply.Workflow == "" || reply.Thread == nil {
+		t.Fatalf("Home did not prepare a coding workflow: %+v", reply)
+	}
+	p := f.load(fixtureWorkflow{ID: reply.Workflow}, "awaiting_approval", "approval", "approval")
+	first, second := p.Steps[0], p.Steps[1]
+	if first.Payload.Base != parserBase || first.Payload.Model != "fixture-codex" ||
+		second.Payload.Base != docsBase || second.Payload.Model != "fixture-claude" ||
+		!strings.Contains(first.Payload.ProjectContext, "Earlier parser handoff") ||
+		strings.Contains(first.Payload.ProjectContext, "Other owner handoff") || second.Payload.ProjectContext != "" {
+		t.Fatalf("unexpected reviewed snapshots or context: %+v", p.Steps)
+	}
+	f.work()
+	_, err = os.Stat(filepath.Join(spool, first.ID, "request.json"))
+	if !os.IsNotExist(err) {
+		t.Fatalf("Home dispatched before exact approval: %v", err)
+	}
+	f.decide(fixtureWorkflow{ID: p.ID, Version: p.Version, Hash: "wrong"}, "approve", 409)
+	f.approveHome(p)
+	f.load(p, "running", "queued", "approval")
+	writeReceipt := func(id, base, agent, summary string) {
+		t.Helper()
+		dir := filepath.Join(spool, id)
+		f.check(os.MkdirAll(dir, 0700))
+		wire, err := json.Marshal(map[string]any{"status": "observed", "result": map[string]string{
+			"provider": agent, "model": "fixture-" + agent, "base": base, "summary": summary,
+		}})
+		f.check(err)
+		f.check(atomicFile(filepath.Join(dir, "result.json"), wire))
+	}
+	writeReceipt(first.ID, parserBase, "codex", "Parser findings")
+	f.work()
+	f.load(p, "running", "observed", "queued")
+	writeReceipt(second.ID, docsBase, "claude", "Documentation findings")
+	f.work()
+	f.load(p, "reports_ready", "observed", "observed")
+	var request struct{ Action action }
+	wire, err := os.ReadFile(filepath.Join(spool, second.ID, "request.json"))
+	f.check(err)
+	f.check(json.Unmarshal(wire, &request))
+	if request.Action.ProjectContext != "" || request.Action.Prompt != second.Payload.Prompt {
+		t.Fatalf("first report changed the second step's reviewed inputs: %+v", request.Action)
+	}
+
+	modelOutput = `{"use":"status","present":true}`
+	status := f.home(homeInput{Message: "What did the two agents find?", Thread: reply.Thread.ID, Workflow: reply.Workflow})
+	if status.Answer != "Coding reports are ready for review. Suggested changes require a separate review before they can be applied." ||
+		len(status.Items) != 2 || !strings.Contains(status.Items[0].Title, "fixture/parser") ||
+		!strings.Contains(status.Items[1].Title, "fixture/docs") ||
+		status.Items[0].Detail != "Agent report: Parser findings" || status.Items[1].Detail != "Agent report: Documentation findings" {
+		t.Fatalf("Home did not distinguish the two reports from integrated changes: %+v", status)
+	}
+
+	f.user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
+	modelOutput = planResponse
+	auto := f.home(homeInput{Message: "Run the two repository reviews again.", Thread: reply.Thread.ID})
+	if auto.Workflow == "" || !strings.Contains(auto.Answer, "Approved automatically (full)") {
+		t.Fatalf("Full approval should start the coding workflow: %+v", auto)
+	}
+	autoPlan := f.load(fixtureWorkflow{ID: auto.Workflow}, "running", "queued", "approval")
+	var actor string
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT data->>'actor' FROM run_events
+ WHERE owner=$1 AND run=$2 AND stage='queued'`, f.user.owner, autoPlan.Steps[0].ID).Scan(&actor))
+	var reserved int
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT coalesce(sum(actions),0) FROM automatic_external_reservations
+ WHERE owner=$1`, f.user.owner).Scan(&reserved))
+	if actor != "policy" || reserved != 2 {
+		t.Fatalf("Full approval should reserve both steps and record policy approval: actor=%q reserved=%d", actor, reserved)
+	}
+	writeReceipt(autoPlan.Steps[0].ID, parserBase, "codex", "Second parser report")
+	f.work()
+	f.load(autoPlan, "running", "observed", "queued")
+	writeReceipt(autoPlan.Steps[1].ID, docsBase, "claude", "Second documentation report")
+	f.work()
+	f.load(autoPlan, "reports_ready", "observed", "observed")
+}
+
 func TestHomeTurnsPersistenceAndPolicy(t *testing.T) {
 	f := newPersonalFixture(t)
 	f.deferProviderSync()
@@ -1469,6 +1593,9 @@ func TestHomeExecutesFullToolMatrixAndCompoundPlans(t *testing.T) {
 	var issueWrites, commentWrites, sentMails int
 	var issueBody, commentBody string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434":
 			switch r.URL.Path {
@@ -1906,6 +2033,9 @@ func TestHomeAndRunTaskLoopSemantics(t *testing.T) {
 
 	var commentBody string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434":
 			switch r.URL.Path {
@@ -2043,6 +2173,9 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 	var ghCommentBody string
 	var wfDeleted bool
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas":
 			return respond(200, `{"full_name":"org/atlas","description":"Atlas repo","html_url":"https://github.com/org/atlas","updated_at":"2030-04-01T10:00:00Z"}`), nil
@@ -2057,7 +2190,7 @@ func TestVerifiedReceiptIngestsAndInvalidatesWithoutDuplicates(t *testing.T) {
 			f.check(json.NewDecoder(r.Body).Decode(&reqBody))
 			ghCommentBody = reqBody.Body
 			return respond(201, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/comments/901":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/comments/901":
 			_ = commentID
 			return respond(200, `{"id":901,"updated_at":"2030-04-01T11:00:00Z","html_url":"https://github.com/org/atlas/issues/7#issuecomment-901","issue_url":"https://api.github.com/repos/org/atlas/issues/7","user":{"login":"fixture-gh"},"body":`+jsonString(ghCommentBody)+`}`), nil
 		case r.URL.Host == "api.github.com" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
@@ -2375,6 +2508,9 @@ func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testin
 	}
 	modelCalls := 0
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case r.URL.Host == "localhost:11434" && r.URL.Path == "/api/tags":
 			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
@@ -2393,7 +2529,7 @@ func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testin
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			raw, _ := json.Marshal(map[string]any{"items": []any{eventState}})
 			return respond(200, string(raw)), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/7":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/7":
 			return respond(200, `{"id":77,"number":7,"state":"open","title":"Release blockers","body":"Track launch blockers.","html_url":"https://github.com/org/atlas/issues/7"}`), nil
 		}
 		return f.provider(r)

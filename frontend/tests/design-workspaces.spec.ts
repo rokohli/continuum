@@ -400,6 +400,47 @@ test("Home Retry preserves requestId after a dropped submission response",async 
   expect(requestIds[0]).toBe(requestIds[1]);
 });
 
+test("Home can check an uncertain Calendar outcome after cancelling remaining steps",async ({page})=>{
+  const id="11111111-1111-4111-8111-111111111111";
+  const endpoint="/api/workflows/"+id;
+  const approved={hash:"approved-plan",version:1};
+  let checked=false;
+  await page.route("**/api/**",async route=>{
+    const {pathname}=new URL(route.request().url());
+    if(pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"recovery@example.test"}});
+    if(pathname==="/api/assistant/turns")return route.fulfill({json:[]});
+    if(pathname==="/api/assistant/turn")return route.fulfill({json:{turnId:1,workflow:id}});
+    if(pathname===endpoint+"/reconcile"){
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual(approved);
+      checked=true;
+      return route.fulfill({json:true});
+    }
+    if(pathname===endpoint)return route.fulfill({json:{
+      id,goal:"Prepare the project review",version:approved.version,plan_hash:approved.hash,
+      state:checked?"cancelled":"waiting",cancelled_at:"2026-12-19T12:00:00Z",evidence:{},
+      steps:[
+        {id:"saved-file",tool:"file.create",state:"verified",workflow_step:1,payload:{file:{path:"work/review.md"}}},
+        {id:"review-event",tool:"calendar.create",state:checked?"verified":"uncertain",workflow_step:2,
+          workflow_retries:0,can_check_after_cancel:true,payload:{title:"Review Atlas",calendar:"primary"}},
+        {id:"skipped-file",tool:"file.create",state:"cancelled",workflow_step:3,payload:{file:{path:"work/follow-up.md"}}},
+      ],
+    }});
+    return route.fulfill({json:pathname==="/api/overview"?{hasSources:true}:pathname==="/api/proactive/briefing"?{suggestions:[]}:pathname==="/api/settings"?{}:[]});
+  });
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Prepare the project review");
+  await page.getByRole("button",{name:"Ask",exact:true}).click();
+  const review=page.getByRole("article",{name:"Action review"});
+  await expect(review.getByRole("status")).toHaveText("Awaiting check");
+  await expect(review.getByText("1 of 3 changes verified.",{exact:false})).toBeVisible();
+  await expect(review.getByRole("button",{name:"Cancel remaining steps"})).toHaveCount(0);
+  await expect(review.getByRole("button",{name:"Retry failed step"})).toHaveCount(0);
+  await review.getByRole("button",{name:"Check calendar outcome"}).click();
+  await expect(review.getByRole("status")).toHaveText("Cancelled");
+  expect(checked).toBe(true);
+});
+
 test("Knowledge capture distinguishes provenance, promotes thread turns, and confirms forget",async ({page})=>{
   const threadId="22222222-2222-4222-8222-222222222222";
   const projectId="33333333-3333-4333-8333-333333333333";

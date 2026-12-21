@@ -511,6 +511,8 @@ func storeWorkflow(ctx context.Context, tx pgx.Tx, owner string, plan *workflowP
 
 func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg settings, step workflowStepInput, goal string, evidence workflowContext, restore string) (action, error) {
 	p := step.Payload
+	p.RepositoryID = 0
+	p.RepositoryOwnerID = 0
 	if step.Tool == "file.restore" {
 		return a.restoreFileProposal(ctx, c.Owner, restore, c)
 	}
@@ -596,6 +598,9 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 		if !containsFold(c.Config.Selected, p.Repository) {
 			return action{}, errors.New("Select the repository in Connections first")
 		}
+		if err := a.sealGitHubRepository(ctx, c, &p); err != nil {
+			return action{}, err
+		}
 		resolved, err := a.resolveGitHubIssueUpdate(ctx, c, p)
 		if err != nil {
 			return action{}, err
@@ -627,8 +632,10 @@ func (a *app) prepareWorkflowStep(ctx context.Context, c connection, cfg setting
 			return action{}, err
 		}
 	}
-	if step.Tool == "github.issue" && !containsFold(c.Config.Selected, p.Repository) {
-		return action{}, errors.New("Select the repository in Connections first")
+	if step.Tool == "github.issue" {
+		if err = a.sealGitHubRepository(ctx, c, &p); err != nil {
+			return action{}, err
+		}
 	}
 	return p, nil
 }

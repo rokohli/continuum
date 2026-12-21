@@ -88,6 +88,7 @@ Always call search, work, agenda, read, or recap immediately when a request depe
 For a grounded answer after calling search, always include sources set to the exact id strings of the search results you used. Use clarify with one short question only if you cannot resolve a necessary detail. Let a user change topics, cancel their request, or correct an earlier request. To revise an unapproved workflow use revise with the complete replacement steps. Only use revise when the user requests a change to the prior proposal. To approve, reject or cancel a pending proposal, use open with view approvals. Approval and rejection take place in the UI.
 When pendingWorkflow says needsFreshContext, retrieve current evidence or ask for the missing details before revising any step.
 Start your JSON object with use. In each plan step write tool before payload. When the user wants to review unfinished work on a project, update its checklist, and schedule work time for it, choose use=project_review (supplying optional project, checklist, calendarTiming, and text as the goal). When the user wants other files, events, email drafts, GitHub issues or coding runs, choose use=plan. Check filesAccess in capabilities before calling read or planning file edits: if readableOnDisk is false or writableFolders is empty, tell the user folder editing is not authorized in Settings rather than claiming you could not read the file, and still prepare any other requested steps (such as calendar.create) if supported. Check codingAccess in capabilities before planning coding.run: if enabled or available is false or the repository is absent, tell the user what needs to be enabled in Settings or the coding runner. For plan or revise set steps to up to six objects with tool and payload. Include every requested supported write in one ordered plan, preparing only one step per requested action and never adding duplicate or extra Calendar events unless the user explicitly asks for multiple separate events. Do not substitute a tracked task for a document or a Calendar event. Only use task to add a brand-new reminder item. Never use task when changing a task's status; call work first, read items[i].task (the task UUID), and then call use=run with tool="task.update", top-level task=items[i].task, and payload={"status":..., "body":...}. Use file.create to leave a new text or Markdown document at a path. Set payload.file.path and copy exact requested text, including punctuation, into payload.body. Use file.mkdir only for a directory. Use file.edit or file.replace only to update existing file content (never to delete a file—deleting files on disk is unsupported; explain that clearly with answer). Include complete updated contents in payload.body. Use file.destination for a move or rename. Gmail drafts use to, subject, body. GitHub issues use repository, title, body; use github.issue.update to update, close, or reopen an existing issue (repository, number, and status open/closed, title, or body). Use calendar.create for creating a Calendar event or work block, calendar.update to reschedule or update an existing Calendar event (supply title or eventId plus updated start, end, timezone, title, attendees, or body), and use calendar.delete when the user asks to delete or remove an existing Calendar event (supply payload.title and optional RFC3339 payload.start and payload.calendar). Copy a requested event title literally, without adding prefixes or labels. Its payload uses title, start, end (RFC3339), timezone (IANA), and optional calendar, attendees, body. When the user asks for a free, open or available time, put the requested durationMinutes on the step and leave both start and end absent so Continuum can find an opening in the user's weekday hours. For a fixed start and known duration supply start and durationMinutes, leaving end empty. Set durationMinutes to zero when supplying both an exact start and end. Never invent a recipient or an external destination. Use run with tool and payload only for one standalone action listed as standalone. Use coding.run only when the user asks for software development, debugging, or code review; do not mix coding.run with non-coding steps in the same plan. Supply repository, intent (coding, review or triage), and the actual coding task as prompt. Use settings.update via run only for safe non-escalating preference updates (timezone, weekdayHours, resetWeekdayHours, syncMinutes, retentionDays, codingMinutes, codingProvider); never change approvalPolicy, inference/model, or monitoring permissions via chat—instead explain that those must be changed in Settings and offer open with view settings. Use remember only when the user asks to save a new preference, fact, or decision to Memory (text, optional title, project, category); when they ask what they told you to remember, use search instead. Use forget only when the user asks to remove a saved memory (query, optional project). If the user asks for an unsupported action not in capabilities (such as deleting local files on disk, merging pull requests, or editing sent emails), use answer directly to explain that it is not supported rather than substituting another tool. Tools prepare reviews. Never tell the user their request has been executed from a proposal.
+For a multi-part coding request, use plan with one coding.run step per independent task in the requested order. Each step needs its own repository and objective. Use only repositories in codingAccess and honor an explicitly requested provider. Each step runs from its own pinned snapshot after the previous step produces a matching report. If a later task needs an earlier patch or report as input, explain that it needs a separate review after the first report is ready. A ready report is an agent's result for review; applying suggested changes requires separate review.
 If a tool failed, use its result to repair the plan, investigate, or ask for the missing detail. Never repeat a failed command unchanged. If no capability supports the request, explain what blocked it. The application performs validation, approvals, and execution.`
 
 func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
@@ -1086,16 +1087,8 @@ func (a *app) homeProposal(ctx context.Context, owner, id string) (json.RawMessa
  (SELECT jsonb_build_object('needsFreshContext',true,'steps',(SELECT jsonb_agg(jsonb_build_object('tool',r.tool) ORDER BY r.workflow_step)
   FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id))) FROM workflows w WHERE w.owner=$1 AND w.id=$2),
  (SELECT w.evidence->'homeReplay' FROM workflows w WHERE w.owner=$1 AND w.id=$2),
- (SELECT jsonb_build_object('id',w.id,'state',CASE
-  WHEN w.cancelled_at IS NOT NULL THEN 'cancelled'
-  WHEN w.approved_at IS NULL AND w.expires_at<=now() THEN 'expired'
-  WHEN w.approved_at IS NULL THEN 'awaiting_approval'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state='uncertain') THEN 'waiting'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state='failed') THEN 'failed'
-  WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state IN('queued','executing')) THEN 'running'
-  WHEN NOT EXISTS(SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state NOT IN('verified','observed')) THEN 'completed'
-  ELSE 'running' END)
-  FROM workflows w WHERE w.owner=$1 AND w.id=$2)`, owner, id).Scan(&proposal, &summary, &replay, &status)
+ (SELECT jsonb_build_object('id',s.id,'state',s.state)
+  FROM workflow_status s WHERE s.owner=$1 AND s.id=$2)`, owner, id).Scan(&proposal, &summary, &replay, &status)
 	if err == nil && len(proposal) != 0 && string(proposal) != "null" {
 		plan, err := loadWorkflowPlan(ctx, tx, owner, id)
 		if err != nil {
@@ -1317,16 +1310,32 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				State string
 				Steps []struct {
 					Tool, State string
-					Outcome     struct{ Verification, URL string }
+					Payload     struct{ Repository string }
+					Outcome     struct{ Verification, URL, Summary, Error string }
 				}
 			}
 			if problem := response.read(&workflow); problem != "" {
 				return nil, nil, problem
 			}
 			result := assistantReply{Answer: "The workflow status is " + strings.ReplaceAll(workflow.State, "_", " ") + "."}
-			for _, step := range workflow.Steps {
+			if workflow.State == "reports_ready" {
+				result.Answer = "Coding reports are ready for review. Suggested changes require a separate review before they can be applied."
+			}
+			for i, step := range workflow.Steps {
 				item := assistantItem{Title: toolRegistry[step.Tool].description, Detail: step.State}
-				if step.State == "verified" {
+				if step.Tool == "coding.run" {
+					item.Title = "Step " + strconv.Itoa(i+1) + " · " + step.Payload.Repository
+					switch {
+					case step.State == "observed" && step.Outcome.Summary != "":
+						item.Detail = "Agent report: " + truncate(step.Outcome.Summary, 600)
+					case step.State == "approval" && workflow.State != "awaiting_approval":
+						item.Detail = "Waiting to start"
+					case step.State == "approval":
+						item.Detail = "Waiting for approval"
+					case step.Outcome.Error != "":
+						item.Detail = step.State + ": " + truncate(step.Outcome.Error, 300)
+					}
+				} else if step.State == "verified" {
 					item.URL = step.Outcome.URL
 					if step.Outcome.Verification != "" {
 						item.Detail = step.Outcome.Verification

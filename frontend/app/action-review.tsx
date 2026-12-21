@@ -53,6 +53,7 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   const summary = typeof step.outcome?.summary === "string" ? step.outcome.summary : "";
   const url = typeof step.outcome?.url === "string" ? safeLink(step.outcome.url) : undefined;
   const showState = !approval && step.state && step.state !== "verified";
+  const state = !approval && step.workflow_step && step.state === "approval" ? "planned" : step.state;
   const extraFields=(["agent","model","fallbackAgent","fallbackModel","projectContext","minutes","prompt"] as const)
     .filter(field=>p[field]!==undefined);
   const target = p.file ? (p.file.displayPath ?? p.file.path) + ((p.file.displayDestination || p.file.destination) ? " → " + (p.file.displayDestination || p.file.destination) : "")
@@ -65,7 +66,7 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
     <div className="chat-step-head">
       <p className="eyebrow">{actionLabel(step.tool)}{step.provider&&" · "+pretty(step.provider)}</p>
       {target&&<strong>{target}</strong>}
-      {showState && <>{" "}<small className="chat-step-state">{actionStatus(step.state)}</small></>}
+      {showState && <>{" "}<small className="chat-step-state">{actionStatus(state)}</small></>}
     </div>
     {(step.tool === "calendar.create" || step.tool === "calendar.update" || step.tool === "calendar.delete") && <p className="chat-step-meta">
       {calName}
@@ -120,7 +121,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
         {approval && expires && <small>Approve by {date(expires,true)}</small>}
       </div>
       {body}
-      <ul className="chat-steps">{steps.map(step=><ChatStepRow key={step.id} step={step} approval={approval}/>)}</ul>
+      <ol className="chat-steps">{steps.map(step=><ChatStepRow key={step.id} step={step} approval={approval}/>)}</ol>
       {approval&&<p className="muted review-footer-note">Nothing runs without your approval.</p>}
       {controls && <div className="inline chat-decisions">{controls}</div>}
     </article>;

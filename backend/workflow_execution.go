@@ -17,6 +17,9 @@ const workflowReviewUnavailable = `(s.state='awaiting_approval' AND EXISTS(SELEC
  AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE (prior.owner,prior.task)=(cur.owner,cur.task)
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))))`
 
+const workflowCancelledProviderCheck = `(r.reviewed_account<>'' AND coalesce(c.provider IN('gmail','calendar','github'),false)
+ AND (c.provider<>'github' OR r.payload ?& ARRAY['repositoryId','repositoryOwnerId']))`
+
 func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH listed AS (
  SELECT w.id,w.goal,w.version,w.created_at,w.completion,s.state,coalesce(w.task,(SELECT task FROM proactive_suggestions p WHERE (p.owner,p.workflow)=(w.owner,w.id))) AS task,w.automatic,
@@ -48,7 +51,8 @@ func (a *app) workflowDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.query(w, r, `SELECT to_jsonb(w)-'owner'-'approved_hash'-'source_hash'||jsonb_build_object('state',s.state,'unavailable',`+workflowReviewUnavailable+`,'steps',(
- SELECT coalesce(jsonb_agg((to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,'account',coalesce(nullif(r.reviewed_account,''),c.account),'finished_at',(
+ SELECT coalesce(jsonb_agg((to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,'account',coalesce(nullif(r.reviewed_account,''),c.account),
+ 'can_check_after_cancel',`+workflowCancelledProviderCheck+`,'finished_at',(
  SELECT max(e.created_at) FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state),'events',(
  SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id),'[]') FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id)
  )) ORDER BY r.workflow_step),'[]')
@@ -92,11 +96,11 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	if cancelled || input.Version != version || input.Hash != planHash {
+	decision := r.PathValue("decision")
+	if (cancelled && decision != "reconcile") || input.Version != version || input.Hash != planHash {
 		fail(w, 409, "Workflow changed or was cancelled")
 		return
 	}
-	decision := r.PathValue("decision")
 	if decision == "cancel" || decision == "reject" {
 		if decision == "reject" && approvedHash != "" {
 			fail(w, 409, "This workflow already has approval")
@@ -135,14 +139,16 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "Workflow steps changed. Prepare a new plan.")
 			return
 		}
-		current, err := workflowEvidenceCurrent(ctx, tx, owner, plan)
-		if err != nil {
-			internal(w, err)
-			return
-		}
-		if !current && decision != "reconcile" {
-			fail(w, 409, "Source evidence or task state changed. Prepare a new plan.")
-			return
+		if decision != "reconcile" {
+			current, err := workflowEvidenceCurrent(ctx, tx, owner, plan)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if !current {
+				fail(w, 409, "Source evidence or task state changed. Prepare a new plan.")
+				return
+			}
 		}
 		if decision == "approve" {
 			if completion == "coding_reports" {
@@ -193,14 +199,29 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 				fail(w, 409, "Review the runner receipt before preparing a fresh coding workflow")
 				return
 			}
-			var target, stage string
-			err = tx.QueryRow(ctx, `SELECT id,state FROM runs WHERE owner=$1 AND workflow=$2 AND state<>$3 ORDER BY workflow_step LIMIT 1`, owner, id, workflowReceiptState(completion)).Scan(&target, &stage)
+			var target, stage, tool string
+			err = tx.QueryRow(ctx, `SELECT r.id,r.state,r.tool FROM runs r LEFT JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id)
+ WHERE r.owner=$1 AND r.workflow=$2 AND r.state<>$3
+ AND (NOT $4 OR r.state='uncertain' AND `+workflowCancelledProviderCheck+`)
+ ORDER BY r.workflow_step LIMIT 1`, owner, id, workflowReceiptState(completion), cancelled).Scan(&target, &stage, &tool)
 			if err != nil || decision == "retry" && (stage != "failed" || !workflowRetryable(ctx, tx, owner, target)) || decision == "reconcile" && stage != "uncertain" {
 				fail(w, 409, "This step has no safe retry for that operation")
 				return
 			}
 			next := "queued"
 			if decision == "reconcile" {
+				switch toolRegistry[tool].provider {
+				case "gmail", "calendar", "github":
+					allowed, err := a.providerRecoveryAllowed(ctx, tx, owner, target, tool)
+					if err != nil {
+						internal(w, err)
+						return
+					}
+					if !allowed {
+						fail(w, 409, "The originally reviewed account or destination is unavailable")
+						return
+					}
+				}
 				next = "executing"
 			}
 			reserved, err := reserveRunRecovery(ctx, tx, owner, target)
@@ -294,11 +315,8 @@ func (a *app) advanceWorkflow(ctx context.Context, tx pgx.Tx, r runRecord) error
 		return err
 	}
 	if next != "" {
-		if r.Tool == "coding.run" && expired {
-			_, err = tx.Exec(ctx, `WITH expired AS(UPDATE runs SET state='expired'
- WHERE owner=$1 AND workflow=$2 AND state='approval' RETURNING id)
- INSERT INTO run_events(owner,run,stage,data) SELECT $1,id,'expired','{}' FROM expired`, r.Owner, r.Workflow)
-			return err
+		if expired {
+			return expireWorkflowSteps(ctx, tx, r, "")
 		}
 		return queueWorkflowStep(ctx, tx, r.Owner, r.Workflow, next, "queued")
 	}
@@ -312,6 +330,14 @@ func (a *app) advanceWorkflow(ctx context.Context, tx pgx.Tx, r runRecord) error
  SELECT 1 FROM runs r WHERE (r.owner,r.workflow)=(w.owner,w.id) AND r.state<>'verified')
  RETURNING t.id,t.status)
  INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,'Verified workflow '||$2::text FROM t`, r.Owner, r.Workflow)
+	return err
+}
+
+func expireWorkflowSteps(ctx context.Context, tx pgx.Tx, r runRecord, queued string) error {
+	_, err := tx.Exec(ctx, `WITH expired AS(UPDATE runs SET state='expired'
+ WHERE owner=$1 AND workflow=$2 AND (state='approval' OR (state='queued' AND id=nullif($3,'')::uuid))
+ RETURNING id)
+ INSERT INTO run_events(owner,run,stage,data) SELECT $1,id,'expired','{}' FROM expired`, r.Owner, r.Workflow, queued)
 	return err
 }
 
@@ -343,14 +369,14 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 	if err := lockOwner(ctx, tx, r.Owner); err != nil {
 		return true, err
 	}
-	var live, cancelled, connected bool
+	var live, cancelled, expired, connected bool
 	var cfg connectionConfig
-	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,
+	err := tx.QueryRow(ctx, `SELECT w.cancelled_at IS NOT NULL,w.expires_at<=clock_timestamp(),
  EXISTS(SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()),
  c.status='connected',c.config
  FROM runs r JOIN workflows w ON (r.owner,r.workflow)=(w.owner,w.id)
  JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id) AND c.provider='files'
- WHERE r.owner=$1 AND r.id=$2 AND r.state='executing'`, r.Owner, r.ID, j.id, j.lease).Scan(&cancelled, &live, &connected, &cfg)
+ WHERE r.owner=$1 AND r.id=$2 AND r.state='executing'`, r.Owner, r.ID, j.id, j.lease).Scan(&cancelled, &expired, &live, &connected, &cfg)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !live {
 		return true, nil
 	}
@@ -358,6 +384,11 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 		return true, err
 	}
 	finish := func(ex *fileExecution, result effect, state string) (bool, error) {
+		if state == "expired" {
+			if err := expireWorkflowSteps(ctx, tx, *r, ""); err != nil {
+				return true, err
+			}
+		}
 		if err := a.finalizeRun(ctx, tx, j, *r, state, result); err != nil {
 			return true, err
 		}
@@ -393,6 +424,10 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 		result, state := fileError(stageFor(r.Ref != ""), "Workflow approval or evidence changed")
 		return finish(nil, result, state)
 	}
+	if r.Ref == "" && expired && !cancelled {
+		result, state := fileError("expired", "Approval expired before the file operation")
+		return finish(nil, result, state)
+	}
 	ex, err := openFileExecution(*r)
 	if err != nil {
 		result, state := fileError(stageFor(r.Ref != ""), "The approved directory changed or is unavailable")
@@ -423,9 +458,13 @@ func (a *app) fileRunTransaction(ctx context.Context, tx pgx.Tx, j job, r *runRe
 		r.Ref = ref
 		return false, tx.Commit(ctx)
 	}
-	result, state := ex.apply(*r, !cancelled && !policyChanged)
-	if state == "cancelled" && policyChanged {
-		result, state = fileError("failed", errAutomaticApprovalChanged.Error())
+	result, state := ex.apply(*r, !cancelled && !expired && !policyChanged)
+	if state == "cancelled" && !cancelled {
+		if expired {
+			result, state = fileError("expired", "Approval expired before the file operation")
+		} else if policyChanged {
+			result, state = fileError("failed", errAutomaticApprovalChanged.Error())
+		}
 	}
 	return finish(ex, result, state)
 }

@@ -29,6 +29,7 @@ type fixtureWorkflow struct {
 	Evidence        map[string]any
 	Steps           []struct {
 		ID, State, Tool string
+		RecoveryChecks  int `json:"workflow_retries"`
 		Payload         action
 		Outcome         map[string]any
 		Started         time.Time `json:"started_at"`
@@ -418,6 +419,76 @@ func TestPersonalActionsRecovery(t *testing.T) {
 			t.Fatal("cancelled file step ran")
 		}
 	})
+	t.Run("cancel remaining steps while a provider outcome is unknown", func(t *testing.T) {
+		f := newPersonalFixture(t)
+		f.dropWrite, f.hideEvent = true, true
+		p := f.plan(documentStep("file.create", "work/keep.md", "Verified first"), eventStep(), documentStep("file.create", "work/skip.md", "Do not write"))
+		f.decide(p, "approve", 200)
+		f.work()
+		f.work()
+		view := f.load(p, "running", "verified", "executing", "approval")
+		f.decide(p, "cancel", 200)
+		f.load(p, "cancelling", "verified", "executing", "cancelled")
+
+		f.a = fixtureApp(t)
+		f.a.client.Transport = transport(f.provider)
+		for i := 0; i < 3; i++ {
+			_, err := f.a.db.Exec(t.Context(), `UPDATE jobs SET available_at=now(),lease_until=now()-interval '1 second' WHERE target=$1 AND active`, view.Steps[1].ID)
+			f.check(err)
+			f.work()
+		}
+		f.load(p, "waiting", "verified", "uncertain", "cancelled")
+		_, status, err := f.a.homeProposal(t.Context(), f.user.owner, p.ID)
+		f.check(err)
+		var homeStatus struct{ State string }
+		f.check(json.Unmarshal(status, &homeStatus))
+		if homeStatus.State != "waiting" {
+			t.Fatalf("Home saw %q while the cancelled workflow still had an uncertain outcome", homeStatus.State)
+		}
+		f.decide(p, "retry", 409)
+		stale := p
+		stale.Version++
+		f.decide(stale, "reconcile", 409)
+
+		setCalendarAccess := func(account, scope, calendar string) {
+			_, err := f.a.db.Exec(t.Context(), `UPDATE connections SET account=$2,scopes=$3,
+ config=jsonb_set(config,'{selected}',jsonb_build_array($4::text)) WHERE owner=$1 AND provider='calendar'`,
+				f.user.owner, account, scope, calendar)
+			f.check(err)
+		}
+		for _, access := range []struct{ name, account, scope, calendar string }{
+			{"replacement account", "other@example.test", calendarWrite, "primary"},
+			{"revoked scope", "owner@example.test", "", "primary"},
+			{"deselected calendar", "owner@example.test", calendarWrite, "other"},
+		} {
+			setCalendarAccess(access.account, access.scope, access.calendar)
+			f.decide(p, "reconcile", 409)
+			view = f.load(p, "waiting", "verified", "uncertain", "cancelled")
+			if view.Steps[1].RecoveryChecks != 0 {
+				t.Fatalf("%s consumed a recovery attempt", access.name)
+			}
+		}
+		setCalendarAccess("owner@example.test", calendarWrite, "primary")
+		f.hideEvent = false
+		f.decide(p, "reconcile", 200)
+		f.decide(p, "reconcile", 409)
+		setCalendarAccess("owner@example.test", "", "primary")
+		f.work()
+		f.load(p, "waiting", "verified", "uncertain", "cancelled")
+		if f.writes != 1 || f.reads != 4 {
+			t.Fatalf("worker contacted the provider after Calendar scope was revoked: %d writes, %d reads", f.writes, f.reads)
+		}
+		setCalendarAccess("owner@example.test", calendarWrite, "primary")
+		f.decide(p, "reconcile", 200)
+		f.work()
+		f.load(p, "cancelled", "verified", "verified", "cancelled")
+		if f.writes != 1 || f.reads != 5 {
+			t.Fatalf("expected one create and five read-backs, got %d and %d", f.writes, f.reads)
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "work/skip.md")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cancelled downstream file step should not run: %v", err)
+		}
+	})
 	t.Run("approved payload tampering", func(t *testing.T) {
 		f := newPersonalFixture(t)
 		p := f.plan(documentStep("file.create", "work/tamper.md", "Approved original"))
@@ -656,17 +727,20 @@ func TestPersonalActionsGitHubIssueVerification(t *testing.T) {
 	var title, body string
 	writes, readbacks := 0, 0
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(req, "org/repo", 1202); res != nil {
+			return res, nil
+		}
 		if req.URL.Host != "api.github.com" {
 			return nil, errors.New("unexpected fixture provider")
 		}
 		switch {
-		case req.Method == http.MethodPost && req.URL.Path == "/repos/org/repo/issues":
+		case req.Method == http.MethodPost && req.URL.Path == "/repositories/1202/issues":
 			writes++
 			var p struct{ Title, Body string }
 			f.check(json.NewDecoder(req.Body).Decode(&p))
 			title, body = p.Title, p.Body
 			return respond(201, `{"id":128,"number":73}`), nil
-		case req.Method == http.MethodGet && req.URL.Path == "/repos/org/repo/issues/73":
+		case req.Method == http.MethodGet && req.URL.Path == "/repositories/1202/issues/73":
 			readbacks++
 			raw, _ := json.Marshal(map[string]any{"id": 128, "number": 73, "title": title, "body": body, "html_url": "https://github.com/org/repo/issues/73"})
 			return respond(200, string(raw)), nil
@@ -1185,6 +1259,9 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 	f.check(tx.Commit(ctx))
 
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if res := githubRepositoryFixture(r, "org/atlas", 1201); res != nil {
+			return res, nil
+		}
 		switch {
 		case (r.URL.Host == "www.googleapis.com" || r.URL.Host == "calendar.googleapis.com") && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/freeBusy"):
 			var req struct{ TimeMin, TimeMax string }
@@ -1245,15 +1322,15 @@ func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {
 				eventState[k] = v
 			}
 			return respond(200, `{"id":"evt-upd-1"}`), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/99":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/99":
 			return respond(200, `{"number":99,"state":"open","title":"PR","body":"PR body","pull_request":{}}`), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repos/org/atlas/issues/12":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodGet && r.URL.Path == "/repositories/1201/issues/12":
 			raw, _ := json.Marshal(map[string]any{
 				"id": 120, "number": 12, "state": issueState, "title": issueTitle, "body": issueBody,
 				"html_url": "https://github.com/org/atlas/issues/12", "updated_at": "2030-05-01T12:00:00Z",
 			})
 			return respond(200, string(raw)), nil
-		case r.URL.Host == "api.github.com" && r.Method == http.MethodPatch && r.URL.Path == "/repos/org/atlas/issues/12":
+		case r.URL.Host == "api.github.com" && r.Method == http.MethodPatch && r.URL.Path == "/repositories/1201/issues/12":
 			ghPatches++
 			var patch struct{ Title, Body, State string }
 			f.check(json.NewDecoder(r.Body).Decode(&patch))

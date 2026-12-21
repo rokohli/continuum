@@ -1,0 +1,42 @@
+# Use alongside compose.yaml to mount two sibling folders.
+# Supply the parent path, both child folder names, and the local account UUID.
+# Per-folder write permission is still configured in Settings.
+services:
+  api:
+    environment:
+      CONTINUUM_FILES_OWNER: ${CONTINUUM_FILES_OWNER:?Set the local account UUID from Settings}
+      CONTINUUM_FILES_PATH: /local-files
+      CONTINUUM_FILES_DISPLAY_ROOT: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}
+      CONTINUUM_FILES_ENABLE_WRITES: "1"
+    volumes:
+      - type: bind
+        source: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}/${CONTINUUM_LOCAL_FILES_FIRST_FOLDER:?Choose a child folder name}
+        target: /local-files/${CONTINUUM_LOCAL_FILES_FIRST_FOLDER:?Choose a child folder name}
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}/${CONTINUUM_LOCAL_FILES_SECOND_FOLDER:?Choose a child folder name}
+        target: /local-files/${CONTINUUM_LOCAL_FILES_SECOND_FOLDER:?Choose a child folder name}
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    environment:
+      CONTINUUM_FILES_OWNER: ${CONTINUUM_FILES_OWNER:?Set the local account UUID from Settings}
+      CONTINUUM_FILES_PATH: /local-files
+      CONTINUUM_FILES_DISPLAY_ROOT: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}
+      CONTINUUM_FILES_ENABLE_WRITES: "1"
+    volumes:
+      - type: bind
+        source: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}/${CONTINUUM_LOCAL_FILES_FIRST_FOLDER:?Choose a child folder name}
+        target: /local-files/${CONTINUUM_LOCAL_FILES_FIRST_FOLDER:?Choose a child folder name}
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CONTINUUM_LOCAL_FILES_PARENT:?Choose the common parent directory}/${CONTINUUM_LOCAL_FILES_SECOND_FOLDER:?Choose a child folder name}
+        target: /local-files/${CONTINUUM_LOCAL_FILES_SECOND_FOLDER:?Choose a child folder name}
+        read_only: false
+        bind:
+          create_host_path: false
