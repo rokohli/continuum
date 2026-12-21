@@ -24,12 +24,14 @@ type source struct {
 }
 type metadata struct {
 	Thread, From, To, MessageID, Repository, Calendar, Number, State, End, Start string
-	FileProject                                                                  string    `json:",omitempty"`
-	FilePath                                                                     string    `json:",omitempty"`
-	FileHash, FileType                                                           string    `json:",omitempty"`
-	FileSection                                                                  int       `json:",omitempty"`
-	FilePage, FileStart, FileEnd                                                 int       `json:",omitempty"`
-	FileNote                                                                     *fileNote `json:",omitempty"`
+	FileProject                                                                  string       `json:",omitempty"`
+	FilePath                                                                     string       `json:",omitempty"`
+	FileHash, FileType                                                           string       `json:",omitempty"`
+	FileSection                                                                  int          `json:",omitempty"`
+	FilePage, FileStart, FileEnd                                                 int          `json:",omitempty"`
+	FileNote                                                                     *fileNote    `json:",omitempty"`
+	ProjectNote                                                                  string       `json:",omitempty"`
+	ProjectFacts                                                                 []importFact `json:",omitempty"`
 	People, Attachments, Recurrence                                              []string
 	Outbound, Assigned, Review, Answered                                         bool
 	SkipMailSuggestions                                                          bool `json:",omitempty"`
@@ -839,6 +841,7 @@ func (a *app) memoryList(w http.ResponseWriter, r *http.Request) {
 func (a *app) entities(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'),'[]') FROM (SELECT ent.*, count(DISTINCT x.source) evidence_count FROM entities ent JOIN source_entities x ON (x.owner,x.entity)=(ent.owner,ent.id) JOIN sources src ON (src.owner,src.id)=(x.owner,x.source) WHERE ent.owner=$1 AND NOT src.suppressed AND `+activeRelationship+` GROUP BY ent.id ORDER BY ent.kind,ent.name LIMIT 100)e`, uid(r))
 }
+
 type knowledgeCaptureInput struct {
 	Statement string
 	Title     string

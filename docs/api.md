@@ -22,7 +22,8 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/imports/{id}/start, /retry, /reprocess, /cancel, /delete | Select items, control the worker, or remove the batch and exclusive evidence |
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
 | GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association. Use `entity_kind`, `relationship`, and `entity_query` on the project detail endpoint to filter related entities by type, source link, and name |
-| GET /api/projects/{id}?view=decisions or view=sources | Filter decisions or distinct sources before paginating |
+| GET /api/projects/{id}?view=decisions, current-decisions, blockers, backlog-items, or sources | Choose a timeline view and optionally match titles, statements, and source text with `entry_query` before applying `offset`. The independent `task_query` matches commitment titles and descriptions before `task_offset` pages the results in groups of 25. The response includes `open_task_count`, up to four ready `next_tasks`, and up to four `blocked_tasks`. The `backlog_items`, `open_pulls`, and `reported_follow_ups` previews link to indexed evidence. |
+| GET /api/projects/{id}?view=sources or files | Local files are grouped by connection and path before pagination. The `sections` array includes each section’s source ID and preview. With `entry_query`, only matching sections are included. |
 | GET /api/entities/{id}/related | Browse up to 12 evidence-linked people, projects, or repositories. Supports the project relationship filters and `offset`, with `has_more` for the next page |
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
@@ -60,6 +61,10 @@ Cancelling a workflow stops its queued and unstarted steps. A step already in pr
 After a workflow approval expires, recovery can still verify changes already made. Unstarted steps, including staged filesystem changes that have yet to be applied, expire without writing. The workflow shows `partially_completed` when some results were verified and the remaining steps expired.
 
 GitHub issue and comment approvals seal the repository and owner IDs alongside the reviewed name and account. If GitHub reports a rename before dispatch, prepare a fresh proposal under the new name. After a write with an uncertain outcome, receipt checks use the sealed repository ID. A same-owner rename is eligible when the current name is selected in Connections or the selected original name still redirects to the sealed repository. Continuum compares the redirect destination against the verified repository identity and keeps authenticated requests on its fixed GitHub API endpoints. The original approval, repository name and issue number remain in history. Older GitHub actions without pinned IDs require a manual receipt check or fresh review for an unstarted action.
+
+## Project Markdown
+
+An authorized Markdown source can declare `project: owner/repo` and `project_memory: decisions` or `project_memory: backlog` in frontmatter. Decision notes use top-level bullets under a Decisions or Execution decisions heading. Backlogs use top-level unchecked items, with blocker details read from the Dependencies/blockers line of an item marked Blocked. Backlog entries retain their original file evidence and appear separately from ready tasks.
 
 ## Tool capability matrix
 

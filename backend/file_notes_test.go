@@ -1,11 +1,155 @@
 package main
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestProjectNotesSurfaceCitedDecisionsAndBacklog(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	folder := "/Users/test/Continuum"
+	frontmatter := "---\nproject: example/atlas\nproject_memory: "
+	log := frontmatter + "decisions\n---\n# Execution decisions\n\n" +
+		"- Keep the current rollback policy.\n```md\n- Ignore this example.\n```\n" +
+		"<!-- Private example — skip\n- Ignore this comment.\n-->\n" +
+		"## Old checkpoint\n- Ignore historical notes.\n"
+	backlog := frontmatter + "backlog\n---\n# Backlog\n\n" + strings.Repeat("Background text.\n", 140) +
+		"%% Hidden checklist — skip\n- [ ] Hidden task\n%%\n" +
+		"- [ ] **P0-01 · Validate release** — Blocked / Confirmed\n" +
+		"  - **Dependencies/blockers:** Waiting for release credentials.\n" +
+		"  - [ ] Nested item stays outside the overview.\n" +
+		"- [x] **Closed checklist entry** — Complete\n"
+	sync := func(backlog, log string) {
+		files := []map[string]string{
+			{"path": folder + "/Backlog.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(backlog))},
+			{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(log))},
+		}
+		owner.call("POST", "connections/files/host-sync", map[string]any{"folders": []string{folder}, "files": files}, 200, nil)
+	}
+	sync(backlog, log)
+	var project string
+	if err := a.db.QueryRow(t.Context(), "SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier='example/atlas'", owner.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	type evidence struct{ Source, Statement string }
+	var timeline struct {
+		Events, Blockers []evidence
+		BacklogItems     []evidence `json:"backlog_items"`
+		NextTasks        []evidence `json:"next_tasks"`
+	}
+	path := "projects/" + project + "?view=current-decisions"
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Statement != "Keep the current rollback policy." {
+		t.Fatalf("decision note was missing or picked up examples/history: %+v", timeline.Events)
+	}
+	if len(timeline.BacklogItems) != 1 || timeline.BacklogItems[0].Statement != "P0-01 · Validate release" ||
+		len(timeline.Blockers) != 1 || timeline.Blockers[0].Statement != "Blocker: P0-01 · Validate release — Waiting for release credentials." || len(timeline.NextTasks) != 0 {
+		t.Fatalf("backlog facts lost their state: %+v", timeline)
+	}
+	var source struct {
+		Body     string
+		Metadata struct{ FileSection int }
+	}
+	owner.call("GET", "sources/"+timeline.Blockers[0].Source, nil, 200, &source)
+	if source.Metadata.FileSection < 2 || !strings.Contains(source.Body, "Waiting for release credentials.") {
+		t.Fatalf("blocker points to the wrong file section: %+v", source)
+	}
+	sync(strings.ReplaceAll(backlog, "- [ ] **", "- [x] **"), log)
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.BacklogItems) != 0 || len(timeline.Blockers) != 0 || len(timeline.Events) != 1 {
+		t.Fatalf("closing the backlog entry retained old facts: %+v", timeline)
+	}
+}
+
+func TestProjectDecisionNotesPreserveDatabaseResolution(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	folder := "/Users/test/Continuum"
+	postgres := "We decided to use PostgreSQL for Atlas."
+	mysql := "We decided to use MySQL for Atlas."
+	sync := func(decisions string) {
+		t.Helper()
+		body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n# Decisions\n" + decisions
+		owner.call("POST", "connections/files/host-sync", map[string]any{
+			"folders": []string{folder},
+			"files": []map[string]string{
+				{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(body))},
+			},
+		}, 200, nil)
+	}
+	sync("- " + postgres + "\n- " + mysql + "\n")
+
+	var queue []struct{ ID, Resolution string }
+	owner.call("GET", "memory?view=review", nil, 200, &queue)
+	if len(queue) != 1 || queue[0].Resolution != "needs_review" {
+		t.Fatalf("expected one database decision conflict, got %+v", queue)
+	}
+
+	var choices []competingDecision
+	owner.call("GET", "memory/"+queue[0].ID+"/resolution", nil, 200, &choices)
+	if len(choices) != 2 || choices[0].Source == "" || choices[0].Source != choices[1].Source {
+		t.Fatalf("expected both decisions linked to the note, got %+v", choices)
+	}
+	statements := []string{choices[0].Statement, choices[1].Statement}
+	if !slices.Contains(statements, postgres) || !slices.Contains(statements, mysql) {
+		t.Fatalf("unexpected decision choices: %+v", choices)
+	}
+
+	replacement := "2026-12-20: We decided to migrate to PostgreSQL."
+	sync("- 2026-12-19: " + mysql + "\n- " + replacement + "\n")
+	var project string
+	if err := a.db.QueryRow(t.Context(), "SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier='example/atlas'", owner.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	var timeline struct {
+		Events []struct{ Statement, Resolution string }
+	}
+	owner.call("GET", "projects/"+project+"?view=decisions", nil, 200, &timeline)
+	resolutions := map[string]string{}
+	for _, event := range timeline.Events {
+		resolutions[event.Statement] = event.Resolution
+	}
+	if resolutions[replacement] != "current" || resolutions["2026-12-19: "+mysql] != "superseded" {
+		t.Fatalf("expected the dated migration to supersede MySQL, got %+v", timeline.Events)
+	}
+	owner.call("GET", "projects/"+project+"?view=current-decisions", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Statement != replacement {
+		t.Fatalf("expected only the migration in current decisions, got %+v", timeline.Events)
+	}
+}
+
+func TestProjectNoteCitationsContainTheCompleteDecision(t *testing.T) {
+	decision := "Use the existing rollout process. " + strings.Repeat("Check café status. ", 43) +
+		"Roll back if the replica falls behind."
+	body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n" +
+		strings.Repeat("é", 1300) + "\n# Decisions\n- " + decision + "\n" + strings.Repeat("Next. ", 600)
+	sections := 0
+	sources, _, _, err := indexFileSections(t.Context(), ".md", "markdown", "Decisions.md", []byte(body),
+		time.Time{}, "hash", "checkpoint", 0, &sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rebuilt strings.Builder
+	citations := 0
+	for _, source := range sources {
+		rebuilt.WriteString(source.Body)
+		for _, fact := range source.Meta.ProjectFacts {
+			if fact.Quote != decision || !strings.Contains(source.Body, fact.Quote) {
+				t.Fatalf("section %d does not contain the stored decision excerpt", source.Meta.FileSection)
+			}
+			citations++
+		}
+	}
+	if citations != 1 || rebuilt.String() != body {
+		t.Fatalf("expected one complete citation and the original file text, got %d citations", citations)
+	}
+}
 
 func TestFileNotePropertiesAndReferences(t *testing.T) {
 	body := "---\r\nproject: Atlas\r\ntags: [design, implementation]\r\nrelated: '[[Project Log#Recent]]'\r\n---\r\n" +

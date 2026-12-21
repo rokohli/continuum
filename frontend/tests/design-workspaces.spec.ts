@@ -20,17 +20,19 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     await expect(views.getByRole("button",{name:"Overview"})).toHaveAttribute("aria-pressed","true");
     await expect(project.getByRole("heading",{name:projectName,exact:true})).toBeVisible();
     await expect(project.getByRole("region",{name:"Current decisions"})).toBeVisible();
-    await views.getByRole("button",{name:"Work and agents"}).click();
-    await expect(project.getByRole("heading",{name:"Backlog"})).toBeVisible();
+    await views.getByRole("button",{name:"Work",exact:true}).click();
+    await expect(project.getByRole("heading",{name:/Open commitments/})).toBeVisible();
     await expect(project.getByRole("heading",{name:"Agent contributions"})).toBeVisible();
-    await views.getByRole("button",{name:"Files and repos"}).click();
+    await views.getByRole("button",{name:"Files",exact:true}).click();
     await expect(project.getByRole("heading",{name:"Linked sources"})).toBeVisible();
     await views.getByRole("button",{name:"Overview"}).click();
     const workspaceProject=new URL(page.url()).searchParams.get("project");
     const linked=await page.request.post("/api/assistant/threads",{headers,data:{title:"Known project conversation",project:workspaceProject}});
     expect(linked.status()).toBe(201);
     await page.reload();
+    await views.getByRole("button",{name:"Work",exact:true}).click();
     await expect(page.getByRole("region",{name:"Project threads"}).getByRole("link",{name:"Known project conversation"})).toBeVisible();
+    await views.getByRole("button",{name:"Overview"}).click();
     const question="What sources support the current project decision?";
     await project.getByRole("textbox",{name:"Ask about "+projectName}).fill(question);
     await project.getByRole("button",{name:"Continue in Threads"}).click();
@@ -101,6 +103,110 @@ test("the project workspace hands grounded work to Home and exposes settings by 
   } finally {
     await page.request.delete("/api/me",{headers,data:{confirmation:"DELETE"}});
   }
+});
+
+test("Project Memory surfaces ready work, blockers, current decisions, and original evidence",async ({page})=>{
+  const project="33333333-3333-4333-8333-333333333333";
+  const source="44444444-4444-4444-8444-444444444444";
+  const firstSection="55555555-5555-4555-8555-555555555555";
+  const secondSection="66666666-6666-4666-8666-666666666666";
+  const backlog="planning/Backlog.md";
+  const original="https://github.com/example/atlas/issues/42";
+  const evidence={id:source,title:"Cutover review",body:"Approved the Friday cutover after reviewing rollback.",url:original,
+    kind:"issue",occurred_at:"2026-12-18T12:00:00Z",metadata:{},projects:["Atlas"]};
+  const ready={id:"ready",title:"Prepare rollback notes",status:"open",due_at:"2026-12-20T12:00:00Z"};
+  const blocked={id:"blocked",title:"Publish the release",status:"open",has_prerequisite:true};
+  const decision={source,memory:"current",title:evidence.title,body:evidence.body,url:original,kind:"issue",statement:"Use the Friday cutover. Verify rollback first.",resolution:"current",fact_type:"decision"};
+  const current=[decision,...Array.from({length:4},(_,i)=>({...decision,memory:"decision-"+i,statement:"Current decision "+i}))];
+  const proposal={...decision,memory:"proposal",statement:"Consider a Monday cutover",resolution:"proposal"};
+  const taskPage1=[ready,blocked,...Array.from({length:23},(_,i)=>({id:"task-"+i,title:"Commitment "+i,status:"open"}))];
+
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"project@example.test"}});
+    if(url.pathname==="/api/projects")return route.fulfill({json:[{id:project,name:"Atlas",evidence_count:1}]});
+    if(url.pathname==="/api/projects/"+project){
+      const filter=url.searchParams.get("view");
+      const entryQuery=url.searchParams.get("entry_query")??"";
+      const matchingDecisions=(filter==="current-decisions"?current:filter==="decisions"?[proposal,...current]:[])
+        .filter(event=>event.statement.toLowerCase().includes(entryQuery.toLowerCase()));
+      const events=filter==="sources"?[{source:firstSection,title:backlog,body:"",url:"",kind:"local_file",sections:[
+        {source:firstSection,section:1,excerpt:"Initial cutover work"},
+        {source:secondSection,section:2,excerpt:"Verify the fallback window"},
+      ]}]:matchingDecisions;
+      return route.fulfill({json:{name:"Atlas",events,objectives:[],open_task_count:26,
+        tasks:url.searchParams.get("task_offset")==="25"?[{id:"older",title:"Older open commitment",status:"waiting"}]:taskPage1,
+        next_tasks:[ready],blocked_tasks:[blocked],blockers:[{memory:"risk",source,title:evidence.title,statement:"Blocker: Vendor approval"}],
+        open_pulls:[{source,title:"Cutover pull request"}],
+        reported_follow_ups:[{source,title:"Cutover handoff",follow_up:"Check rollback coverage",agent:"codex",agent_state:"agent_reported"}]}});
+    }
+    if(url.pathname==="/api/sources/"+source)return route.fulfill({json:evidence});
+    if(url.pathname==="/api/sources/"+secondSection)return route.fulfill({json:{
+      ...evidence,id:secondSection,title:backlog,body:"Verify the fallback window before release.",kind:"local_file",url:"",
+      metadata:{FilePath:backlog,FileSection:2},
+    }});
+    if(url.pathname==="/api/tasks/ready")return route.fulfill({json:{...ready,kind:"general",origin:"manual",evidence:[evidence],dependencies:[],history:[]}});
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:url.pathname==="/api/settings"?{}:[]});
+  });
+  await page.goto("/?view=memory&panel=overview&project="+project);
+  const memory=page.getByRole("region",{name:"Project memory"});
+  await expect(memory.getByRole("region",{name:"Blockers"}).getByRole("link",{name:/Vendor approval/})).toHaveAttribute("href","/?view=memory&source="+source);
+  await expect(memory.getByRole("region",{name:"Blockers"}).getByRole("button",{name:/Publish the release.*Prerequisite pending/})).toBeVisible();
+  const next=memory.getByRole("region",{name:"Next tasks"});
+  await expect(next.getByRole("button",{name:/Publish the release/})).toHaveCount(0);
+  await next.getByRole("button",{name:/Prepare rollback notes/}).click();
+  const task=page.getByRole("dialog",{name:"Prepare rollback notes"});
+  const taskEvidence=task.getByRole("link",{name:evidence.title,exact:true});
+  await expect(taskEvidence).toHaveAttribute("href","/?view=memory&source="+source);
+  await taskEvidence.click();
+  const taskReader=page.getByRole("dialog",{name:"Source evidence"});
+  await expect(taskReader.getByRole("link",{name:"Open original",exact:true})).toHaveAttribute("href",original);
+  await taskReader.getByRole("button",{name:"Close",exact:true}).click();
+  await expect(taskEvidence).toBeFocused();
+  await task.getByRole("button",{name:"Close"}).click();
+  await expect(memory.getByRole("region",{name:"Open pull requests"})).toHaveCount(0);
+  await next.getByRole("button",{name:"View open commitments"}).click();
+  await expect(memory.getByRole("region",{name:"Open pull requests"}).getByRole("link",{name:/Cutover pull request/})).toBeVisible();
+  await expect(memory.getByRole("region",{name:"Agent follow-ups"}).getByRole("link",{name:/Check rollback coverage/})).toBeVisible();
+  await memory.getByRole("button",{name:"Next",exact:true}).click();
+  await expect(memory.getByRole("button",{name:/Older open commitment/})).toBeVisible();
+  await memory.getByRole("button",{name:"Overview",exact:true}).click();
+
+  const decisions=memory.getByRole("region",{name:"Current decisions"});
+  await expect(decisions.getByText(proposal.statement)).toHaveCount(0);
+  await expect(decisions.getByRole("link")).toHaveCount(2);
+  await expect(decisions.getByRole("link",{name:"Use the Friday cutover. …",exact:true})).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  await decisions.getByRole("button",{name:"View current decisions"}).click();
+  await expect(memory.getByRole("button",{name:/Current decision 3/})).toBeVisible();
+  await memory.getByLabel("Timeline entries").selectOption("decisions");
+  await expect(memory.getByRole("button",{name:new RegExp(proposal.statement)})).toBeVisible();
+  await memory.getByLabel("Timeline entries").selectOption("current-decisions");
+  await memory.getByRole("searchbox",{name:"Filter timeline"}).fill("Friday cutover");
+  await memory.getByRole("button",{name:"Filter",exact:true}).click();
+  await expect(memory.getByRole("button",{name:new RegExp(proposal.statement)})).toHaveCount(0);
+  await expect(memory.getByRole("button",{name:/Current decision 3/})).toHaveCount(0);
+  await memory.getByRole("button",{name:new RegExp(decision.statement)}).click();
+  await memory.getByRole("link",{name:"View evidence",exact:true}).click();
+  const reader=page.getByRole("dialog",{name:"Source evidence"});
+  await expect(reader.getByText(evidence.body)).toBeVisible();
+  await expect(reader.getByRole("link",{name:"Open original",exact:true})).toHaveAttribute("href",original);
+  await page.keyboard.press("Escape");
+  await expect(reader).toHaveCount(0);
+  await expect(memory.getByRole("searchbox",{name:"Filter timeline"})).toHaveValue("Friday cutover");
+  await expect(memory.getByRole("link",{name:"View evidence",exact:true})).toBeFocused();
+  await memory.getByRole("button",{name:"Clear filter",exact:true}).click();
+  await memory.getByLabel("Timeline entries").selectOption("sources");
+  const file=memory.getByRole("button",{name:/Backlog\.md.*2 sections/});
+  await expect(file).toHaveCount(1);
+  await file.click();
+  const section=memory.getByRole("region",{name:"File sections"}).getByRole("link",{name:/Section 2.*Verify the fallback window/});
+  await expect(section).toHaveAttribute("href","/?view=memory&source="+secondSection);
+  await section.click();
+  await expect(reader.getByText(backlog+" · Section 2",{exact:true})).toBeVisible();
+  await expect(reader.getByText("Verify the fallback window before release.",{exact:true})).toBeVisible();
+  await reader.getByRole("button",{name:"Close",exact:true}).click();
+  await expect(section).toBeFocused();
 });
 
 test("Memory conflict review shows both sources and confirms the chosen alternative",async ({page})=>{
