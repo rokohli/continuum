@@ -509,7 +509,11 @@ func ingestFileFacts(ctx context.Context, tx pgx.Tx, owner, id string, s source)
 	if s.Meta.FileType == "code" || s.Meta.FileType == "json" {
 		return nil
 	}
-	for _, fact := range ruleImportFacts("summary", s.Body, "Project: "+s.Meta.FileProject) {
+	facts := s.Meta.ProjectFacts
+	if s.Meta.ProjectNote == "" {
+		facts = ruleImportFacts("summary", s.Body, "Project: "+s.Meta.FileProject)
+	}
+	for _, fact := range facts {
 		if err = storeImportFact(ctx, tx, owner, id, "rules/files-1", fact, "files"); err != nil {
 			return err
 		}
@@ -535,12 +539,18 @@ func indexFileSections(ctx context.Context, ext, fileType, name string, raw []by
 	}
 	project := explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
 	var note *fileNote
+	projectNote := ""
+	var projectFacts []projectFactAt
 	if fileType == "markdown" {
 		note = readFileNote(body)
 		if note != nil && len(note.Properties["project"]) == 1 {
 			label := note.Properties["project"][0]
 			if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
 				project = label
+				if modes := note.Properties["project_memory"]; len(modes) == 1 && (modes[0] == "decisions" || modes[0] == "backlog") {
+					projectNote = modes[0]
+					projectFacts = projectNoteFacts(body, project, projectNote)
+				}
 			}
 		}
 	}
@@ -556,6 +566,11 @@ func indexFileSections(ctx context.Context, ext, fileType, name string, raw []by
 				return nil, "", false, errors.New("The folder exceeds 2,500 text sections. Select a narrower folder.")
 			}
 			meta := metadata{FilePath: name, FileSection: part + 1, FileProject: project, FileType: fileType, FileHash: hash, FileStart: offset, FileEnd: offset + len(chunk)}
+			meta.ProjectNote = projectNote
+			for len(projectFacts) > 0 && projectFacts[0].offset < meta.FileEnd {
+				meta.ProjectFacts = append(meta.ProjectFacts, projectFacts[0].fact)
+				projectFacts = projectFacts[1:]
+			}
 			if part == 0 {
 				meta.FileNote = note
 			}

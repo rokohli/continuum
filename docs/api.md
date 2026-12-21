@@ -22,7 +22,8 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | POST /api/imports/{id}/start, /retry, /reprocess, /cancel, /delete | Select items, control the worker, or remove the batch and exclusive evidence |
 | GET /api/import-conversations/{id} | Read normalized conversation and paged turns |
 | GET /api/projects, GET /api/projects/{id}, PATCH /api/sources/{id}/project | Browse project timelines and correct a cited source association. Use `entity_kind`, `relationship`, and `entity_query` on the project detail endpoint to filter related entities by type, source link, and name |
-| GET /api/projects/{id}?view=decisions or view=sources | Filter decisions or distinct sources before paginating |
+| GET /api/projects/{id}?view=decisions, current-decisions, blockers, backlog-items, or sources | Choose a timeline view and optionally match titles, statements, and source text with `entry_query` before applying `offset`. The independent `task_query` matches commitment titles and descriptions before `task_offset` pages the results in groups of 25. The response includes `open_task_count`, up to four ready `next_tasks`, and up to four `blocked_tasks`. The `backlog_items`, `open_pulls`, and `reported_follow_ups` previews link to indexed evidence. |
+| GET /api/projects/{id}?view=sources or files | Local files are grouped by connection and path before pagination. The `sections` array includes each section’s source ID and preview. With `entry_query`, only matching sections are included. |
 | GET /api/entities/{id}/related | Browse up to 12 evidence-linked people, projects, or repositories. Supports the project relationship filters and `offset`, with `has_more` for the next page |
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
@@ -52,6 +53,10 @@ Active standalone coding runs include a short `phase` in the run list when the r
 Create a proposal with `tool`, `payload`, and optional `task` or `connection` ID. Set `preview` to true to obtain a draft without creating an approval. Creation persists the payload and returns an ID and hash. The UI polls run detail. Verification appears in `provider_ref` and `outcome`. A run that offers `can_reconcile` can be checked up to twice after background verification ends. The worker looks for the original receipt without repeating the write. If the action is still uncertain, check the original account before making another proposal.
 
 Automatic approvals use the policy in effect during preparation and again when the action is queued. Before execution starts, queued actions check the current policy. Full-mode actions reserve one slot per external step across workflows and standalone runs for a rolling 24-hour limit. The local tier includes saving Gmail drafts. Approval provenance is recorded in the queued event.
+
+## Project Markdown
+
+An authorized Markdown source can declare `project: owner/repo` and `project_memory: decisions` or `project_memory: backlog` in frontmatter. Decision notes use top-level bullets under a Decisions or Execution decisions heading. Backlogs use top-level unchecked items, with blocker details read from the Dependencies/blockers line of an item marked Blocked. Backlog entries retain their original file evidence and appear separately from ready tasks.
 
 ## Tool capability matrix
 

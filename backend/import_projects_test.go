@@ -1,6 +1,81 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestProjectSourcesGroupLocalFileSectionsBeforePagination(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	var project, exactSection string
+	err := a.db.QueryRow(t.Context(), `WITH p AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), connections_added AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'files'),($1,'github') RETURNING id,provider
+ ), documents AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash,suppressed)
+ SELECT $1,c.id,n::text,'local_file',file_path,repeat('File text. ',30)||
+ CASE WHEN n=71 THEN 'Peculiar release requirement' ELSE 'Other material' END,
+ '',now(),jsonb_build_object('FilePath',file_path,'FileSection',section),n::text,n=75
+ FROM connections_added c CROSS JOIN generate_series(1,76) n
+ CROSS JOIN LATERAL (SELECT CASE WHEN n=74 THEN 'other/Backlog.md' ELSE 'project/Backlog.md' END file_path,
+ CASE WHEN n=74 THEN 1 ELSE n END section) files
+ WHERE c.provider='files'
+ UNION ALL SELECT $1,c.id,'pull','pull','Open pull request','','',now(),'{}','pull',false
+ FROM connections_added c WHERE c.provider='github'
+ RETURNING id,remote_id
+ ), links AS (
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,s.id,p.id,'confirmed' FROM documents s CROSS JOIN p WHERE s.remote_id<>'76'
+ )
+ SELECT p.id,s.id FROM p CROSS JOIN documents s WHERE s.remote_id='71'`, owner.owner).Scan(&project, &exactSection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Events []struct {
+			Title, Source string
+			Sections      []struct {
+				Source, Excerpt string
+				Section         int
+			}
+		}
+	}
+	path := "projects/" + project
+	for _, view := range []string{"sources", "files"} {
+		owner.call("GET", path+"?view="+view, nil, 200, &result)
+		if len(result.Events) != 3 {
+			t.Fatalf("expected two separate files and one pull request in %s, got %d entries", view, len(result.Events))
+		}
+		for _, item := range result.Events {
+			switch item.Title {
+			case "project/Backlog.md":
+				if len(item.Sections) != 73 || item.Sections[70].Section != 71 || item.Sections[70].Source != exactSection {
+					t.Fatalf("group did not retain the expected sections and evidence IDs")
+				}
+			case "other/Backlog.md":
+				if len(item.Sections) != 1 {
+					t.Fatal("grouping merged two files with the same basename")
+				}
+			case "Open pull request":
+				if len(item.Sections) != 0 {
+					t.Fatal("provider item became a file")
+				}
+			default:
+				t.Fatalf("unexpected source: %s", item.Title)
+			}
+		}
+	}
+	owner.call("GET", path+"?view=sources&entry_query=peculiar", nil, 200, &result)
+	if len(result.Events) != 1 || len(result.Events[0].Sections) != 1 {
+		t.Fatal("a section match should return its file with only the matching section")
+	}
+	match := result.Events[0].Sections[0]
+	if match.Source != exactSection || !strings.Contains(match.Excerpt, "Peculiar release requirement") {
+		t.Fatalf("filtered section lost its evidence or matching excerpt: %+v", match)
+	}
+}
 
 func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	a := fixtureApp(t)
@@ -53,7 +128,16 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 		}
 		Objectives, Blockers []struct{ Source, Statement string }
 		Related              []struct{ Source, Name, Kind, Relationship string }
+		OpenTaskCount        int `json:"open_task_count"`
 		Tasks                []struct{ Title, Status string }
+		NextTasks            []struct{ Title string }         `json:"next_tasks"`
+		BlockedTasks         []struct{ Title string }         `json:"blocked_tasks"`
+		OpenPulls            []struct{ Title, Source string } `json:"open_pulls"`
+		ReportedFollowUps    []struct {
+			Source     string
+			FollowUp   string `json:"follow_up"`
+			AgentState string `json:"agent_state"`
+		} `json:"reported_follow_ups"`
 	}
 	var timeline result
 	owner.call("GET", path, nil, 200, &timeline)
@@ -83,11 +167,61 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	if len(timeline.Events) != 3 || timeline.Events[2].Source != source {
 		t.Fatalf("file and repository pagination lost older items: %+v", timeline.Events)
 	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_type,fact_key,decision_state,fact_at)
+ SELECT $1,s.id,'semantic','Proposal '||n,'user',1,'manual','decision','proposal-'||n,'proposal',now()+n*interval '1 day'
+ FROM sources s CROSS JOIN generate_series(1,52) AS n WHERE (s.owner,s.id)=($1,$2)`, owner.owner, source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `WITH waiting AS (
+ INSERT INTO tasks(owner,project,title,status,priority) VALUES($1,'atlas','Wait for the approval','open',1) RETURNING id
+ )
+ INSERT INTO task_dependencies(owner,task,dependency)
+ SELECT $1,waiting.id,t.id FROM waiting CROSS JOIN tasks t WHERE t.owner=$1 AND t.title='Old blocked commitment'`, owner.owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO tasks(owner,project,title,status,priority)
+ SELECT $1,'atlas','New commitment '||n,'open',3 FROM generate_series(1,26) AS n`, owner.owner); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("GET", path+"?view=decisions", nil, 200, &timeline)
+	if len(timeline.Events) != 50 || timeline.Events[0].Statement != "Proposal 52" {
+		t.Fatalf("expected a full page of newer proposals: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=current-decisions", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Source != source || timeline.Events[0].Statement != "Adopt the revised plan" {
+		t.Fatalf("current decision was crowded out by proposals: %+v", timeline.Events)
+	}
+	if len(timeline.NextTasks) != 4 || timeline.NextTasks[0].Title != "Old open commitment" ||
+		len(timeline.BlockedTasks) != 2 || timeline.BlockedTasks[0].Title != "Wait for the approval" {
+		t.Fatalf("next tasks and blockers were not separated: next=%+v blocked=%+v", timeline.NextTasks, timeline.BlockedTasks)
+	}
+	owner.call("GET", path+"?view=blockers", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Source != source || timeline.Events[0].Statement != "Blocker: approval outstanding" {
+		t.Fatalf("recorded blocker lost its original evidence: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=decisions&entry_query=REVISED", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Source != source || timeline.Events[0].Statement != "Adopt the revised plan" {
+		t.Fatalf("timeline search did not find the older decision on page one: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=current-decisions&entry_query=Proposal", nil, 200, &timeline)
+	if len(timeline.Events) != 0 {
+		t.Fatalf("filter resurfaced proposals in current decisions: %+v", timeline.Events)
+	}
+	owner.call("GET", path+"?view=agents&task_query=OLD+OPEN", nil, 200, &timeline)
+	if timeline.OpenTaskCount != 1 || len(timeline.Tasks) != 1 || timeline.Tasks[0].Title != "Old open commitment" {
+		t.Fatalf("commitment search did not find the older task on page one: count=%d tasks=%+v", timeline.OpenTaskCount, timeline.Tasks)
+	}
+	owner.call("GET", path+"?view=agents&task_offset=25", nil, 200, &timeline)
+	if timeline.OpenTaskCount != 29 || timeline.Tasks[3].Title != "Old open commitment" {
+		t.Fatalf("older open commitment was not reachable: count=%d tasks=%+v", timeline.OpenTaskCount, timeline.Tasks)
+	}
 	if _, err := a.db.Exec(t.Context(), `WITH c AS (
  INSERT INTO connections(owner,provider) VALUES($1,'codex') RETURNING id
  ), reports AS (
  INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
- SELECT $1,c.id,state,'agent_handoff',state,'','',now()-interval '1 day',jsonb_build_object('State',state),state
+ SELECT $1,c.id,state,'agent_handoff',state,'','',now()-interval '1 day',
+ jsonb_build_object('State',state,'Handoff',jsonb_build_object('next_action',CASE WHEN state='agent_reported' THEN 'Review rollout evidence' END,
+ 'remaining','Check the migration notes')),state
  FROM c CROSS JOIN (VALUES ('agent_reported'),('verified')) r(state) RETURNING id
  )
  INSERT INTO source_entities(owner,source,entity,relationship)
@@ -102,7 +236,32 @@ func TestProjectTimelineFiltersBeforePagination(t *testing.T) {
 	if len(timeline.Events) != 1 || timeline.Events[0].AgentState != "agent_reported" {
 		t.Fatalf("agent review did not isolate pending work: %+v", timeline.Events)
 	}
-	for _, view := range []string{"decisions", "files", "agents", "agent-review"} {
+	if _, err := a.db.Exec(t.Context(), `WITH pulls AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash,suppressed)
+ SELECT $1,s.connection,state,'pull','Pull '||state,'','',now(),jsonb_build_object('State',CASE WHEN state='closed' THEN 'closed' ELSE 'open' END),
+ state,state='suppressed'
+ FROM sources s CROSS JOIN (VALUES ('open'),('closed'),('suppressed')) r(state) WHERE (s.owner,s.id)=($1,$3)
+ RETURNING id
+ )
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,id,$2,'confirmed' FROM pulls`, owner.owner, project, source); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("GET", path+"?view=current-decisions", nil, 200, &timeline)
+	if len(timeline.OpenPulls) != 1 || timeline.OpenPulls[0].Title != "Pull open" || timeline.OpenPulls[0].Source == "" {
+		t.Fatalf("open pull requests lost provenance or included closed/suppressed sources: %+v", timeline.OpenPulls)
+	}
+	followUps := make(map[string]string)
+	for _, item := range timeline.ReportedFollowUps {
+		if item.Source == "" {
+			t.Fatalf("agent follow-up missing source: %+v", item)
+		}
+		followUps[item.AgentState] = item.FollowUp
+	}
+	if len(followUps) != 2 || followUps["agent_reported"] != "Review rollout evidence" || followUps["verified"] != "Check the migration notes" {
+		t.Fatalf("agent follow-ups lost their report state or indexed text: %+v", timeline.ReportedFollowUps)
+	}
+	for _, view := range []string{"decisions", "current-decisions", "blockers", "files", "agents", "agent-review"} {
 		other.call("GET", path+"?view="+view, nil, 404, nil)
 	}
 }

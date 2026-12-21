@@ -21,6 +21,84 @@ var wikilink = regexp.MustCompile(`(!)?\[\[([^\]\r\n]{1,240})\]\]`)
 var noteComment = regexp.MustCompile(`(?s)<!--.*?-->|%%.*?%%`)
 var noteCodeSpan = regexp.MustCompile("`+[^`]*`+")
 
+type projectFactAt struct {
+	offset int
+	fact   importFact
+}
+
+// Project notes opt in to a document structure. Parse the whole document before splitting it into cited sections.
+func projectNoteFacts(body, project, mode string) []projectFactAt {
+	var facts []projectFactAt
+	add := func(offset int, kind, quote, state string) {
+		facts = append(facts, projectFactAt{offset, importFact{
+			Type: kind, Quote: truncate(quote, 1000), Project: project, State: state,
+		}})
+	}
+	_, content := noteFrontmatter(body)
+	offset := len(body) - len(content)
+	// Mask comments without changing section offsets in the original file.
+	content = noteComment.ReplaceAllStringFunc(content, func(comment string) string {
+		masked := []byte(comment)
+		for i, b := range masked {
+			if b != '\n' && b != '\r' {
+				masked[i] = ' '
+			}
+		}
+		return string(masked)
+	})
+	fence := ""
+	decisionSection := false
+	blockedTitle := ""
+	for _, raw := range strings.SplitAfter(content, "\n") {
+		start := offset
+		offset += len(raw)
+		line := strings.TrimSpace(raw)
+		if fence != "" {
+			if strings.Trim(line, string(fence[0])) == "" && len(line) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:len(line)-len(strings.TrimLeft(line, string(line[0])))]
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			heading := strings.ToLower(strings.TrimSpace(strings.TrimLeft(line, "#")))
+			decisionSection = heading == "decisions" || heading == "execution decisions"
+			blockedTitle = ""
+			continue
+		}
+		switch mode {
+		case "decisions":
+			if decisionSection && strings.HasPrefix(raw, "- ") {
+				add(start, "decision", strings.TrimPrefix(line, "- "), "approved")
+			}
+		case "backlog":
+			if strings.HasPrefix(raw, "- ") {
+				item, open := strings.CutPrefix(line, "- [ ] ")
+				title, status, _ := strings.Cut(item, " — ")
+				title = strings.Trim(title, "* ")
+				blockedTitle = ""
+				if open && title != "" {
+					add(start, "backlog_item", title, "")
+					if strings.HasPrefix(status, "Blocked /") {
+						blockedTitle = title
+					}
+				}
+			}
+			if blockedTitle != "" {
+				detail, found := strings.CutPrefix(line, "- **Dependencies/blockers:** ")
+				if found && detail != "" {
+					add(start, "project", "Blocker: "+blockedTitle+" — "+detail, "")
+					blockedTitle = ""
+				}
+			}
+		}
+	}
+	return facts
+}
+
 func readFileNote(body string) *fileNote {
 	note := &fileNote{}
 	note.Properties, body = noteFrontmatter(body)

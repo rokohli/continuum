@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -91,16 +92,31 @@ const timelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE 
  m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
 `
 const timelineJoins = ` LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
- JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)`
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)`
 const timelineResponseFields = `source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,agent_state,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement,owner_confirmed`
 const pendingAgentContribution = `(kind,agent_state) IN(('agent_handoff','agent_reported'),('agent_decision','proposed'))`
+const recordedProjectBlocker = `statement ~* '^blocker:[[:space:]]*[^[:space:]]' AND invalidated_at IS NULL
+ AND (agent IS NULL OR agent_state IN ('verified','approved'))`
+const projectTimelineOrder = `occurred_at DESC NULLS LAST,source,memory`
+const projectTaskFields = `id,title,status,origin,due_at,has_prerequisite`
 
 func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
-	view := r.URL.Query().Get("view")
-	if view != "" && view != "decisions" && view != "sources" && view != "files" && view != "agents" && view != "agent-review" {
+	params := r.URL.Query()
+	view := params.Get("view")
+	switch view {
+	case "", "decisions", "current-decisions", "blockers", "backlog-items", "sources", "files", "agents", "agent-review":
+	default:
 		fail(w, 400, "Choose a project timeline view")
 		return
+	}
+	taskOffset, _ := strconv.Atoi(params.Get("task_offset"))
+	entryQuery := strings.TrimSpace(params.Get("entry_query"))
+	taskQuery := strings.TrimSpace(params.Get("task_query"))
+	for _, query := range []string{entryQuery, taskQuery} {
+		if len(query) > 240 || strings.ContainsRune(query, 0) {
+			fail(w, 400, "Provide a shorter project search")
+			return
+		}
 	}
 	kind, relationship, entityQuery, ok := relatedEntityFilters(w, r)
 	if !ok {
@@ -108,16 +124,43 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	a.query(w, r, `WITH linked AS (`+relatedSources+`),
  filters AS (SELECT $5::text kind,$6::text relationship,$7::text name
+ ), linked_decisions AS MATERIALIZED (
+ SELECT d.id,d.owner,d.resolution,d.replacement,d.owner_confirmed FROM memory_decisions d
+ WHERE d.owner=$1 AND d.id IN (
+  SELECT m.id FROM memories m JOIN linked s ON (s.owner,s.id)=(m.owner,m.source)
+  WHERE m.owner=$1 AND m.fact_type='decision' AND m.invalidated_at IS NULL
+ )
  ), timeline AS(
- `+timelineFields+` FROM linked s `+timelineJoins+`
+ `+timelineFields+`,s.connection,
+ CASE WHEN s.kind='local_file' THEN nullif(s.metadata->>'FilePath','') END AS file_path,
+ CASE WHEN s.metadata->>'FileSection' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FileSection')::int END AS file_section,
+ CASE WHEN s.metadata->>'FilePage' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FilePage')::int END AS file_page
+ FROM linked s `+timelineJoins+`
+ LEFT JOIN linked_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ ), matches AS (
+ SELECT * FROM timeline WHERE $9='' OR strpos(lower(title),lower($9))>0
+ OR strpos(lower(statement),lower($9))>0 OR strpos(lower(body),lower($9))>0
+ ), recorded_blockers AS (
+ SELECT * FROM timeline WHERE `+recordedProjectBlocker+`
  ), visible AS (
- SELECT * FROM timeline WHERE $4='' OR ($4='decisions' AND fact_type='decision')
+ SELECT * FROM matches WHERE $4='' OR ($4='decisions' AND fact_type='decision')
+ OR ($4='current-decisions' AND resolution='current' AND (agent IS NULL OR agent_state='approved'))
+ OR ($4='backlog-items' AND fact_type='backlog_item' AND invalidated_at IS NULL)
+ OR ($4='blockers' AND `+recordedProjectBlocker+`)
  UNION ALL
- SELECT * FROM (SELECT DISTINCT ON (source) * FROM timeline WHERE $4='sources'
+ SELECT * FROM (SELECT DISTINCT ON (source) * FROM matches WHERE $4='sources'
  OR ($4='files' AND (kind='local_file' OR kind='repository' OR agent IS NULL AND kind IN('issue','pull','commit')))
  OR ($4='agents' AND agent IS NOT NULL)
  OR ($4='agent-review' AND `+pendingAgentContribution+`)
  ORDER BY source,occurred_at DESC NULLS LAST,memory) one_per_source
+ ), grouped_files AS (
+ SELECT (array_agg(source ORDER BY file_section NULLS LAST,source))[1] AS representative,
+ jsonb_agg(jsonb_build_object('source',source,'section',file_section,'page',file_page,
+  'excerpt',CASE WHEN $9<>'' AND strpos(lower(body),lower($9))>0
+   THEN substr(body,greatest(1,strpos(lower(body),lower($9))-40),160)
+   ELSE left(body,160) END) ORDER BY file_section NULLS LAST,source) AS sections
+ FROM visible WHERE $4 IN('sources','files') AND file_path IS NOT NULL
+ GROUP BY connection,file_path
  ), project_status AS (
  SELECT statement,source FROM timeline WHERE statement ~* '^status:' AND occurred_at IS NOT NULL
  AND invalidated_at IS NULL ORDER BY occurred_at DESC,source,memory LIMIT 1
@@ -126,24 +169,59 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  'first_discussed',(SELECT min(occurred_at) FROM timeline),
  'known_status',(SELECT statement FROM project_status),
  'status_source',(SELECT source FROM project_status),
- 'blockers',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.occurred_at DESC,item.source,item.memory) FROM (
- SELECT statement,source,occurred_at,memory FROM timeline WHERE statement ~* '^blocker:' AND occurred_at IS NOT NULL
- AND invalidated_at IS NULL ORDER BY occurred_at DESC,source,memory LIMIT 8) item),'[]'),
+ 'blockers',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY `+projectTimelineOrder+`) FROM (
+ SELECT statement,source,title,occurred_at,memory FROM recorded_blockers ORDER BY `+projectTimelineOrder+` LIMIT 8) item),'[]'),
+ 'backlog_items',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.statement,item.memory) FROM (
+ SELECT statement,source,title,memory FROM timeline WHERE fact_type='backlog_item' AND invalidated_at IS NULL
+ ORDER BY statement,memory LIMIT 4) item),'[]'),
+ 'open_pulls',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY occurred_at DESC,source) FROM (
+ SELECT s.id AS source,s.title,s.occurred_at FROM linked s
+ WHERE s.kind='pull' AND s.metadata->>'State'='open'
+ ORDER BY s.occurred_at DESC,s.id LIMIT 4) item),'[]'),
+ 'reported_follow_ups',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY occurred_at DESC,source) FROM (
+ SELECT s.id AS source,s.title,s.occurred_at,c.provider AS agent,s.metadata->>'State' AS agent_state,
+ left(coalesce(nullif(btrim(s.metadata#>>'{Handoff,next_action}'),''),btrim(s.metadata#>>'{Handoff,remaining}')),320) AS follow_up
+ FROM linked s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.kind='agent_handoff' AND s.metadata->>'State' IN('agent_reported','verified')
+ AND (nullif(btrim(s.metadata#>>'{Handoff,next_action}'),'') IS NOT NULL OR nullif(btrim(s.metadata#>>'{Handoff,remaining}'),'') IS NOT NULL)
+ ORDER BY s.occurred_at DESC,s.id LIMIT 3) item),'[]'),
  'objectives',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.source,item.statement) FROM (
  SELECT DISTINCT s.id AS source,left(objective,500) AS statement FROM linked s
  CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,objective}','[]')) goal(objective)
  ORDER BY s.id,statement LIMIT 8) item),'[]'),
  'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
  SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 12) item),'[]'),
- 'events',coalesce((SELECT jsonb_agg(to_jsonb(e)) FROM (
- SELECT `+timelineResponseFields+`
- FROM visible ORDER BY occurred_at DESC NULLS LAST,source,memory LIMIT 50 OFFSET $3)e),'[]'),
- 'tasks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'title',t.title,'status',t.status,'origin',t.origin)
- ORDER BY t.group_order,t.updated_at DESC,t.id) FROM (
- SELECT id,title,status,origin,updated_at,CASE WHEN status='blocked' THEN 0
- WHEN status IN('open','in_progress','waiting','awaiting_review') THEN 1 ELSE 2 END AS group_order
- FROM tasks WHERE owner=$1 AND lower(project)=p.identifier ORDER BY group_order,updated_at DESC,id LIMIT 25)t),'[]'))
- FROM entities p WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view, kind, relationship, entityQuery)
+ 'events',coalesce((SELECT jsonb_agg(to_jsonb(e) ORDER BY `+projectTimelineOrder+`) FROM (
+ SELECT `+timelineResponseFields+`,sections
+ FROM visible LEFT JOIN grouped_files ON representative=source
+ WHERE $4 NOT IN('sources','files') OR file_path IS NULL OR representative IS NOT NULL
+ ORDER BY `+projectTimelineOrder+` LIMIT 50 OFFSET $3)e),'[]')) || work.data
+ FROM entities p CROSS JOIN LATERAL (
+  WITH project_tasks AS (
+   SELECT t.id,t.title,t.status,t.origin,t.priority,t.due_at,t.updated_at,
+   EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks dep ON (dep.owner,dep.id)=(d.owner,d.dependency)
+    WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed') AS has_prerequisite,
+   CASE WHEN t.status='blocked' THEN 0 WHEN t.status IN('open','in_progress','waiting','awaiting_review') THEN 1 ELSE 2 END AS group_order
+   FROM tasks t WHERE t.owner=$1 AND lower(t.project)=p.identifier
+   AND ($10='' OR strpos(lower(t.title),lower($10))>0 OR strpos(lower(t.description),lower($10))>0)
+  )
+  SELECT jsonb_build_object(
+   'tasks',coalesce((SELECT jsonb_agg(to_jsonb(item)-'group_order'-'updated_at' ORDER BY group_order,updated_at DESC,id) FROM (
+    SELECT `+projectTaskFields+`,group_order,updated_at FROM project_tasks
+    ORDER BY group_order,updated_at DESC,id LIMIT 25 OFFSET $8
+   ) item),'[]'),
+   'open_task_count',(SELECT count(*) FROM project_tasks WHERE group_order<2),
+   'next_tasks',coalesce((SELECT jsonb_agg(to_jsonb(item)-'priority'-'updated_at' ORDER BY priority,due_at NULLS LAST,updated_at DESC,id) FROM (
+    SELECT `+projectTaskFields+`,priority,updated_at FROM project_tasks WHERE status IN('open','in_progress') AND NOT has_prerequisite
+    ORDER BY priority,due_at NULLS LAST,updated_at DESC,id LIMIT 4
+   ) item),'[]'),
+   'blocked_tasks',coalesce((SELECT jsonb_agg(to_jsonb(item)-'priority' ORDER BY priority,due_at NULLS LAST,id) FROM (
+    SELECT `+projectTaskFields+`,priority FROM project_tasks
+    WHERE status='blocked' OR (status IN('in_progress','open') AND has_prerequisite)
+    ORDER BY priority,due_at NULLS LAST,id LIMIT 4
+   ) item),'[]')
+  ) data
+ ) work WHERE p.owner=$1 AND p.id=$2 AND p.kind IN('project','repository')`, uid(r), sqlID(r), queryOffset(r), view, kind, relationship, entityQuery, max(0, taskOffset), entryQuery, taskQuery)
 }
 
 func (a *app) correctImportProject(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +291,7 @@ func (a *app) agentContributions(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `WITH timeline AS (
  `+timelineFields+`,project.item AS project
  FROM sources s `+timelineJoins+`
+ LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  JOIN LATERAL (
   SELECT e.id,jsonb_build_object('id',e.id,'name',e.name) AS item
   FROM source_entities x JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity)

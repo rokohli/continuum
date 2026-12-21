@@ -1,11 +1,70 @@
 package main
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestProjectNotesSurfaceCitedDecisionsAndBacklog(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	folder := "/Users/test/Continuum"
+	frontmatter := "---\nproject: example/atlas\nproject_memory: "
+	log := frontmatter + "decisions\n---\n# Execution decisions\n\n" +
+		"- Keep the current rollback policy.\n```md\n- Ignore this example.\n```\n" +
+		"<!-- Private example — skip\n- Ignore this comment.\n-->\n" +
+		"## Old checkpoint\n- Ignore historical notes.\n"
+	backlog := frontmatter + "backlog\n---\n# Backlog\n\n" + strings.Repeat("Background text.\n", 140) +
+		"%% Hidden checklist — skip\n- [ ] Hidden task\n%%\n" +
+		"- [ ] **P0-01 · Validate release** — Blocked / Confirmed\n" +
+		"  - **Dependencies/blockers:** Waiting for release credentials.\n" +
+		"  - [ ] Nested item stays outside the overview.\n" +
+		"- [x] **Closed checklist entry** — Complete\n"
+	sync := func(backlog, log string) {
+		files := []map[string]string{
+			{"path": folder + "/Backlog.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(backlog))},
+			{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(log))},
+		}
+		owner.call("POST", "connections/files/host-sync", map[string]any{"folders": []string{folder}, "files": files}, 200, nil)
+	}
+	sync(backlog, log)
+	var project string
+	if err := a.db.QueryRow(t.Context(), "SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier='example/atlas'", owner.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	type evidence struct{ Source, Statement string }
+	var timeline struct {
+		Events, Blockers []evidence
+		BacklogItems     []evidence `json:"backlog_items"`
+		NextTasks        []evidence `json:"next_tasks"`
+	}
+	path := "projects/" + project + "?view=current-decisions"
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Statement != "Keep the current rollback policy." {
+		t.Fatalf("decision note was missing or picked up examples/history: %+v", timeline.Events)
+	}
+	if len(timeline.BacklogItems) != 1 || timeline.BacklogItems[0].Statement != "P0-01 · Validate release" ||
+		len(timeline.Blockers) != 1 || timeline.Blockers[0].Statement != "Blocker: P0-01 · Validate release — Waiting for release credentials." || len(timeline.NextTasks) != 0 {
+		t.Fatalf("backlog facts lost their state: %+v", timeline)
+	}
+	var source struct {
+		Body     string
+		Metadata struct{ FileSection int }
+	}
+	owner.call("GET", "sources/"+timeline.Blockers[0].Source, nil, 200, &source)
+	if source.Metadata.FileSection < 2 || !strings.Contains(source.Body, "Waiting for release credentials.") {
+		t.Fatalf("blocker points to the wrong file section: %+v", source)
+	}
+	sync(strings.ReplaceAll(backlog, "- [ ] **", "- [x] **"), log)
+	owner.call("GET", path, nil, 200, &timeline)
+	if len(timeline.BacklogItems) != 0 || len(timeline.Blockers) != 0 || len(timeline.Events) != 1 {
+		t.Fatalf("closing the backlog entry retained old facts: %+v", timeline)
+	}
+}
 
 func TestFileNotePropertiesAndReferences(t *testing.T) {
 	body := "---\r\nproject: Atlas\r\ntags: [design, implementation]\r\nrelated: '[[Project Log#Recent]]'\r\n---\r\n" +

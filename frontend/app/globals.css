@@ -437,7 +437,7 @@ summary { cursor:pointer; padding-block:8px; }
 .project-title .eyebrow { margin-bottom:7px; }
 .project-overview { display:grid; grid-template-columns:minmax(0,1fr); gap:24px; }
 .project-aside { border-top:1px solid var(--line); padding-top:16px; }
-.project-columns,.project-goals { display:grid; gap:14px; }
+.project-goals { display:grid; gap:14px; }
 .project-goals,.project-evidence { list-style:none; padding:0; }
 .project-goals li { border-top:1px solid var(--line); padding-block:10px; }
 .project-goals a,.project-evidence a { font-size:.875rem; }
@@ -470,7 +470,6 @@ summary { cursor:pointer; padding-block:8px; }
 .run-review-page .review-payload h4,.run-review-page .review-order h4 { margin:0 0 6px; }
 .run-recovery-note { background:var(--amber); color:var(--warning); border-radius:8px; padding:14px; border:1px solid var(--warning); }
 @media (min-width:650px) {
-  .project-columns { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .project-goals { grid-template-columns:repeat(3,minmax(0,1fr)); }
 }
 @media (min-width:1100px) {

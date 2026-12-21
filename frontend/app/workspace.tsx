@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Home, Inbox, ListTodo, Mail, Menu, MessageSquareText, Plus, Search, Settings2, Share2, Sparkles, X } from "lucide-react";
 import { z } from "zod";
 import { Choices, Disclosure } from "../components/choices";
+import { Modal } from "../components/modal";
 import { Button, Input, Textarea } from "../components/ui";
 import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type AssistantThread, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 
@@ -12,7 +13,7 @@ import { AdvancedMonitoring, BriefingGroups, MonitoringSummary, ProactiveSetting
 import { ActionInbox, Assistant, type Turn } from "./assistant";
 import { RunReview } from "./action-review";
 import { PersonalActions } from "./personal-actions";
-import { AgentConnections, ImportSettings, RetrievalLog, macLauncher } from "./imports";
+import { AgentConnections, ImportSettings, RetrievalLog, SourceEvidenceDialog, SourceEvidenceLink, macLauncher } from "./imports";
 import { MemoryView } from "./memory";
 
 const nav = [
@@ -522,18 +523,6 @@ function Loops({open}:{open:(id:string)=>void}){
   </div><ErrorLine error={tasks.error}/>{tasks.isPending?<p className="loading">Loading tasks…</p>:<TaskRows tasks={tasks.data??[]} open={open}/>}
   {(page>0||tasks.data?.length===50)&&<div className="panel-footer"><Button variant="outline" disabled={page===0} onClick={()=>setPage(page-1)}>Previous</Button><Button variant="outline" disabled={tasks.data?.length!==50} onClick={()=>setPage(page+1)}>Next</Button></div>}</section>;
 }
-function Modal({title,children,close,minimal=false}:{title:string;children:ReactNode;close:()=>void;minimal?:boolean}){
-  const mount=useCallback((dialog:HTMLDialogElement|null)=>{
-    if(!dialog)return;
-    const trigger=document.activeElement;
-    dialog.showModal();
-    return ()=>{
-      dialog.close();
-      if(trigger instanceof HTMLElement&&trigger.isConnected)trigger.focus();
-    };
-  },[]);
-  return <dialog className={minimal?"modal command-dialog":"modal"} ref={mount} onCancel={e=>{e.preventDefault();close();}} aria-label={title}>{!minimal&&<div className="panel-head"><h2>{title}</h2><Button variant="ghost" className="icon" aria-label="Close" onClick={close}><X size={20}/></Button></div>}<div className="modal-body">{children}</div></dialog>;
-}
 function TaskEditor({task,initialTitle,close,notify}:{task?:Task;initialTitle?:string;close:()=>void;notify:Notify}){
   const client=useQueryClient();
   const [error,setError]=useState(""),[busy,setBusy]=useState(false);
@@ -553,6 +542,7 @@ function TaskEditor({task,initialTitle,close,notify}:{task?:Task;initialTitle?:s
 }
 function TaskSheet({id,close,plan,workflow,openWorkflow,notify}:{id:string;close:()=>void;plan:(tool?:string)=>void;workflow:()=>void;openWorkflow:(id:string)=>void;notify:Notify}){
   const [edit,setEdit]=useState(false),[dependencyEdit,setDependencyEdit]=useState(false),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const [evidence,setEvidence]=useState("");
   const client=useQueryClient();
   const q=useQuery({queryKey:["task",id],queryFn:()=>api<TaskDetail>("tasks/"+id)});
   const t=q.data;
@@ -561,7 +551,7 @@ function TaskSheet({id,close,plan,workflow,openWorkflow,notify}:{id:string;close
   }
   if(edit&&t)return <TaskEditor task={t} close={()=>setEdit(false)} notify={notify}/>;
   if(dependencyEdit&&t)return <DependencyEditor task={t} close={()=>setDependencyEdit(false)} notify={notify}/>;
-  return <Modal title={t?.title??"Task details"} close={close}>
+  return <><Modal title={t?.title??"Task details"} close={close}>
     <ErrorLine error={error||q.error}/>{q.isPending&&<p>Loading task…</p>}
     {t&&<div className="stack"><div className="inline"><Badge state={t.status}/><span>{pretty(t.kind)}</span>{t.due_at&&<span>Due {date(t.due_at)}</span>}</div>
       {t.description&&<p className="preline">{t.description}</p>}
@@ -574,14 +564,14 @@ function TaskSheet({id,close,plan,workflow,openWorkflow,notify}:{id:string;close
         {t.origin==="files"&&<Button variant="outline" onClick={()=>plan("email.draft")}>Prepare Gmail draft</Button>}
         <select aria-label="Change task status" disabled={busy} value={t.status} onChange={e=>change(e.target.value)}>{(t.status==="historical_candidate"?["historical_candidate","open","dismissed"]:statuses).map(s=><option value={s} key={s}>{s==="open"&&t.status==="historical_candidate"?"Promote to open task":pretty(s)}</option>)}</select>
       </div>
-      <div><h3>Source evidence</h3>{t.evidence.length?<Sources sources={t.evidence}/>:<p className="muted">No imported evidence for this task.</p>}</div>
-      {!!t.review_evidence?.length&&<div><h3>Later related evidence</h3><Sources sources={t.review_evidence}/></div>}
+      <div><h3>Source evidence</h3>{t.evidence.length?<Sources sources={t.evidence} inspect={setEvidence}/>:<p className="muted">No imported evidence for this task.</p>}</div>
+      {!!t.review_evidence?.length&&<div><h3>Later related evidence</h3><Sources sources={t.review_evidence} inspect={setEvidence}/></div>}
       {!!t.related?.length&&<div><h3>Related tasks</h3><ul className="history">{t.related.map(item=><li key={item.id}><span>{item.title}</span><small>{pretty(item.status)} · {pretty(item.origin)}</small></li>)}</ul></div>}
       <details open={t.dependencies.length>0||undefined}><summary>Prerequisites</summary>{t.dependencies.length?<ul className="history">{t.dependencies.map(d=><li key={d.id}><span>{d.title}</span><Badge state={d.status}/></li>)}</ul>:<p className="muted">No prerequisites.</p>}<Button variant="ghost" onClick={()=>setDependencyEdit(true)}>Edit prerequisites</Button></details>
       {!!t.workflows?.length&&<div><h3>Related actions</h3><ul className="history">{t.workflows.map(item=><li key={item.id}><Button variant="ghost" onClick={()=>openWorkflow(item.id)}>{item.goal}</Button><Badge state={item.state}/></li>)}</ul></div>}
       <details><summary>Task history</summary><ul className="history">{t.history.map(h=><li key={h.id}><span>{pretty(h.status)} · {h.reason}</span><small>{date(h.created_at,true)}</small></li>)}</ul></details>
     </div>}
-  </Modal>;
+  </Modal>{evidence&&<SourceEvidenceDialog source={evidence} close={()=>setEvidence("")}/>}</>;
 }
 function DependencyEditor({task,close,notify}:{task:TaskDetail;close:()=>void;notify:Notify}){
   const [selected,setSelected]=useState(task.dependencies.map(d=>d.id));
@@ -601,8 +591,12 @@ function DependencyEditor({task,close,notify}:{task:TaskDetail;close:()=>void;no
     <Button type="submit" disabled={busy||q.isPending}>Save prerequisites</Button>
   </form></Modal>;
 }
-function Sources({sources,numbered=false}:{sources:Source[];numbered?:boolean}){
-  return <ul className="source-list">{sources.map((s,i)=><li key={s.id}><div><span className="tile neutral"><SourceIcon provider={s.provider??s.kind}/></span><strong>{numbered?"["+(i+1)+"] ":""}{s.title}</strong>{safeLink(s.url)&&<a href={safeLink(s.url)} target="_blank" rel="noreferrer" aria-label={"Open source "+s.title}><ExternalLink size={15}/></a>}</div>{numbered&&s.evidence?.length?s.evidence.map((span,index)=><p className="preline" key={index}>{span.text}</p>):<p className="preline">{s.body}</p>}<small>{s.provider&&providerNames[s.provider]+" · "}{date(s.occurred_at,true)}</small></li>)}</ul>;
+function Sources({sources,numbered=false,inspect}:{sources:Source[];numbered?:boolean;inspect?:(source:string)=>void}){
+  return <ul className="source-list">{sources.map((s,i)=><li key={s.id}><div><span className="tile neutral"><SourceIcon provider={s.provider??s.kind}/></span>
+    <strong>{numbered?"["+(i+1)+"] ":""}{inspect?<SourceEvidenceLink source={s.id} inspect={inspect}>{s.title}</SourceEvidenceLink>:s.title}</strong>
+    {safeLink(s.url)&&<a href={safeLink(s.url)} target="_blank" rel="noreferrer" aria-label={"Open source "+s.title}><ExternalLink size={15}/></a>}</div>
+    {numbered&&s.evidence?.length?s.evidence.map((span,index)=><p className="preline" key={index}>{span.text}</p>):<p className="preline">{s.body}</p>}
+    <small>{s.provider&&providerNames[s.provider]+" · "}{date(s.occurred_at,true)}</small></li>)}</ul>;
 }
 type Preview={tool:string;payload:Action;connection:string;sourceHash:string;description:string;demo:boolean};
 const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
