@@ -387,6 +387,12 @@ func (a *app) execute(ctx context.Context, j job) error {
 			}
 		}
 		if !r.Expires.After(time.Now()) {
+			if r.Workflow != "" {
+				if err = expireWorkflowSteps(ctx, tx, r, r.ID); err != nil {
+					return err
+				}
+				return tx.Commit(ctx)
+			}
 			if _, err = tx.Exec(ctx, `UPDATE runs SET state='expired' WHERE owner=$1 AND id=$2`, r.Owner, r.ID); err != nil {
 				return err
 			}
@@ -461,7 +467,12 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if c.Provider == "demo" {
 		return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Verified the synthetic receipt locally", "simulation": true}})
 	}
-	if !providerRunAllowed(r.Tool, c, r.Payload) {
+	providerAllowed := providerRunAllowed(r.Tool, c, r.Payload)
+	githubAction := c.Provider == "github" && toolRegistry[r.Tool].provider == "github"
+	if githubAction && recovering {
+		providerAllowed = r.ReviewedAccount != "" && githubRecoveryCandidate(c, r.Payload)
+	}
+	if !providerAllowed {
 		return a.finishRun(ctx, j, r, stageFor(recovering), effect{result: map[string]any{"error": "Provider permissions changed"}})
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 80*time.Second)
@@ -473,6 +484,13 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if !recovering {
 		if !validateAction(r.Tool, r.Payload) {
 			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Approved action is no longer valid"}})
+		}
+		if githubAction {
+			if _, err := a.githubRecoveryRepository(callCtx, c, tok, r.Payload, false); err != nil {
+				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
+					"error": "The reviewed GitHub repository is unavailable. Check Connections and prepare a new action.", "retryable": false,
+				}})
+			}
 		}
 		if r.Tool == "calendar.create" || r.Tool == "calendar.update" {
 			exclude := ""
@@ -496,10 +514,10 @@ func (a *app) execute(ctx context.Context, j job) error {
 		}
 		if r.Tool == "github.issue.update" && r.Payload.Expected != "" {
 			var current gitIssue
-			if err := a.providerRequest(callCtx, tok, "GET", ghBase+"/repos/"+r.Payload.Repository+"/issues/"+r.Payload.Number, nil, &current); err != nil {
+			if err := a.githubActionRequest(callCtx, tok, "GET", githubActionIssues(r.Payload)+"/"+r.Payload.Number, nil, &current); err != nil {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Could not verify the target GitHub issue"}})
 			}
-			if current.Number <= 0 || current.PullRequest != nil || issueSnapshotHash(current) != r.Payload.Expected {
+			if !isGitHubIssueTarget(current, r.Payload.Number) || issueSnapshotHash(current) != r.Payload.Expected {
 				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "GitHub issue changed after approval", "retryable": false}})
 			}
 		}
@@ -522,7 +540,17 @@ func (a *app) execute(ctx context.Context, j job) error {
 			return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": writeErr.Error()}})
 		}
 	}
-	verified, err := a.reconcile(callCtx, c, tok, r)
+	var verified effect
+	if githubAction {
+		var repository string
+		repository, err = a.githubRecoveryRepository(callCtx, c, tok, r.Payload, true)
+		if err == nil {
+			r.Payload.Repository = repository
+		}
+	}
+	if err == nil {
+		verified, err = a.reconcile(callCtx, c, tok, r)
+	}
 	if err == nil {
 		return a.finishRun(ctx, j, r, "verified", verified)
 	}

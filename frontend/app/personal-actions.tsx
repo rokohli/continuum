@@ -10,9 +10,9 @@ import { api, date, pretty, runState, safeLink, type Action, type Run, type Sour
 
 const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.update", "calendar.delete", "email.draft", "github.issue", "github.issue.update"];
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
-type Step = Run & {workflow_step:number; workflow_retries:number; started_at?:string; finished_at?:string};
+type Step = Run & {workflow_step:number; workflow_retries:number; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
 type Workflow = {
-  id:string; goal:string; version:number; state:string; created_at:string; expires_at:string;
+  id:string; goal:string; version:number; state:string; created_at:string; expires_at:string; cancelled_at?:string;
   task?:string; source?:string; replaces?:string; completion?:string; unavailable?:boolean; plan_hash:string; steps:Step[];
   evidence:{taskTitle?:string;sourceTitle?:string;sourceURL?:string;sourceID?:string;project?:string;reason?:string;outcome?:string;projectSources?:{id:string;title:string}[]};
 };
@@ -152,9 +152,9 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         </>}
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
-        {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&
+        {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&(!review.cancelled_at||uncertain.can_check_after_cancel)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
-        {["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
+        {!review.cancelled_at&&["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
           <Button key={step.id} variant="outline" disabled={busy} onClick={()=>void restore(step)}>Review restore{step.payload.file?.displayPath?" · "+step.payload.file.displayPath:""}</Button>)}
         {review.state==="running"&&!codingReview&&<small>A step in progress may finish after cancellation. You can check its result here.</small>}
