@@ -66,20 +66,23 @@ func TestProjectNotesSurfaceCitedDecisionsAndBacklog(t *testing.T) {
 	}
 }
 
-func TestProjectDecisionNotesPreserveDatabaseConflicts(t *testing.T) {
+func TestProjectDecisionNotesPreserveDatabaseResolution(t *testing.T) {
 	a := fixtureApp(t)
 	owner := register(t, a)
 	folder := "/Users/test/Continuum"
 	postgres := "We decided to use PostgreSQL for Atlas."
 	mysql := "We decided to use MySQL for Atlas."
-	body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n# Decisions\n" +
-		"- " + postgres + "\n- " + mysql + "\n"
-	owner.call("POST", "connections/files/host-sync", map[string]any{
-		"folders": []string{folder},
-		"files": []map[string]string{
-			{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(body))},
-		},
-	}, 200, nil)
+	sync := func(decisions string) {
+		t.Helper()
+		body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n# Decisions\n" + decisions
+		owner.call("POST", "connections/files/host-sync", map[string]any{
+			"folders": []string{folder},
+			"files": []map[string]string{
+				{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(body))},
+			},
+		}, 200, nil)
+	}
+	sync("- " + postgres + "\n- " + mysql + "\n")
 
 	var queue []struct{ ID, Resolution string }
 	owner.call("GET", "memory?view=review", nil, 200, &queue)
@@ -95,6 +98,28 @@ func TestProjectDecisionNotesPreserveDatabaseConflicts(t *testing.T) {
 	statements := []string{choices[0].Statement, choices[1].Statement}
 	if !slices.Contains(statements, postgres) || !slices.Contains(statements, mysql) {
 		t.Fatalf("unexpected decision choices: %+v", choices)
+	}
+
+	replacement := "2026-12-20: We decided to migrate to PostgreSQL."
+	sync("- 2026-12-19: " + mysql + "\n- " + replacement + "\n")
+	var project string
+	if err := a.db.QueryRow(t.Context(), "SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier='example/atlas'", owner.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	var timeline struct {
+		Events []struct{ Statement, Resolution string }
+	}
+	owner.call("GET", "projects/"+project+"?view=decisions", nil, 200, &timeline)
+	resolutions := map[string]string{}
+	for _, event := range timeline.Events {
+		resolutions[event.Statement] = event.Resolution
+	}
+	if resolutions[replacement] != "current" || resolutions["2026-12-19: "+mysql] != "superseded" {
+		t.Fatalf("expected the dated migration to supersede MySQL, got %+v", timeline.Events)
+	}
+	owner.call("GET", "projects/"+project+"?view=current-decisions", nil, 200, &timeline)
+	if len(timeline.Events) != 1 || timeline.Events[0].Statement != replacement {
+		t.Fatalf("expected only the migration in current decisions, got %+v", timeline.Events)
 	}
 }
 

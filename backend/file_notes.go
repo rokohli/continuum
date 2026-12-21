@@ -29,8 +29,15 @@ type projectFactAt struct {
 // Project notes opt in to a document structure. Parse the whole document before splitting it into cited sections.
 func projectNoteFacts(body, project, mode string) []projectFactAt {
 	var facts []projectFactAt
-	add := func(offset int, kind, quote, state string) {
+	add := func(offset int, kind, quote string) {
 		quote = truncate(quote, 1000)
+		state := ""
+		if kind == "decision" {
+			state = "approved"
+			if importDecisionState("summary", quote) == "replacement" {
+				state = "replacement"
+			}
+		}
 		facts = append(facts, projectFactAt{offset, importFact{
 			Type: kind, Quote: quote, Project: project, Topic: importFactTopic(kind, quote), State: state,
 		}})
@@ -73,7 +80,7 @@ func projectNoteFacts(body, project, mode string) []projectFactAt {
 		switch mode {
 		case "decisions":
 			if decisionSection && strings.HasPrefix(raw, "- ") {
-				add(start, "decision", strings.TrimPrefix(line, "- "), "approved")
+				add(start, "decision", strings.TrimPrefix(line, "- "))
 			}
 		case "backlog":
 			if strings.HasPrefix(raw, "- ") {
@@ -82,7 +89,7 @@ func projectNoteFacts(body, project, mode string) []projectFactAt {
 				title = strings.Trim(title, "* ")
 				blockedTitle = ""
 				if open && title != "" {
-					add(start, "backlog_item", title, "")
+					add(start, "backlog_item", title)
 					if strings.HasPrefix(status, "Blocked /") {
 						blockedTitle = title
 					}
@@ -91,7 +98,7 @@ func projectNoteFacts(body, project, mode string) []projectFactAt {
 			if blockedTitle != "" {
 				detail, found := strings.CutPrefix(line, "- **Dependencies/blockers:** ")
 				if found && detail != "" {
-					add(start, "project", "Blocker: "+blockedTitle+" — "+detail, "")
+					add(start, "project", "Blocker: "+blockedTitle+" — "+detail)
 					blockedTitle = ""
 				}
 			}
