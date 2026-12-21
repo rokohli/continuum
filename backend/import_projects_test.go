@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProjectSourcesGroupLocalFileSectionsBeforePagination(t *testing.T) {
@@ -361,4 +363,99 @@ func TestProjectRelatedEntityFiltersBeforeCap(t *testing.T) {
 	if nearby.HasMore || len(nearby.Related) != 0 {
 		t.Fatalf("suppressed evidence continued to expose relationships: %+v", nearby)
 	}
+}
+
+func TestProjectObjectivesAndRecordedStatusCoverage(t *testing.T) {
+	a := fixtureApp(t)
+	owner, other := register(t, a), register(t, a)
+	folder := "/Users/test/Atlas"
+	roadmapBody := "---\nproject: Atlas\nobjective: Ship verified artifact handoffs\nobjectives:\n  - Keep retrieval evaluation reproducible\nstatus: Initial baseline ready\n---\n# Atlas Notes\nGoal: Unify project status provenance\n"
+	olderStatusBody := "Project: Atlas\nStatus: Older local file status\nObjective: Ship verified artifact handoffs\n"
+	newerStatusBody := "Project: Atlas\nStatus: Canary rollout approved\n"
+	owner.call("POST", "connections/files/host-sync", map[string]any{
+		"folders": []string{folder},
+		"files": []map[string]any{
+			{"path": folder + "/roadmap.md", "modifiedNanos": time.Now().Add(-4 * time.Hour).UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte(roadmapBody))},
+			{"path": folder + "/status-old.md", "modifiedNanos": time.Now().Add(-3 * time.Hour).UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte(olderStatusBody))},
+			{"path": folder + "/status-new.md", "modifiedNanos": time.Now().Add(-1 * time.Hour).UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte(newerStatusBody))},
+		},
+	}, 200, nil)
+
+	var project, roadmapSource, statusNewSource string
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM entities WHERE owner=$1 AND kind='project' AND identifier='atlas'`, owner.owner).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM sources WHERE owner=$1 AND title=$2`, owner.owner, folder+"/roadmap.md").Scan(&roadmapSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM sources WHERE owner=$1 AND title=$2`, owner.owner, folder+"/status-new.md").Scan(&statusNewSource); err != nil {
+		t.Fatal(err)
+	}
+	// Unverified agent-reported claims and assistant proposals must not become verified project status or goals.
+	if _, err := a.db.Exec(t.Context(), `WITH c AS (
+ INSERT INTO connections(owner,provider) VALUES($1,'codex') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,'agent-claim','agent_handoff','Agent claim','','',now()+interval '1 hour',
+ '{"State":"agent_reported"}'::jsonb,'agent-claim' FROM c RETURNING id
+ ), link AS (
+ INSERT INTO source_entities(owner,source,entity,relationship) SELECT $1,s.id,$2,'agent_reported' FROM s
+ )
+ INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_type,fact_key,fact_at)
+ SELECT $1,s.id,'semantic',v.statement,'assistant_claim',0.5,'manual','project',v.statement,now()+interval '1 hour'
+ FROM s CROSS JOIN (VALUES ('Status: Unverified agent claim'),('Objective: Unverified agent objective')) AS v(statement)`, owner.owner, project); err != nil {
+		t.Fatal(err)
+	}
+
+	type overview struct {
+		KnownStatus  string `json:"known_status"`
+		StatusSource string `json:"status_source"`
+		Objectives   []struct {
+			Source    string `json:"source"`
+			Statement string `json:"statement"`
+		} `json:"objectives"`
+	}
+	var out overview
+	owner.call("GET", "projects/"+project, nil, 200, &out)
+	if out.KnownStatus != "Status: Canary rollout approved" || out.StatusSource != statusNewSource {
+		t.Fatalf("expected newest local_file status and source, got %+v (want source %s)", out, statusNewSource)
+	}
+	wantObjectives := map[string]string{
+		"Ship verified artifact handoffs":       roadmapSource,
+		"Keep retrieval evaluation reproducible": roadmapSource,
+		"Unify project status provenance":        roadmapSource,
+	}
+	if len(out.Objectives) != len(wantObjectives) {
+		t.Fatalf("expected %d deduplicated objectives, got %+v", len(wantObjectives), out.Objectives)
+	}
+	for _, obj := range out.Objectives {
+		if wantObjectives[obj.Statement] != obj.Source {
+			t.Fatalf("unexpected objective provenance: %+v", obj)
+		}
+	}
+
+	// Recording a newer user note updates status, and forgetting it falls back to the previous valid status.
+	var note struct {
+		ID     string `json:"id"`
+		Source string `json:"source"`
+	}
+	owner.call("POST", "memory", map[string]any{
+		"statement": "Status: Owner verified release readiness",
+		"kind":      "note",
+		"category":  "semantic",
+		"project":   project,
+	}, 200, &note)
+	owner.call("GET", "projects/"+project, nil, 200, &out)
+	if out.KnownStatus != "Status: Owner verified release readiness" || out.StatusSource != note.Source {
+		t.Fatalf("expected user_note status to take precedence, got %+v", out)
+	}
+	owner.call("DELETE", "memory/"+note.ID, nil, 200, nil)
+	owner.call("GET", "projects/"+project, nil, 200, &out)
+	if out.KnownStatus != "Status: Canary rollout approved" || out.StatusSource != statusNewSource {
+		t.Fatalf("expected fallback to local_file status after forget, got %+v", out)
+	}
+	other.call("GET", "projects/"+project, nil, 404, nil)
 }
