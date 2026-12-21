@@ -67,6 +67,115 @@ func sealedCodingSnapshot(base, agent, model, wireModel string) bool {
 		(agent != "antigravity" || codingModelName.MatchString(wireModel))
 }
 
+func sealedCodingApplySnapshot(p action) bool {
+	return validRepo(p.Repository) && uuidRE.MatchString(p.SourceRunID) && shaRE.MatchString(p.Base) &&
+		sha256RE.MatchString(p.ArtifactDigest) && p.ArtifactBytes > 0 && p.ArtifactBytes < 500000 && len(p.ArtifactFiles) > 0
+}
+
+type codingArtifact struct {
+	Kind          string   `json:"kind"`
+	RunID         string   `json:"runId,omitempty"`
+	Repository    string   `json:"repository,omitempty"`
+	Base          string   `json:"base,omitempty"`
+	Status        string   `json:"status"`
+	Digest        string   `json:"digest,omitempty"`
+	Bytes         int      `json:"bytes"`
+	Files         []string `json:"files,omitempty"`
+	OmittedReason string   `json:"omittedReason,omitempty"`
+}
+
+func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[string]any) (codingArtifact, string, error) {
+	diff, hasDiff := result["diff"].(string)
+	if hasDiff && len(diff) >= 500000 {
+		return codingArtifact{}, "", errors.New("Coding patch exceeds the size limit")
+	}
+	files := stringFieldList(result["files"], 300)
+	if rawArtifact, ok := result["artifact"]; ok && rawArtifact != nil {
+		encoded, err := json.Marshal(rawArtifact)
+		if err != nil {
+			return codingArtifact{}, "", errors.New("Invalid runner artifact manifest")
+		}
+		var art codingArtifact
+		if err := json.Unmarshal(encoded, &art); err != nil || art.Kind != "patch" {
+			return codingArtifact{}, "", errors.New("Invalid runner artifact manifest")
+		}
+		switch art.Status {
+		case "omitted", "none":
+			if hasDiff && diff != "" || art.Digest != "" {
+				return codingArtifact{}, "", errors.New("Omitted or empty runner artifact cannot include patch bytes or digest")
+			}
+			return art, "", nil
+		case "ready":
+			if !hasDiff || diff == "" || !sha256RE.MatchString(art.Digest) ||
+				art.Digest != digest([]byte(diff)) || art.Bytes != len(diff) ||
+				(expectedBase != "" && art.Base != "" && art.Base != expectedBase) ||
+				(repo != "" && art.Repository != "" && !strings.EqualFold(art.Repository, repo)) {
+				return codingArtifact{}, "", errors.New("Runner artifact manifest did not match the collected patch digest or snapshot")
+			}
+			if len(art.Files) == 0 {
+				art.Files = files
+			}
+			return art, diff, nil
+		default:
+			return codingArtifact{}, "", errors.New("Invalid runner artifact status")
+		}
+	}
+	if hasDiff && diff != "" {
+		art := codingArtifact{
+			Kind: "patch", RunID: runID, Repository: repo, Base: expectedBase,
+			Status: "ready", Digest: digest([]byte(diff)), Bytes: len(diff), Files: files,
+		}
+		result["artifact"] = art
+		return art, diff, nil
+	}
+	if omitted, _ := result["patchUnavailable"].(string); omitted != "" {
+		art := codingArtifact{
+			Kind: "patch", RunID: runID, Repository: repo, Base: expectedBase,
+			Status: "omitted", OmittedReason: omitted, Files: files,
+		}
+		result["artifact"] = art
+		return art, "", nil
+	}
+	art := codingArtifact{Kind: "patch", RunID: runID, Repository: repo, Base: expectedBase, Status: "none"}
+	result["artifact"] = art
+	return art, "", nil
+}
+
+func (a *app) loadVerifiedCodingArtifact(ctx context.Context, owner, sourceRunID, expectedRepo string) (string, string, string, codingArtifact, []string, error) {
+	if !uuidRE.MatchString(sourceRunID) {
+		return "", "", "", codingArtifact{}, nil, errors.New("Specify a valid source coding run")
+	}
+	var repo, base string
+	var rawOutcome []byte
+	err := a.db.QueryRow(ctx, `SELECT coalesce(payload->>'repository',''),coalesce(nullif(outcome->>'base',''),payload->>'base',''),outcome
+ FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, owner, sourceRunID).Scan(&repo, &base, &rawOutcome)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", codingArtifact{}, nil, errors.New("Referenced coding run was not found or has no observed report")
+	}
+	if err != nil {
+		return "", "", "", codingArtifact{}, nil, err
+	}
+	if expectedRepo != "" && !strings.EqualFold(repo, expectedRepo) {
+		return "", "", "", codingArtifact{}, nil, errors.New("Referenced coding artifact belongs to a different repository")
+	}
+	var outcome map[string]any
+	if err := json.Unmarshal(rawOutcome, &outcome); err != nil {
+		return "", "", "", codingArtifact{}, nil, errors.New("Referenced coding run outcome is unreadable")
+	}
+	art, diff, err := verifyCodingOutcomeArtifact(sourceRunID, repo, base, outcome)
+	if err != nil {
+		return "", "", "", codingArtifact{}, nil, err
+	}
+	if art.Status != "ready" || diff == "" {
+		return "", "", "", codingArtifact{}, nil, errors.New("The referenced coding artifact is unavailable or was omitted")
+	}
+	if art.Base != "" {
+		base = art.Base
+	}
+	tests := append(stringFieldList(outcome["tests"], 10), stringFieldList(outcome["commands"], 10)...)
+	return repo, base, diff, art, tests, nil
+}
+
 func loadCodingRegistry() codingRegistry {
 	path := env("CODING_REGISTRY", filepath.Join(codingSpool(), "registry", "status.json"))
 	f, err := os.Open(path)
@@ -259,6 +368,15 @@ func (a *app) recordCodingRunHandoff(ctx context.Context, tx pgx.Tx, r runRecord
 	if model != "" {
 		refs = append(refs, "model:"+model)
 	}
+	if art, ok := result["artifact"].(codingArtifact); ok && art.Status == "ready" && art.Digest != "" {
+		refs = append(refs, fmt.Sprintf("artifact:%s (%d bytes)", art.Digest, art.Bytes))
+	} else if artMap, ok := result["artifact"].(map[string]any); ok {
+		if status, _ := artMap["status"].(string); status == "ready" {
+			if dig, _ := artMap["digest"].(string); dig != "" {
+				refs = append(refs, "artifact:"+dig)
+			}
+		}
+	}
 	title := strings.TrimSpace(strings.SplitN(r.Payload.Prompt, "\n", 2)[0])
 	if title == "" {
 		title = r.Payload.Repository + " " + r.Payload.Intent
@@ -349,9 +467,23 @@ func (a *app) codingHandoffs(ctx context.Context, owner, repository, prompt stri
 
 func (a *app) sealCodingAction(ctx context.Context, owner string, p *action, demo bool) (int, error) {
 	p.Model, p.WireModel, p.FallbackAgent, p.FallbackModel, p.ProjectContext = "", "", "", "", ""
+	p.ArtifactDigest, p.ArtifactBytes, p.ArtifactFiles = "", 0, nil
+	var upstreamNote string
+	if p.SourceRunID != "" {
+		_, _, _, art, _, err := a.loadVerifiedCodingArtifact(ctx, owner, p.SourceRunID, p.Repository)
+		if err != nil {
+			return 409, err
+		}
+		p.ArtifactDigest, p.ArtifactBytes, p.ArtifactFiles = art.Digest, art.Bytes, art.Files
+		upstreamNote = fmt.Sprintf("Verified upstream artifact [run %s, sha256:%s, %d bytes, files: %s]",
+			p.SourceRunID, art.Digest[:min(12, len(art.Digest))], art.Bytes, strings.Join(art.Files, ", "))
+	}
 	if demo {
 		if p.Agent == "auto" {
 			p.Agent = "codex"
+		}
+		if upstreamNote != "" {
+			p.ProjectContext = truncate(upstreamNote, 2400)
 		}
 		return 0, nil
 	}
@@ -379,8 +511,69 @@ func (a *app) sealCodingAction(ctx context.Context, owner string, p *action, dem
 	if !allowedCodingRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
-	p.ProjectContext, err = a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
-	return 500, err
+	handoffs, err := a.codingHandoffs(ctx, owner, p.Repository, p.Prompt)
+	if err != nil {
+		return 500, err
+	}
+	if upstreamNote != "" {
+		if handoffs != "" {
+			p.ProjectContext = truncate(upstreamNote+"\n\n"+handoffs, 2400)
+		} else {
+			p.ProjectContext = truncate(upstreamNote, 2400)
+		}
+	} else {
+		p.ProjectContext = handoffs
+	}
+	return 0, nil
+}
+
+func (a *app) sealCodingApplyAction(ctx context.Context, owner string, p *action, demo bool) (int, error) {
+	repo, base, _, art, _, err := a.loadVerifiedCodingArtifact(ctx, owner, p.SourceRunID, p.Repository)
+	if err != nil {
+		return 409, err
+	}
+	p.Repository = strings.ToLower(repo)
+	if p.Base != "" && p.Base != base {
+		return 409, errors.New("Patch apply base commit did not match the verified coding run")
+	}
+	if base != "" {
+		p.Base = base
+	}
+	p.ArtifactDigest, p.ArtifactBytes, p.ArtifactFiles = art.Digest, art.Bytes, art.Files
+	if strings.TrimSpace(p.Title) == "" {
+		p.Title = "Apply verified patch to " + p.Repository
+	}
+	if demo {
+		if p.Base == "" {
+			p.Base = strings.Repeat("0", 40)
+		}
+		return 0, nil
+	}
+	if codingSpool() == "" {
+		return 409, errors.New("Enable the isolated runner before requesting a patch apply")
+	}
+	if !codingOwner(owner) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
+	}
+	rawRepos := strings.TrimSpace(os.Getenv("CODING_REPOSITORIES"))
+	if rawRepos != "" && rawRepos != "*" && !allowedCodingRepo(p.Repository) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
+	}
+	registry := loadCodingRegistry()
+	if registry.UpdatedAt.IsZero() {
+		return 409, errors.New("Start the isolated coding runner to prepare a patch apply")
+	}
+	current := registry.Repositories[p.Repository]
+	if !shaRE.MatchString(current) {
+		return 409, errors.New("The runner has no commit for this repository")
+	}
+	if !allowedCodingRepo(p.Repository) {
+		return 403, errors.New("Repository is outside the configured coding allowlist")
+	}
+	if current != p.Base {
+		return 409, errors.New("Target repository HEAD drifted from the patch base commit; prepare a fresh coding run")
+	}
+	return 0, nil
 }
 
 func codingPlanError(w http.ResponseWriter, status int, err error) {
@@ -396,14 +589,15 @@ func codingApprovalOverlaps(ctx context.Context, tx pgx.Tx, owner, id string, wo
 	var overlaps bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(
  SELECT 1 FROM runs candidate JOIN runs active ON active.owner=candidate.owner AND active.id<>candidate.id
- WHERE candidate.owner=$1 AND candidate.tool='coding.run' AND candidate.connection IS NULL
+ WHERE candidate.owner=$1 AND candidate.tool IN('coding.run','coding.apply') AND candidate.connection IS NULL
  AND CASE WHEN $3 THEN candidate.workflow=$2 ELSE candidate.id=$2 AND candidate.workflow IS NULL END
- AND active.tool='coding.run' AND active.connection IS NULL
+ AND active.tool=candidate.tool AND active.connection IS NULL
  AND (candidate.workflow IS NULL OR active.workflow IS DISTINCT FROM candidate.workflow)
- AND ARRAY[active.payload->>'repository',active.payload->>'base',active.payload->>'intent',btrim(active.payload->>'prompt'),
-           active.payload->>'agent',active.payload->>'model',active.payload->>'wireModel']
-   = ARRAY[candidate.payload->>'repository',candidate.payload->>'base',candidate.payload->>'intent',btrim(candidate.payload->>'prompt'),
-           candidate.payload->>'agent',candidate.payload->>'model',candidate.payload->>'wireModel']
+ AND ((candidate.tool='coding.apply' AND lower(active.payload->>'repository')=lower(candidate.payload->>'repository'))
+   OR (candidate.tool='coding.run' AND ARRAY[active.payload->>'repository',active.payload->>'base',active.payload->>'intent',btrim(active.payload->>'prompt'),
+            active.payload->>'agent',active.payload->>'model',active.payload->>'wireModel']
+     = ARRAY[candidate.payload->>'repository',candidate.payload->>'base',candidate.payload->>'intent',btrim(candidate.payload->>'prompt'),
+             candidate.payload->>'agent',candidate.payload->>'model',candidate.payload->>'wireModel']))
  AND (active.state='executing' OR active.state='queued' AND active.execute_until>now()
    OR active.state='cancelled' AND active.started_at IS NOT NULL AND active.outcome='{}'::jsonb
    OR active.state='approval' AND EXISTS(
@@ -476,14 +670,53 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		return effect{result: map[string]any{"error": "Prepare a fresh coding proposal with an exact commit and model"}},
 			stageFor(r.State == "executing" || r.State == "cancelled"), nil
 	}
-	deadline, state, err := a.dispatchCoding(ctx, j, r, requestPath)
+	var upstream map[string]any
+	if r.Payload.SourceRunID != "" {
+		_, _, diff, art, _, err := a.loadVerifiedCodingArtifact(ctx, r.Owner, r.Payload.SourceRunID, r.Payload.Repository)
+		if err != nil || art.Digest != r.Payload.ArtifactDigest || art.Bytes != r.Payload.ArtifactBytes {
+			return effect{result: map[string]any{"error": "Approved upstream artifact failed digest verification before dispatch"}},
+				stageFor(r.State == "executing" || r.State == "cancelled"), nil
+		}
+		upstream = map[string]any{"sourceRunId": r.Payload.SourceRunID, "digest": art.Digest, "bytes": art.Bytes, "patch": diff}
+	}
+	deadline, state, err := a.dispatchCodingRequest(ctx, j, r, requestPath, map[string]any{"id": r.ID, "action": r.Payload, "artifact": upstream})
 	if errors.Is(err, errAutomaticApprovalChanged) {
 		return effect{result: map[string]any{"error": err.Error(), "retryable": false}}, "failed", nil
 	}
 	if err != nil || state == "" {
 		return effect{}, "", err
 	}
-	if _, err = os.Stat(requestPath); errors.Is(err, os.ErrNotExist) {
+	return a.pollCodingSpool(ctx, r, dir, requestPath, deadline, state, readCodingReceipt)
+}
+
+func (a *app) executeCodingApply(ctx context.Context, j job, r runRecord) (effect, string, error) {
+	spool := codingSpool()
+	if spool == "" || !codingOwner(r.Owner) || !allowedCodingRepo(r.Payload.Repository) {
+		if r.State == "cancelled" {
+			return effect{result: map[string]any{"error": "Runner unavailable to confirm that the patch apply stopped"}}, "uncertain", nil
+		}
+		return effect{result: map[string]any{"error": "Coding runner or repository unavailable"}}, "failed", nil
+	}
+	dir := filepath.Join(spool, r.ID)
+	requestPath := filepath.Join(dir, "request.json")
+	if !sealedCodingApplySnapshot(r.Payload) {
+		return effect{result: map[string]any{"error": "Prepare a fresh patch apply proposal with an exact commit and artifact digest"}},
+			stageFor(r.State == "executing" || r.State == "cancelled"), nil
+	}
+	_, _, diff, art, tests, err := a.loadVerifiedCodingArtifact(ctx, r.Owner, r.Payload.SourceRunID, r.Payload.Repository)
+	if err != nil || art.Digest != r.Payload.ArtifactDigest || art.Bytes != r.Payload.ArtifactBytes {
+		return effect{result: map[string]any{"error": "Approved patch artifact failed digest verification before apply"}},
+			stageFor(r.State == "executing" || r.State == "cancelled"), nil
+	}
+	deadline, state, err := a.dispatchCodingRequest(ctx, j, r, requestPath, map[string]any{"id": r.ID, "kind": "apply", "action": r.Payload, "patch": diff, "tests": tests})
+	if err != nil || state == "" {
+		return effect{}, "", err
+	}
+	return a.pollCodingSpool(ctx, r, dir, requestPath, deadline, state, readCodingApplyReceipt)
+}
+
+func (a *app) pollCodingSpool(ctx context.Context, r runRecord, dir, requestPath string, deadline time.Time, state string, readReceipt func(string, runRecord) (effect, string, error)) (effect, string, error) {
+	if _, err := os.Stat(requestPath); errors.Is(err, os.ErrNotExist) {
 		if state == "cancelled" {
 			return effect{result: map[string]any{"summary": "Cancelled before runner dispatch"}}, "cancelled", nil
 		}
@@ -495,22 +728,22 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 	defer ticker.Stop()
 	var seq int
 	var stopBy time.Time
-	if err = a.db.QueryRow(ctx, `SELECT count(*) FROM run_events WHERE owner=$1 AND run=$2 AND stage='provider'`, r.Owner, r.ID).Scan(&seq); err != nil {
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM run_events WHERE owner=$1 AND run=$2 AND stage='provider'`, r.Owner, r.ID).Scan(&seq); err != nil {
 		return effect{}, "", err
 	}
 	for {
-		var state string
-		if err := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&state); err != nil {
+		var currentState string
+		if err := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&currentState); err != nil {
 			return effect{}, "", err
 		}
-		if stopBy.IsZero() && (state == "cancelled" || !time.Now().Before(deadline)) {
-			if err = atomicFile(filepath.Join(dir, "cancel"), nil); err != nil {
+		if stopBy.IsZero() && (currentState == "cancelled" || !time.Now().Before(deadline)) {
+			if err := atomicFile(filepath.Join(dir, "cancel"), nil); err != nil {
 				return effect{}, "", err
 			}
 			stopBy = time.Now().Add(20 * time.Second)
 		}
 		// The runner publishes its receipt after closing the milestone stream.
-		result, receiptState, receiptErr := readCodingReceipt(dir, r)
+		result, receiptState, receiptErr := readReceipt(dir, r)
 		events, e := os.Open(filepath.Join(dir, "events.ndjson"))
 		if e == nil {
 			log, readErr := readBounded(events, 1<<20)
@@ -524,7 +757,7 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 				if parseErr != nil {
 					return effect{}, "", parseErr
 				}
-				if _, err = a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, event); err != nil {
+				if _, err := a.db.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, event); err != nil {
 					return effect{}, "", err
 				}
 				seq++
@@ -547,6 +780,10 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 }
 
 func (a *app) dispatchCoding(ctx context.Context, j job, r runRecord, path string) (time.Time, string, error) {
+	return a.dispatchCodingRequest(ctx, j, r, path, map[string]any{"id": r.ID, "action": r.Payload})
+}
+
+func (a *app) dispatchCodingRequest(ctx context.Context, j job, r runRecord, path string, envelope map[string]any) (time.Time, string, error) {
 	var deadline, started time.Time
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
@@ -586,7 +823,11 @@ func (a *app) dispatchCoding(ctx context.Context, j job, r runRecord, path strin
 			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 				return deadline, "", err
 			}
-			payload, err := json.Marshal(map[string]any{"id": r.ID, "action": r.Payload, "deadline": deadline})
+			envelope["deadline"] = deadline
+			if envelope["artifact"] == nil {
+				delete(envelope, "artifact")
+			}
+			payload, err := json.Marshal(envelope)
 			if err != nil {
 				return deadline, "", err
 			}
@@ -622,6 +863,12 @@ func readCodingReceipt(dir string, r runRecord) (effect, string, error) {
 	default:
 		return effect{}, "", fmt.Errorf("invalid coding outcome")
 	}
+	if value.Status == "observed" {
+		base, _ := value.Result["base"].(string)
+		if _, _, err := verifyCodingOutcomeArtifact(r.ID, r.Payload.Repository, base, value.Result); err != nil {
+			return effect{ref: r.ID, result: map[string]any{"error": err.Error()}}, "uncertain", nil
+		}
+	}
 	if r.Workflow != "" && value.Status == "observed" {
 		report, _ := value.Result["summary"].(string)
 		provider, model := value.Result["provider"], value.Result["model"]
@@ -632,4 +879,115 @@ func readCodingReceipt(dir string, r runRecord) (effect, string, error) {
 		}
 	}
 	return effect{ref: r.ID, result: value.Result}, value.Status, nil
+}
+
+func readCodingApplyReceipt(dir string, r runRecord) (effect, string, error) {
+	file, err := os.Open(filepath.Join(dir, "result.json"))
+	if err != nil {
+		return effect{}, "", err
+	}
+	defer file.Close()
+	b, err := readBounded(file, 1<<20)
+	if err != nil {
+		return effect{}, "", err
+	}
+	var value struct {
+		Status string
+		Result map[string]any
+	}
+	if err = json.Unmarshal(b, &value); err != nil || len(value.Result) == 0 {
+		return effect{}, "", errors.New("invalid patch apply result")
+	}
+	switch value.Status {
+	case "verified", "failed", "uncertain", "cancelled":
+	default:
+		return effect{}, "", fmt.Errorf("invalid patch apply outcome")
+	}
+	if value.Status == "verified" {
+		bytesVal, _ := value.Result["artifactBytes"].(float64)
+		verified, _ := value.Result["diffVerified"].(bool)
+		if !verified || value.Result["base"] != r.Payload.Base ||
+			value.Result["artifactDigest"] != r.Payload.ArtifactDigest ||
+			int(bytesVal) != r.Payload.ArtifactBytes {
+			return effect{ref: r.ID, result: map[string]any{"error": "Patch apply receipt did not match the approved base commit or artifact digest"}}, "uncertain", nil
+		}
+	}
+	return effect{ref: r.ID, result: value.Result}, value.Status, nil
+}
+
+func (a *app) recordCodingApplyMemory(ctx context.Context, tx pgx.Tx, r runRecord, result map[string]any) error {
+	repoID := strings.ToLower(strings.TrimSpace(r.Payload.Repository))
+	if !validRepo(repoID) {
+		return nil
+	}
+	var connectionID, projectID string
+	if _, err := tx.Exec(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,'continuum','Continuum','paused') ON CONFLICT(owner,provider) DO NOTHING`, r.Owner); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider='continuum'`, r.Owner).Scan(&connectionID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'repository',$2,$3) ON CONFLICT(owner,kind,identifier) DO NOTHING`, r.Owner, repoID, r.Payload.Repository); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM entities WHERE owner=$1 AND kind='repository' AND identifier=$2`, r.Owner, repoID).Scan(&projectID); err != nil {
+		return err
+	}
+	files := stringFieldList(result["files"], 20)
+	tests := stringFieldList(result["tests"], 20)
+	title := "Applied verified patch to " + r.Payload.Repository
+	summary := fmt.Sprintf("Verified patch from run %s (sha256:%s, %d bytes) applied to %s at base %s.",
+		r.Payload.SourceRunID, r.Payload.ArtifactDigest[:min(12, len(r.Payload.ArtifactDigest))], r.Payload.ArtifactBytes, r.Payload.Repository, r.Payload.Base)
+	handoff := agentHandoff{
+		Title:     title,
+		Summary:   summary,
+		Goal:      truncate(strings.TrimSpace(r.Payload.Title), 240),
+		Artifacts: files,
+		Tests:     tests,
+		Refs: []string{
+			"apply_run:" + r.ID,
+			"source_run:" + r.Payload.SourceRunID,
+			"base:" + r.Payload.Base,
+			"artifact_digest:" + r.Payload.ArtifactDigest,
+		},
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"Role":    "user",
+		"State":   "verified",
+		"Session": "coding-apply-" + r.ID,
+		"RunID":   r.ID,
+		"Handoff": handoff,
+	})
+	bodyParts := []string{summary}
+	if len(files) > 0 {
+		bodyParts = append(bodyParts, "Files: "+strings.Join(files, ", "))
+	}
+	if len(tests) > 0 {
+		bodyParts = append(bodyParts, "Tests: "+strings.Join(tests, "; "))
+	}
+	bodyParts = append(bodyParts, strings.Join(handoff.Refs, "\n"))
+	bodyText := strings.Join(bodyParts, "\n")
+	hash := digest([]byte(bodyText))
+	remote := "coding-apply:" + r.ID
+	var sourceID string
+	err := tx.QueryRow(ctx, `INSERT INTO sources(id,owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT id,$1,$2,$3,'agent_handoff',$4,$5,'/?view=memory&source='||id,now(),$6,$7 FROM (SELECT gen_random_uuid() id) fresh
+ ON CONFLICT(owner,connection,remote_id) DO NOTHING RETURNING id`,
+		r.Owner, connectionID, remote, title, bodyText, meta, hash).Scan(&sourceID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,'confirmed') ON CONFLICT DO NOTHING`, r.Owner, sourceID, projectID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key,fact_type,fact_project,fact_at)
+ VALUES($1,$2,'episodic',$3,'user',1,'coding.apply',$4,md5($3),'event',lower($5),now())`,
+		r.Owner, sourceID, summary, hash, repoID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, r.Owner, "Verified coding.apply "+r.ID+" recorded "+sourceID+" for "+projectID)
+	return err
 }

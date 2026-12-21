@@ -339,7 +339,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if started != nil {
 		r.Started = *started
 	}
-	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && r.Tool == "coding.run") {
+	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && (r.Tool == "coding.run" || r.Tool == "coding.apply")) {
 		return nil
 	}
 	recovering := r.State == "executing" || r.State == "cancelled"
@@ -446,6 +446,24 @@ func (a *app) execute(ctx context.Context, j job) error {
 			return a.finishRun(ctx, j, r, "observed", result)
 		}
 		result, state, err := a.executeCoding(ctx, j, r)
+		if err != nil || state == "" {
+			return err
+		}
+		return a.finishRun(ctx, j, r, state, result)
+	}
+	if r.Tool == "coding.apply" {
+		if c.Provider == "demo" {
+			_, _, _, art, tests, err := a.loadVerifiedCodingArtifact(ctx, r.Owner, r.Payload.SourceRunID, r.Payload.Repository)
+			if err != nil || art.Digest != r.Payload.ArtifactDigest || art.Bytes != r.Payload.ArtifactBytes {
+				return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{"error": "Demo patch artifact failed verification"}})
+			}
+			return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-apply-" + r.ID, result: map[string]any{
+				"repository": r.Payload.Repository, "base": r.Payload.Base, "sourceRunId": r.Payload.SourceRunID,
+				"artifactDigest": art.Digest, "artifactBytes": art.Bytes, "files": art.Files, "tests": tests,
+				"diffVerified": true, "simulation": true, "verification": "Demo patch verified and integrated.",
+			}})
+		}
+		result, state, err := a.executeCodingApply(ctx, j, r)
 		if err != nil || state == "" {
 			return err
 		}
@@ -620,7 +638,7 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	raw, _ := json.Marshal(result.result)
 	err := tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' AND $3<>'uncertain' THEN state ELSE $3 END,
  provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
- WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool='coding.run')
+ WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool IN('coding.run','coding.apply'))
  AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)
  RETURNING state`, r.Owner, r.ID, state, result.ref, raw, j.id, j.lease).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -647,6 +665,11 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			return err
 		}
 	}
+	if r.Tool == "coding.apply" && state == "verified" {
+		if err = a.recordCodingApplyMemory(ctx, tx, r, result.result); err != nil {
+			return err
+		}
+	}
 	if state == "verified" && r.Task != "" && r.Workflow == "" && r.Tool != "settings.update" {
 		next := ""
 		switch r.Tool {
@@ -656,7 +679,7 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 			next = "in_progress"
 		case "email.send", "github.comment":
 			next = "waiting"
-		case "calendar.delete":
+		case "calendar.delete", "coding.apply":
 			next = "awaiting_review"
 		case "github.issue.update":
 			if r.Payload.Status == "closed" {

@@ -17,12 +17,13 @@ const fieldLabels:Record<string,string> = {
   to:"Recipient",subject:"Subject",title:"Title",body:"Message",status:"Task status",repository:"Repository",
   number:"Issue or pull request",agent:"Coding agent",model:"Model",
   fallbackAgent:"Backup agent",fallbackModel:"Backup model",
+  sourceRunId:"Source coding run",artifactDigest:"Patch SHA-256 digest",artifactBytes:"Patch size (bytes)",artifactFiles:"Patch files",
   projectContext:"Context shared with the agent",minutes:"Time limit (minutes)",intent:"Task type",prompt:"Instructions",
 };
 const outcomeLabels:Record<string,string> = {
   summary:"Summary",error:"What went wrong",reason:"Reason",verification:"Confirmation",
   provider:"Coding agent used",model:"Model used",files:"Changed files",tests:"Reported test results",
-  patchUnavailable:"Suggested changes",
+  patchUnavailable:"Suggested changes",artifactDigest:"Verified patch SHA-256",diffVerified:"Diff integrity verified",
 };
 const confirmations:Record<string,string> = {
   "github.issue":"Issue confirmed on GitHub.", "github.issue.update":"Issue update confirmed on GitHub.", "github.comment":"Comment confirmed on GitHub.",
@@ -252,7 +253,7 @@ function CodingPatch({run}:{run:Run}) {
   </Disclosure>;
 }
 
-export function RunReview({id,publish,chat=false,standalone=false}:{id:string;publish?:()=>void;chat?:boolean;standalone?:boolean}) {
+export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{id:string;publish?:()=>void;applyPatch?:()=>void;chat?:boolean;standalone?:boolean}) {
   const [error,setError]=useState(""),[busy,setBusy]=useState(false);
   const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
   const client=useQueryClient();
@@ -278,6 +279,7 @@ export function RunReview({id,publish,chat=false,standalone=false}:{id:string;pu
         {run.can_reconcile&&<Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>Check outcome</Button>}
         {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&publish&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}
+        {run.tool==="coding.run"&&run.state==="observed"&&run.payload.intent==="coding"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&run.outcome.diff.length<500000&&applyPatch&&<Button variant="outline" onClick={applyPatch}>Prepare patch apply</Button>}
       </>}
     />}
     {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}

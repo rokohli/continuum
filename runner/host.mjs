@@ -1,5 +1,6 @@
 import { codingMilestone } from "./milestones.mjs";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -57,7 +58,9 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const validRepoSlug = name => repoName.test(name) && !name.split("/").some(part => part === "." || part === "..");
 const commitID = /^[0-9a-f]{40}$/;
+const sha256Hex = /^[0-9a-f]{64}$/;
 const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
+const sha256 = data => createHash("sha256").update(data).digest("hex");
 const providers = {
   codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",cli:"codex",intents:["coding","review","triage"]},
   claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",cli:"claude",intents:["coding","review","triage"]},
@@ -141,6 +144,11 @@ async function publish(dir, result) {
   if (Buffer.byteLength(raw) > maxReceiptBytes && result.result.diff) {
     delete result.result.diff;
     result.result.patchUnavailable = patchSizeMessage;
+    if (result.result.artifact && typeof result.result.artifact === "object") {
+      result.result.artifact.status = "omitted";
+      delete result.result.artifact.digest;
+      result.result.artifact.omittedReason = patchSizeMessage;
+    }
     raw = JSON.stringify(result);
   }
   if (Buffer.byteLength(raw) > maxReceiptBytes) {
@@ -148,6 +156,151 @@ async function publish(dir, result) {
   }
   await writeFile(tmp, raw, {mode: 0o600});
   await rename(tmp, join(dir, "result.json"));
+}
+
+function artifactManifest(id, repository, base, files, diff, omittedReason) {
+  if (diff === null || (typeof diff === "string" && diff.length >= 500000)) {
+    return {
+      kind: "patch", runId: id, repository, base, status: "omitted",
+      bytes: typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : 0,
+      files, omittedReason: omittedReason || patchSizeMessage,
+    };
+  }
+  if (!diff) {
+    return { kind: "patch", runId: id, repository, base, status: "none", bytes: 0, files: [] };
+  }
+  return {
+    kind: "patch", runId: id, repository, base, status: "ready",
+    digest: sha256(Buffer.from(diff, "utf8")),
+    bytes: Buffer.byteLength(diff, "utf8"),
+    files,
+  };
+}
+
+function validatePatchPaths(patch) {
+  const files = [];
+  const check = (raw, prefixes) => {
+    if (!raw || raw.includes("\0") || raw.startsWith('"')) {
+      throw new Error("Patch contains an unsupported or unsafe file path");
+    }
+    const prefix = prefixes.find(p => raw.startsWith(p));
+    if (!prefix) {
+      throw new Error("Patch path is outside the isolated workspace prefix");
+    }
+    const rel = raw.slice(prefix.length);
+    const parts = rel.split("/");
+    if (!rel || parts.some(part => !part || part === "." || part === ".." || part === ".git")) {
+      throw new Error("Patch contains an invalid relative path");
+    }
+    if (!files.includes(rel) && files.length < 300) files.push(rel);
+  };
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const rest = line.slice("diff --git ".length);
+      const mid = rest.indexOf(" b/");
+      if (mid <= 0) throw new Error("Unsupported diff header");
+      check(rest.slice(0, mid), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
+      check(rest.slice(mid + 1), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+    } else if (line.startsWith("--- ") && line !== "--- /dev/null") {
+      check(line.slice(4), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
+    } else if (line.startsWith("+++ ") && line !== "+++ /dev/null") {
+      check(line.slice(4), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+    } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+      check("a/" + line.slice(line.indexOf("from ") + 5), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
+    } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+      check("b/" + line.slice(line.indexOf("to ") + 3), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+    }
+  }
+  if (files.length === 0) {
+    throw new Error("Patch contains no changed files");
+  }
+  return files;
+}
+
+async function applyPatch(dir, id, request) {
+  let root;
+  let output = { status: "failed", result: { error: "Patch integration failed" } };
+  try {
+    const p = request.action;
+    const deadline = Date.parse(request.deadline);
+    if (request.id !== id || !Number.isFinite(deadline) || !p ||
+        !validRepoSlug(p.repository) || !Object.hasOwn(allowlist, p.repository) ||
+        !commitID.test(p.base ?? "") || !uuid.test(p.sourceRunId ?? "") ||
+        !sha256Hex.test(p.artifactDigest ?? "") ||
+        !Number.isSafeInteger(p.artifactBytes) || p.artifactBytes <= 0 || p.artifactBytes >= 500000 ||
+        typeof request.patch !== "string" || request.patch.length >= 500000) {
+      throw new Error("Invalid or unauthorized patch apply request");
+    }
+    if (stopping || Date.now() >= deadline || await exists(join(dir, "cancel"))) {
+      output = { status: "cancelled", result: { summary: "Stopped before applying the patch." } };
+      return;
+    }
+    const patchBuf = Buffer.from(request.patch, "utf8");
+    if (patchBuf.byteLength !== p.artifactBytes || sha256(patchBuf) !== p.artifactDigest) {
+      throw new Error("Patch artifact failed digest or size validation");
+    }
+    const expectedFiles = validatePatchPaths(request.patch);
+    if (Array.isArray(p.artifactFiles) && p.artifactFiles.length > 0) {
+      const sameFiles = expectedFiles.length === p.artifactFiles.length &&
+        expectedFiles.every(file => p.artifactFiles.includes(file));
+      if (!sameFiles) {
+        throw new Error("Patch file list did not match the approved manifest");
+      }
+    }
+    if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
+    const repository = await realpath(allowlist[p.repository]);
+    if (git(["-C", repository, "rev-parse", "--show-toplevel"]).trim() !== repository) {
+      throw new Error("Allowlist must point to the repository root");
+    }
+    const currentHead = git(["-C", repository, "rev-parse", "--verify", "HEAD^{commit}"]).trim();
+    if (currentHead !== p.base) {
+      throw new Error("Target repository HEAD drifted from approved base commit");
+    }
+    if (git(["-C", repository, "status", "--porcelain"]).trim() !== "") {
+      throw new Error("Target repository has uncommitted changes; clean checkout before applying");
+    }
+    root = await mkdtemp(join(tmpdir(), "continuum-apply-"));
+    const patchFile = join(root, "approved.patch");
+    await writeFile(patchFile, request.patch, { mode: 0o600 });
+    try {
+      git(["-C", repository, "apply", "--check", "-p2", patchFile]);
+    } catch {
+      throw new Error("Patch conflicts with target repository at the approved base commit");
+    }
+    git(["-C", repository, "apply", "-p2", patchFile]);
+    try {
+      await assertNoEscapingSymlinks(repository);
+      const tracked = git(["-C", repository, "diff", "--name-only", "HEAD"]).split("\n").filter(Boolean);
+      const untracked = git(["-C", repository, "ls-files", "--others", "--exclude-standard"]).split("\n").filter(Boolean);
+      const changed = [...new Set([...tracked, ...untracked])].sort();
+      const expected = [...expectedFiles].sort();
+      if (changed.length !== expected.length || changed.some((file, index) => file !== expected[index])) {
+        throw new Error("Applied changes did not match the approved patch files");
+      }
+    } catch (verifyError) {
+      try { git(["-C", repository, "apply", "-R", "-p2", patchFile]); } catch {}
+      throw verifyError;
+    }
+    output = {
+      status: "verified",
+      result: {
+        repository: p.repository,
+        base: p.base,
+        head: currentHead,
+        sourceRunId: p.sourceRunId,
+        artifactDigest: p.artifactDigest,
+        artifactBytes: p.artifactBytes,
+        files: expectedFiles,
+        diffVerified: true,
+        verification: "Approved patch verified against base commit and applied cleanly to target checkout.",
+      },
+    };
+  } catch (error) {
+    output = { status: "failed", result: { error: (error instanceof Error ? error.message : "Patch integration failed").slice(0, 400) } };
+  } finally {
+    if (root) await rm(root, { recursive: true, force: true });
+    await publish(dir, output);
+  }
 }
 
 async function assertNoEscapingSymlinks(rootDir) {
@@ -231,6 +384,17 @@ async function run(dir, id) {
     return;
   }
   await writeFile(join(dir,"started"),"",{flag:"wx",mode:0o600});
+  let request;
+  try {
+    request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
+  } catch {
+    await publish(dir,{status:"failed",result:{error:"Invalid coding request"}});
+    return;
+  }
+  if (request.kind === "apply") {
+    await applyPatch(dir, id, request);
+    return;
+  }
   let root, repository, branch, checkout, usedDocker = false;
   let selected, selectedModel, providerStarted, usage;
   let output = {status:"failed",result:{error:"Coding setup failed"}};
@@ -242,7 +406,6 @@ async function run(dir, id) {
     await appendFile(join(dir,"events.ndjson"),JSON.stringify(milestone)+"\n",{mode:0o600});
   };
   try {
-    const request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
     const p = request.action;
     const deadline = Date.parse(request.deadline);
     if (request.id !== id || !Number.isFinite(deadline) || !validRepoSlug(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
@@ -250,6 +413,14 @@ async function run(dir, id) {
         typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base) || !modelName.test(p.model ?? "") ||
         (p.agent === "antigravity" && !modelName.test(p.wireModel ?? "")) ||
         (p.projectContext !== undefined && (typeof p.projectContext !== "string" || p.projectContext.length > 2400))) throw new Error("Invalid or unauthorized request");
+    if (request.artifact !== undefined) {
+      const a = request.artifact;
+      if (!a || !uuid.test(a.sourceRunId ?? "") || !sha256Hex.test(a.digest ?? "") ||
+          !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || a.bytes >= 500000 || typeof a.patch !== "string" ||
+          Buffer.byteLength(a.patch, "utf8") !== a.bytes || sha256(Buffer.from(a.patch, "utf8")) !== a.digest) {
+        throw new Error("Approved upstream artifact failed digest or size validation");
+      }
+    }
     if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
       output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
       return;
@@ -281,6 +452,16 @@ async function run(dir, id) {
     await mkdir(workspace);
     command("tar",["-xf",archive,"-C",workspace]);
     await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
+    let handoffPatchName = "";
+    if (request.artifact) {
+      handoffPatchName = ".continuum-handoff-" + id.slice(0, 8) + ".patch";
+      if (!await exists(join(workspace, handoffPatchName))) {
+        await writeFile(join(workspace, handoffPatchName), request.artifact.patch, { mode: 0o600 });
+        await writeFile(join(baseline, handoffPatchName), request.artifact.patch, { mode: 0o600 });
+      } else {
+        handoffPatchName = "";
+      }
+    }
     const useLocalCli = runnerMode === "local-cli" && !!cli;
     let result, diff;
     if (useLocalCli) {
@@ -318,6 +499,10 @@ async function run(dir, id) {
         clearInterval(check);
       }
       await assertNoEscapingSymlinks(workspace);
+      if (handoffPatchName) {
+        await rm(join(workspace, handoffPatchName), { force: true });
+        await rm(join(baseline, handoffPatchName), { force: true });
+      }
       await log("diff_ready");
       diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
     } else {
@@ -373,6 +558,10 @@ async function run(dir, id) {
         if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
       } finally { clearInterval(check); }
       // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
+      if (handoffPatchName) {
+        await rm(join(workspace, handoffPatchName), { force: true });
+        await rm(join(baseline, handoffPatchName), { force: true });
+      }
       await log("diff_ready");
       diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
         "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
@@ -384,8 +573,11 @@ async function run(dir, id) {
       return path==="/dev/null"?[]:[path];
     }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
     await log("report_ready");
-    output = {status:"observed",result:{...result,base,files,diff:diff!==null&&diff.length<500000?diff:undefined,
-      patchUnavailable:diff===null||diff.length>=500000?patchSizeMessage:undefined,
+    const safeDiff = diff !== null && diff.length < 500000 ? diff : undefined;
+    const omittedReason = diff === null || diff.length >= 500000 ? patchSizeMessage : undefined;
+    output = {status:"observed",result:{...result,base,files,diff:safeDiff,
+      patchUnavailable:omittedReason,
+      artifact:artifactManifest(id, p.repository, base, files, diff, omittedReason),
       verification:p.intent === "coding" ? "Changes independently checked. Issue resolution and test results require review." : "Read-only report produced."}};
   } catch (error) {
     await log("error").catch(() => {});

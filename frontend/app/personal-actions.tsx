@@ -214,7 +214,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
 }
 
 function StepFields({id,tool,initial}:{id:number;tool:string;initial?:Action}) {
-  const values:Record<string,string|undefined>={...initial, file:undefined, minutes:undefined,
+  const values:Record<string,string|undefined>={...initial, file:undefined, minutes:undefined, artifactBytes:undefined, artifactFiles:undefined,
     path:initial?.file?.path,destination:initial?.file?.destination,attendees:initial?.attendees?.join(", "),
     title:tool==="email.draft"?initial?.subject:initial?.title};
   const input=(title:string,name:string,placeholder?:string,required=false)=><Field title={title}><Input name={id+"-"+name} defaultValue={values[name]} placeholder={placeholder} required={required}/></Field>;

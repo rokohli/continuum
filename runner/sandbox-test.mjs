@@ -1,10 +1,10 @@
 // Local smoke test with synthetic provider output. No model API is called.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
 const dir = await mkdtemp(join(tmpdir(),"continuum-sandbox-test-"));
@@ -98,8 +98,16 @@ try{
     assert.equal(outcome.result.usage.totalTokens,agent==="claude"?71:57);
     assert.equal(outcome.result.usage.costUSD,null);
     assert.equal(outcome.result.summary,agent+" synthetic report");
-    if(intent==="coding")assert.match(outcome.result.diff,/\+after/);
-    else assert.equal(outcome.result.diff,"");
+    if(intent==="coding"){
+      assert.match(outcome.result.diff,/\+after/);
+      assert.equal(outcome.result.artifact?.status,"ready");
+      assert.equal(outcome.result.artifact?.bytes,Buffer.byteLength(outcome.result.diff,"utf8"));
+      assert.equal(outcome.result.artifact?.digest,createHash("sha256").update(outcome.result.diff,"utf8").digest("hex"));
+      assert.deepEqual(outcome.result.artifact?.files,["sample.txt"]);
+    } else {
+      assert.equal(outcome.result.diff,"");
+      assert.equal(outcome.result.artifact?.status,"none");
+    }
     assert.equal(await readFile(join(repo,"sample.txt"),"utf8"),"newer HEAD\n");
   }
   for (const prompt of ["oversized file","verification overflow","oversized encoded receipt"]) {
@@ -107,14 +115,69 @@ try{
     assert.equal(outcome.status,"observed",JSON.stringify(outcome));
     assert.equal(outcome.result.diff,undefined);
     assert.match(outcome.result.patchUnavailable,/complete patch exceeds/);
+    assert.equal(outcome.result.artifact?.status,"omitted");
+    assert.equal(outcome.result.artifact?.digest,undefined);
     assert.ok(Buffer.byteLength(JSON.stringify(outcome))<=1<<20);
   }
   const binary=await request({agent:"codex",intent:"coding",base,model:"fixture",prompt:"binary file"});
   assert.equal(binary.status,"observed",JSON.stringify(binary));
   assert.match(binary.result.diff,/GIT binary patch/);
+  assert.equal(binary.result.artifact?.status,"ready");
   const binaryPatch=join(dir,"verified.patch");
   await writeFile(binaryPatch,binary.result.diff);
   command("git",["-C",otherRepo,"apply","--check","-p2",binaryPatch]);
+
+  // Verified artifact handoff & patch integration checks.
+  const enqueueRaw = async body => {
+    const id=randomUUID(),run=join(spool,id);
+    await mkdir(run,{recursive:true});
+    await writeFile(join(run,"request.json"),JSON.stringify({id,deadline:new Date(Date.now()+60_000),...body}));
+    return finish(run);
+  };
+  const codingOutcome = await request({agent:"codex",intent:"coding",base,model:"fixture"});
+  const tamperedDownstream = await enqueueRaw({
+    action:{repository:"test/project",prompt:"Consume upstream",agent:"codex",intent:"review",base,model:"fixture"},
+    artifact:{sourceRunId:codingOutcome.result.artifact.runId,digest:"0".repeat(64),bytes:codingOutcome.result.artifact.bytes,patch:codingOutcome.result.diff},
+  });
+  assert.equal(tamperedDownstream.status,"failed");
+  assert.match(tamperedDownstream.result.error,/digest or size validation/);
+  const verifiedDownstream = await enqueueRaw({
+    action:{repository:"test/project",prompt:"Consume upstream",agent:"codex",intent:"review",base,model:"fixture"},
+    artifact:{sourceRunId:codingOutcome.result.artifact.runId,digest:codingOutcome.result.artifact.digest,bytes:codingOutcome.result.artifact.bytes,patch:codingOutcome.result.diff},
+  });
+  assert.equal(verifiedDownstream.status,"observed",JSON.stringify(verifiedDownstream));
+  assert.equal(verifiedDownstream.result.diff,"");
+  // Tampered apply digest refused without modifying checkout.
+  const tamperedApply = await enqueueRaw({
+    kind:"apply",
+    action:{repository:"test/other",base,sourceRunId:codingOutcome.result.artifact.runId,artifactDigest:"0".repeat(64),artifactBytes:codingOutcome.result.artifact.bytes,artifactFiles:["sample.txt"]},
+    patch:codingOutcome.result.diff,
+  });
+  assert.equal(tamperedApply.status,"failed");
+  // Drifted base commit on test/project refuses apply without modifying checkout.
+  const driftedApply = await enqueueRaw({
+    kind:"apply",
+    action:{repository:"test/project",base,sourceRunId:codingOutcome.result.artifact.runId,artifactDigest:codingOutcome.result.artifact.digest,artifactBytes:codingOutcome.result.artifact.bytes,artifactFiles:["sample.txt"]},
+    patch:codingOutcome.result.diff,
+  });
+  assert.equal(driftedApply.status,"failed");
+  assert.match(driftedApply.result.error,/HEAD drifted/);
+  // Apply coding patch to matching clean otherRepo, then check conflict blocks second apply.
+  const applied = await enqueueRaw({
+    kind:"apply",
+    action:{repository:"test/other",base,sourceRunId:codingOutcome.result.artifact.runId,artifactDigest:codingOutcome.result.artifact.digest,artifactBytes:codingOutcome.result.artifact.bytes,artifactFiles:["sample.txt"]},
+    patch:codingOutcome.result.diff,
+  });
+  assert.equal(applied.status,"verified",JSON.stringify(applied));
+  assert.equal(applied.result.diffVerified,true);
+  assert.equal(await readFile(join(otherRepo,"sample.txt"),"utf8"),"after\n");
+  const conflictApply = await enqueueRaw({
+    kind:"apply",
+    action:{repository:"test/other",base,sourceRunId:binary.result.artifact.runId,artifactDigest:binary.result.artifact.digest,artifactBytes:binary.result.artifact.bytes,artifactFiles:["image.bin"]},
+    patch:binary.result.diff,
+  });
+  assert.equal(conflictApply.status,"failed");
+  assert.match(conflictApply.result.error,/uncommitted changes/);
   assert.equal((await request({agent:"codex",intent:"review"})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base,model:"changed-model"})).status,"failed");

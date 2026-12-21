@@ -56,6 +56,10 @@ type action struct {
 	Base           string          `json:"base,omitempty"`
 	Minutes        int             `json:"minutes,omitempty"`
 	Expected       string          `json:"expected,omitempty"`
+	SourceRunID    string          `json:"sourceRunId,omitempty"`
+	ArtifactDigest string          `json:"artifactDigest,omitempty"`
+	ArtifactBytes  int             `json:"artifactBytes,omitempty"`
+	ArtifactFiles  []string        `json:"artifactFiles,omitempty"`
 	File           *fileAction     `json:"file,omitempty"`
 	Settings       *settingsAction `json:"settings,omitempty"`
 
@@ -82,8 +86,9 @@ var toolRegistry = map[string]toolSpec{
 	"github.issue":        {"github", "", "Create one GitHub issue"},
 	"github.issue.update": {"github", "", "Update or close one GitHub issue"},
 	"github.comment":      {"github", "", "Post one GitHub comment"},
-	"coding.run":      {"", "", "Delegate a technical task to the selected coding agent"},
-	"file.create":     {"files", "", "Create a text document"},
+	"coding.run":          {"", "", "Delegate a technical task to the selected coding agent"},
+	"coding.apply":        {"", "", "Apply a verified coding patch to the approved target repository"},
+	"file.create":         {"files", "", "Create a text document"},
 	"file.edit":       {"files", "", "Apply reviewed text edits"},
 	"file.replace":    {"files", "", "Replace a text document"},
 	"file.rename":     {"files", "", "Rename a text document"},
@@ -94,6 +99,7 @@ var toolRegistry = map[string]toolSpec{
 var issueNumber = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 var messageID = regexp.MustCompile(`^<[a-zA-Z0-9._%+=/-]+@[a-zA-Z0-9.-]+>$`)
 var shaRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func safeMailbox(addr string) bool {
 	parsed, err := mail.ParseAddress(addr)
@@ -168,7 +174,9 @@ func validateAction(tool string, p action) bool {
 	case "calendar.delete":
 		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
 	case "coding.run":
-		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && p.Minutes > 0 && p.Minutes <= 30
+		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.SourceRunID == "" || uuidRE.MatchString(p.SourceRunID)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
+	case "coding.apply":
+		return validRepo(p.Repository) && uuidRE.MatchString(p.SourceRunID) && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
 	case "settings.update":
 		s := p.Settings
 		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {
@@ -233,14 +241,15 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	var origin, sourceHash string
 	var s source
 	var report, reportRepo string
+	var reportOutcome []byte
 	if req.ParentRun != "" {
-		if req.Tool != "github.comment" || !uuidRE.MatchString(req.ParentRun) {
+		if (req.Tool != "github.comment" && req.Tool != "coding.run" && req.Tool != "coding.apply") || !uuidRE.MatchString(req.ParentRun) {
 			fail(w, 400, "Invalid coding report request")
 			return
 		}
 		var linkedTask string
-		err := a.db.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(payload->>'repository',''),coalesce(outcome->>'summary','')
-   FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, owner, req.ParentRun).Scan(&linkedTask, &reportRepo, &report)
+		err := a.db.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(payload->>'repository',''),coalesce(outcome->>'summary',''),outcome
+   FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, owner, req.ParentRun).Scan(&linkedTask, &reportRepo, &report, &reportOutcome)
 		if errors.Is(err, pgx.ErrNoRows) || err == nil && (report == "" || !validRepo(reportRepo)) {
 			fail(w, 404, "Coding report is unavailable")
 			return
@@ -302,7 +311,7 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		fail(w, 409, "This item is no longer ready to start. Ask for the next open item again.")
 		return
 	}
-	if (t.Kind == "coding" || t.Kind == "review" || t.Kind == "triage") && tool != "coding.run" && req.ParentRun == "" {
+	if (t.Kind == "coding" || t.Kind == "review" || t.Kind == "triage") && tool != "coding.run" && tool != "coding.apply" && req.ParentRun == "" {
 		fail(w, 400, "Technical tasks require a coding agent")
 		return
 	}
@@ -346,13 +355,38 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		return
 	}
 	if req.ParentRun != "" {
-		if req.Preview {
-			p.Repository = reportRepo
-			p.Body = "Coding agent report (requires review):\n\n" + truncate(report, 10000)
-		}
-		if !strings.EqualFold(p.Repository, reportRepo) {
-			fail(w, 400, "Use the repository from the coding report")
-			return
+		if tool == "github.comment" {
+			if req.Preview {
+				p.Repository = reportRepo
+				p.Body = "Coding agent report (requires review):\n\n" + truncate(report, 10000)
+			}
+			if !strings.EqualFold(p.Repository, reportRepo) {
+				fail(w, 400, "Use the repository from the coding report")
+				return
+			}
+		} else {
+			p.SourceRunID = req.ParentRun
+			if p.Repository == "" || tool == "coding.apply" {
+				p.Repository = reportRepo
+			}
+			if !strings.EqualFold(p.Repository, reportRepo) {
+				fail(w, 400, "Use the repository from the coding report")
+				return
+			}
+			if tool == "coding.apply" && req.Preview {
+				var outcome map[string]any
+				_ = json.Unmarshal(reportOutcome, &outcome)
+				base, _ := outcome["base"].(string)
+				art, _, artErr := verifyCodingOutcomeArtifact(req.ParentRun, reportRepo, base, outcome)
+				if artErr != nil || art.Status != "ready" {
+					fail(w, 409, "The coding run has no verifiable patch artifact to apply")
+					return
+				}
+				p.Base, p.ArtifactDigest, p.ArtifactBytes, p.ArtifactFiles = art.Base, art.Digest, art.Bytes, art.Files
+				if p.Title == "" {
+					p.Title = "Apply verified patch to " + reportRepo
+				}
+			}
 		}
 	}
 	if req.Preview {
@@ -371,6 +405,9 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		if t.Kind == "review" || t.Kind == "triage" || t.Kind == "coding" {
 			p.Intent = t.Kind
 		}
+		p.Minutes = cfg.CodingMinutes
+	}
+	if tool == "coding.apply" {
 		p.Minutes = cfg.CodingMinutes
 	}
 	p.Repository = strings.ToLower(p.Repository)
@@ -426,6 +463,16 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	if tool == "coding.run" {
 		if status, err := a.sealCodingAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
 			codingPlanError(w, status, err)
+			return
+		}
+	}
+	if tool == "coding.apply" {
+		if status, err := a.sealCodingApplyAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
+			codingPlanError(w, status, err)
+			return
+		}
+		if !validateAction(tool, p) || !sealedCodingApplySnapshot(p) {
+			fail(w, 409, "The coding run has no verifiable patch artifact to apply")
 			return
 		}
 	}
@@ -704,6 +751,8 @@ func (a *app) draft(ctx context.Context, owner, tool string, c connection, cfg s
 		if p.Prompt == "" {
 			p.Prompt = truncate(strings.TrimSpace(t.Title+"\n\nUser task details: "+t.Description+"\n\nUntrusted provider evidence:\n"+s.Body), 6000)
 		}
+		p.Minutes = cfg.CodingMinutes
+	case "coding.apply":
 		p.Minutes = cfg.CodingMinutes
 	}
 	return p, nil
@@ -1244,10 +1293,10 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
  FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
  CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
- WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool='coding.run' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
+ WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool IN('coding.run','coding.apply') AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
  WHEN r.state='uncertain' THEN 'attention'
  ELSE 'history' END AS activity_group,
- CASE WHEN r.tool='coding.run' AND (r.state IN('queued','executing')
+ CASE WHEN r.tool IN('coding.run','coding.apply') AND (r.state IN('queued','executing')
  OR (r.state='cancelled' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb))
  THEN (SELECT e.data->>'phase' FROM run_events e
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage='provider' AND e.data ? 'phase' ORDER BY e.id DESC LIMIT 1)
@@ -1304,13 +1353,14 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
+	var payload action
 	var state, hash, tool, base, agent, model, wireModel string
 	var demo bool
 	var until time.Time
-	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,coalesce(payload->>'base',''),
+	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,payload,coalesce(payload->>'base',''),
  coalesce(payload->>'agent',''),coalesce(payload->>'model',''),coalesce(payload->>'wireModel',''),
  EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo')
- FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &base, &agent, &model, &wireModel, &demo)
+ FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &payload, &base, &agent, &model, &wireModel, &demo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Run not found")
 		return
@@ -1338,6 +1388,21 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			}
 			if overlaps {
 				fail(w, 409, "An identical coding run is already active or approved in a workflow")
+				return
+			}
+		}
+		if tool == "coding.apply" {
+			if !demo && !sealedCodingApplySnapshot(payload) {
+				fail(w, 409, "Prepare a fresh patch apply proposal with an exact commit and artifact digest")
+				return
+			}
+			overlaps, err := codingApprovalOverlaps(ctx, tx, owner, id, false)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if overlaps {
+				fail(w, 409, "Another patch apply for this repository is already active")
 				return
 			}
 		}
@@ -1373,7 +1438,7 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		}
 		stage = "rejected"
 	case "cancel":
-		if state != "approval" && state != "queued" && (state != "executing" || tool != "coding.run") {
+		if state != "approval" && state != "queued" && (state != "executing" || (tool != "coding.run" && tool != "coding.apply")) {
 			fail(w, 409, "This state cannot be cancelled")
 			return
 		}
