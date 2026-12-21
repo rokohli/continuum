@@ -323,8 +323,8 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
 			return err
 		}
 	}
-	// Stable provider IDs and normalized email addresses are used for entity identity.
-	if _, err = tx.Exec(ctx, `DELETE FROM source_entities WHERE owner=$1 AND source=$2`, owner, id); err != nil {
+	// Stable provider IDs and normalized email addresses are used for entity identity; manual overrides remain intact.
+	if _, err = tx.Exec(ctx, `DELETE FROM source_entities WHERE owner=$1 AND source=$2 AND relationship NOT IN('confirmed','excluded')`, owner, id); err != nil {
 		return err
 	}
 	for _, p := range append(append([]string{}, s.Meta.People...), s.Meta.Repository, s.Meta.Calendar) {
@@ -619,6 +619,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 			start = end.AddDate(0, -1, 0)
 		}
 		from, to = &start, &end
+	}
+	if err = disambiguateScopeByWindow(ctx, a.db, owner, &scope, from, to); err != nil {
+		internal(w, err)
+		return
 	}
 	if p.Provider == "" && !sourceComparison.MatchString(question) {
 		hasChatGPT := strings.Contains(question, "chatgpt")

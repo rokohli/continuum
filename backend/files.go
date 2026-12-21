@@ -543,13 +543,20 @@ func indexFileSections(ctx context.Context, ext, fileType, name string, raw []by
 	var projectFacts []projectFactAt
 	if fileType == "markdown" {
 		note = readFileNote(body)
-		if note != nil && len(note.Properties["project"]) == 1 {
-			label := note.Properties["project"][0]
-			if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
-				project = label
-				if modes := note.Properties["project_memory"]; len(modes) == 1 && (modes[0] == "decisions" || modes[0] == "backlog") {
-					projectNote = modes[0]
-					projectFacts = projectNoteFacts(body, project, projectNote)
+		if note != nil {
+			if len(note.Properties["project"]) == 1 {
+				label := note.Properties["project"][0]
+				if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
+					project = label
+					if modes := note.Properties["project_memory"]; len(modes) == 1 && (modes[0] == "decisions" || modes[0] == "backlog") {
+						projectNote = modes[0]
+						projectFacts = projectNoteFacts(body, project, projectNote)
+					}
+				}
+			} else if len(note.Properties["project"]) == 0 && len(note.Properties["repository"]) == 1 {
+				label := note.Properties["repository"][0]
+				if validRepo(label) && (project == "" || strings.EqualFold(project, label)) {
+					project = label
 				}
 			}
 		}
