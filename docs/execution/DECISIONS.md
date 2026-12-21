@@ -1,3 +1,8 @@
+---
+project: rokohli/continuum
+project_memory: decisions
+---
+
 # Execution decisions
 
 - Keep Home and Prepare on the existing Personal Actions engine. Review seals bind exact payloads and ordered steps. Fresh or revised proposals need their own approval.
