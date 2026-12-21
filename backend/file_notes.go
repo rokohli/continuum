@@ -30,8 +30,9 @@ type projectFactAt struct {
 func projectNoteFacts(body, project, mode string) []projectFactAt {
 	var facts []projectFactAt
 	add := func(offset int, kind, quote, state string) {
+		quote = truncate(quote, 1000)
 		facts = append(facts, projectFactAt{offset, importFact{
-			Type: kind, Quote: truncate(quote, 1000), Project: project, State: state,
+			Type: kind, Quote: quote, Project: project, Topic: importFactTopic(kind, quote), State: state,
 		}})
 	}
 	_, content := noteFrontmatter(body)

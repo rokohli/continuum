@@ -35,6 +35,13 @@ var nonDecision = regexp.MustCompile(`(?i)\b(?:never|not|might|maybe|if|hypothet
 
 var tentativeFileTask = regexp.MustCompile(`(?i)^(?:(?:todo|next step|planned work):\s*)?(?:open question:|consider\b|evaluate whether\b|(?:we|i) (?:might|could|should)\b)|\b(?:tentative|hypothetical|was rejected|was superseded)\b`)
 
+func importFactTopic(kind, quote string) string {
+	if kind == "decision" && databaseTopic.MatchString(quote) {
+		return "database"
+	}
+	return ""
+}
+
 func importDecisionState(role, quote string) string {
 	quote = summaryDate.ReplaceAllString(quote, "")
 	if role == "assistant" || !committedDecision.MatchString(quote) || nonDecision.MatchString(quote) {
@@ -115,9 +122,7 @@ func ruleImportFacts(role, body, context string) []importFact {
 		default:
 			continue
 		}
-		if f.Type == "decision" && databaseTopic.MatchString(quote) {
-			f.Topic = "database"
-		}
+		f.Topic = importFactTopic(f.Type, quote)
 		facts = append(facts, f)
 		if len(facts) == 12 {
 			break
@@ -176,11 +181,7 @@ func cleanImportFacts(raw string, role, body, context string) ([]importFact, err
 		} else {
 			f.State = ""
 		}
-		if f.Type == "decision" && databaseTopic.MatchString(f.Quote) {
-			f.Topic = "database"
-		} else {
-			f.Topic = ""
-		}
+		f.Topic = importFactTopic(f.Type, f.Quote)
 		facts = append(facts, f)
 		seen[key] = true
 	}

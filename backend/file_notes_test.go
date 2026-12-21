@@ -66,6 +66,38 @@ func TestProjectNotesSurfaceCitedDecisionsAndBacklog(t *testing.T) {
 	}
 }
 
+func TestProjectDecisionNotesPreserveDatabaseConflicts(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	folder := "/Users/test/Continuum"
+	postgres := "We decided to use PostgreSQL for Atlas."
+	mysql := "We decided to use MySQL for Atlas."
+	body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n# Decisions\n" +
+		"- " + postgres + "\n- " + mysql + "\n"
+	owner.call("POST", "connections/files/host-sync", map[string]any{
+		"folders": []string{folder},
+		"files": []map[string]string{
+			{"path": folder + "/Decisions.md", "contentBase64": base64.StdEncoding.EncodeToString([]byte(body))},
+		},
+	}, 200, nil)
+
+	var queue []struct{ ID, Resolution string }
+	owner.call("GET", "memory?view=review", nil, 200, &queue)
+	if len(queue) != 1 || queue[0].Resolution != "needs_review" {
+		t.Fatalf("expected one database decision conflict, got %+v", queue)
+	}
+
+	var choices []competingDecision
+	owner.call("GET", "memory/"+queue[0].ID+"/resolution", nil, 200, &choices)
+	if len(choices) != 2 || choices[0].Source == "" || choices[0].Source != choices[1].Source {
+		t.Fatalf("expected both decisions linked to the note, got %+v", choices)
+	}
+	statements := []string{choices[0].Statement, choices[1].Statement}
+	if !slices.Contains(statements, postgres) || !slices.Contains(statements, mysql) {
+		t.Fatalf("unexpected decision choices: %+v", choices)
+	}
+}
+
 func TestFileNotePropertiesAndReferences(t *testing.T) {
 	body := "---\r\nproject: Atlas\r\ntags: [design, implementation]\r\nrelated: '[[Project Log#Recent]]'\r\n---\r\n" +
 		"See [[Decisions/Launch|launch plan]] and ![[media/Sketch.png]].\n" +
