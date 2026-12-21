@@ -123,6 +123,8 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
         {review.state==="expired"&&<p>Approval expired. Prepare a fresh proposal to review current details.</p>}
         {!chat&&review.state==="completed"&&<p>Every required change was verified.</p>}
+        {codingReview&&review.state==="awaiting_approval"&&review.steps.length>1&&
+          <p>Each step starts after the previous step returns a matching report. Each uses its own reviewed code version and inputs.</p>}
         {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
           {label(uncertain.tool)} still needs to be checked.</p>}

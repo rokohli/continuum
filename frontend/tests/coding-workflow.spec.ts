@@ -54,6 +54,58 @@ test("reviews the exact steps of a coding workflow before approval", async ({ pa
   }
 });
 
+test("Home reviews an ordered coding proposal and displays the resulting reports", async ({ page }) => {
+  const id = "af603fee-4566-4dd8-83f1-1c9003c489fd";
+  const endpoint = "/api/workflows/" + id;
+  const goal = "Review parser coverage, then review the documentation examples";
+  const approval = { hash: "reviewed-coding-plan", version: 1 };
+  const steps = [
+    { repository: "fixture/parser", agent: "codex", base: "1".repeat(40), summary: "Parser findings" },
+    { repository: "fixture/docs", agent: "claude", base: "2".repeat(40), summary: "Documentation findings" },
+  ];
+  let approved = false;
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return route.fulfill({ json: { id: "fixture-owner", email: "coding@example.test" } });
+    if (path === "/api/assistant/turn") {
+      expect(route.request().postDataJSON().message).toBe(goal);
+      return route.fulfill({ json: { workflow: id, turnId: 1, answer: "I prepared this for your review." } });
+    }
+    if (path === endpoint + "/approve") {
+      expect(route.request().postDataJSON()).toEqual(approval);
+      approved = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint) return route.fulfill({ json: {
+      id, goal, version: approval.version, plan_hash: approval.hash, completion: "coding_reports",
+      state: approved ? "reports_ready" : "awaiting_approval", evidence: {},
+      steps: steps.map(({ summary, ...payload }, i) => ({
+        id: String(i), workflow_step: i + 1, tool: "coding.run", state: approved ? "observed" : "approval",
+        payload: { ...payload, model: "fixture-" + payload.agent, intent: "review" },
+        outcome: approved ? { summary } : {},
+      })),
+    } });
+    return route.fulfill({ json: path === "/api/overview" ? { hasSources: true } : path === "/api/proactive/briefing" ? { suggestions: [] } : [] });
+  });
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill(goal);
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const review = page.getByRole("article", { name: "Action review" });
+  await expect(review.getByText("Each step starts after the previous step returns a matching report.", { exact: false })).toBeVisible();
+  const reviewedSteps = review.getByRole("listitem");
+  await expect(reviewedSteps.nth(0)).toContainText("fixture/parser");
+  await expect(reviewedSteps.nth(1)).toContainText("fixture/docs");
+  await reviewedSteps.nth(1).getByText("Exact action details").click();
+  await expect(reviewedSteps.nth(1)).toContainText(steps[1].base);
+  await expect(reviewedSteps.nth(1)).toContainText("fixture-claude");
+  expect(approved).toBe(false);
+  await review.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(review.getByRole("status")).toHaveText("Reports ready");
+  await expect(reviewedSteps.nth(0)).toContainText(steps[0].summary);
+  await expect(reviewedSteps.nth(1)).toContainText(steps[1].summary);
+  await expect(review.getByText("Review any suggested changes before applying them.", { exact: false })).toBeVisible();
+});
+
 test("active coding runs show live milestones and keep technical details collapsed", async ({page})=>{
   const id="4a77eb93-5a28-4c37-b804-124dda348c5e";
   const run={
