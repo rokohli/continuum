@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,15 +23,17 @@ var noteComment = regexp.MustCompile(`(?s)<!--.*?-->|%%.*?%%`)
 var noteCodeSpan = regexp.MustCompile("`+[^`]*`+")
 
 type projectFactAt struct {
-	offset int
-	fact   importFact
+	start, end int
+	fact       importFact
 }
 
 // Project notes opt in to a document structure. Parse the whole document before splitting it into cited sections.
 func projectNoteFacts(body, project, mode string) []projectFactAt {
 	var facts []projectFactAt
-	add := func(offset int, kind, quote string) {
-		quote = truncate(quote, 1000)
+	add := func(start int, kind, prefix, evidence string) {
+		const limit = 1000
+		evidence = truncate(evidence, max(0, limit-len([]rune(prefix))))
+		quote := truncate(prefix+evidence, limit)
 		state := ""
 		if kind == "decision" {
 			state = "approved"
@@ -38,7 +41,7 @@ func projectNoteFacts(body, project, mode string) []projectFactAt {
 				state = "replacement"
 			}
 		}
-		facts = append(facts, projectFactAt{offset, importFact{
+		facts = append(facts, projectFactAt{start, start + len(evidence), importFact{
 			Type: kind, Quote: quote, Project: project, Topic: importFactTopic(kind, quote), State: state,
 		}})
 	}
@@ -80,31 +83,59 @@ func projectNoteFacts(body, project, mode string) []projectFactAt {
 		switch mode {
 		case "decisions":
 			if decisionSection && strings.HasPrefix(raw, "- ") {
-				add(start, "decision", strings.TrimPrefix(line, "- "))
+				add(start+len("- "), "decision", "", strings.TrimPrefix(line, "- "))
 			}
 		case "backlog":
 			if strings.HasPrefix(raw, "- ") {
-				item, open := strings.CutPrefix(line, "- [ ] ")
+				const checkbox = "- [ ] "
+				item, open := strings.CutPrefix(line, checkbox)
 				title, status, _ := strings.Cut(item, " — ")
 				title = strings.Trim(title, "* ")
 				blockedTitle = ""
 				if open && title != "" {
-					add(start, "backlog_item", title)
+					add(start+len(checkbox)+strings.Index(item, title), "backlog_item", "", title)
 					if strings.HasPrefix(status, "Blocked /") {
 						blockedTitle = title
 					}
 				}
 			}
 			if blockedTitle != "" {
-				detail, found := strings.CutPrefix(line, "- **Dependencies/blockers:** ")
+				const detailPrefix = "- **Dependencies/blockers:** "
+				detail, found := strings.CutPrefix(line, detailPrefix)
 				if found && detail != "" {
-					add(start, "project", "Blocker: "+blockedTitle+" — "+detail)
+					indent := len(raw) - len(strings.TrimLeftFunc(raw, unicode.IsSpace))
+					add(start+indent+len(detailPrefix), "project", "Blocker: "+blockedTitle+" — ", detail)
 					blockedTitle = ""
 				}
 			}
 		}
 	}
 	return facts
+}
+
+// Move a section boundary past any excerpt that would otherwise straddle it.
+func splitProjectNoteSections(body string, facts []projectFactAt, size int) []string {
+	chunks := splitSourceText(body, size)
+	if len(facts) == 0 || len(chunks) == 1 {
+		return chunks
+	}
+	sections := make([]string, 0, len(chunks))
+	start, boundary := 0, 0
+	for _, chunk := range chunks {
+		boundary += len(chunk)
+		for len(facts) > 0 && facts[0].end <= boundary {
+			facts = facts[1:]
+		}
+		end := boundary
+		if len(facts) > 0 && facts[0].start < end {
+			end = facts[0].end
+		}
+		if end > start {
+			sections = append(sections, body[start:end])
+			start = end
+		}
+	}
+	return sections
 }
 
 func readFileNote(body string) *fileNote {

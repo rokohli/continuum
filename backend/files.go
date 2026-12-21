@@ -560,14 +560,14 @@ func indexFileSections(ctx context.Context, ext, fileType, name string, raw []by
 			continue
 		}
 		offset := 0
-		for _, chunk := range splitSourceText(text, 2000) {
+		for _, chunk := range splitProjectNoteSections(text, projectFacts, 2000) {
 			*sections++
 			if *sections > maxFileSections {
 				return nil, "", false, errors.New("The folder exceeds 2,500 text sections. Select a narrower folder.")
 			}
 			meta := metadata{FilePath: name, FileSection: part + 1, FileProject: project, FileType: fileType, FileHash: hash, FileStart: offset, FileEnd: offset + len(chunk)}
 			meta.ProjectNote = projectNote
-			for len(projectFacts) > 0 && projectFacts[0].offset < meta.FileEnd {
+			for len(projectFacts) > 0 && projectFacts[0].start < meta.FileEnd {
 				meta.ProjectFacts = append(meta.ProjectFacts, projectFacts[0].fact)
 				projectFacts = projectFacts[1:]
 			}

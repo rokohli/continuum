@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProjectNotesSurfaceCitedDecisionsAndBacklog(t *testing.T) {
@@ -120,6 +121,33 @@ func TestProjectDecisionNotesPreserveDatabaseResolution(t *testing.T) {
 	owner.call("GET", "projects/"+project+"?view=current-decisions", nil, 200, &timeline)
 	if len(timeline.Events) != 1 || timeline.Events[0].Statement != replacement {
 		t.Fatalf("expected only the migration in current decisions, got %+v", timeline.Events)
+	}
+}
+
+func TestProjectNoteCitationsContainTheCompleteDecision(t *testing.T) {
+	decision := "Use the existing rollout process. " + strings.Repeat("Check café status. ", 43) +
+		"Roll back if the replica falls behind."
+	body := "---\nproject: example/atlas\nproject_memory: decisions\n---\n" +
+		strings.Repeat("é", 1300) + "\n# Decisions\n- " + decision + "\n" + strings.Repeat("Next. ", 600)
+	sections := 0
+	sources, _, _, err := indexFileSections(t.Context(), ".md", "markdown", "Decisions.md", []byte(body),
+		time.Time{}, "hash", "checkpoint", 0, &sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rebuilt strings.Builder
+	citations := 0
+	for _, source := range sources {
+		rebuilt.WriteString(source.Body)
+		for _, fact := range source.Meta.ProjectFacts {
+			if fact.Quote != decision || !strings.Contains(source.Body, fact.Quote) {
+				t.Fatalf("section %d does not contain the stored decision excerpt", source.Meta.FileSection)
+			}
+			citations++
+		}
+	}
+	if citations != 1 || rebuilt.String() != body {
+		t.Fatalf("expected one complete citation and the original file text, got %d citations", citations)
 	}
 }
 
