@@ -7,3 +7,6 @@ playwright-report/
 test-results/
 continuum-api
 .continuum/
+
+__pycache__/
+compose.files-local.yaml
