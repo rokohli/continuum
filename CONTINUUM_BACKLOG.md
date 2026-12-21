@@ -1,3 +1,8 @@
+---
+project: rokohli/continuum
+project_memory: backlog
+---
+
 # Continuum — Remaining Development Backlog
 
 **Audit:** 2026-12-07 (reconciled 2026-12-19) · **Repository:** [rokohli/continuum](https://github.com/rokohli/continuum) · **Baseline:** [`8b8b1a8`](https://github.com/rokohli/continuum/commit/8b8b1a8) (migrations 001–030)
@@ -29,6 +34,7 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **December 9 evidence:** Local `main`, `origin/main` and public main agreed on `b26dbc3`. [Exact baseline CI](https://github.com/rokohli/continuum/actions/runs/47789593969) finished green. Installed API reported ready on 026. Image IDs lacked source commit labels. A disposable 023 dump restored, advanced to 026 and preserved its seeded account; the original fixture stayed on 023. A restore of actual owner data and a release/rollback rehearsal remain gated.
   - **Release acceptance follow-up:** Candidate `f52e94a` built through the production Dockerfiles. Installed API and worker binaries were byte-identical to a clean `b26dbc3` rebuild, and all nine installed static web chunks matched that rebuild. Installed schema is 026. A checksummed synthetic 026 restore, fresh candidate startup, authenticated Home and MCP reads, exact approval and worker verification, and an installed API-image rollback all passed in an isolated stack. This rehearsal predates the schema 027 merge. The owner-data restore and rollout require authorization.
   - **Merged candidate evidence:** Restored a checksummed synthetic schema 026 backup and upgraded it to 027 with the seeded account and Home turn intact. The installed API was ready on 026. The owner-data restore, rollout and rollback rehearsal remain open.
+  - **December 20 installed rollout:** The local candidate based on `1996bc8` was built and installed. A checksummed owner backup restored on schema 026 and upgraded to 030 with account, source, Home turn, agent grant, and monitor counts preserved. The installed services were stopped for the final pre-migration backup. The installed API and web reported ready, and the worker synced the project folder. Rollback across the schema change was rehearsed by restoring 026 into a separate database and starting the previous API. Installed acceptance for current main and separate runner acceptance remain open.
   - **Refs:** [`docs/execution/STATUS.md`](docs/execution/STATUS.md), [`backend/migrations`](backend/migrations), [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`compose.yaml`](compose.yaml)
 
 - [ ] **P0-02 · Seal hosted inference disclosure** — Partially implemented / Confirmed
@@ -209,7 +215,10 @@ North star: local-first persistent intelligence that turns one natural-language 
   - **Refs:** [`backend/import_format.go`](backend/import_format.go), [`backend/import_worker.go`](backend/import_worker.go), [`docs/imports.md`](docs/imports.md)
 
 - [ ] **P1-16 · Make project Memory genuinely useful (7B)** — Partially implemented / Confirmed
-  - **Remaining:** Existing multi-hop graph, zoom/pan, 12-edge paging, timeline, evidence and export remain. Validate owner-scale projects and complete objective/status/blocker/commitment views; improve temporal and observed/inferred cues only where missing, direct evidence navigation and filtering.
+  - **Project Memory:** [PR #24](https://github.com/rokohli/continuum/pull/24) merged the simplified overview, decision and blocker filters, independent open commitment paging, grouped file sources, and links to indexed excerpts and provider originals. Backend and browser CI passed on the reviewed head.
+  - **Large-project walkthrough:** Chromium passed at 1440×900 and 390×844 on a disposable PostgreSQL project with 680 linked sources, 85 current decisions, 80 proposals, 65 recorded blockers, and 184 commitments. Filters surfaced an older current decision, blocker, and commitment on the first results page. Closing evidence returned to the same item or task. A fresh overview request completed in 0.50 seconds in that fixture. Focused Go race tests, Go vet, TypeScript, and three Chromium regressions passed.
+  - **Installed self-indexing walkthrough:** On the schema 030 local rollout, the worker added 74 read-only file sections from `continuum-project` alongside the existing folder selections. The installed index held 292 active project sources, eight current decisions, four recorded blockers, and 52 unchecked backlog entries. Signed-in Chrome at both sizes opened the cited file sections for the Personal Actions decision, P1-06 blocker, and P1-16 entry. Closing the reader restored focus and kept the timeline filter. The simplified overview also showed indexed pull requests, agent follow-ups, and project threads under Work. Backlog entries were indexed as evidence without creating executable tasks.
+  - **Remaining:** Complete objective and recorded status coverage. Verify the ready-task path on the installed project with an owner-confirmed ready commitment.
   - **Dependencies/blockers:** P1-10/11; realistic corpus.
   - **Acceptance:** Owner finds decision, blocker, next task and original evidence without knowing filename; old open commitments remain visible; large project usable on mobile and desktop; no unsupported graph claims.
   - **Refs:** [`frontend/app/memory.tsx`](frontend/app/memory.tsx), [`backend/memory.go`](backend/memory.go), [`backend/project_review.go`](backend/project_review.go), [`docs/execution/PHASE_7B.md`](docs/execution/PHASE_7B.md)
@@ -487,7 +496,7 @@ The original audit used `b26dbc3` and migrations 001–026. On December 19, loca
 
 | ID | Implementation and outstanding dependencies |
 |---|---|
-| P0-01 | Main contains migrations 001–030 and passed baseline push CI. The last recorded installed schema is 026. Current installed-state identification, owner-data restore, upgrade and rollout remain open. |
+| P0-01 | The December 20 local rollout reached schema 030 after a checksummed owner-data restore. The previous API started against a separate schema 026 restore. Current main includes migration 031. Installed acceptance of current main and separate runner acceptance remain open. |
 | P0-02 | Merged Home and Memory use one-use exact payload review with dispatch rechecks. Local alias guards and intercepted-provider tests passed. Live hosted acceptance remains open. |
 | P0-03 | Migration 027 stores per-step daily reservations independently of history. Policy is rechecked at dispatch. Calendar deletion requires the sealed event and verification against the selected account. Live owner acceptance remains open. |
 | P0-04 | Disposable recovery is verified across provider and file process exits, result commit before job acknowledgement, lease expiry, uncertain outcomes, cancellation, scope changes, approval expiry and same-owner GitHub renames. Live provider acceptance remains gated. |
@@ -510,7 +519,7 @@ The original audit used `b26dbc3` and migrations 001–026. On December 19, loca
 | P1-13 | Live authenticated 2-session `codex exec` MCP E2E verified (`593553f`); live Claude Code CLI (`loggedIn: false`) and Cursor/Grok live CLI auth remain open. |
 | P1-14 | Settings Connections, recovery and host folder selection exist. Fresh onboarding and upstream revoke depend on P0-07. |
 | P1-15 | Import parsers and malformed-format fixtures exist; actual variants require owner-selected local archives. |
-| P1-16 | Graph, timeline, paging and export exist. Owner-scale navigation and better scope validation follow P1-10/11. |
+| P1-16 | PR #24 merged the simplified overview and grouped file evidence. Large disposable and installed local walkthroughs verified filtering and cited evidence. Objective and recorded status coverage and the installed ready-task path remain open. |
 | P1-17 | `aa05c02` simplified Home review and P1-03 added independently retained threads. Whole-product usability needs P1-14/16 and an owner walkthrough. |
 | P1-18 | Complete ([PR #19](https://github.com/rokohli/continuum/pull/19)). Hardware-aware Ollama selection, context compaction, bounded repair, usage telemetry and deterministic offline reads shipped. The recorded local benchmark was 8/8 on `qwen3:4b` and 3/8 on `qwen2.5:3b`, with an intercepted-hosted disclosure comparison. Live hosted acceptance stays under P0-02. |
 | P1-19 | Routing, overlap protection and provider adapters exist. Authenticated runs and matched quality/cost need P0-06 and named disposable repos. |
@@ -550,7 +559,7 @@ The original audit used `b26dbc3` and migrations 001–026. On December 19, loca
 
 **Active order.** Establish disposable baseline and CI evidence. Independently address hosted disclosure, exact approval limits, standalone recovery and scoped agent-memory privacy. Then run Home and Codex fixture journeys on the combined tree, including process separation. Live OAuth, release and owner-corpus checks remain separate gates. Lower-priority work outside the two cycle deliverables follows the dependency rows above in later cycles.
 
-**Continuation after integration.** P1-01–05, P1-12, P1-18 and P1-25 retain their prior acceptance evidence. P1-13 has live Codex MCP evidence, with other clients still gated on authentication. P0-01 release work needs installed-state and owner backup access. Live P0-02/03/04/05/07 need named authorized destinations or credentials. P0-06 has separate provider and Linux mount checks. P1-20 has disposable Home coding sequence evidence. Live calibration remains gated under P1-19. P1-16 needs representative project data and P1-06 needs healthy sync and owner labels.
+**Continuation after integration.** P1-01–05, P1-12, P1-18 and P1-25 retain their prior acceptance evidence. P1-13 has live Codex MCP evidence, with other clients still gated on authentication. P0-01 still needs installed acceptance of current main and runner verification. Live P0-02/03/04/05/07 need named authorized destinations or credentials. P0-06 has separate provider and Linux mount checks. P1-20 has disposable Home coding sequence evidence. Live calibration remains gated under P1-19. P1-16 still needs objective and status coverage and an installed ready-task walkthrough. P1-06 needs healthy sync and owner labels.
 
 ## Evidence and maintenance
 

@@ -1,0 +1,19 @@
+# Layer after a local-file config that mounts sibling folders under /local-files.
+# Approve continuum-project in Settings.
+services:
+  api:
+    volumes: &continuum_project_notes
+      - type: bind
+        source: ./CONTINUUM_BACKLOG.md
+        target: /local-files/continuum-project/CONTINUUM_BACKLOG.md
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./docs/execution/DECISIONS.md
+        target: /local-files/continuum-project/DECISIONS.md
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    volumes: *continuum_project_notes
