@@ -425,6 +425,22 @@ func TestMemoryRealisticRetrievalAndAssociationEvaluation(t *testing.T) {
 	if fmConflictSrcs[0].Meta.FileProject != "" {
 		t.Fatalf("expected conflicting frontmatter repository and body Project to abstain, got %q", fmConflictSrcs[0].Meta.FileProject)
 	}
+	dottedRepoRaw := []byte("---\nrepository: acme/foo.bar\n---\nRepository: acme/foo.bar\nProject: Atlas. Next sentence.\n")
+	if got := explicitImportProject("Repository: acme/foo.bar\n"); got != "acme/foo.bar" {
+		t.Fatalf("expected dotted repository label to remain intact, got %q", got)
+	}
+	if got := explicitImportProject("Project: Atlas. Next sentence.\n"); got != "Atlas" {
+		t.Fatalf("expected trailing sentence period not to be swallowed, got %q", got)
+	}
+	dottedConflictSrcs, _, _, err := indexFileSections(ctx, ".md", "markdown", "notes/dotted.md", dottedRepoRaw, apr, "hash-dotted", "cp-dotted", 0, &sectionsCount)
+	if err != nil || len(dottedConflictSrcs) != 1 || dottedConflictSrcs[0].Meta.FileProject != "" {
+		t.Fatalf("expected dotted repository vs Atlas body conflict to abstain, got %+v err=%v", dottedConflictSrcs, err)
+	}
+	dottedMatchRaw := []byte("---\nrepository: acme/foo.bar\n---\nRepository: acme/foo.bar\nDotted repository note.\n")
+	dottedMatchSrcs, _, _, err := indexFileSections(ctx, ".md", "markdown", "notes/dotted-match.md", dottedMatchRaw, apr, "hash-dotted-match", "cp-dotted-match", 0, &sectionsCount)
+	if err != nil || len(dottedMatchSrcs) != 1 || dottedMatchSrcs[0].Meta.FileProject != "acme/foo.bar" {
+		t.Fatalf("expected matching dotted repository frontmatter and body to associate with acme/foo.bar, got %+v err=%v", dottedMatchSrcs, err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
