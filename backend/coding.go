@@ -11,10 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -86,195 +84,6 @@ type codingArtifact struct {
 	OmittedReason string   `json:"omittedReason,omitempty"`
 }
 
-var patchHunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-
-func unquoteGitPath(raw string) (string, bool) {
-	if !strings.HasPrefix(raw, `"`) {
-		return raw, true
-	}
-	if len(raw) < 2 || !strings.HasSuffix(raw, `"`) {
-		return "", false
-	}
-	inner := raw[1 : len(raw)-1]
-	out := make([]byte, 0, len(inner))
-	escapes := map[byte]byte{'a': '\a', 'b': '\b', 't': '\t', 'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r', '"': '"', '\\': '\\'}
-	for i := 0; i < len(inner); i++ {
-		if inner[i] != '\\' {
-			out = append(out, inner[i])
-			continue
-		}
-		i++
-		if i >= len(inner) {
-			return "", false
-		}
-		if b, ok := escapes[inner[i]]; ok {
-			out = append(out, b)
-		} else if i+3 <= len(inner) {
-			v, err := strconv.ParseUint(inner[i:i+3], 8, 8)
-			if err != nil {
-				return "", false
-			}
-			out = append(out, byte(v))
-			i += 2
-		} else {
-			return "", false
-		}
-	}
-	if !utf8.Valid(out) {
-		return "", false
-	}
-	return string(out), true
-}
-
-func parseDiffGitPaths(rest string) (string, string, bool) {
-	aPrefixes := []string{"a/baseline/", "a/base/", "a/workspace/", "a/work/"}
-	bPrefixes := []string{"b/workspace/", "b/work/", "b/baseline/", "b/base/"}
-	if strings.HasPrefix(rest, `"`) {
-		end := 1
-		for end < len(rest) {
-			if rest[end] == '\\' {
-				end += 2
-				continue
-			}
-			if rest[end] == '"' {
-				break
-			}
-			end++
-		}
-		if end >= len(rest)-2 || rest[end] != '"' || rest[end+1] != ' ' {
-			return "", "", false
-		}
-		return rest[:end+1], rest[end+2:], true
-	}
-	for _, aPrefix := range aPrefixes {
-		if !strings.HasPrefix(rest, aPrefix) {
-			continue
-		}
-		var fallback [2]string
-		hasFallback := false
-		for i := len(aPrefix); i < len(rest)-1; i++ {
-			if rest[i] != ' ' {
-				continue
-			}
-			rightRaw := rest[i+1:]
-			rightDecoded, ok := unquoteGitPath(rightRaw)
-			if !ok {
-				continue
-			}
-			for _, bPrefix := range bPrefixes {
-				if !strings.HasPrefix(rightDecoded, bPrefix) {
-					continue
-				}
-				leftRaw := rest[:i]
-				if leftRaw[len(aPrefix):] == rightDecoded[len(bPrefix):] {
-					return leftRaw, rightRaw, true
-				}
-				if !hasFallback {
-					fallback = [2]string{leftRaw, rightRaw}
-					hasFallback = true
-				}
-				break
-			}
-		}
-		if hasFallback {
-			return fallback[0], fallback[1], true
-		}
-		break
-	}
-	quotedMid := strings.Index(rest, ` "b/`)
-	plainMid := strings.Index(rest, " b/")
-	mid := plainMid
-	if quotedMid > 0 && (plainMid < 0 || quotedMid < plainMid) {
-		mid = quotedMid
-	}
-	if mid <= 0 {
-		return "", "", false
-	}
-	return rest[:mid], rest[mid+1:], true
-}
-
-func patchFilesFromDiff(diff string) []string {
-	var files []string
-	add := func(raw string, prefixes []string) {
-		decoded, ok := unquoteGitPath(raw)
-		if !ok || decoded == "" || strings.ContainsAny(decoded, "\x00\r\n") {
-			return
-		}
-		for _, p := range prefixes {
-			if rel, ok := strings.CutPrefix(decoded, p); ok {
-				if rel != "" && !slices.Contains(files, rel) {
-					files = append(files, rel)
-				}
-				return
-			}
-		}
-	}
-	aPrefixes := []string{"a/baseline/", "a/base/", "a/workspace/", "a/work/"}
-	bPrefixes := []string{"b/workspace/", "b/work/", "b/baseline/", "b/base/"}
-	oldRemaining, newRemaining := 0, 0
-	inBinary := false
-	for _, line := range strings.Split(diff, "\n") {
-		if inBinary {
-			if !strings.HasPrefix(line, "diff --git ") {
-				continue
-			}
-			inBinary = false
-		}
-		if oldRemaining > 0 || newRemaining > 0 {
-			switch {
-			case strings.HasPrefix(line, "-"):
-				oldRemaining = max(0, oldRemaining-1)
-			case strings.HasPrefix(line, "+"):
-				newRemaining = max(0, newRemaining-1)
-			case line == "" || strings.HasPrefix(line, " "):
-				oldRemaining = max(0, oldRemaining-1)
-				newRemaining = max(0, newRemaining-1)
-			}
-			continue
-		}
-		if m := patchHunkHeader.FindStringSubmatch(line); m != nil {
-			oldCount := 1
-			if m[2] != "" {
-				fmt.Sscan(m[2], &oldCount)
-			}
-			newCount := 1
-			if m[4] != "" {
-				fmt.Sscan(m[4], &newCount)
-			}
-			oldRemaining, newRemaining = oldCount, newCount
-			continue
-		}
-		if line == "GIT binary patch" {
-			inBinary = true
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			if left, right, ok := parseDiffGitPaths(strings.TrimPrefix(line, "diff --git ")); ok {
-				add(left, aPrefixes)
-				add(right, bPrefixes)
-			}
-		case strings.HasPrefix(line, "--- ") && line != "--- /dev/null":
-			add(strings.TrimSuffix(strings.TrimPrefix(line, "--- "), "\t"), aPrefixes)
-		case strings.HasPrefix(line, "+++ ") && line != "+++ /dev/null":
-			add(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t"), bPrefixes)
-		case strings.HasPrefix(line, "rename from ") || strings.HasPrefix(line, "copy from "):
-			if idx := strings.Index(line, "from "); idx >= 0 {
-				if p, ok := unquoteGitPath(line[idx+5:]); ok {
-					add("a/"+p, aPrefixes)
-				}
-			}
-		case strings.HasPrefix(line, "rename to ") || strings.HasPrefix(line, "copy to "):
-			if idx := strings.Index(line, "to "); idx >= 0 {
-				if p, ok := unquoteGitPath(line[idx+3:]); ok {
-					add("b/"+p, bPrefixes)
-				}
-			}
-		}
-	}
-	return files
-}
-
 func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[string]any) (codingArtifact, string, error) {
 	diff, hasDiff := result["diff"].(string)
 	if hasDiff && len(diff) >= 500000 {
@@ -307,7 +116,7 @@ func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[st
 				art.Files = files
 			}
 			if len(art.Files) == 0 {
-				art.Files = patchFilesFromDiff(diff)
+				return codingArtifact{}, "", errors.New("Runner artifact manifest is missing changed files")
 			}
 			return art, diff, nil
 		default:
@@ -316,7 +125,7 @@ func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[st
 	}
 	if hasDiff && diff != "" {
 		if len(files) == 0 {
-			files = patchFilesFromDiff(diff)
+			return codingArtifact{}, "", errors.New("Coding outcome is missing changed files")
 		}
 		art := codingArtifact{
 			Kind: "patch", RunID: runID, Repository: repo, Base: expectedBase,
@@ -1136,21 +945,34 @@ func (a *app) recordCodingApplyMemory(ctx context.Context, tx pgx.Tx, r runRecor
 	}
 	files := stringFieldList(result["files"], 20)
 	tests := stringFieldList(result["tests"], 20)
+	if len(tests) == 0 && uuidRE.MatchString(r.Payload.SourceRunID) {
+		var rawOutcome []byte
+		if err := tx.QueryRow(ctx, `SELECT outcome FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, r.Owner, r.Payload.SourceRunID).Scan(&rawOutcome); err == nil {
+			var srcOutcome map[string]any
+			if json.Unmarshal(rawOutcome, &srcOutcome) == nil {
+				tests = append(stringFieldList(srcOutcome["tests"], 10), stringFieldList(srcOutcome["commands"], 10)...)
+			}
+		}
+	}
 	title := "Applied verified patch to " + r.Payload.Repository
 	summary := fmt.Sprintf("Verified patch from run %s (sha256:%s, %d bytes) applied to %s at base %s.",
 		r.Payload.SourceRunID, r.Payload.ArtifactDigest[:min(12, len(r.Payload.ArtifactDigest))], r.Payload.ArtifactBytes, r.Payload.Repository, r.Payload.Base)
+	refs := []string{
+		"apply_run:" + r.ID,
+		"source_run:" + r.Payload.SourceRunID,
+		"base:" + r.Payload.Base,
+		"artifact_digest:" + r.Payload.ArtifactDigest,
+	}
+	if len(tests) > 0 {
+		refs = append(refs, "tests_provenance:upstream_agent_reported")
+	}
 	handoff := agentHandoff{
 		Title:     title,
 		Summary:   summary,
 		Goal:      truncate(strings.TrimSpace(r.Payload.Title), 240),
 		Artifacts: files,
 		Tests:     tests,
-		Refs: []string{
-			"apply_run:" + r.ID,
-			"source_run:" + r.Payload.SourceRunID,
-			"base:" + r.Payload.Base,
-			"artifact_digest:" + r.Payload.ArtifactDigest,
-		},
+		Refs:      refs,
 	}
 	meta, _ := json.Marshal(map[string]any{
 		"Role":    "user",
@@ -1164,7 +986,7 @@ func (a *app) recordCodingApplyMemory(ctx context.Context, tx pgx.Tx, r runRecor
 		bodyParts = append(bodyParts, "Files: "+strings.Join(files, ", "))
 	}
 	if len(tests) > 0 {
-		bodyParts = append(bodyParts, "Tests: "+strings.Join(tests, "; "))
+		bodyParts = append(bodyParts, "Source-run agent-reported tests (not rerun on apply): "+strings.Join(tests, "; "))
 	}
 	bodyParts = append(bodyParts, strings.Join(handoff.Refs, "\n"))
 	bodyText := strings.Join(bodyParts, "\n")

@@ -1,5 +1,5 @@
 import { codingMilestone } from "./milestones.mjs";
-import { artifactManifest, maxPatchBytes, patchSizeMessage, validatePatchPaths } from "./patch.mjs";
+import { artifactManifest, maxPatchBytes, parseApplyNumstatZ, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -180,14 +180,6 @@ async function applyPatch(dir, id, request) {
     if (patchBuf.byteLength !== p.artifactBytes || sha256(patchBuf) !== p.artifactDigest) {
       throw new Error("Patch artifact failed digest or size validation");
     }
-    const expectedFiles = validatePatchPaths(request.patch);
-    if (Array.isArray(p.artifactFiles) && p.artifactFiles.length > 0) {
-      const sameFiles = expectedFiles.length === p.artifactFiles.length &&
-        expectedFiles.every(file => p.artifactFiles.includes(file));
-      if (!sameFiles) {
-        throw new Error("Patch file list did not match the approved manifest");
-      }
-    }
     if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
     const repository = await realpath(allowlist[p.repository]);
     if (git(["-C", repository, "rev-parse", "--show-toplevel"]).trim() !== repository) {
@@ -203,6 +195,17 @@ async function applyPatch(dir, id, request) {
     root = await mkdtemp(join(tmpdir(), "continuum-apply-"));
     const patchFile = join(root, "approved.patch");
     await writeFile(patchFile, request.patch, { mode: 0o600 });
+    const expectedFiles = parseApplyNumstatZ(git(["apply", "--numstat", "-z", "-p2", patchFile]));
+    if (Array.isArray(p.artifactFiles) && p.artifactFiles.length > 0) {
+      const sortedExpected = [...expectedFiles].sort();
+      const sortedManifest = [...p.artifactFiles].sort();
+      const sameFiles = sortedExpected.length === sortedManifest.length &&
+        sortedExpected.every((file, index) => file === sortedManifest[index]);
+      if (!sameFiles) {
+        throw new Error("Patch file list did not match the approved manifest");
+      }
+    }
+    await assertApprovedPathsSafe(repository, expectedFiles);
     try {
       git(["-C", repository, "apply", "--check", "-p2", patchFile]);
     } catch {
@@ -210,7 +213,7 @@ async function applyPatch(dir, id, request) {
     }
     git(["-C", repository, "apply", "-p2", patchFile]);
     try {
-      await assertNoEscapingSymlinks(repository);
+      await assertApprovedPathsSafe(repository, expectedFiles);
       const tracked = git(["-C", repository, "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean);
       const untracked = git(["-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
       const observed = new Set([...tracked, ...untracked]);
@@ -232,6 +235,9 @@ async function applyPatch(dir, id, request) {
       try { git(["-C", repository, "apply", "-R", "-p2", patchFile]); } catch {}
       throw verifyError;
     }
+    const upstreamTests = Array.isArray(request.tests)
+      ? request.tests.filter(t => typeof t === "string").map(t => t.trim()).filter(Boolean).slice(0, 20).map(t => t.slice(0, 240))
+      : [];
     output = {
       status: "verified",
       result: {
@@ -242,8 +248,11 @@ async function applyPatch(dir, id, request) {
         artifactDigest: p.artifactDigest,
         artifactBytes: p.artifactBytes,
         files: expectedFiles,
+        ...(upstreamTests.length > 0 ? { tests: upstreamTests, testsRerun: false } : {}),
         diffVerified: true,
-        verification: "Approved patch verified against base commit and applied cleanly to target checkout.",
+        verification: upstreamTests.length > 0
+          ? "Approved patch verified against base commit and applied cleanly to target checkout. Upstream test references are agent-reported and were not rerun."
+          : "Approved patch verified against base commit and applied cleanly to target checkout.",
       },
     };
   } catch (error) {
@@ -251,6 +260,48 @@ async function applyPatch(dir, id, request) {
   } finally {
     if (root) await rm(root, { recursive: true, force: true });
     await publish(dir, output);
+  }
+}
+
+async function assertSafeSymlinkTarget(rootReal, full, message) {
+  const rawTarget = await readlink(full);
+  const resolved = resolve(dirname(full), rawTarget);
+  const rel = relative(rootReal, resolved);
+  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+    throw new Error(message);
+  }
+  try {
+    const actual = await realpath(resolved);
+    const actualRel = relative(rootReal, actual);
+    if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
+      throw new Error(message);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+async function assertApprovedPathsSafe(rootDir, files) {
+  const rootReal = await realpath(rootDir);
+  const checked = new Set();
+  for (const file of files) {
+    const parts = file.split("/");
+    let cur = "";
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (checked.has(cur)) continue;
+      checked.add(cur);
+      let info;
+      try {
+        info = await lstat(join(rootReal, cur));
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") break;
+        throw err;
+      }
+      if (info.isSymbolicLink()) {
+        await assertSafeSymlinkTarget(rootReal, join(rootReal, cur), "External symlinks are not allowed in applied changes");
+      }
+    }
   }
 }
 
@@ -263,21 +314,7 @@ async function assertNoEscapingSymlinks(rootDir) {
       const full = join(current, entry.name);
       const info = await lstat(full);
       if (info.isSymbolicLink()) {
-        const rawTarget = await readlink(full);
-        const resolved = resolve(dirname(full), rawTarget);
-        const rel = relative(rootReal, resolved);
-        if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
-          throw new Error("External symlinks are not allowed in scratch workspaces");
-        }
-        try {
-          const actual = await realpath(resolved);
-          const actualRel = relative(rootReal, actual);
-          if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
-            throw new Error("External symlinks are not allowed in scratch workspaces");
-          }
-        } catch (err) {
-          if (err?.code !== "ENOENT") throw err;
-        }
+        await assertSafeSymlinkTarget(rootReal, full, "External symlinks are not allowed in scratch workspaces");
       } else if (info.isDirectory()) {
         stack.push(full);
       }
@@ -455,7 +492,7 @@ async function run(dir, id) {
         await rm(join(baseline, handoffPatchName), { force: true });
       }
       await log("diff_ready");
-      diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
+      diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--no-renames","--","baseline","workspace"],{allow:[1],omitOverflow:true});
     } else {
       usedDocker = true;
       docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
@@ -516,10 +553,22 @@ async function run(dir, id) {
       await log("diff_ready");
       diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
         "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
-        "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
+        "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--no-renames","--","/base","/work"],{allow:[1],omitOverflow:true});
     }
     if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
-    const files = diff ? validatePatchPaths(diff) : [];
+    let files = [];
+    if (diff !== "") {
+      const rawFiles = useLocalCli
+        ? git(["-C",root,"diff","--no-index","--raw","-z","--no-renames","--","baseline","workspace"],{allow:[1],omitOverflow:true})
+        : docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
+            "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
+            "git","diff","--no-index","--raw","-z","--no-renames","--","/base","/work"],{allow:[1],omitOverflow:true});
+      if (rawFiles === null) {
+        if (diff !== null) throw new Error("Patch file list exceeds runner buffer limit");
+      } else {
+        files = parseRawDiffZ(rawFiles);
+      }
+    }
     await log("report_ready");
     const diffBytes = typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : null;
     const safeDiff = diffBytes !== null && diffBytes < maxPatchBytes ? diff : undefined;

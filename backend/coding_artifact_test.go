@@ -261,17 +261,26 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 		user.owner, "coding-apply:"+applyRun.ID, repo).Scan(&memoryCount, &memoryBody); err != nil {
 		t.Fatal(err)
 	}
-	if memoryCount != 1 || !strings.Contains(memoryBody, patchDigest) || !strings.Contains(memoryBody, "go test ./...: passed") {
-		t.Fatalf("expected verified integration memory linked to repo with digest and test refs, got count=%d body=%q", memoryCount, memoryBody)
+	if memoryCount != 1 || !strings.Contains(memoryBody, patchDigest) || !strings.Contains(memoryBody, "go test ./...: passed") || !strings.Contains(memoryBody, "not rerun on apply") {
+		t.Fatalf("expected verified integration memory linked to repo with digest and non-rerun test provenance, got count=%d body=%q", memoryCount, memoryBody)
 	}
 
-	// 5. Mode-only and binary patches populate manifest files and pass sealedCodingApplySnapshot.
+	// 5. Mode-only, UTF-8, and >300-file manifests pass sealedCodingApplySnapshot; ready artifacts without files are rejected.
 	modePatch := "diff --git a/baseline/script.sh b/workspace/script.sh\nold mode 100644\nnew mode 100755\n"
-	modeArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
+	if _, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
 		"diff": modePatch,
 		"artifact": map[string]any{
 			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
 			"status": "ready", "digest": digest([]byte(modePatch)), "bytes": len(modePatch), "files": []string{},
+		},
+	}); err == nil {
+		t.Fatalf("expected ready artifact missing changed files to be rejected")
+	}
+	modeArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
+		"diff": modePatch,
+		"artifact": map[string]any{
+			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
+			"status": "ready", "digest": digest([]byte(modePatch)), "bytes": len(modePatch), "files": []string{"script.sh"},
 		},
 	})
 	if err != nil || len(modeArt.Files) != 1 || modeArt.Files[0] != "script.sh" {
@@ -284,31 +293,23 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 		t.Fatalf("expected mode-only coding.apply snapshot to pass sealing check")
 	}
 
-	quotedPatch := "diff --git \"a/baseline/caf\\303\\251.txt\" \"b/workspace/caf\\303\\251.txt\"\n--- \"a/baseline/caf\\303\\251.txt\"\n+++ \"b/workspace/caf\\303\\251.txt\"\n@@ -1 +1 @@\n-old\n+new\n"
-	quotedArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
-		"diff": quotedPatch,
-		"artifact": map[string]any{
-			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
-			"status": "ready", "digest": digest([]byte(quotedPatch)), "bytes": len(quotedPatch), "files": []string{},
-		},
-	})
-	if err != nil || len(quotedArt.Files) != 1 || quotedArt.Files[0] != "café.txt" {
-		t.Fatalf("expected quoted UTF-8 patch path to decode cleanly, got art=%+v err=%v", quotedArt, err)
-	}
-
+	var manyFiles []string
 	var manyLines []string
 	for i := range 305 {
-		manyLines = append(manyLines, fmt.Sprintf("diff --git a/baseline/foo b/f%d.txt b/workspace/foo b/f%d.txt\nold mode 100644\nnew mode 100755", i, i))
+		f := fmt.Sprintf("foo b/f%d.txt", i)
+		manyFiles = append(manyFiles, f)
+		manyLines = append(manyLines, fmt.Sprintf("diff --git a/baseline/%s b/workspace/%s\nold mode 100644\nnew mode 100755", f, f))
 	}
 	manyPatch := strings.Join(manyLines, "\n") + "\n"
 	manyArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
-		"diff": manyPatch,
+		"diff":  manyPatch,
+		"files": manyFiles,
 		"artifact": map[string]any{
 			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
-			"status": "ready", "digest": digest([]byte(manyPatch)), "bytes": len(manyPatch), "files": []string{},
+			"status": "ready", "digest": digest([]byte(manyPatch)), "bytes": len(manyPatch),
 		},
 	})
 	if err != nil || len(manyArt.Files) != 305 || manyArt.Files[304] != "foo b/f304.txt" {
-		t.Fatalf("expected 305-file patch with ' b/' in path to preserve every file, got len=%d err=%v", len(manyArt.Files), err)
+		t.Fatalf("expected 305-file patch manifest to preserve every file, got len=%d err=%v", len(manyArt.Files), err)
 	}
 }

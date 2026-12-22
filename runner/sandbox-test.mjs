@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +11,7 @@ const dir = await mkdtemp(join(tmpdir(),"continuum-sandbox-test-"));
 const repo = join(dir,"repo");
 const otherRepo = join(dir,"other");
 const ignoredRepo = join(dir,"ignored");
+const symlinkRepo = join(dir,"symlink");
 const spool = join(dir,"spool");
 const image = "continuum-coding:smoke-" + process.pid;
 const command = (name,args,options={})=>execFileSync(name,args,{stdio:["ignore","pipe","pipe"],...options}).toString();
@@ -20,12 +21,13 @@ try{
   await mkdir(repo);
   command("git",["init","-q",repo]);
   await writeFile(join(repo,"sample.txt"),"before\n");
-  await writeFile(join(repo,".gitignore"),"generated.txt\n");
+  await writeFile(join(repo,".gitignore"),"generated.txt\ndeps/\n");
   command("git",["-C",repo,"add","sample.txt",".gitignore"]);
   command("git",["-C",repo,"-c","user.email=synthetic@example.test","-c","user.name=Fixture","commit","-qm","initial"]);
   const base=command("git",["-C",repo,"rev-parse","HEAD"]).trim();
   command("git",["clone","-q",repo,otherRepo]);
   command("git",["clone","-q",repo,ignoredRepo]);
+  command("git",["clone","-q",repo,symlinkRepo]);
   await writeFile(join(dir,"mock.mjs"),`
     import {readFile,writeFile} from "node:fs/promises";
     import assert from "node:assert/strict";
@@ -63,7 +65,7 @@ try{
   await writeFile(join(dir,"Dockerfile"),'FROM continuum-coding:local\nCOPY mock.mjs /opt/continuum/mock.mjs\nCMD ["node","/opt/continuum/mock.mjs"]\n');
   command("docker",["build","-q","-t",image,dir]);
   runner=spawn(process.execPath,[new URL("host.mjs",import.meta.url).pathname],{
-    stdio:"inherit",env:{...process.env,CODING_RUNNER_MODE:"docker",CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo,"test/ignored":ignoredRepo}),CODING_IMAGE:image,
+    stdio:"inherit",env:{...process.env,CODING_RUNNER_MODE:"docker",CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo,"test/ignored":ignoredRepo,"test/symlink":symlinkRepo}),CODING_IMAGE:image,
     CONTINUUM_CODEX_MODEL:"fixture",CONTINUUM_CLAUDE_MODEL:"fixture",OPENAI_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture"},
   });
   runnerExit=new Promise(resolve=>runner.once("close",resolve));
@@ -171,14 +173,18 @@ try{
   });
   assert.equal(driftedApply.status,"failed");
   assert.match(driftedApply.result.error,/HEAD drifted/);
-  // Apply coding patch to matching clean otherRepo, then check conflict blocks second apply.
+  // Apply coding patch to matching clean otherRepo with upstream tests preserved, then check conflict blocks second apply.
   const applied = await enqueueRaw({
     kind:"apply",
     action:{repository:"test/other",base,sourceRunId:codingOutcome.result.artifact.runId,artifactDigest:codingOutcome.result.artifact.digest,artifactBytes:codingOutcome.result.artifact.bytes,artifactFiles:["sample.txt"]},
     patch:codingOutcome.result.diff,
+    tests:["offline check (exit 0)"],
   });
   assert.equal(applied.status,"verified",JSON.stringify(applied));
   assert.equal(applied.result.diffVerified,true);
+  assert.deepEqual(applied.result.tests,["offline check (exit 0)"]);
+  assert.equal(applied.result.testsRerun,false);
+  assert.match(applied.result.verification,/not rerun/);
   assert.equal(await readFile(join(otherRepo,"sample.txt"),"utf8"),"after\n");
   const conflictApply = await enqueueRaw({
     kind:"apply",
@@ -187,7 +193,12 @@ try{
   });
   assert.equal(conflictApply.status,"failed");
   assert.match(conflictApply.result.error,/uncommitted changes/);
-  // Apply patch adding an ignored file (.gitignore) and a non-ASCII quoted path (café.txt).
+  // Apply patch adding an ignored file (.gitignore) and a non-ASCII quoted path (café.txt),
+  // even when an unrelated ignored directory contains an external symlink.
+  const externalTarget = join(dir, "outside-dep");
+  await mkdir(externalTarget);
+  await mkdir(join(ignoredRepo, "deps"));
+  await symlink(externalTarget, join(ignoredRepo, "deps/external"));
   const ignoredAndUnicode = await request({agent:"codex",intent:"coding",base,model:"fixture",prompt:"ignored and unicode"});
   assert.equal(ignoredAndUnicode.status,"observed",JSON.stringify(ignoredAndUnicode));
   assert.deepEqual([...ignoredAndUnicode.result.artifact.files].sort(),["café.txt","generated.txt"]);
@@ -199,6 +210,31 @@ try{
   assert.equal(appliedIgnored.status,"verified",JSON.stringify(appliedIgnored));
   assert.equal(await readFile(join(ignoredRepo,"generated.txt"),"utf8"),"ignored output\n");
   assert.equal(await readFile(join(ignoredRepo,"café.txt"),"utf8"),"espresso\n");
+  // An escaping symlink introduced on an approved path itself is still rejected and rolled back.
+  const escapingPatch = [
+    "diff --git a/workspace/evil-link b/workspace/evil-link",
+    "new file mode 120000",
+    "index 0000000..1111111",
+    "--- /dev/null",
+    "+++ b/workspace/evil-link",
+    "@@ -0,0 +1 @@",
+    "+../outside-dep",
+    "\\ No newline at end of file",
+    "",
+  ].join("\n");
+  const escapingApply = await enqueueRaw({
+    kind:"apply",
+    action:{
+      repository:"test/symlink",base,sourceRunId:ignoredAndUnicode.result.artifact.runId,
+      artifactDigest:createHash("sha256").update(escapingPatch,"utf8").digest("hex"),
+      artifactBytes:Buffer.byteLength(escapingPatch,"utf8"),artifactFiles:["evil-link"],
+    },
+    patch:escapingPatch,
+  });
+  assert.equal(escapingApply.status,"failed");
+  assert.match(escapingApply.result.error,/External symlinks are not allowed/);
+  assert.equal(command("git",["-C",symlinkRepo,"status","--porcelain"]).trim(),"");
+
   assert.equal((await request({agent:"codex",intent:"review"})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base,model:"changed-model"})).status,"failed");

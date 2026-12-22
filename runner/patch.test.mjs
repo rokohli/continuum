@@ -4,13 +4,13 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { artifactManifest, validatePatchPaths } from "./patch.mjs";
+import { artifactManifest, parseApplyNumstatZ, parseRawDiffZ, validateSafeRelativePath } from "./patch.mjs";
 
-function gitNoIndexDiff(root) {
+function gitNoIndex(root, extraArgs, gitFlags = []) {
   try {
     return execFileSync(
       "git",
-      ["-C", root, "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "baseline", "workspace"],
+      ["-C", root, ...gitFlags, "diff", "--no-index", ...extraArgs, "--no-renames", "--", "baseline", "workspace"],
       { encoding: "utf8" },
     );
   } catch (err) {
@@ -19,86 +19,74 @@ function gitNoIndexDiff(root) {
   }
 }
 
-test("validatePatchPaths ignores --- and +++ hunk lines and includes binary and mode-only files", async () => {
+function gitApplyNumstatZ(root, patchText) {
+  const patchFile = join(root, "check.patch");
+  return writeFile(patchFile, patchText).then(() =>
+    execFileSync("git", ["apply", "--numstat", "-z", "-p2", patchFile], { encoding: "utf8" }),
+  );
+}
+
+test("Git porcelain handles SQL/Lua comment hunks, deletions, binary, and mode-only files", async () => {
   const dir = await mkdtemp(join(tmpdir(), "continuum-patch-test-"));
   try {
     await mkdir(join(dir, "baseline"));
     await mkdir(join(dir, "workspace"));
     await writeFile(join(dir, "baseline/query.sql"), "-- old comment\nSELECT 1;\n");
     await writeFile(join(dir, "workspace/query.sql"), "++ added line\nSELECT 1;\n");
+    await writeFile(join(dir, "baseline/removed.txt"), "gone\n");
     await writeFile(join(dir, "workspace/image.bin"), Buffer.from([0, 1, 2, 3]));
     await writeFile(join(dir, "baseline/script.sh"), "#!/bin/sh\necho hi\n");
     await writeFile(join(dir, "workspace/script.sh"), "#!/bin/sh\necho hi\n");
     await chmod(join(dir, "baseline/script.sh"), 0o644);
     await chmod(join(dir, "workspace/script.sh"), 0o755);
 
-    const diff = gitNoIndexDiff(dir);
+    const diff = gitNoIndex(dir, ["--binary", "--no-ext-diff", "--no-textconv"]);
+    const raw = gitNoIndex(dir, ["--raw", "-z"]);
     assert.match(diff, /\n--- old comment\n/);
     assert.match(diff, /\n\+\+\+ added line\n/);
-    assert.deepEqual(validatePatchPaths(diff).sort(), ["image.bin", "query.sql", "script.sh"]);
+    assert.deepEqual(parseRawDiffZ(raw).sort(), ["image.bin", "query.sql", "removed.txt", "script.sh"]);
+    const numstat = await gitApplyNumstatZ(dir, diff);
+    assert.deepEqual(parseApplyNumstatZ(numstat).sort(), ["image.bin", "query.sql", "removed.txt", "script.sh"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("validatePatchPaths supports mode-only and binary-only patches and rejects escaping headers", () => {
-  const modeOnly = [
-    "diff --git a/baseline/run.sh b/workspace/run.sh",
-    "old mode 100644",
-    "new mode 100755",
-    "",
-  ].join("\n");
-  assert.deepEqual(validatePatchPaths(modeOnly), ["run.sh"]);
-
-  const escapingHeader = [
-    "diff --git a/baseline/app.go b/workspace/app.go",
-    "--- a/etc/passwd",
-    "+++ b/workspace/app.go",
-    "@@ -1 +1 @@",
-    "-old",
-    "+new",
-    "",
-  ].join("\n");
-  assert.throws(() => validatePatchPaths(escapingHeader), /outside the isolated workspace prefix/);
-});
-
-test("validatePatchPaths decodes Git-quoted non-ASCII paths and rejects encoded traversal", async () => {
+test("Git porcelain handles non-ASCII quoted paths and rejects unsafe relative paths", async () => {
   const dir = await mkdtemp(join(tmpdir(), "continuum-patch-quoted-"));
   try {
     await mkdir(join(dir, "baseline"));
     await mkdir(join(dir, "workspace"));
     await writeFile(join(dir, "baseline/café.txt"), "before\n");
     await writeFile(join(dir, "workspace/café.txt"), "after\n");
-    await writeFile(join(dir, "workspace/café \"quoted\"\\x.txt"), "added\n");
+    await writeFile(join(dir, 'workspace/café "quoted"\\x.txt'), "added\n");
 
-    const diff = (() => {
-      try {
-        return execFileSync(
-          "git",
-          ["-C", dir, "-c", "core.quotePath=true", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "baseline", "workspace"],
-          { encoding: "utf8" },
-        );
-      } catch (err) {
-        if (err.status === 1) return err.stdout;
-        throw err;
-      }
-    })();
+    const diff = gitNoIndex(dir, ["--binary", "--no-ext-diff", "--no-textconv"], ["-c", "core.quotePath=true"]);
     assert.match(diff, /"a\/baseline\/caf\\303\\251\.txt"/);
-    assert.deepEqual(validatePatchPaths(diff).sort(), ['café "quoted"\\x.txt', "café.txt"]);
+    const raw = gitNoIndex(dir, ["--raw", "-z"]);
+    assert.deepEqual(parseRawDiffZ(raw).sort(), ['café "quoted"\\x.txt', "café.txt"]);
+    const numstat = await gitApplyNumstatZ(dir, diff);
+    assert.deepEqual(parseApplyNumstatZ(numstat).sort(), ['café "quoted"\\x.txt', "café.txt"]);
+
+    const encodedTraversal = [
+      'diff --git "a/baseline/\\056\\056/secret.txt" "b/workspace/\\056\\056/secret.txt"',
+      '--- "a/baseline/\\056\\056/secret.txt"',
+      '+++ "b/workspace/\\056\\056/secret.txt"',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "",
+    ].join("\n");
+    const traversalNumstat = await gitApplyNumstatZ(dir, encodedTraversal);
+    assert.throws(() => parseApplyNumstatZ(traversalNumstat), /invalid relative path/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 
-  const encodedTraversal = [
-    'diff --git "a/baseline/\\056\\056/secret.txt" "b/workspace/\\056\\056/secret.txt"',
-    '--- "a/baseline/\\056\\056/secret.txt"',
-    '+++ "b/workspace/\\056\\056/secret.txt"',
-    "@@ -1 +1 @@",
-    "-a",
-    "+b",
-    "",
-  ].join("\n");
-  assert.throws(() => validatePatchPaths(encodedTraversal), /invalid relative path/);
+  assert.throws(() => parseRawDiffZ(":100644 100644 000 000 M\0outside/secret.txt\0"), /outside the isolated workspace prefix/);
+  assert.throws(() => validateSafeRelativePath("../secret.txt"), /invalid relative path/);
+  assert.throws(() => validateSafeRelativePath(".git/config"), /invalid relative path/);
+  assert.throws(() => validateSafeRelativePath("a\nb.txt"), /unsupported or unsafe/);
 });
 
 test("artifactManifest enforces the 500000 UTF-8 byte limit on multi-byte patches", () => {
@@ -120,7 +108,7 @@ test("artifactManifest enforces the 500000 UTF-8 byte limit on multi-byte patche
   assert.deepEqual(manifest.files, ["cjk.txt"]);
 });
 
-test("validatePatchPaths preserves more than 300 files and handles ' b/' inside directory names", async () => {
+test("Git porcelain preserves >300 files and handles ' b/' inside directory names", async () => {
   const dir = await mkdtemp(join(tmpdir(), "continuum-patch-delim-"));
   try {
     await mkdir(join(dir, "baseline", "foo b"), { recursive: true });
@@ -132,30 +120,22 @@ test("validatePatchPaths preserves more than 300 files and handles ' b/' inside 
     await writeFile(join(dir, "baseline/foo b/workspace/baz.txt"), "one\n");
     await writeFile(join(dir, "workspace/foo b/workspace/baz.txt"), "two\n");
 
-    const diff = (() => {
-      try {
-        return execFileSync(
-          "git",
-          ["-C", dir, "-c", "core.quotePath=true", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "baseline", "workspace"],
-          { encoding: "utf8" },
-        );
-      } catch (err) {
-        if (err.status === 1) return err.stdout;
-        throw err;
-      }
-    })();
-    assert.deepEqual(validatePatchPaths(diff).sort(), ["foo b/bar.txt", "foo b/workspace/baz.txt"]);
+    const diff = gitNoIndex(dir, ["--binary", "--no-ext-diff", "--no-textconv"]);
+    const raw = gitNoIndex(dir, ["--raw", "-z"]);
+    assert.deepEqual(parseRawDiffZ(raw).sort(), ["foo b/bar.txt", "foo b/workspace/baz.txt"]);
+    const numstat = await gitApplyNumstatZ(dir, diff);
+    assert.deepEqual(parseApplyNumstatZ(numstat).sort(), ["foo b/bar.txt", "foo b/workspace/baz.txt"]);
+
+    const manyPatch = Array.from({ length: 305 }, (_, i) => [
+      `diff --git a/baseline/f${i}.txt b/workspace/f${i}.txt`,
+      "old mode 100644",
+      "new mode 100755",
+    ].join("\n")).join("\n") + "\n";
+    assert.ok(Buffer.byteLength(manyPatch, "utf8") < 500000);
+    const manyFiles = parseApplyNumstatZ(await gitApplyNumstatZ(dir, manyPatch));
+    assert.equal(manyFiles.length, 305);
+    assert.equal(manyFiles[304], "f304.txt");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-
-  const manyPatch = Array.from({ length: 305 }, (_, i) => [
-    `diff --git a/baseline/f${i}.txt b/workspace/f${i}.txt`,
-    "old mode 100644",
-    "new mode 100755",
-  ].join("\n")).join("\n") + "\n";
-  assert.ok(Buffer.byteLength(manyPatch, "utf8") < 500000);
-  const files = validatePatchPaths(manyPatch);
-  assert.equal(files.length, 305);
-  assert.equal(files[304], "f304.txt");
 });

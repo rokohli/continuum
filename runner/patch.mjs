@@ -1,9 +1,6 @@
 import { createHash } from "node:crypto";
 
-const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
-const gitEscapes = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
-const aPrefixes = ["a/baseline/", "a/base/", "a/workspace/", "a/work/"];
-const bPrefixes = ["b/workspace/", "b/work/", "b/baseline/", "b/base/"];
+const rawPrefixes = ["workspace/", "baseline/", "/work/", "/base/", "work/", "base/"];
 export const maxPatchBytes = 500000;
 export const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
 
@@ -28,142 +25,65 @@ export function artifactManifest(id, repository, base, files, diff, omittedReaso
   };
 }
 
-export function unquoteGitPath(raw) {
-  if (!raw.startsWith('"')) return raw;
-  if (raw.length < 2 || !raw.endsWith('"')) {
+/** Validate that a patch-relative path has no unsafe characters or traversal segments. */
+export function validateSafeRelativePath(rel) {
+  if (!rel || rel.includes("\0") || rel.includes("\n") || rel.includes("\r")) {
     throw new Error("Patch contains an unsupported or unsafe file path");
   }
-  const inner = raw.slice(1, -1);
-  const bytes = [];
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch !== "\\") {
-      for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
-      continue;
-    }
-    i++;
-    if (i >= inner.length) throw new Error("Patch contains an unsupported or unsafe file path");
-    const esc = inner[i];
-    if (Object.hasOwn(gitEscapes, esc)) {
-      bytes.push(gitEscapes[esc]);
-    } else if (/^[0-7]{3}$/.test(inner.slice(i, i + 3))) {
-      bytes.push(Number.parseInt(inner.slice(i, i + 3), 8));
-      i += 2;
-    } else {
-      throw new Error("Patch contains an unsupported or unsafe file path");
-    }
+  const parts = rel.split("/");
+  if (rel.startsWith("/") || parts.some(part => !part || part === "." || part === ".." || part === ".git")) {
+    throw new Error("Patch contains an invalid relative path");
   }
-  try {
-    return utf8Fatal.decode(Uint8Array.from(bytes));
-  } catch {
-    throw new Error("Patch contains an unsupported or unsafe file path");
-  }
+  return rel;
 }
 
-function parseDiffGitPaths(rest) {
-  if (rest.startsWith('"')) {
-    let end = 1;
-    while (end < rest.length) {
-      if (rest[end] === "\\") {
-        end += 2;
-        continue;
-      }
-      if (rest[end] === '"') break;
-      end++;
-    }
-    if (end >= rest.length - 2 || rest[end] !== '"' || rest[end + 1] !== " ") {
-      throw new Error("Unsupported diff header");
-    }
-    return [rest.slice(0, end + 1), rest.slice(end + 2)];
+/** Extract validated relative paths from `git diff --no-index --raw -z --no-renames` output. */
+export function parseRawDiffZ(raw) {
+  const tokens = raw.split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
+  if (tokens.length % 2 !== 0) {
+    throw new Error("Unsupported raw diff output");
   }
-  const aPrefix = aPrefixes.find(p => rest.startsWith(p));
-  if (aPrefix) {
-    const candidates = [];
-    for (let i = aPrefix.length; i < rest.length - 1; i++) {
-      if (rest[i] !== " ") continue;
-      const rightRaw = rest.slice(i + 1);
-      let rightDecoded;
-      try {
-        rightDecoded = unquoteGitPath(rightRaw);
-      } catch {
-        continue;
-      }
-      const bPrefix = bPrefixes.find(p => rightDecoded.startsWith(p));
-      if (!bPrefix) continue;
-      const leftRaw = rest.slice(0, i);
-      if (leftRaw.slice(aPrefix.length) === rightDecoded.slice(bPrefix.length)) {
-        return [leftRaw, rightRaw];
-      }
-      candidates.push([leftRaw, rightRaw]);
-    }
-    if (candidates.length > 0) return candidates[0];
-  }
-  const quotedMid = rest.indexOf(' "b/');
-  const plainMid = rest.indexOf(" b/");
-  const mid = quotedMid > 0 && (plainMid < 0 || quotedMid < plainMid) ? quotedMid : plainMid;
-  if (mid <= 0) throw new Error("Unsupported diff header");
-  return [rest.slice(0, mid), rest.slice(mid + 1)];
-}
-
-export function validatePatchPaths(patch) {
   const files = [];
-  const check = (raw, prefixes) => {
-    const decoded = unquoteGitPath(raw);
-    if (!decoded || decoded.includes("\0") || decoded.includes("\n") || decoded.includes("\r")) {
-      throw new Error("Patch contains an unsupported or unsafe file path");
+  const seen = new Set();
+  for (let i = 0; i < tokens.length; i += 2) {
+    const meta = tokens[i];
+    const path = tokens[i + 1];
+    if (!meta.startsWith(":")) {
+      throw new Error("Unsupported raw diff output");
     }
-    const prefix = prefixes.find(p => decoded.startsWith(p));
+    const prefix = rawPrefixes.find(p => path.startsWith(p));
     if (!prefix) {
       throw new Error("Patch path is outside the isolated workspace prefix");
     }
-    const rel = decoded.slice(prefix.length);
-    const parts = rel.split("/");
-    if (!rel || parts.some(part => !part || part === "." || part === ".." || part === ".git")) {
-      throw new Error("Patch contains an invalid relative path");
+    const rel = validateSafeRelativePath(path.slice(prefix.length));
+    if (!seen.has(rel)) {
+      seen.add(rel);
+      files.push(rel);
     }
-    if (!files.includes(rel)) files.push(rel);
-  };
-  let oldRemaining = 0;
-  let newRemaining = 0;
-  let inBinary = false;
-  for (const line of patch.split("\n")) {
-    if (inBinary) {
-      if (!line.startsWith("diff --git ")) continue;
-      inBinary = false;
+  }
+  if (files.length === 0) {
+    throw new Error("Patch contains no changed files");
+  }
+  return files;
+}
+
+/** Extract validated relative paths from `git apply --numstat -z -p2` output. */
+export function parseApplyNumstatZ(raw) {
+  const tokens = raw.split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
+  const files = [];
+  const seen = new Set();
+  for (const record of tokens) {
+    const firstTab = record.indexOf("\t");
+    const secondTab = firstTab >= 0 ? record.indexOf("\t", firstTab + 1) : -1;
+    if (secondTab < 0) {
+      throw new Error("Unsupported patch numstat output");
     }
-    if (oldRemaining > 0 || newRemaining > 0) {
-      if (line.startsWith("-")) {
-        oldRemaining = Math.max(0, oldRemaining - 1);
-      } else if (line.startsWith("+")) {
-        newRemaining = Math.max(0, newRemaining - 1);
-      } else if (line.startsWith(" ") || line === "") {
-        oldRemaining = Math.max(0, oldRemaining - 1);
-        newRemaining = Math.max(0, newRemaining - 1);
-      }
-      continue;
-    }
-    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (hunk) {
-      oldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
-      newRemaining = hunk[4] === undefined ? 1 : Number(hunk[4]);
-      continue;
-    }
-    if (line === "GIT binary patch") {
-      inBinary = true;
-      continue;
-    }
-    if (line.startsWith("diff --git ")) {
-      const [left, right] = parseDiffGitPaths(line.slice("diff --git ".length));
-      check(left, aPrefixes);
-      check(right, bPrefixes);
-    } else if (line.startsWith("--- ") && line !== "--- /dev/null") {
-      check(line.slice(4).replace(/\t$/, ""), aPrefixes);
-    } else if (line.startsWith("+++ ") && line !== "+++ /dev/null") {
-      check(line.slice(4).replace(/\t$/, ""), bPrefixes);
-    } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
-      check("a/" + unquoteGitPath(line.slice(line.indexOf("from ") + 5)), aPrefixes);
-    } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
-      check("b/" + unquoteGitPath(line.slice(line.indexOf("to ") + 3)), bPrefixes);
+    const rel = validateSafeRelativePath(record.slice(secondTab + 1));
+    if (!seen.has(rel)) {
+      seen.add(rel);
+      files.push(rel);
     }
   }
   if (files.length === 0) {
