@@ -95,6 +95,21 @@ class MemoryEvalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 memory_eval.reviewed_cases(labels)
 
+    def test_run_requires_citation_project_associations_for_scoped_eval(self):
+        api = StubAPI([{
+            "status": "supported",
+            "results": [{"id": "22222222-2222-2222-2222-222222222222"}],
+            "citations": [{"id": "22222222-2222-2222-2222-222222222222"}],
+        }])
+        with self.assertRaisesRegex(ValueError, "project associations"):
+            memory_eval.run(
+                api,
+                {"entity": "11111111-1111-1111-1111-111111111111", "conversations": []},
+                [{"question": "Which ledger mode?", "expected_status": "supported",
+                  "expected_answer": "SQLite WAL mode.", "source_ids": ["22222222-2222-2222-2222-222222222222"],
+                  "reviewed": True}],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

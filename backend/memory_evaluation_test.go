@@ -417,6 +417,14 @@ func TestMemoryRealisticRetrievalAndAssociationEvaluation(t *testing.T) {
 	if conflictSrcs[0].Meta.FileProject != "" {
 		t.Fatalf("expected conflicting Project/Repository note to abstain, got %q", conflictSrcs[0].Meta.FileProject)
 	}
+	fmConflictRaw := []byte("---\nrepository: acme/beacon\n---\nProject: other/falcon\nFrontmatter and body conflict.\n")
+	fmConflictSrcs, _, _, err := indexFileSections(ctx, ".md", "markdown", "notes/fm-conflict.md", fmConflictRaw, apr, "hash-fm-conflict", "cp-fm-conflict", 0, &sectionsCount)
+	if err != nil || len(fmConflictSrcs) != 1 {
+		t.Fatalf("frontmatter conflict indexFileSections: count=%d err=%v", len(fmConflictSrcs), err)
+	}
+	if fmConflictSrcs[0].Meta.FileProject != "" {
+		t.Fatalf("expected conflicting frontmatter repository and body Project to abstain, got %q", fmConflictSrcs[0].Meta.FileProject)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -468,6 +476,14 @@ func TestMemoryRealisticRetrievalAndAssociationEvaluation(t *testing.T) {
 	c.call("POST", "memory/search", map[string]any{"question": "Which journal mode does the acme/beacon billing ledger use?"}, 200, &paraphrase)
 	if paraphrase.Status != "supported" || len(paraphrase.Results) == 0 || paraphrase.Results[0].ID != beaconFileID {
 		t.Fatalf("expected paraphrase retrieval of beacon.md, got status=%s results=%+v", paraphrase.Status, paraphrase.Results)
+	}
+	if paraphrase.Results[0].Projects != nil || len(paraphrase.Citations) == 0 || paraphrase.Citations[0].Projects != nil {
+		t.Fatalf("expected projects to remain omitted without diagnostics=true, got results=%+v citations=%+v", paraphrase.Results[0].Projects, paraphrase.Citations[0].Projects)
+	}
+	var diagSearch evaluatedSearch
+	c.call("POST", "memory/search", map[string]any{"question": "Which journal mode does the acme/beacon billing ledger use?", "diagnostics": true}, 200, &diagSearch)
+	if len(diagSearch.Citations) == 0 || diagSearch.Citations[0].Projects == nil || !slices.Equal(*diagSearch.Citations[0].Projects, []string{entityBeacon}) {
+		t.Fatalf("expected diagnostics search to expose only project/repository IDs (%s) on citations, got %+v", entityBeacon, diagSearch.Citations)
 	}
 
 	// 5. Manual project reassignment persists across subsequent provider re-sync.

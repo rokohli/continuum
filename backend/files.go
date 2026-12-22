@@ -537,29 +537,54 @@ func indexFileSections(ctx context.Context, ext, fileType, name string, raw []by
 	if fileType == "pdf" {
 		pages = strings.Split(body, "\f")
 	}
-	project := explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
+	project := ""
 	var note *fileNote
 	projectNote := ""
 	var projectFacts []projectFactAt
 	if fileType == "markdown" {
 		note = readFileNote(body)
 		if note != nil {
-			if len(note.Properties["project"]) == 1 {
+			_, content := noteFrontmatter(body)
+			bodyProject, bodyConflict := explicitImportProjectStatus(strings.ReplaceAll(content, "\f", "\n"))
+			fmProject, fmConflict := "", false
+			if len(note.Properties["project"]) > 1 || len(note.Properties["repository"]) > 1 {
+				fmConflict = true
+			} else if len(note.Properties["project"]) == 1 {
 				label := note.Properties["project"][0]
-				if projectName.MatchString(label) && (project == "" || strings.EqualFold(project, label)) {
-					project = label
-					if modes := note.Properties["project_memory"]; len(modes) == 1 && (modes[0] == "decisions" || modes[0] == "backlog") {
-						projectNote = modes[0]
-						projectFacts = projectNoteFacts(body, project, projectNote)
-					}
+				if !projectName.MatchString(label) || (len(note.Properties["repository"]) == 1 && !strings.EqualFold(note.Properties["repository"][0], label)) {
+					fmConflict = true
+				} else {
+					fmProject = label
 				}
-			} else if len(note.Properties["project"]) == 0 && len(note.Properties["repository"]) == 1 {
+			} else if len(note.Properties["repository"]) == 1 {
 				label := note.Properties["repository"][0]
-				if validRepo(label) && (project == "" || strings.EqualFold(project, label)) {
-					project = label
+				if !validRepo(label) {
+					fmConflict = true
+				} else {
+					fmProject = label
 				}
 			}
+			if !fmConflict && !bodyConflict {
+				switch {
+				case fmProject != "" && bodyProject != "" && !strings.EqualFold(fmProject, bodyProject):
+					project = ""
+				case fmProject != "":
+					project = fmProject
+					if len(note.Properties["project"]) == 1 {
+						if modes := note.Properties["project_memory"]; len(modes) == 1 && (modes[0] == "decisions" || modes[0] == "backlog") {
+							projectNote = modes[0]
+							projectFacts = projectNoteFacts(body, project, projectNote)
+						}
+					}
+				default:
+					project = bodyProject
+				}
+			}
+		} else {
+			project = explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
 		}
+	} else {
+		project = explicitImportProject(strings.ReplaceAll(body, "\f", "\n"))
 	}
 	part := 0
 	for page, text := range pages {

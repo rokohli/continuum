@@ -195,10 +195,11 @@ def run(api, scope, cases):
         if status_match:
             status_matches += 1
         case_entity = case.get("expected_project") or expected_entity
-        if case_entity and any(
-            source.get("projects") and case_entity not in source["projects"] for source in citations
-        ):
-            leakage_count += 1
+        if case_entity:
+            if any("projects" not in source for source in citations):
+                raise ValueError("Search diagnostics did not return citation project associations")
+            if any(source["projects"] and case_entity not in source["projects"] for source in citations):
+                leakage_count += 1
         results.append({
             "labels": case, "answer": response, "latency_ms": latency_ms,
             "checks": {"status_matches": status_match,

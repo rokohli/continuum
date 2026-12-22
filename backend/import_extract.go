@@ -53,15 +53,22 @@ func importDecisionState(role, quote string) string {
 	return "approved"
 }
 
-func explicitImportProject(body string) string {
+func explicitImportProjectStatus(body string) (string, bool) {
 	project := ""
+	matched := false
 	for _, match := range importProject.FindAllStringSubmatch(body, -1) {
+		matched = true
 		name := strings.TrimSpace(match[1])
 		if !projectName.MatchString(name) || project != "" && !strings.EqualFold(name, project) {
-			return ""
+			return "", true
 		}
 		project = name
 	}
+	return project, matched && project == ""
+}
+
+func explicitImportProject(body string) string {
+	project, _ := explicitImportProjectStatus(body)
 	return project
 }
 
