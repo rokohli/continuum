@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
 const gitEscapes = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+const aPrefixes = ["a/baseline/", "a/base/", "a/workspace/", "a/work/"];
+const bPrefixes = ["b/workspace/", "b/work/", "b/baseline/", "b/base/"];
 export const maxPatchBytes = 500000;
 export const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
 
@@ -74,6 +76,28 @@ function parseDiffGitPaths(rest) {
     }
     return [rest.slice(0, end + 1), rest.slice(end + 2)];
   }
+  const aPrefix = aPrefixes.find(p => rest.startsWith(p));
+  if (aPrefix) {
+    const candidates = [];
+    for (let i = aPrefix.length; i < rest.length - 1; i++) {
+      if (rest[i] !== " ") continue;
+      const rightRaw = rest.slice(i + 1);
+      let rightDecoded;
+      try {
+        rightDecoded = unquoteGitPath(rightRaw);
+      } catch {
+        continue;
+      }
+      const bPrefix = bPrefixes.find(p => rightDecoded.startsWith(p));
+      if (!bPrefix) continue;
+      const leftRaw = rest.slice(0, i);
+      if (leftRaw.slice(aPrefix.length) === rightDecoded.slice(bPrefix.length)) {
+        return [leftRaw, rightRaw];
+      }
+      candidates.push([leftRaw, rightRaw]);
+    }
+    if (candidates.length > 0) return candidates[0];
+  }
   const quotedMid = rest.indexOf(' "b/');
   const plainMid = rest.indexOf(" b/");
   const mid = quotedMid > 0 && (plainMid < 0 || quotedMid < plainMid) ? quotedMid : plainMid;
@@ -97,7 +121,7 @@ export function validatePatchPaths(patch) {
     if (!rel || parts.some(part => !part || part === "." || part === ".." || part === ".git")) {
       throw new Error("Patch contains an invalid relative path");
     }
-    if (!files.includes(rel) && files.length < 300) files.push(rel);
+    if (!files.includes(rel)) files.push(rel);
   };
   let oldRemaining = 0;
   let newRemaining = 0;
@@ -130,16 +154,16 @@ export function validatePatchPaths(patch) {
     }
     if (line.startsWith("diff --git ")) {
       const [left, right] = parseDiffGitPaths(line.slice("diff --git ".length));
-      check(left, ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
-      check(right, ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+      check(left, aPrefixes);
+      check(right, bPrefixes);
     } else if (line.startsWith("--- ") && line !== "--- /dev/null") {
-      check(line.slice(4).replace(/\t$/, ""), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
+      check(line.slice(4).replace(/\t$/, ""), aPrefixes);
     } else if (line.startsWith("+++ ") && line !== "+++ /dev/null") {
-      check(line.slice(4).replace(/\t$/, ""), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+      check(line.slice(4).replace(/\t$/, ""), bPrefixes);
     } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
-      check("a/" + unquoteGitPath(line.slice(line.indexOf("from ") + 5)), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
+      check("a/" + unquoteGitPath(line.slice(line.indexOf("from ") + 5)), aPrefixes);
     } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
-      check("b/" + unquoteGitPath(line.slice(line.indexOf("to ") + 3)), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
+      check("b/" + unquoteGitPath(line.slice(line.indexOf("to ") + 3)), bPrefixes);
     }
   }
   if (files.length === 0) {

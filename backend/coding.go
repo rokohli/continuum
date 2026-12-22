@@ -127,6 +127,8 @@ func unquoteGitPath(raw string) (string, bool) {
 }
 
 func parseDiffGitPaths(rest string) (string, string, bool) {
+	aPrefixes := []string{"a/baseline/", "a/base/", "a/workspace/", "a/work/"}
+	bPrefixes := []string{"b/workspace/", "b/work/", "b/baseline/", "b/base/"}
 	if strings.HasPrefix(rest, `"`) {
 		end := 1
 		for end < len(rest) {
@@ -143,6 +145,41 @@ func parseDiffGitPaths(rest string) (string, string, bool) {
 			return "", "", false
 		}
 		return rest[:end+1], rest[end+2:], true
+	}
+	for _, aPrefix := range aPrefixes {
+		if !strings.HasPrefix(rest, aPrefix) {
+			continue
+		}
+		var fallback [2]string
+		hasFallback := false
+		for i := len(aPrefix); i < len(rest)-1; i++ {
+			if rest[i] != ' ' {
+				continue
+			}
+			rightRaw := rest[i+1:]
+			rightDecoded, ok := unquoteGitPath(rightRaw)
+			if !ok {
+				continue
+			}
+			for _, bPrefix := range bPrefixes {
+				if !strings.HasPrefix(rightDecoded, bPrefix) {
+					continue
+				}
+				leftRaw := rest[:i]
+				if leftRaw[len(aPrefix):] == rightDecoded[len(bPrefix):] {
+					return leftRaw, rightRaw, true
+				}
+				if !hasFallback {
+					fallback = [2]string{leftRaw, rightRaw}
+					hasFallback = true
+				}
+				break
+			}
+		}
+		if hasFallback {
+			return fallback[0], fallback[1], true
+		}
+		break
 	}
 	quotedMid := strings.Index(rest, ` "b/`)
 	plainMid := strings.Index(rest, " b/")
@@ -165,7 +202,7 @@ func patchFilesFromDiff(diff string) []string {
 		}
 		for _, p := range prefixes {
 			if rel, ok := strings.CutPrefix(decoded, p); ok {
-				if rel != "" && !slices.Contains(files, rel) && len(files) < 300 {
+				if rel != "" && !slices.Contains(files, rel) {
 					files = append(files, rel)
 				}
 				return
@@ -243,7 +280,7 @@ func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[st
 	if hasDiff && len(diff) >= 500000 {
 		return codingArtifact{}, "", errors.New("Coding patch exceeds the size limit")
 	}
-	files := stringFieldList(result["files"], 300)
+	files := stringFieldList(result["files"], max(300, len(diff)))
 	if rawArtifact, ok := result["artifact"]; ok && rawArtifact != nil {
 		encoded, err := json.Marshal(rawArtifact)
 		if err != nil {

@@ -119,3 +119,43 @@ test("artifactManifest enforces the 500000 UTF-8 byte limit on multi-byte patche
   assert.equal(manifest.digest, undefined);
   assert.deepEqual(manifest.files, ["cjk.txt"]);
 });
+
+test("validatePatchPaths preserves more than 300 files and handles ' b/' inside directory names", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "continuum-patch-delim-"));
+  try {
+    await mkdir(join(dir, "baseline", "foo b"), { recursive: true });
+    await mkdir(join(dir, "workspace", "foo b"), { recursive: true });
+    await mkdir(join(dir, "baseline", "foo b", "workspace"), { recursive: true });
+    await mkdir(join(dir, "workspace", "foo b", "workspace"), { recursive: true });
+    await writeFile(join(dir, "baseline/foo b/bar.txt"), "before\n");
+    await writeFile(join(dir, "workspace/foo b/bar.txt"), "after\n");
+    await writeFile(join(dir, "baseline/foo b/workspace/baz.txt"), "one\n");
+    await writeFile(join(dir, "workspace/foo b/workspace/baz.txt"), "two\n");
+
+    const diff = (() => {
+      try {
+        return execFileSync(
+          "git",
+          ["-C", dir, "-c", "core.quotePath=true", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "baseline", "workspace"],
+          { encoding: "utf8" },
+        );
+      } catch (err) {
+        if (err.status === 1) return err.stdout;
+        throw err;
+      }
+    })();
+    assert.deepEqual(validatePatchPaths(diff).sort(), ["foo b/bar.txt", "foo b/workspace/baz.txt"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const manyPatch = Array.from({ length: 305 }, (_, i) => [
+    `diff --git a/baseline/f${i}.txt b/workspace/f${i}.txt`,
+    "old mode 100644",
+    "new mode 100755",
+  ].join("\n")).join("\n") + "\n";
+  assert.ok(Buffer.byteLength(manyPatch, "utf8") < 500000);
+  const files = validatePatchPaths(manyPatch);
+  assert.equal(files.length, 305);
+  assert.equal(files[304], "f304.txt");
+});

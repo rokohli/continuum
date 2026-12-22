@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -293,5 +294,21 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 	})
 	if err != nil || len(quotedArt.Files) != 1 || quotedArt.Files[0] != "café.txt" {
 		t.Fatalf("expected quoted UTF-8 patch path to decode cleanly, got art=%+v err=%v", quotedArt, err)
+	}
+
+	var manyLines []string
+	for i := range 305 {
+		manyLines = append(manyLines, fmt.Sprintf("diff --git a/baseline/foo b/f%d.txt b/workspace/foo b/f%d.txt\nold mode 100644\nnew mode 100755", i, i))
+	}
+	manyPatch := strings.Join(manyLines, "\n") + "\n"
+	manyArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
+		"diff": manyPatch,
+		"artifact": map[string]any{
+			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
+			"status": "ready", "digest": digest([]byte(manyPatch)), "bytes": len(manyPatch), "files": []string{},
+		},
+	})
+	if err != nil || len(manyArt.Files) != 305 || manyArt.Files[304] != "foo b/f304.txt" {
+		t.Fatalf("expected 305-file patch with ' b/' in path to preserve every file, got len=%d err=%v", len(manyArt.Files), err)
 	}
 }

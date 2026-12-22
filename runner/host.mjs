@@ -215,10 +215,11 @@ async function applyPatch(dir, id, request) {
       const untracked = git(["-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
       const observed = new Set([...tracked, ...untracked]);
       const missing = expectedFiles.filter(file => !observed.has(file));
-      if (missing.length > 0) {
+      for (let i = 0; i < missing.length; i += 500) {
+        const chunk = missing.slice(i, i + 500);
         const ignoredAdded = git([
           "-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "-z", "--",
-          ...missing.map(file => ":(literal)" + file),
+          ...chunk.map(file => ":(literal)" + file),
         ]).split("\0").filter(Boolean);
         for (const file of ignoredAdded) observed.add(file);
       }
