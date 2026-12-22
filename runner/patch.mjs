@@ -1,5 +1,30 @@
+import { createHash } from "node:crypto";
+
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
 const gitEscapes = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+export const maxPatchBytes = 500000;
+export const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
+
+export function artifactManifest(id, repository, base, files, diff, omittedReason) {
+  const diffBytes = typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : 0;
+  if (diff === null || diffBytes >= maxPatchBytes) {
+    return {
+      kind: "patch", runId: id, repository, base, status: "omitted",
+      bytes: diffBytes,
+      files, omittedReason: omittedReason || patchSizeMessage,
+    };
+  }
+  if (!diff) {
+    return { kind: "patch", runId: id, repository, base, status: "none", bytes: 0, files: [] };
+  }
+  const buf = Buffer.from(diff, "utf8");
+  return {
+    kind: "patch", runId: id, repository, base, status: "ready",
+    digest: createHash("sha256").update(buf).digest("hex"),
+    bytes: buf.byteLength,
+    files,
+  };
+}
 
 export function unquoteGitPath(raw) {
   if (!raw.startsWith('"')) return raw;

@@ -1,5 +1,5 @@
 import { codingMilestone } from "./milestones.mjs";
-import { validatePatchPaths } from "./patch.mjs";
+import { artifactManifest, maxPatchBytes, patchSizeMessage, validatePatchPaths } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -137,7 +137,6 @@ function cleanup(names) {
   }
 }
 const maxReceiptBytes = 1 << 20;
-const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
 
 async function publish(dir, result) {
   const tmp = join(dir, ".result-pending");
@@ -159,44 +158,25 @@ async function publish(dir, result) {
   await rename(tmp, join(dir, "result.json"));
 }
 
-function artifactManifest(id, repository, base, files, diff, omittedReason) {
-  if (diff === null || (typeof diff === "string" && diff.length >= 500000)) {
-    return {
-      kind: "patch", runId: id, repository, base, status: "omitted",
-      bytes: typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : 0,
-      files, omittedReason: omittedReason || patchSizeMessage,
-    };
-  }
-  if (!diff) {
-    return { kind: "patch", runId: id, repository, base, status: "none", bytes: 0, files: [] };
-  }
-  return {
-    kind: "patch", runId: id, repository, base, status: "ready",
-    digest: sha256(Buffer.from(diff, "utf8")),
-    bytes: Buffer.byteLength(diff, "utf8"),
-    files,
-  };
-}
-
 async function applyPatch(dir, id, request) {
   let root;
   let output = { status: "failed", result: { error: "Patch integration failed" } };
   try {
     const p = request.action;
     const deadline = Date.parse(request.deadline);
+    const patchBuf = typeof request.patch === "string" ? Buffer.from(request.patch, "utf8") : null;
     if (request.id !== id || !Number.isFinite(deadline) || !p ||
         !validRepoSlug(p.repository) || !Object.hasOwn(allowlist, p.repository) ||
         !commitID.test(p.base ?? "") || !uuid.test(p.sourceRunId ?? "") ||
         !sha256Hex.test(p.artifactDigest ?? "") ||
-        !Number.isSafeInteger(p.artifactBytes) || p.artifactBytes <= 0 || p.artifactBytes >= 500000 ||
-        typeof request.patch !== "string" || request.patch.length >= 500000) {
+        !Number.isSafeInteger(p.artifactBytes) || p.artifactBytes <= 0 || p.artifactBytes >= maxPatchBytes ||
+        !patchBuf || patchBuf.byteLength >= maxPatchBytes) {
       throw new Error("Invalid or unauthorized patch apply request");
     }
     if (stopping || Date.now() >= deadline || await exists(join(dir, "cancel"))) {
       output = { status: "cancelled", result: { summary: "Stopped before applying the patch." } };
       return;
     }
-    const patchBuf = Buffer.from(request.patch, "utf8");
     if (patchBuf.byteLength !== p.artifactBytes || sha256(patchBuf) !== p.artifactDigest) {
       throw new Error("Patch artifact failed digest or size validation");
     }
@@ -386,7 +366,7 @@ async function run(dir, id) {
     if (request.artifact !== undefined) {
       const a = request.artifact;
       if (!a || !uuid.test(a.sourceRunId ?? "") || !sha256Hex.test(a.digest ?? "") ||
-          !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || a.bytes >= 500000 || typeof a.patch !== "string" ||
+          !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || a.bytes >= maxPatchBytes || typeof a.patch !== "string" ||
           Buffer.byteLength(a.patch, "utf8") !== a.bytes || sha256(Buffer.from(a.patch, "utf8")) !== a.digest) {
         throw new Error("Approved upstream artifact failed digest or size validation");
       }
@@ -540,8 +520,9 @@ async function run(dir, id) {
     if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
     const files = diff ? validatePatchPaths(diff) : [];
     await log("report_ready");
-    const safeDiff = diff !== null && diff.length < 500000 ? diff : undefined;
-    const omittedReason = diff === null || diff.length >= 500000 ? patchSizeMessage : undefined;
+    const diffBytes = typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : null;
+    const safeDiff = diffBytes !== null && diffBytes < maxPatchBytes ? diff : undefined;
+    const omittedReason = diffBytes === null || diffBytes >= maxPatchBytes ? patchSizeMessage : undefined;
     output = {status:"observed",result:{...result,base,files,diff:safeDiff,
       patchUnavailable:omittedReason,
       artifact:artifactManifest(id, p.repository, base, files, diff, omittedReason),

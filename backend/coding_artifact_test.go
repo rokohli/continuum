@@ -105,6 +105,17 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 	if err := a.finishJob(ctx, upJob, nil); err != nil {
 		t.Fatal(err)
 	}
+	rawUpReq, err := os.ReadFile(filepath.Join(spool, upstream.ID, "request.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upReqMap map[string]any
+	if err := json.Unmarshal(rawUpReq, &upReqMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasArtifact := upReqMap["artifact"]; hasArtifact {
+		t.Fatalf("expected coding.run without upstream sourceRunId to omit artifact field, got %s", string(rawUpReq))
+	}
 
 	// 3. Downstream coding.run seals the reviewed upstream artifact digest and passes it on dispatch.
 	var downstream struct{ ID, Hash, State string }

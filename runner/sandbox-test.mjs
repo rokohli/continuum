@@ -44,6 +44,7 @@ try{
       process.exit(1);
     }
     if (p.prompt === "oversized file") await writeFile("/work/oversized.txt","x".repeat(525000)+"\\n");
+    else if (p.prompt === "oversized multibyte file") await writeFile("/work/cjk.txt","中".repeat(180000)+"\\n");
     else if (p.prompt === "verification overflow") await writeFile("/work/oversized.txt","x".repeat(660000)+"\\n");
     else if (p.prompt === "oversized encoded receipt") await writeFile("/work/escaped.txt",String.fromCharCode(1).repeat(177000)+"\\n");
     else if (p.prompt === "binary file") await writeFile("/work/image.bin",Buffer.from([0,1,2,3]));
@@ -117,7 +118,7 @@ try{
     }
     assert.equal(await readFile(join(repo,"sample.txt"),"utf8"),"newer HEAD\n");
   }
-  for (const prompt of ["oversized file","verification overflow","oversized encoded receipt"]) {
+  for (const prompt of ["oversized file","oversized multibyte file","verification overflow","oversized encoded receipt"]) {
     const outcome=await request({agent:"codex",intent:"coding",base,model:"fixture",prompt});
     assert.equal(outcome.status,"observed",JSON.stringify(outcome));
     assert.equal(outcome.result.diff,undefined);

@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { validatePatchPaths } from "./patch.mjs";
+import { artifactManifest, validatePatchPaths } from "./patch.mjs";
 
 function gitNoIndexDiff(root) {
   try {
@@ -99,4 +99,23 @@ test("validatePatchPaths decodes Git-quoted non-ASCII paths and rejects encoded 
     "",
   ].join("\n");
   assert.throws(() => validatePatchPaths(encodedTraversal), /invalid relative path/);
+});
+
+test("artifactManifest enforces the 500000 UTF-8 byte limit on multi-byte patches", () => {
+  const diff = [
+    "diff --git a/workspace/cjk.txt b/workspace/cjk.txt",
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/workspace/cjk.txt",
+    "@@ -0,0 +1 @@",
+    "+" + "中".repeat(180000),
+    "",
+  ].join("\n");
+  assert.ok(diff.length < 500000);
+  assert.ok(Buffer.byteLength(diff, "utf8") > 500000);
+  const manifest = artifactManifest("run-1", "test/repo", "1".repeat(40), ["cjk.txt"], diff);
+  assert.equal(manifest.status, "omitted");
+  assert.equal(manifest.bytes, Buffer.byteLength(diff, "utf8"));
+  assert.equal(manifest.digest, undefined);
+  assert.deepEqual(manifest.files, ["cjk.txt"]);
 });

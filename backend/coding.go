@@ -839,7 +839,11 @@ func (a *app) executeCoding(ctx context.Context, j job, r runRecord) (effect, st
 		}
 		upstream = map[string]any{"sourceRunId": r.Payload.SourceRunID, "digest": art.Digest, "bytes": art.Bytes, "patch": diff}
 	}
-	deadline, state, err := a.dispatchCodingRequest(ctx, j, r, requestPath, map[string]any{"id": r.ID, "action": r.Payload, "artifact": upstream})
+	envelope := map[string]any{"id": r.ID, "action": r.Payload}
+	if upstream != nil {
+		envelope["artifact"] = upstream
+	}
+	deadline, state, err := a.dispatchCodingRequest(ctx, j, r, requestPath, envelope)
 	if errors.Is(err, errAutomaticApprovalChanged) {
 		return effect{result: map[string]any{"error": err.Error(), "retryable": false}}, "failed", nil
 	}
@@ -984,7 +988,7 @@ func (a *app) dispatchCodingRequest(ctx context.Context, j job, r runRecord, pat
 				return deadline, "", err
 			}
 			envelope["deadline"] = deadline
-			if envelope["artifact"] == nil {
+			if art, ok := envelope["artifact"].(map[string]any); envelope["artifact"] == nil || (ok && art == nil) {
 				delete(envelope, "artifact")
 			}
 			payload, err := json.Marshal(envelope)
