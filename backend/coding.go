@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -86,14 +88,83 @@ type codingArtifact struct {
 
 var patchHunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
+func unquoteGitPath(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, `"`) {
+		return raw, true
+	}
+	if len(raw) < 2 || !strings.HasSuffix(raw, `"`) {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	out := make([]byte, 0, len(inner))
+	escapes := map[byte]byte{'a': '\a', 'b': '\b', 't': '\t', 'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r', '"': '"', '\\': '\\'}
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			out = append(out, inner[i])
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return "", false
+		}
+		if b, ok := escapes[inner[i]]; ok {
+			out = append(out, b)
+		} else if i+3 <= len(inner) {
+			v, err := strconv.ParseUint(inner[i:i+3], 8, 8)
+			if err != nil {
+				return "", false
+			}
+			out = append(out, byte(v))
+			i += 2
+		} else {
+			return "", false
+		}
+	}
+	if !utf8.Valid(out) {
+		return "", false
+	}
+	return string(out), true
+}
+
+func parseDiffGitPaths(rest string) (string, string, bool) {
+	if strings.HasPrefix(rest, `"`) {
+		end := 1
+		for end < len(rest) {
+			if rest[end] == '\\' {
+				end += 2
+				continue
+			}
+			if rest[end] == '"' {
+				break
+			}
+			end++
+		}
+		if end >= len(rest)-2 || rest[end] != '"' || rest[end+1] != ' ' {
+			return "", "", false
+		}
+		return rest[:end+1], rest[end+2:], true
+	}
+	quotedMid := strings.Index(rest, ` "b/`)
+	plainMid := strings.Index(rest, " b/")
+	mid := plainMid
+	if quotedMid > 0 && (plainMid < 0 || quotedMid < plainMid) {
+		mid = quotedMid
+	}
+	if mid <= 0 {
+		return "", "", false
+	}
+	return rest[:mid], rest[mid+1:], true
+}
+
 func patchFilesFromDiff(diff string) []string {
 	var files []string
 	add := func(raw string, prefixes []string) {
-		if raw == "" || strings.ContainsRune(raw, 0) || strings.HasPrefix(raw, `"`) {
+		decoded, ok := unquoteGitPath(raw)
+		if !ok || decoded == "" || strings.ContainsAny(decoded, "\x00\r\n") {
 			return
 		}
 		for _, p := range prefixes {
-			if rel, ok := strings.CutPrefix(raw, p); ok {
+			if rel, ok := strings.CutPrefix(decoded, p); ok {
 				if rel != "" && !slices.Contains(files, rel) && len(files) < 300 {
 					files = append(files, rel)
 				}
@@ -142,10 +213,9 @@ func patchFilesFromDiff(diff string) []string {
 		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			rest := strings.TrimPrefix(line, "diff --git ")
-			if mid := strings.Index(rest, " b/"); mid > 0 {
-				add(rest[:mid], aPrefixes)
-				add(rest[mid+1:], bPrefixes)
+			if left, right, ok := parseDiffGitPaths(strings.TrimPrefix(line, "diff --git ")); ok {
+				add(left, aPrefixes)
+				add(right, bPrefixes)
 			}
 		case strings.HasPrefix(line, "--- ") && line != "--- /dev/null":
 			add(strings.TrimSuffix(strings.TrimPrefix(line, "--- "), "\t"), aPrefixes)
@@ -153,11 +223,15 @@ func patchFilesFromDiff(diff string) []string {
 			add(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t"), bPrefixes)
 		case strings.HasPrefix(line, "rename from ") || strings.HasPrefix(line, "copy from "):
 			if idx := strings.Index(line, "from "); idx >= 0 {
-				add("a/"+line[idx+5:], aPrefixes)
+				if p, ok := unquoteGitPath(line[idx+5:]); ok {
+					add("a/"+p, aPrefixes)
+				}
 			}
 		case strings.HasPrefix(line, "rename to ") || strings.HasPrefix(line, "copy to "):
 			if idx := strings.Index(line, "to "); idx >= 0 {
-				add("b/"+line[idx+3:], bPrefixes)
+				if p, ok := unquoteGitPath(line[idx+3:]); ok {
+					add("b/"+p, bPrefixes)
+				}
 			}
 		}
 	}

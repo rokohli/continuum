@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const dir = await mkdtemp(join(tmpdir(),"continuum-sandbox-test-"));
 const repo = join(dir,"repo");
 const otherRepo = join(dir,"other");
+const ignoredRepo = join(dir,"ignored");
 const spool = join(dir,"spool");
 const image = "continuum-coding:smoke-" + process.pid;
 const command = (name,args,options={})=>execFileSync(name,args,{stdio:["ignore","pipe","pipe"],...options}).toString();
@@ -19,10 +20,12 @@ try{
   await mkdir(repo);
   command("git",["init","-q",repo]);
   await writeFile(join(repo,"sample.txt"),"before\n");
-  command("git",["-C",repo,"add","sample.txt"]);
+  await writeFile(join(repo,".gitignore"),"generated.txt\n");
+  command("git",["-C",repo,"add","sample.txt",".gitignore"]);
   command("git",["-C",repo,"-c","user.email=synthetic@example.test","-c","user.name=Fixture","commit","-qm","initial"]);
   const base=command("git",["-C",repo,"rev-parse","HEAD"]).trim();
   command("git",["clone","-q",repo,otherRepo]);
+  command("git",["clone","-q",repo,ignoredRepo]);
   await writeFile(join(dir,"mock.mjs"),`
     import {readFile,writeFile} from "node:fs/promises";
     import assert from "node:assert/strict";
@@ -44,6 +47,10 @@ try{
     else if (p.prompt === "verification overflow") await writeFile("/work/oversized.txt","x".repeat(660000)+"\\n");
     else if (p.prompt === "oversized encoded receipt") await writeFile("/work/escaped.txt",String.fromCharCode(1).repeat(177000)+"\\n");
     else if (p.prompt === "binary file") await writeFile("/work/image.bin",Buffer.from([0,1,2,3]));
+    else if (p.prompt === "ignored and unicode") {
+      await writeFile("/work/generated.txt","ignored output\\n");
+      await writeFile("/work/café.txt","espresso\\n");
+    }
     else if(p.intent==="coding") await writeFile("/work/sample.txt","after\\n");
     else await assert.rejects(writeFile("/work/sample.txt","should fail"));
     const usage = p.agent === "claude" ?
@@ -55,7 +62,7 @@ try{
   await writeFile(join(dir,"Dockerfile"),'FROM continuum-coding:local\nCOPY mock.mjs /opt/continuum/mock.mjs\nCMD ["node","/opt/continuum/mock.mjs"]\n');
   command("docker",["build","-q","-t",image,dir]);
   runner=spawn(process.execPath,[new URL("host.mjs",import.meta.url).pathname],{
-    stdio:"inherit",env:{...process.env,CODING_RUNNER_MODE:"docker",CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo}),CODING_IMAGE:image,
+    stdio:"inherit",env:{...process.env,CODING_RUNNER_MODE:"docker",CODING_SPOOL:spool,CODING_LOCAL_REPOS:JSON.stringify({"test/project":repo,"test/other":otherRepo,"test/ignored":ignoredRepo}),CODING_IMAGE:image,
     CONTINUUM_CODEX_MODEL:"fixture",CONTINUUM_CLAUDE_MODEL:"fixture",OPENAI_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture"},
   });
   runnerExit=new Promise(resolve=>runner.once("close",resolve));
@@ -179,6 +186,18 @@ try{
   });
   assert.equal(conflictApply.status,"failed");
   assert.match(conflictApply.result.error,/uncommitted changes/);
+  // Apply patch adding an ignored file (.gitignore) and a non-ASCII quoted path (café.txt).
+  const ignoredAndUnicode = await request({agent:"codex",intent:"coding",base,model:"fixture",prompt:"ignored and unicode"});
+  assert.equal(ignoredAndUnicode.status,"observed",JSON.stringify(ignoredAndUnicode));
+  assert.deepEqual([...ignoredAndUnicode.result.artifact.files].sort(),["café.txt","generated.txt"]);
+  const appliedIgnored = await enqueueRaw({
+    kind:"apply",
+    action:{repository:"test/ignored",base,sourceRunId:ignoredAndUnicode.result.artifact.runId,artifactDigest:ignoredAndUnicode.result.artifact.digest,artifactBytes:ignoredAndUnicode.result.artifact.bytes,artifactFiles:ignoredAndUnicode.result.artifact.files},
+    patch:ignoredAndUnicode.result.diff,
+  });
+  assert.equal(appliedIgnored.status,"verified",JSON.stringify(appliedIgnored));
+  assert.equal(await readFile(join(ignoredRepo,"generated.txt"),"utf8"),"ignored output\n");
+  assert.equal(await readFile(join(ignoredRepo,"café.txt"),"utf8"),"espresso\n");
   assert.equal((await request({agent:"codex",intent:"review"})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base,model:"changed-model"})).status,"failed");

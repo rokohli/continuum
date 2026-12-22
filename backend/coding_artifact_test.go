@@ -271,4 +271,16 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 	}) {
 		t.Fatalf("expected mode-only coding.apply snapshot to pass sealing check")
 	}
+
+	quotedPatch := "diff --git \"a/baseline/caf\\303\\251.txt\" \"b/workspace/caf\\303\\251.txt\"\n--- \"a/baseline/caf\\303\\251.txt\"\n+++ \"b/workspace/caf\\303\\251.txt\"\n@@ -1 +1 @@\n-old\n+new\n"
+	quotedArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
+		"diff": quotedPatch,
+		"artifact": map[string]any{
+			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
+			"status": "ready", "digest": digest([]byte(quotedPatch)), "bytes": len(quotedPatch), "files": []string{},
+		},
+	})
+	if err != nil || len(quotedArt.Files) != 1 || quotedArt.Files[0] != "café.txt" {
+		t.Fatalf("expected quoted UTF-8 patch path to decode cleanly, got art=%+v err=%v", quotedArt, err)
+	}
 }

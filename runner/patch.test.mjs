@@ -61,3 +61,42 @@ test("validatePatchPaths supports mode-only and binary-only patches and rejects 
   ].join("\n");
   assert.throws(() => validatePatchPaths(escapingHeader), /outside the isolated workspace prefix/);
 });
+
+test("validatePatchPaths decodes Git-quoted non-ASCII paths and rejects encoded traversal", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "continuum-patch-quoted-"));
+  try {
+    await mkdir(join(dir, "baseline"));
+    await mkdir(join(dir, "workspace"));
+    await writeFile(join(dir, "baseline/café.txt"), "before\n");
+    await writeFile(join(dir, "workspace/café.txt"), "after\n");
+    await writeFile(join(dir, "workspace/café \"quoted\"\\x.txt"), "added\n");
+
+    const diff = (() => {
+      try {
+        return execFileSync(
+          "git",
+          ["-C", dir, "-c", "core.quotePath=true", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "baseline", "workspace"],
+          { encoding: "utf8" },
+        );
+      } catch (err) {
+        if (err.status === 1) return err.stdout;
+        throw err;
+      }
+    })();
+    assert.match(diff, /"a\/baseline\/caf\\303\\251\.txt"/);
+    assert.deepEqual(validatePatchPaths(diff).sort(), ['café "quoted"\\x.txt', "café.txt"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const encodedTraversal = [
+    'diff --git "a/baseline/\\056\\056/secret.txt" "b/workspace/\\056\\056/secret.txt"',
+    '--- "a/baseline/\\056\\056/secret.txt"',
+    '+++ "b/workspace/\\056\\056/secret.txt"',
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  assert.throws(() => validatePatchPaths(encodedTraversal), /invalid relative path/);
+});

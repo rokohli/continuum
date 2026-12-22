@@ -231,9 +231,18 @@ async function applyPatch(dir, id, request) {
     git(["-C", repository, "apply", "-p2", patchFile]);
     try {
       await assertNoEscapingSymlinks(repository);
-      const tracked = git(["-C", repository, "diff", "--name-only", "HEAD"]).split("\n").filter(Boolean);
-      const untracked = git(["-C", repository, "ls-files", "--others", "--exclude-standard"]).split("\n").filter(Boolean);
-      const changed = [...new Set([...tracked, ...untracked])].sort();
+      const tracked = git(["-C", repository, "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean);
+      const untracked = git(["-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
+      const observed = new Set([...tracked, ...untracked]);
+      const missing = expectedFiles.filter(file => !observed.has(file));
+      if (missing.length > 0) {
+        const ignoredAdded = git([
+          "-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "-z", "--",
+          ...missing.map(file => ":(literal)" + file),
+        ]).split("\0").filter(Boolean);
+        for (const file of ignoredAdded) observed.add(file);
+      }
+      const changed = [...observed].sort();
       const expected = [...expectedFiles].sort();
       if (changed.length !== expected.length || changed.some((file, index) => file !== expected[index])) {
         throw new Error("Applied changes did not match the approved patch files");
