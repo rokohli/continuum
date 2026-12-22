@@ -252,4 +252,23 @@ func TestCodingArtifactHandoffAndPatchIntegration(t *testing.T) {
 	if memoryCount != 1 || !strings.Contains(memoryBody, patchDigest) || !strings.Contains(memoryBody, "go test ./...: passed") {
 		t.Fatalf("expected verified integration memory linked to repo with digest and test refs, got count=%d body=%q", memoryCount, memoryBody)
 	}
+
+	// 5. Mode-only and binary patches populate manifest files and pass sealedCodingApplySnapshot.
+	modePatch := "diff --git a/baseline/script.sh b/workspace/script.sh\nold mode 100644\nnew mode 100755\n"
+	modeArt, _, err := verifyCodingOutcomeArtifact(upstream.ID, repo, base, map[string]any{
+		"diff": modePatch,
+		"artifact": map[string]any{
+			"kind": "patch", "runId": upstream.ID, "repository": repo, "base": base,
+			"status": "ready", "digest": digest([]byte(modePatch)), "bytes": len(modePatch), "files": []string{},
+		},
+	})
+	if err != nil || len(modeArt.Files) != 1 || modeArt.Files[0] != "script.sh" {
+		t.Fatalf("expected mode-only patch files to populate manifest, got art=%+v err=%v", modeArt, err)
+	}
+	if !sealedCodingApplySnapshot(action{
+		Repository: repo, SourceRunID: upstream.ID, Base: base,
+		ArtifactDigest: modeArt.Digest, ArtifactBytes: modeArt.Bytes, ArtifactFiles: modeArt.Files,
+	}) {
+		t.Fatalf("expected mode-only coding.apply snapshot to pass sealing check")
+	}
 }

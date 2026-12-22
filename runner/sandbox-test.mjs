@@ -123,6 +123,7 @@ try{
   assert.equal(binary.status,"observed",JSON.stringify(binary));
   assert.match(binary.result.diff,/GIT binary patch/);
   assert.equal(binary.result.artifact?.status,"ready");
+  assert.deepEqual(binary.result.artifact?.files,["image.bin"]);
   const binaryPatch=join(dir,"verified.patch");
   await writeFile(binaryPatch,binary.result.diff);
   command("git",["-C",otherRepo,"apply","--check","-p2",binaryPatch]);

@@ -1,4 +1,5 @@
 import { codingMilestone } from "./milestones.mjs";
+import { validatePatchPaths } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -175,46 +176,6 @@ function artifactManifest(id, repository, base, files, diff, omittedReason) {
     bytes: Buffer.byteLength(diff, "utf8"),
     files,
   };
-}
-
-function validatePatchPaths(patch) {
-  const files = [];
-  const check = (raw, prefixes) => {
-    if (!raw || raw.includes("\0") || raw.startsWith('"')) {
-      throw new Error("Patch contains an unsupported or unsafe file path");
-    }
-    const prefix = prefixes.find(p => raw.startsWith(p));
-    if (!prefix) {
-      throw new Error("Patch path is outside the isolated workspace prefix");
-    }
-    const rel = raw.slice(prefix.length);
-    const parts = rel.split("/");
-    if (!rel || parts.some(part => !part || part === "." || part === ".." || part === ".git")) {
-      throw new Error("Patch contains an invalid relative path");
-    }
-    if (!files.includes(rel) && files.length < 300) files.push(rel);
-  };
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const rest = line.slice("diff --git ".length);
-      const mid = rest.indexOf(" b/");
-      if (mid <= 0) throw new Error("Unsupported diff header");
-      check(rest.slice(0, mid), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
-      check(rest.slice(mid + 1), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
-    } else if (line.startsWith("--- ") && line !== "--- /dev/null") {
-      check(line.slice(4), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
-    } else if (line.startsWith("+++ ") && line !== "+++ /dev/null") {
-      check(line.slice(4), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
-    } else if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
-      check("a/" + line.slice(line.indexOf("from ") + 5), ["a/baseline/", "a/base/", "a/workspace/", "a/work/"]);
-    } else if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
-      check("b/" + line.slice(line.indexOf("to ") + 3), ["b/workspace/", "b/work/", "b/baseline/", "b/base/"]);
-    }
-  }
-  if (files.length === 0) {
-    throw new Error("Patch contains no changed files");
-  }
-  return files;
 }
 
 async function applyPatch(dir, id, request) {
@@ -568,10 +529,7 @@ async function run(dir, id) {
         "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
     }
     if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
-    const files = (diff ?? "").split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
-      const path=line.slice(4).replace(/^([ab]\/(work|base|workspace|baseline)\/)/,"");
-      return path==="/dev/null"?[]:[path];
-    }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
+    const files = diff ? validatePatchPaths(diff) : [];
     await log("report_ready");
     const safeDiff = diff !== null && diff.length < 500000 ? diff : undefined;
     const omittedReason = diff === null || diff.length >= 500000 ? patchSizeMessage : undefined;

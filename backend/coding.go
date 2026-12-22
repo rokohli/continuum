@@ -84,6 +84,86 @@ type codingArtifact struct {
 	OmittedReason string   `json:"omittedReason,omitempty"`
 }
 
+var patchHunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
+func patchFilesFromDiff(diff string) []string {
+	var files []string
+	add := func(raw string, prefixes []string) {
+		if raw == "" || strings.ContainsRune(raw, 0) || strings.HasPrefix(raw, `"`) {
+			return
+		}
+		for _, p := range prefixes {
+			if rel, ok := strings.CutPrefix(raw, p); ok {
+				if rel != "" && !slices.Contains(files, rel) && len(files) < 300 {
+					files = append(files, rel)
+				}
+				return
+			}
+		}
+	}
+	aPrefixes := []string{"a/baseline/", "a/base/", "a/workspace/", "a/work/"}
+	bPrefixes := []string{"b/workspace/", "b/work/", "b/baseline/", "b/base/"}
+	oldRemaining, newRemaining := 0, 0
+	inBinary := false
+	for _, line := range strings.Split(diff, "\n") {
+		if inBinary {
+			if !strings.HasPrefix(line, "diff --git ") {
+				continue
+			}
+			inBinary = false
+		}
+		if oldRemaining > 0 || newRemaining > 0 {
+			switch {
+			case strings.HasPrefix(line, "-"):
+				oldRemaining = max(0, oldRemaining-1)
+			case strings.HasPrefix(line, "+"):
+				newRemaining = max(0, newRemaining-1)
+			case line == "" || strings.HasPrefix(line, " "):
+				oldRemaining = max(0, oldRemaining-1)
+				newRemaining = max(0, newRemaining-1)
+			}
+			continue
+		}
+		if m := patchHunkHeader.FindStringSubmatch(line); m != nil {
+			oldCount := 1
+			if m[2] != "" {
+				fmt.Sscan(m[2], &oldCount)
+			}
+			newCount := 1
+			if m[4] != "" {
+				fmt.Sscan(m[4], &newCount)
+			}
+			oldRemaining, newRemaining = oldCount, newCount
+			continue
+		}
+		if line == "GIT binary patch" {
+			inBinary = true
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			rest := strings.TrimPrefix(line, "diff --git ")
+			if mid := strings.Index(rest, " b/"); mid > 0 {
+				add(rest[:mid], aPrefixes)
+				add(rest[mid+1:], bPrefixes)
+			}
+		case strings.HasPrefix(line, "--- ") && line != "--- /dev/null":
+			add(strings.TrimSuffix(strings.TrimPrefix(line, "--- "), "\t"), aPrefixes)
+		case strings.HasPrefix(line, "+++ ") && line != "+++ /dev/null":
+			add(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t"), bPrefixes)
+		case strings.HasPrefix(line, "rename from ") || strings.HasPrefix(line, "copy from "):
+			if idx := strings.Index(line, "from "); idx >= 0 {
+				add("a/"+line[idx+5:], aPrefixes)
+			}
+		case strings.HasPrefix(line, "rename to ") || strings.HasPrefix(line, "copy to "):
+			if idx := strings.Index(line, "to "); idx >= 0 {
+				add("b/"+line[idx+3:], bPrefixes)
+			}
+		}
+	}
+	return files
+}
+
 func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[string]any) (codingArtifact, string, error) {
 	diff, hasDiff := result["diff"].(string)
 	if hasDiff && len(diff) >= 500000 {
@@ -115,12 +195,18 @@ func verifyCodingOutcomeArtifact(runID, repo, expectedBase string, result map[st
 			if len(art.Files) == 0 {
 				art.Files = files
 			}
+			if len(art.Files) == 0 {
+				art.Files = patchFilesFromDiff(diff)
+			}
 			return art, diff, nil
 		default:
 			return codingArtifact{}, "", errors.New("Invalid runner artifact status")
 		}
 	}
 	if hasDiff && diff != "" {
+		if len(files) == 0 {
+			files = patchFilesFromDiff(diff)
+		}
 		art := codingArtifact{
 			Kind: "patch", RunID: runID, Repository: repo, Base: expectedBase,
 			Status: "ready", Digest: digest([]byte(diff)), Bytes: len(diff), Files: files,
