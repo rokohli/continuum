@@ -457,5 +457,39 @@ func TestProjectObjectivesAndRecordedStatusCoverage(t *testing.T) {
 	if out.KnownStatus != "Status: Canary rollout approved" || out.StatusSource != statusNewSource {
 		t.Fatalf("expected fallback to local_file status after forget, got %+v", out)
 	}
+
+	// Correcting and forgetting a Markdown frontmatter status memory must override the FileNote fallback.
+	frontmatterOnlyFolder := "/Users/test/Beacon"
+	frontmatterBody := "---\nproject: Beacon\nstatus: Initial baseline ready\n---\n# Beacon\nInitial rollout notes.\n"
+	owner.call("POST", "connections/files/host-sync", map[string]any{
+		"folders": []string{frontmatterOnlyFolder},
+		"files": []map[string]any{
+			{"path": frontmatterOnlyFolder + "/roadmap.md", "modifiedNanos": time.Now().Add(-2 * time.Hour).UnixNano(),
+				"contentBase64": base64.StdEncoding.EncodeToString([]byte(frontmatterBody))},
+		},
+	}, 200, nil)
+	var beaconProject, beaconSource, fmStatusMemID string
+	if err := a.db.QueryRow(t.Context(), `SELECT id FROM entities WHERE owner=$1 AND kind='project' AND identifier='beacon'`, owner.owner).Scan(&beaconProject); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT s.id,m.id FROM sources s JOIN memories m ON (m.owner,m.source)=(s.owner,s.id)
+ WHERE s.owner=$1 AND s.title=$2 AND m.invalidated_at IS NULL AND m.statement ~* '^status:'`, owner.owner, frontmatterOnlyFolder+"/roadmap.md").Scan(&beaconSource, &fmStatusMemID); err != nil {
+		t.Fatal(err)
+	}
+	var corrected struct {
+		ID string `json:"id"`
+	}
+	owner.call("PATCH", "memory/"+fmStatusMemID, map[string]string{"statement": "Status: Canary rollout paused"}, 200, &corrected)
+	var afterCorrect overview
+	owner.call("GET", "projects/"+beaconProject, nil, 200, &afterCorrect)
+	if afterCorrect.KnownStatus != "Status: Canary rollout paused" || afterCorrect.StatusSource != beaconSource {
+		t.Fatalf("expected corrected status to override frontmatter metadata at the same timestamp, got %+v", afterCorrect)
+	}
+	owner.call("DELETE", "memory/"+corrected.ID, nil, 200, nil)
+	var afterForget overview
+	owner.call("GET", "projects/"+beaconProject, nil, 200, &afterForget)
+	if afterForget.KnownStatus != "" || afterForget.StatusSource != "" {
+		t.Fatalf("expected forgotten frontmatter status to stay excluded from known_status, got %+v", afterForget)
+	}
 	other.call("GET", "projects/"+project, nil, 404, nil)
 }

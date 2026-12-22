@@ -164,18 +164,27 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  GROUP BY connection,file_path
  ), project_status AS (
  SELECT statement,source FROM (
-  SELECT statement,source,recorded_at,coalesce(memory::text,'') AS tie FROM timeline
+  SELECT statement,source,recorded_at,0 AS is_fallback,coalesce(memory::text,'') AS tie FROM timeline
   WHERE statement ~* '^status:[[:space:]]*\S' AND recorded_at IS NOT NULL
    AND invalidated_at IS NULL AND (agent IS NULL OR agent_state IN ('verified','approved'))
    AND coalesce(provenance,'')<>'assistant_claim' AND coalesce(decision_state,'')<>'proposal'
   UNION ALL
-  SELECT CASE WHEN btrim(status_value) ~* '^status:' THEN btrim(status_value) ELSE 'Status: '||btrim(status_value) END AS statement,
-   s.id AS source,s.occurred_at AS recorded_at,'' AS tie
+  SELECT fm.statement,s.id AS source,s.occurred_at AS recorded_at,1 AS is_fallback,'' AS tie
   FROM linked s
   CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,status}','[]')) prop(status_value)
-  WHERE s.kind='local_file' AND btrim(status_value)<>'' AND s.occurred_at IS NOT NULL
+  CROSS JOIN LATERAL (
+   SELECT CASE WHEN btrim(prop.status_value) ~* '^status:' THEN btrim(prop.status_value) ELSE 'Status: '||btrim(prop.status_value) END AS statement
+  ) st
+  CROSS JOIN LATERAL (
+   SELECT st.statement,
+    md5(regexp_replace(lower(btrim(st.statement)),'[[:space:][:punct:]]+',' ','g')) AS fact_key,
+    md5(regexp_replace(lower(btrim('status: '||prop.status_value)),'[[:space:][:punct:]]+',' ','g')) AS raw_fact_key
+  ) fm
+  WHERE s.kind='local_file' AND btrim(prop.status_value)<>'' AND s.occurred_at IS NOT NULL
+   AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=s.owner AND ms.source=s.id AND ms.fact_key IN('',fm.fact_key,fm.raw_fact_key))
+   AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.owner=s.owner AND m.source=s.id AND m.fact_key IN(fm.fact_key,fm.raw_fact_key) AND (m.invalidated_at IS NULL OR m.superseded_by IS NOT NULL OR m.provenance='user'))
  ) statuses
- ORDER BY recorded_at DESC,source,tie LIMIT 1
+ ORDER BY recorded_at DESC,source,is_fallback,tie LIMIT 1
  ), project_objectives AS (
  SELECT DISTINCT ON (lower(statement)) source,left(statement,500) AS statement,recorded_at FROM (
   SELECT s.id AS source,btrim(goal.objective) AS statement,s.occurred_at AS recorded_at,true AS is_frontmatter
