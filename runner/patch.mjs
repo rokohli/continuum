@@ -143,7 +143,8 @@ export async function assertApprovedPathsSafe(rootDir, files) {
  * against a clean checkout without scanning unrelated ignored files.
  */
 export async function applyVerifiedPatch({ repository, patchFile, root, artifactFiles, git }) {
-  const expectedFiles = parseApplyNumstatZ(git(["apply", "--numstat", "-z", "-p2", patchFile]));
+  const resolvedPatchFile = resolve(patchFile);
+  const expectedFiles = parseApplyNumstatZ(git(["-C", repository, "apply", "--numstat", "--whitespace=nowarn", "-z", "-p2", resolvedPatchFile]));
   const sortedExpected = [...expectedFiles].sort();
   if (Array.isArray(artifactFiles) && artifactFiles.length > 0) {
     const sortedManifest = [...artifactFiles].sort();
@@ -168,7 +169,7 @@ export async function applyVerifiedPatch({ repository, patchFile, root, artifact
     };
     git(["-C", repository, "read-tree", "HEAD"], { env: verifyEnv });
     try {
-      git(["-C", repository, "apply", "--cached", "-p2", patchFile], { env: verifyEnv });
+      git(["-C", repository, "apply", "--cached", "--whitespace=nowarn", "-p2", resolvedPatchFile], { env: verifyEnv });
     } catch {
       throw new Error("Patch conflicts with target repository at the approved base commit");
     }
@@ -187,11 +188,11 @@ export async function applyVerifiedPatch({ repository, patchFile, root, artifact
 
   await assertApprovedPathsSafe(repository, expectedFiles);
   try {
-    git(["-C", repository, "apply", "--check", "-p2", patchFile]);
+    git(["-C", repository, "apply", "--check", "--whitespace=nowarn", "-p2", resolvedPatchFile]);
   } catch {
     throw new Error("Patch conflicts with target repository at the approved base commit");
   }
-  git(["-C", repository, "apply", "-p2", patchFile]);
+  git(["-C", repository, "apply", "--whitespace=nowarn", "-p2", resolvedPatchFile]);
   try {
     await assertApprovedPathsSafe(repository, expectedFiles);
     const tracked = git(["-C", repository, "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"])
@@ -221,7 +222,7 @@ export async function applyVerifiedPatch({ repository, patchFile, root, artifact
       throw new Error("Applied changes did not match the approved patch files");
     }
   } catch (verifyError) {
-    try { git(["-C", repository, "apply", "-R", "-p2", patchFile]); } catch {}
+    try { git(["-C", repository, "apply", "-R", "--whitespace=nowarn", "-p2", resolvedPatchFile]); } catch {}
     throw verifyError;
   }
   return expectedFiles;

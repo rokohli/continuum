@@ -278,3 +278,61 @@ test("applyVerifiedPatch verifies mode-only changes when core.filemode=false", a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("applyVerifiedPatch preserves whitespace under apply.whitespace=fix and extracts root paths from subdirectories", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "continuum-apply-ws-subdir-"));
+  const previousCwd = process.cwd();
+  try {
+    const repo = join(dir, "repo");
+    const subdir = join(repo, "runner");
+    const applyRoot = join(dir, "apply-root");
+    await mkdir(subdir, { recursive: true });
+    await mkdir(applyRoot);
+    const git = (args, options = {}) =>
+      execFileSync("git", args, {
+        encoding: "utf8",
+        maxBuffer: 650000,
+        ...options,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          ...options.env,
+        },
+      });
+    git(["init", "-q", repo]);
+    await writeFile(join(repo, "data.txt"), "before\n");
+    await writeFile(join(subdir, "host.mjs"), "console.log('ok');\n");
+    git(["-C", repo, "add", "data.txt", "runner/host.mjs"]);
+    git(["-C", repo, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "init"]);
+    git(["-C", repo, "config", "apply.whitespace", "fix"]);
+
+    const patchFile = join(applyRoot, "trailing-space.patch");
+    await writeFile(
+      patchFile,
+      [
+        "diff --git a/baseline/data.txt b/workspace/data.txt",
+        "--- a/baseline/data.txt",
+        "+++ b/workspace/data.txt",
+        "@@ -1 +1 @@",
+        "-before",
+        "+after   ",
+        "",
+      ].join("\n"),
+    );
+
+    process.chdir(subdir);
+    const appliedFiles = await applyVerifiedPatch({
+      repository: repo,
+      patchFile,
+      root: applyRoot,
+      artifactFiles: ["data.txt"],
+      git,
+    });
+    assert.deepEqual(appliedFiles, ["data.txt"]);
+    assert.equal(await readFile(join(repo, "data.txt"), "utf8"), "after   \n");
+  } finally {
+    process.chdir(previousCwd);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
