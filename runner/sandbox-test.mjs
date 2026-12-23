@@ -234,6 +234,30 @@ try{
   assert.equal(escapingApply.status,"failed");
   assert.match(escapingApply.result.error,/External symlinks are not allowed/);
   assert.equal(command("git",["-C",symlinkRepo,"status","--porcelain"]).trim(),"");
+  // Removing an ignore rule in .gitignore succeeds even when pre-existing ignored files exist on disk.
+  await mkdir(join(symlinkRepo,"deps"));
+  await writeFile(join(symlinkRepo,"deps/data"),"pre-existing ignored\n");
+  const unignorePatch = [
+    "diff --git a/baseline/.gitignore b/workspace/.gitignore",
+    "--- a/baseline/.gitignore",
+    "+++ b/workspace/.gitignore",
+    "@@ -1,2 +1 @@",
+    " generated.txt",
+    "-deps/",
+    "",
+  ].join("\n");
+  const unignoreApply = await enqueueRaw({
+    kind:"apply",
+    action:{
+      repository:"test/symlink",base,sourceRunId:ignoredAndUnicode.result.artifact.runId,
+      artifactDigest:createHash("sha256").update(unignorePatch,"utf8").digest("hex"),
+      artifactBytes:Buffer.byteLength(unignorePatch,"utf8"),artifactFiles:[".gitignore"],
+    },
+    patch:unignorePatch,
+  });
+  assert.equal(unignoreApply.status,"verified",JSON.stringify(unignoreApply));
+  assert.equal(await readFile(join(symlinkRepo,".gitignore"),"utf8"),"generated.txt\n");
+  assert.equal(await readFile(join(symlinkRepo,"deps/data"),"utf8"),"pre-existing ignored\n");
 
   assert.equal((await request({agent:"codex",intent:"review"})).status,"failed");
   assert.equal((await request({agent:"codex",intent:"review",base})).status,"failed");

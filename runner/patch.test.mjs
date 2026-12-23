@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { artifactManifest, parseApplyNumstatZ, parseRawDiffZ, validateSafeRelativePath } from "./patch.mjs";
+import { applyVerifiedPatch, artifactManifest, parseApplyNumstatZ, parseRawDiffZ, validateSafeRelativePath } from "./patch.mjs";
 
 function gitNoIndex(root, extraArgs, gitFlags = []) {
   try {
@@ -135,6 +135,89 @@ test("Git porcelain preserves >300 files and handles ' b/' inside directory name
     const manyFiles = parseApplyNumstatZ(await gitApplyNumstatZ(dir, manyPatch));
     assert.equal(manyFiles.length, 305);
     assert.equal(manyFiles[304], "f304.txt");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("applyVerifiedPatch handles ignore-rule removal with pre-existing ignored files and rejects rename mismatch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "continuum-apply-verify-"));
+  try {
+    const repo = join(dir, "repo");
+    const applyRoot = join(dir, "apply-root");
+    await mkdir(repo);
+    await mkdir(applyRoot);
+    const git = (args, options = {}) =>
+      execFileSync("git", args, {
+        encoding: "utf8",
+        maxBuffer: 650000,
+        ...options,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          ...options.env,
+        },
+      });
+    git(["init", "-q", repo]);
+    await writeFile(join(repo, ".gitignore"), "cache/\nvendor/\n");
+    await writeFile(join(repo, "tracked.txt"), "one\n");
+    git(["-C", repo, "add", ".gitignore", "tracked.txt"]);
+    git(["-C", repo, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "init"]);
+
+    // Pre-existing ignored files including a >700KB ignored tree that would overflow maxBuffer if scanned.
+    await mkdir(join(repo, "cache"));
+    await writeFile(join(repo, "cache/data"), "pre-existing\n");
+    await mkdir(join(repo, "vendor"));
+    for (let i = 0; i < 16000; i++) {
+      await writeFile(join(repo, "vendor", `ignored-file-with-long-name-${String(i).padStart(5, "0")}.txt`), "");
+    }
+
+    const patchFile = join(applyRoot, "remove-ignore.patch");
+    await writeFile(
+      patchFile,
+      [
+        "diff --git a/baseline/.gitignore b/workspace/.gitignore",
+        "--- a/baseline/.gitignore",
+        "+++ b/workspace/.gitignore",
+        "@@ -1,2 +0,0 @@",
+        "-cache/",
+        "-vendor/",
+        "",
+      ].join("\n"),
+    );
+
+    const realIndexBefore = await readFile(join(repo, ".git", "index"));
+    const objectsBefore = git(["-C", repo, "count-objects", "-v"]);
+    const appliedFiles = await applyVerifiedPatch({
+      repository: repo,
+      patchFile,
+      root: applyRoot,
+      artifactFiles: [".gitignore"],
+      git,
+    });
+    assert.deepEqual(appliedFiles, [".gitignore"]);
+    assert.equal(await readFile(join(repo, ".gitignore"), "utf8"), "");
+    assert.equal(await readFile(join(repo, "cache/data"), "utf8"), "pre-existing\n");
+    assert.equal(Buffer.compare(realIndexBefore, await readFile(join(repo, ".git", "index"))), 0);
+    assert.equal(objectsBefore, git(["-C", repo, "count-objects", "-v"]));
+
+    // Rename patches omit the deleted source path in --numstat and must be rejected before modifying repo.
+    const renamePatch = join(applyRoot, "rename.patch");
+    await writeFile(
+      renamePatch,
+      [
+        "diff --git a/baseline/tracked.txt b/workspace/renamed.txt",
+        "similarity index 100%",
+        "rename from baseline/tracked.txt",
+        "rename to workspace/renamed.txt",
+        "",
+      ].join("\n"),
+    );
+    await assert.rejects(
+      () => applyVerifiedPatch({ repository: repo, patchFile: renamePatch, root: applyRoot, git }),
+      /did not match the approved patch files/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

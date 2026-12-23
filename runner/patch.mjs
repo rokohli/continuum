@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readlink, realpath, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 const rawPrefixes = ["workspace/", "baseline/", "/work/", "/base/", "work/", "base/"];
 export const maxPatchBytes = 500000;
@@ -90,4 +92,132 @@ export function parseApplyNumstatZ(raw) {
     throw new Error("Patch contains no changed files");
   }
   return files;
+}
+
+/** Ensure a symlink does not resolve outside rootReal. */
+export async function assertSafeSymlinkTarget(rootReal, full, message) {
+  const rawTarget = await readlink(full);
+  const resolved = resolve(dirname(full), rawTarget);
+  const rel = relative(rootReal, resolved);
+  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+    throw new Error(message);
+  }
+  try {
+    const actual = await realpath(resolved);
+    const actualRel = relative(rootReal, actual);
+    if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
+      throw new Error(message);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+/** Ensure approved patch paths and their existing parent directories do not escape rootDir. */
+export async function assertApprovedPathsSafe(rootDir, files) {
+  const rootReal = await realpath(rootDir);
+  const checked = new Set();
+  for (const file of files) {
+    const parts = file.split("/");
+    let cur = "";
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (checked.has(cur)) continue;
+      checked.add(cur);
+      let info;
+      try {
+        info = await lstat(join(rootReal, cur));
+      } catch (err) {
+        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") break;
+        throw err;
+      }
+      if (info.isSymbolicLink()) {
+        await assertSafeSymlinkTarget(rootReal, join(rootReal, cur), "External symlinks are not allowed in applied changes");
+      }
+    }
+  }
+}
+
+/**
+ * Parse, verify against HEAD in an isolated index, apply, and scope-check a patch
+ * against a clean checkout without scanning unrelated ignored files.
+ */
+export async function applyVerifiedPatch({ repository, patchFile, root, artifactFiles, git }) {
+  const expectedFiles = parseApplyNumstatZ(git(["apply", "--numstat", "-z", "-p2", patchFile]));
+  const sortedExpected = [...expectedFiles].sort();
+  if (Array.isArray(artifactFiles) && artifactFiles.length > 0) {
+    const sortedManifest = [...artifactFiles].sort();
+    const sameFiles = sortedExpected.length === sortedManifest.length &&
+      sortedExpected.every((file, index) => file === sortedManifest[index]);
+    if (!sameFiles) {
+      throw new Error("Patch file list did not match the approved manifest");
+    }
+  }
+
+  // Verify the patch against HEAD in a temporary index and object store so repo
+  // ignore-rule edits and pre-existing ignored trees cannot skew change detection.
+  const objectsDir = resolve(repository, git(["-C", repository, "rev-parse", "--git-path", "objects"]).trim());
+  const verifyRoot = await mkdtemp(join(root, "verify-"));
+  try {
+    const verifyObjects = join(verifyRoot, "objects");
+    await mkdir(verifyObjects, { mode: 0o700 });
+    const verifyEnv = {
+      GIT_INDEX_FILE: join(verifyRoot, "index"),
+      GIT_OBJECT_DIRECTORY: verifyObjects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: objectsDir,
+    };
+    git(["-C", repository, "read-tree", "HEAD"], { env: verifyEnv });
+    try {
+      git(["-C", repository, "apply", "--cached", "-p2", patchFile], { env: verifyEnv });
+    } catch {
+      throw new Error("Patch conflicts with target repository at the approved base commit");
+    }
+    const cachedFiles = git(
+      ["-C", repository, "-c", "core.quotePath=false", "diff-index", "--cached", "--name-only", "-z", "HEAD"],
+      { env: verifyEnv },
+    ).split("\0").filter(Boolean);
+    for (const file of cachedFiles) validateSafeRelativePath(file);
+    const sortedCached = [...new Set(cachedFiles)].sort();
+    if (sortedCached.length !== sortedExpected.length || sortedCached.some((file, index) => file !== sortedExpected[index])) {
+      throw new Error("Patch file list did not match the approved patch files");
+    }
+  } finally {
+    await rm(verifyRoot, { recursive: true, force: true });
+  }
+
+  await assertApprovedPathsSafe(repository, expectedFiles);
+  try {
+    git(["-C", repository, "apply", "--check", "-p2", patchFile]);
+  } catch {
+    throw new Error("Patch conflicts with target repository at the approved base commit");
+  }
+  git(["-C", repository, "apply", "-p2", patchFile]);
+  try {
+    await assertApprovedPathsSafe(repository, expectedFiles);
+    const tracked = git(["-C", repository, "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"])
+      .split("\0")
+      .filter(Boolean);
+    const expectedSet = new Set(expectedFiles);
+    if (tracked.some(file => !expectedSet.has(file))) {
+      throw new Error("Applied changes did not match the approved patch files");
+    }
+    const observed = new Set(tracked);
+    const missing = expectedFiles.filter(file => !observed.has(file));
+    for (let i = 0; i < missing.length; i += 500) {
+      const chunk = missing.slice(i, i + 500);
+      const created = git([
+        "-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "-z", "--",
+        ...chunk.map(file => ":(literal)" + file),
+      ]).split("\0").filter(Boolean);
+      for (const file of created) observed.add(file);
+    }
+    const changed = [...observed].sort();
+    if (changed.length !== sortedExpected.length || changed.some((file, index) => file !== sortedExpected[index])) {
+      throw new Error("Applied changes did not match the approved patch files");
+    }
+  } catch (verifyError) {
+    try { git(["-C", repository, "apply", "-R", "-p2", patchFile]); } catch {}
+    throw verifyError;
+  }
+  return expectedFiles;
 }

@@ -1,10 +1,10 @@
 import { codingMilestone } from "./milestones.mjs";
-import { artifactManifest, maxPatchBytes, parseApplyNumstatZ, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
+import { applyVerifiedPatch, artifactManifest, assertSafeSymlinkTarget, maxPatchBytes, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -129,7 +129,7 @@ function command(executable, args, {allow, omitOverflow, ...options} = {}) {
   return result.stdout;
 }
 const docker = (args, options) => command("docker", args, options);
-const git = (args, options) => command("git", args, {env: gitEnv, ...options});
+const git = (args, options = {}) => command("git", args, { ...options, env: { ...gitEnv, ...options.env } });
 const exists = p => access(p).then(() => true, () => false);
 function cleanup(names) {
   for (const args of [["rm","-f",names.agent,names.gateway,names.verify],["network","rm",names.network]]) {
@@ -195,46 +195,13 @@ async function applyPatch(dir, id, request) {
     root = await mkdtemp(join(tmpdir(), "continuum-apply-"));
     const patchFile = join(root, "approved.patch");
     await writeFile(patchFile, request.patch, { mode: 0o600 });
-    const expectedFiles = parseApplyNumstatZ(git(["apply", "--numstat", "-z", "-p2", patchFile]));
-    if (Array.isArray(p.artifactFiles) && p.artifactFiles.length > 0) {
-      const sortedExpected = [...expectedFiles].sort();
-      const sortedManifest = [...p.artifactFiles].sort();
-      const sameFiles = sortedExpected.length === sortedManifest.length &&
-        sortedExpected.every((file, index) => file === sortedManifest[index]);
-      if (!sameFiles) {
-        throw new Error("Patch file list did not match the approved manifest");
-      }
-    }
-    await assertApprovedPathsSafe(repository, expectedFiles);
-    try {
-      git(["-C", repository, "apply", "--check", "-p2", patchFile]);
-    } catch {
-      throw new Error("Patch conflicts with target repository at the approved base commit");
-    }
-    git(["-C", repository, "apply", "-p2", patchFile]);
-    try {
-      await assertApprovedPathsSafe(repository, expectedFiles);
-      const tracked = git(["-C", repository, "-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean);
-      const untracked = git(["-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
-      const observed = new Set([...tracked, ...untracked]);
-      const missing = expectedFiles.filter(file => !observed.has(file));
-      for (let i = 0; i < missing.length; i += 500) {
-        const chunk = missing.slice(i, i + 500);
-        const ignoredAdded = git([
-          "-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "-z", "--",
-          ...chunk.map(file => ":(literal)" + file),
-        ]).split("\0").filter(Boolean);
-        for (const file of ignoredAdded) observed.add(file);
-      }
-      const changed = [...observed].sort();
-      const expected = [...expectedFiles].sort();
-      if (changed.length !== expected.length || changed.some((file, index) => file !== expected[index])) {
-        throw new Error("Applied changes did not match the approved patch files");
-      }
-    } catch (verifyError) {
-      try { git(["-C", repository, "apply", "-R", "-p2", patchFile]); } catch {}
-      throw verifyError;
-    }
+    const expectedFiles = await applyVerifiedPatch({
+      repository,
+      patchFile,
+      root,
+      artifactFiles: p.artifactFiles,
+      git,
+    });
     const upstreamTests = Array.isArray(request.tests)
       ? request.tests.filter(t => typeof t === "string").map(t => t.trim()).filter(Boolean).slice(0, 20).map(t => t.slice(0, 240))
       : [];
@@ -260,48 +227,6 @@ async function applyPatch(dir, id, request) {
   } finally {
     if (root) await rm(root, { recursive: true, force: true });
     await publish(dir, output);
-  }
-}
-
-async function assertSafeSymlinkTarget(rootReal, full, message) {
-  const rawTarget = await readlink(full);
-  const resolved = resolve(dirname(full), rawTarget);
-  const rel = relative(rootReal, resolved);
-  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
-    throw new Error(message);
-  }
-  try {
-    const actual = await realpath(resolved);
-    const actualRel = relative(rootReal, actual);
-    if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
-      throw new Error(message);
-    }
-  } catch (err) {
-    if (err?.code !== "ENOENT") throw err;
-  }
-}
-
-async function assertApprovedPathsSafe(rootDir, files) {
-  const rootReal = await realpath(rootDir);
-  const checked = new Set();
-  for (const file of files) {
-    const parts = file.split("/");
-    let cur = "";
-    for (const part of parts) {
-      cur = cur ? `${cur}/${part}` : part;
-      if (checked.has(cur)) continue;
-      checked.add(cur);
-      let info;
-      try {
-        info = await lstat(join(rootReal, cur));
-      } catch (err) {
-        if (err?.code === "ENOENT" || err?.code === "ENOTDIR") break;
-        throw err;
-      }
-      if (info.isSymbolicLink()) {
-        await assertSafeSymlinkTarget(rootReal, join(rootReal, cur), "External symlinks are not allowed in applied changes");
-      }
-    }
   }
 }
 
