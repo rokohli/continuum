@@ -7,6 +7,9 @@ const jetbrains = localFont({src:"./fonts/JetBrainsMono.ttf",weight:"100 800",di
 export const metadata: Metadata = {
   title: "Continuum",
   description: "Personal memory, commitments, and approved actions.",
+  other: {
+    "continuum-revision": process.env.NEXT_PUBLIC_APP_REVISION ?? "dev",
+  },
 };
 export default function Layout({children}: {children:React.ReactNode}) {
   return <html lang="en"><body className={interTight.className+" "+jetbrains.variable}>{children}</body></html>;

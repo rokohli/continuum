@@ -13,7 +13,11 @@ services:
     volumes:
       - data:/var/lib/postgresql/data
   api:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        CONTINUUM_REVISION: ${CONTINUUM_REVISION:-dev}
+        CONTINUUM_BUILD_TIME: ${CONTINUUM_BUILD_TIME:-}
     env_file: .env
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
@@ -26,7 +30,11 @@ services:
       db:
         condition: service_healthy
   worker:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        CONTINUUM_REVISION: ${CONTINUUM_REVISION:-dev}
+        CONTINUUM_BUILD_TIME: ${CONTINUUM_BUILD_TIME:-}
     command: ["worker"]
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     env_file: .env
@@ -36,9 +44,13 @@ services:
       db:
         condition: service_healthy
   web:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        CONTINUUM_REVISION: ${CONTINUUM_REVISION:-dev}
     environment:
       API_INTERNAL: http://api:8080
+      NEXT_PUBLIC_APP_REVISION: ${CONTINUUM_REVISION:-dev}
     ports:
       - "127.0.0.1:${WEB_PORT:-3000}:3000"
     depends_on: [api]

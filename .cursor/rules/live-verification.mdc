@@ -1,0 +1,12 @@
+---
+description: Mandatory live browser testing, MCP usage, and completion reporting for Continuum
+alwaysApply: true
+---
+
+Follow `AGENTS.md` and `docs/testing/LIVE_VERIFICATION.md` for every change in this repository:
+
+1. Distinguish implementation, automated testing, live browser verification, deployment, and production acceptance.
+2. Never substitute `go test`, `tsc`, mocked `page.route` tests, or `/health/ready` for live browser verification on user-facing changes.
+3. Use `.cursor/mcp.json` (`playwright` and `chrome-devtools`, isolated headless sessions) or `./scripts/verify_live.sh` to verify the actual running stack (`make dev`) including revision parity, backend persistence, console errors, and HTTP `>= 400` network responses.
+4. Keep credentials, session tokens, and sensitive user data out of logs, screenshots, traces, and commits.
+5. Include all 8 required completion report sections from `AGENTS.md` (`Tested environment and application revision`, `Actual user workflows exercised`, `Expected versus observed behavior`, `Console and network errors`, `Verification evidence`, `Regression tests added or updated`, `Remaining blockers`, `Verification status`).

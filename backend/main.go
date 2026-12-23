@@ -29,6 +29,31 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
+var (
+	buildRevision = "dev"
+	buildTime     = ""
+)
+
+func (a *app) revision() string {
+	if buildRevision != "" && buildRevision != "dev" {
+		return buildRevision
+	}
+	if v := strings.TrimSpace(os.Getenv("CONTINUUM_REVISION")); v != "" {
+		return v
+	}
+	if buildRevision != "" {
+		return buildRevision
+	}
+	return "dev"
+}
+
+func (a *app) buildTimestamp() string {
+	if buildTime != "" {
+		return buildTime
+	}
+	return strings.TrimSpace(os.Getenv("CONTINUUM_BUILD_TIME"))
+}
+
 type homeRequestFlight struct {
 	done chan struct{}
 }

@@ -14,6 +14,7 @@ const config: NextConfig = {
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "X-Content-Type-Options", value: "nosniff" },
       { key: "X-Frame-Options", value: "DENY" },
+      { key: "X-Continuum-Revision", value: process.env.NEXT_PUBLIC_APP_REVISION ?? "dev" },
     ] }];
   },
 };

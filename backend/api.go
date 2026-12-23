@@ -21,14 +21,32 @@ var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]
 
 func (a *app) routes() http.Handler {
 	router := http.NewServeMux()
-	router.HandleFunc("GET /health/live", func(w http.ResponseWriter, r *http.Request) { encode(w, 200, map[string]bool{"ok": true}) })
-	router.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
-		if a.db.Ping(r.Context()) != nil {
+	liveHandler := func(w http.ResponseWriter, r *http.Request) {
+		payload := map[string]any{"ok": true, "revision": a.revision()}
+		if bt := a.buildTimestamp(); bt != "" {
+			payload["build_time"] = bt
+		}
+		encode(w, 200, payload)
+	}
+	readyHandler := func(w http.ResponseWriter, r *http.Request) {
+		if a.db == nil || a.db.Ping(r.Context()) != nil {
 			fail(w, 503, "Database unavailable")
 			return
 		}
-		encode(w, 200, map[string]bool{"ok": true})
-	})
+		payload := map[string]any{"ok": true, "revision": a.revision()}
+		if bt := a.buildTimestamp(); bt != "" {
+			payload["build_time"] = bt
+		}
+		var schema string
+		if err := a.db.QueryRow(r.Context(), "SELECT coalesce(max(version), '') FROM schema_migrations").Scan(&schema); err == nil && schema != "" {
+			payload["schema"] = schema
+		}
+		encode(w, 200, payload)
+	}
+	router.HandleFunc("GET /health/live", liveHandler)
+	router.HandleFunc("GET /health/ready", readyHandler)
+	router.HandleFunc("GET /api/health/live", liveHandler)
+	router.HandleFunc("GET /api/health/ready", readyHandler)
 	var mu sync.Mutex
 	count, reset := 0, time.Now()
 	router.HandleFunc("POST /api/auth/{mode}", func(w http.ResponseWriter, r *http.Request) {

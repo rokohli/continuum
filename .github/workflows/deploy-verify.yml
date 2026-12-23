@@ -1,0 +1,86 @@
+name: Post-Deploy Browser Smoke Verification
+
+on:
+  deployment_status:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment (staging, preview, production)"
+        required: true
+        type: choice
+        default: staging
+        options:
+          - staging
+          - preview
+          - production
+      base_url:
+        description: "Deployed web application URL (https://...)"
+        required: true
+        type: string
+      api_url:
+        description: "Optional separate API base URL (defaults to <base_url>/api/health/ready)"
+        required: false
+        type: string
+        default: ""
+      expected_revision:
+        description: "Expected Git SHA or release revision exposed by /health/ready and meta[name=continuum-revision]"
+        required: false
+        type: string
+        default: ""
+      readonly_smoke:
+        description: "Run non-mutating read-only smoke checks only (recommended for production)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  post-deploy-smoke:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'deployment_status' &&
+       github.event.deployment_status.state == 'success' &&
+       github.event.deployment_status.environment_url != '')
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || github.event.deployment.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Run safe post-deployment smoke verification
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.base_url || github.event.deployment_status.environment_url }}
+          PLAYWRIGHT_API_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.api_url || '' }}
+          EXPECTED_REVISION: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision || github.event.deployment.sha }}
+          CONTINUUM_SMOKE_READONLY: ${{ (github.event_name == 'workflow_dispatch' && !inputs.readonly_smoke && inputs.environment != 'production') && '0' || '1' }}
+          CONTINUUM_TEST_EMAIL: ${{ secrets.CONTINUUM_TEST_EMAIL }}
+          CONTINUUM_TEST_PASSWORD: ${{ secrets.CONTINUUM_TEST_PASSWORD }}
+        run: ./scripts/verify_live.sh
+      - name: Upload deployment verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-smoke-evidence-${{ github.run_id }}
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+            .continuum/verification
+          retention-days: 30
+      - name: Write deployment acceptance summary
+        if: always()
+        run: |
+          TARGET="${{ github.event_name == 'workflow_dispatch' && inputs.base_url || github.event.deployment_status.environment_url }}"
+          ENV_NAME="${{ github.event_name == 'workflow_dispatch' && inputs.environment || github.event.deployment.environment }}"
+          REV="${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision || github.event.deployment.sha }}"
+          {
+            echo "### Post-Deployment Browser Acceptance"
+            echo "- **Stage:** Deployment & Environment Acceptance (\`$ENV_NAME\`)"
+            echo "- **Target URL:** $TARGET"
+            echo "- **Expected Revision:** \`${REV:-unspecified}\`"
+            echo "- **Read-only Safety Mode:** \`${{ (github.event_name == 'workflow_dispatch' && !inputs.readonly_smoke && inputs.environment != 'production') && 'false' || 'true' }}\`"
+            echo "- **Job Status:** \`${{ job.status }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

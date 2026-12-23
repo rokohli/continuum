@@ -1,0 +1,26 @@
+# Project-scoped MCP browser servers for Codex (requires trusted workspace).
+# Machine-level registration: python3 scripts/setup_browser_mcp.py
+
+[mcp_servers.playwright]
+command = "npx"
+args = [
+  "-y",
+  "@playwright/mcp@latest",
+  "--headless",
+  "--isolated",
+  "--viewport-size=1280x800",
+  "--redact-url-params=access_token,code,token,secret",
+]
+
+[mcp_servers.chrome-devtools]
+command = "npx"
+args = [
+  "-y",
+  "chrome-devtools-mcp@latest",
+  "--headless=true",
+  "--isolated=true",
+  "--redactNetworkHeaders=true",
+  "--usageStatistics=false",
+  "--fileNavigations=false",
+  "--viewport=1280x800",
+]
