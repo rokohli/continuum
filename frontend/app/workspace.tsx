@@ -260,7 +260,7 @@ function Shell(){
     if(me.error instanceof ApiError&&me.error.status===401)return <Auth done={()=>client.invalidateQueries({queryKey:["me"]})}/>;
     return <div className="splash"><Brand/><p role="alert">{errorText(me.error)}</p><Button onClick={()=>me.refetch()}>Retry</Button></div>;
   }
-  const renderRun=(id:string,chat=false,standalone=false)=><RunReview key={id} id={id} chat={chat} standalone={standalone} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}}/>;
+  const renderRun=(id:string,chat=false,standalone=false)=><RunReview key={id} id={id} chat={chat} standalone={standalone} publish={()=>{select(undefined);setDraft({tool:"github.comment",parentRun:id});setRun("");}} applyPatch={()=>{select(undefined);setDraft({tool:"coding.apply",parentRun:id});setRun("");}}/>;
   const renderReview=(value:NonNullable<typeof selection>,standalone=false)=>value.kind==="run"?renderRun(value.id,false,standalone):
     <PersonalActions key={value.id} initialWorkflow={value.id} standalone={standalone} onPrepared={id=>standalone?openAgentAction({kind:"workflow",id}):select({kind:"workflow",id})} openConnections={()=>navigate("connections")} openTask={id=>{select(undefined);setTask(id);}}/>;
   const conversation=view==="home"||view==="threads";
@@ -610,6 +610,7 @@ const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
   "github.issue.update":[["repository","Repository (owner/name)"],["number","Issue number"],["status","State (open or closed)"],["title","Issue title"],["body","Description",true]],
   "github.comment":[["repository","Repository (owner/name)"],["number","Issue or PR number"],["body","Comment",true]],
   "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (defaults to the runner’s registered commit)"],["prompt","Task instructions",true]],
+  "coding.apply":[["title","Title"],["repository","Repository (owner/name)"],["base","Base commit"],["sourceRunId","Source coding run"],["artifactDigest","Patch SHA-256 digest"]],
 };
 function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:string;tool?:string;parentRun?:string;openConnections:()=>void;close:()=>void;created:(id:string)=>void}){
   const [selected,setSelected]=useState(tool??"email.draft"),[error,setError]=useState(""),[busy,setBusy]=useState(false);
@@ -634,7 +635,7 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
   return <Modal title="Prepare an action" close={close}>
     <div className="stack">
       {!task&&!tool&&<Choices label="Action type" value={selected} onChange={setSelected}
-        options={Object.entries(tools).filter(([key])=>key!=="task.update")}/>}
+        options={Object.entries(tools).filter(([key])=>key!=="task.update"&&(key!=="coding.apply"||!!parentRun))}/>}
       <ErrorLine error={preview.error||error}/>
       {/^(?:Connect |Connection unavailable|Authorize |Select the (?:calendar|repository))/.test(error||(preview.error?.message??""))&&
         <Button variant="outline" onClick={openConnections}>Open Connections</Button>}
@@ -643,7 +644,7 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
         <div className="inline"><span className="pill">{preview.data.description}</span>{preview.data.demo&&<span className="pill demo-pill">Simulation</span>}</div>
         {actionFields[actual].map(([field,label,long])=>{
           const raw=preview.data.payload[field];const value=Array.isArray(raw)?raw.join(", "):String(raw??"");
-          if(field==="repository"&&parentRun)return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
+          if((field==="repository"&&parentRun)||(actual==="coding.apply"&&["base","sourceRunId","artifactDigest"].includes(field)))return <Field label={label} key={field}><Input name={field} defaultValue={value} readOnly/></Field>;
           if(field==="status"&&actual==="github.issue.update")return <Choices key={field} label={label} name={field} defaultValue={value}
             options={[["","Unchanged"],["open","Open"],["closed","Closed"]]}/>;
           if(field==="status")return <Choices key={field} label={label} name={field} defaultValue={value}
@@ -667,7 +668,7 @@ function Runs({coding,open,openWorkflow}:{coding:boolean;open:(id:string)=>void;
   const plans=workflows.data?.filter(workflow=>workflow.completion==="coding_reports")??[];
   const q=useQuery({queryKey:["runs"],queryFn:()=>api<Run[]>("runs"),refetchInterval:3000});
   const info=useQuery({queryKey:["coding"],queryFn:()=>api<{enabled:boolean;available:boolean;updatedAt?:string;repositories:string[];providers:{agent:keyof typeof codingProviders;model:string;intents:string[];experimental?:boolean}[]}>("coding"),enabled:coding,refetchInterval:15000});
-  const list=(q.data??[]).filter(r=>(r.tool==="coding.run")===coding);
+  const list=(q.data??[]).filter(r=>(r.tool==="coding.run"||r.tool==="coding.apply")===coding);
   async function addRepo(){
     setRepoBusy(true);setRepoError("");
     try{

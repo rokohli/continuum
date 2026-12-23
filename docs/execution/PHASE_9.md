@@ -31,7 +31,7 @@ Approval queues only the first step. Each dispatch uses the earlier of the step 
 
 Approval refuses an identical active coding objective on the same snapshot and provider model. Standalone runs and reserved workflow steps share the check. Distinct providers and models stay available for comparisons. Receipt checks can run twice within the existing receipt retention period and do not start another provider run.
 
-A coding workflow uses independent snapshots. It passes no generated instructions or patch into the next step and applies no patch to the source repository. This workflow supports linear dependencies. Plans with parallel branches and workflows that consume verified previous artifacts need an additional reviewed contract.
+A coding workflow uses independent snapshots. It passes no generated instructions or patch into the next step and applies no patch to the source repository. This workflow supports linear dependencies. Standalone downstream consumption (`coding.run` with `parentRun` / `sourceRunId`) and explicit patch integration (`coding.apply`) seal and re-verify the SHA-256 `artifact` manifest (`digest`, `bytes`, `base`, `files`), enforce manual approval for `coding.apply`, block base drift or conflicts before mutating the target checkout, and record verified integration receipts into Memory. Plans with parallel branches remain open.
 
 ## Experimental CLI adapters
 

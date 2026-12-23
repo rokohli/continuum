@@ -1,8 +1,10 @@
 import { codingMilestone } from "./milestones.mjs";
+import { applyVerifiedPatch, artifactManifest, assertSafeSymlinkTarget, maxPatchBytes, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -57,7 +59,9 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const repoName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const validRepoSlug = name => repoName.test(name) && !name.split("/").some(part => part === "." || part === "..");
 const commitID = /^[0-9a-f]{40}$/;
+const sha256Hex = /^[0-9a-f]{64}$/;
 const modelName = /^[A-Za-z0-9][A-Za-z0-9:./_-]{0,159}$/;
+const sha256 = data => createHash("sha256").update(data).digest("hex");
 const providers = {
   codex:{key:"OPENAI_API_KEY",model:"CONTINUUM_CODEX_MODEL",cli:"codex",intents:["coding","review","triage"]},
   claude:{key:"ANTHROPIC_API_KEY",model:"CONTINUUM_CLAUDE_MODEL",cli:"claude",intents:["coding","review","triage"]},
@@ -125,7 +129,7 @@ function command(executable, args, {allow, omitOverflow, ...options} = {}) {
   return result.stdout;
 }
 const docker = (args, options) => command("docker", args, options);
-const git = (args, options) => command("git", args, {env: gitEnv, ...options});
+const git = (args, options = {}) => command("git", args, { ...options, env: { ...gitEnv, ...options.env } });
 const exists = p => access(p).then(() => true, () => false);
 function cleanup(names) {
   for (const args of [["rm","-f",names.agent,names.gateway,names.verify],["network","rm",names.network]]) {
@@ -133,7 +137,6 @@ function cleanup(names) {
   }
 }
 const maxReceiptBytes = 1 << 20;
-const patchSizeMessage = "The complete patch exceeds the receipt limit and was omitted.";
 
 async function publish(dir, result) {
   const tmp = join(dir, ".result-pending");
@@ -141,6 +144,11 @@ async function publish(dir, result) {
   if (Buffer.byteLength(raw) > maxReceiptBytes && result.result.diff) {
     delete result.result.diff;
     result.result.patchUnavailable = patchSizeMessage;
+    if (result.result.artifact && typeof result.result.artifact === "object") {
+      result.result.artifact.status = "omitted";
+      delete result.result.artifact.digest;
+      result.result.artifact.omittedReason = patchSizeMessage;
+    }
     raw = JSON.stringify(result);
   }
   if (Buffer.byteLength(raw) > maxReceiptBytes) {
@@ -148,6 +156,78 @@ async function publish(dir, result) {
   }
   await writeFile(tmp, raw, {mode: 0o600});
   await rename(tmp, join(dir, "result.json"));
+}
+
+async function applyPatch(dir, id, request) {
+  let root;
+  let output = { status: "failed", result: { error: "Patch integration failed" } };
+  try {
+    const p = request.action;
+    const deadline = Date.parse(request.deadline);
+    const patchBuf = typeof request.patch === "string" ? Buffer.from(request.patch, "utf8") : null;
+    if (request.id !== id || !Number.isFinite(deadline) || !p ||
+        !validRepoSlug(p.repository) || !Object.hasOwn(allowlist, p.repository) ||
+        !commitID.test(p.base ?? "") || !uuid.test(p.sourceRunId ?? "") ||
+        !sha256Hex.test(p.artifactDigest ?? "") ||
+        !Number.isSafeInteger(p.artifactBytes) || p.artifactBytes <= 0 || p.artifactBytes >= maxPatchBytes ||
+        !patchBuf || patchBuf.byteLength >= maxPatchBytes) {
+      throw new Error("Invalid or unauthorized patch apply request");
+    }
+    if (stopping || Date.now() >= deadline || await exists(join(dir, "cancel"))) {
+      output = { status: "cancelled", result: { summary: "Stopped before applying the patch." } };
+      return;
+    }
+    if (patchBuf.byteLength !== p.artifactBytes || sha256(patchBuf) !== p.artifactDigest) {
+      throw new Error("Patch artifact failed digest or size validation");
+    }
+    if (!isAbsolute(allowlist[p.repository])) throw new Error("Allowlist paths must be absolute");
+    const repository = await realpath(allowlist[p.repository]);
+    if (git(["-C", repository, "rev-parse", "--show-toplevel"]).trim() !== repository) {
+      throw new Error("Allowlist must point to the repository root");
+    }
+    const currentHead = git(["-C", repository, "rev-parse", "--verify", "HEAD^{commit}"]).trim();
+    if (currentHead !== p.base) {
+      throw new Error("Target repository HEAD drifted from approved base commit");
+    }
+    if (git(["-C", repository, "status", "--porcelain"]).trim() !== "") {
+      throw new Error("Target repository has uncommitted changes; clean checkout before applying");
+    }
+    root = await mkdtemp(join(tmpdir(), "continuum-apply-"));
+    const patchFile = join(root, "approved.patch");
+    await writeFile(patchFile, request.patch, { mode: 0o600 });
+    const expectedFiles = await applyVerifiedPatch({
+      repository,
+      patchFile,
+      root,
+      artifactFiles: p.artifactFiles,
+      git,
+    });
+    const upstreamTests = Array.isArray(request.tests)
+      ? request.tests.filter(t => typeof t === "string").map(t => t.trim()).filter(Boolean).slice(0, 20).map(t => t.slice(0, 240))
+      : [];
+    output = {
+      status: "verified",
+      result: {
+        repository: p.repository,
+        base: p.base,
+        head: currentHead,
+        sourceRunId: p.sourceRunId,
+        artifactDigest: p.artifactDigest,
+        artifactBytes: p.artifactBytes,
+        files: expectedFiles,
+        ...(upstreamTests.length > 0 ? { tests: upstreamTests, testsRerun: false } : {}),
+        diffVerified: true,
+        verification: upstreamTests.length > 0
+          ? "Approved patch verified against base commit and applied cleanly to target checkout. Upstream test references are agent-reported and were not rerun."
+          : "Approved patch verified against base commit and applied cleanly to target checkout.",
+      },
+    };
+  } catch (error) {
+    output = { status: "failed", result: { error: (error instanceof Error ? error.message : "Patch integration failed").slice(0, 400) } };
+  } finally {
+    if (root) await rm(root, { recursive: true, force: true });
+    await publish(dir, output);
+  }
 }
 
 async function assertNoEscapingSymlinks(rootDir) {
@@ -159,21 +239,7 @@ async function assertNoEscapingSymlinks(rootDir) {
       const full = join(current, entry.name);
       const info = await lstat(full);
       if (info.isSymbolicLink()) {
-        const rawTarget = await readlink(full);
-        const resolved = resolve(dirname(full), rawTarget);
-        const rel = relative(rootReal, resolved);
-        if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
-          throw new Error("External symlinks are not allowed in scratch workspaces");
-        }
-        try {
-          const actual = await realpath(resolved);
-          const actualRel = relative(rootReal, actual);
-          if (actualRel === ".." || actualRel.startsWith("../") || isAbsolute(actualRel)) {
-            throw new Error("External symlinks are not allowed in scratch workspaces");
-          }
-        } catch (err) {
-          if (err?.code !== "ENOENT") throw err;
-        }
+        await assertSafeSymlinkTarget(rootReal, full, "External symlinks are not allowed in scratch workspaces");
       } else if (info.isDirectory()) {
         stack.push(full);
       }
@@ -231,6 +297,17 @@ async function run(dir, id) {
     return;
   }
   await writeFile(join(dir,"started"),"",{flag:"wx",mode:0o600});
+  let request;
+  try {
+    request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
+  } catch {
+    await publish(dir,{status:"failed",result:{error:"Invalid coding request"}});
+    return;
+  }
+  if (request.kind === "apply") {
+    await applyPatch(dir, id, request);
+    return;
+  }
   let root, repository, branch, checkout, usedDocker = false;
   let selected, selectedModel, providerStarted, usage;
   let output = {status:"failed",result:{error:"Coding setup failed"}};
@@ -242,7 +319,6 @@ async function run(dir, id) {
     await appendFile(join(dir,"events.ndjson"),JSON.stringify(milestone)+"\n",{mode:0o600});
   };
   try {
-    const request = JSON.parse(await readFile(join(dir,"request.json"),"utf8"));
     const p = request.action;
     const deadline = Date.parse(request.deadline);
     if (request.id !== id || !Number.isFinite(deadline) || !validRepoSlug(p.repository) || !Object.hasOwn(allowlist,p.repository) ||
@@ -250,6 +326,14 @@ async function run(dir, id) {
         typeof p.prompt !== "string" || p.prompt.length > 12000 || !commitID.test(p.base) || !modelName.test(p.model ?? "") ||
         (p.agent === "antigravity" && !modelName.test(p.wireModel ?? "")) ||
         (p.projectContext !== undefined && (typeof p.projectContext !== "string" || p.projectContext.length > 2400))) throw new Error("Invalid or unauthorized request");
+    if (request.artifact !== undefined) {
+      const a = request.artifact;
+      if (!a || !uuid.test(a.sourceRunId ?? "") || !sha256Hex.test(a.digest ?? "") ||
+          !Number.isSafeInteger(a.bytes) || a.bytes <= 0 || a.bytes >= maxPatchBytes || typeof a.patch !== "string" ||
+          Buffer.byteLength(a.patch, "utf8") !== a.bytes || sha256(Buffer.from(a.patch, "utf8")) !== a.digest) {
+        throw new Error("Approved upstream artifact failed digest or size validation");
+      }
+    }
     if (stopping || Date.now() >= deadline || await exists(join(dir,"cancel"))) {
       output = {status:"cancelled",result:{summary:"Stopped before starting the provider."}};
       return;
@@ -281,6 +365,16 @@ async function run(dir, id) {
     await mkdir(workspace);
     command("tar",["-xf",archive,"-C",workspace]);
     await cp(workspace, baseline, {recursive:true,verbatimSymlinks:true});
+    let handoffPatchName = "";
+    if (request.artifact) {
+      handoffPatchName = ".continuum-handoff-" + id.slice(0, 8) + ".patch";
+      if (!await exists(join(workspace, handoffPatchName))) {
+        await writeFile(join(workspace, handoffPatchName), request.artifact.patch, { mode: 0o600 });
+        await writeFile(join(baseline, handoffPatchName), request.artifact.patch, { mode: 0o600 });
+      } else {
+        handoffPatchName = "";
+      }
+    }
     const useLocalCli = runnerMode === "local-cli" && !!cli;
     let result, diff;
     if (useLocalCli) {
@@ -318,8 +412,12 @@ async function run(dir, id) {
         clearInterval(check);
       }
       await assertNoEscapingSymlinks(workspace);
+      if (handoffPatchName) {
+        await rm(join(workspace, handoffPatchName), { force: true });
+        await rm(join(baseline, handoffPatchName), { force: true });
+      }
       await log("diff_ready");
-      diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","baseline","workspace"],{allow:[1],omitOverflow:true});
+      diff = git(["-C",root,"diff","--no-index","--binary","--no-ext-diff","--no-textconv","--no-renames","--","baseline","workspace"],{allow:[1],omitOverflow:true});
     } else {
       usedDocker = true;
       docker(["network","create","--internal","-o","com.docker.network.bridge.gateway_mode_ipv4=isolated",names.network]);
@@ -373,19 +471,36 @@ async function run(dir, id) {
         if (code!==0 || !result?.summary) throw new Error("Agent failed to produce a report. See the execution timeline.");
       } finally { clearInterval(check); }
       // Compare the exported trees in a fresh container with no network. Workspace content is never executed on the host.
+      if (handoffPatchName) {
+        await rm(join(workspace, handoffPatchName), { force: true });
+        await rm(join(baseline, handoffPatchName), { force: true });
+      }
       await log("diff_ready");
       diff = docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
         "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
-        "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--","/base","/work"],{allow:[1],omitOverflow:true});
+        "git","-c","core.quotePath=true","diff","--no-index","--binary","--no-ext-diff","--no-textconv","--no-renames","--","/base","/work"],{allow:[1],omitOverflow:true});
     }
     if (p.intent !== "coding" && diff !== "") throw new Error("A read-only run produced unexpected changes");
-    const files = (diff ?? "").split("\n").filter(line=>line.startsWith("+++ ") || line.startsWith("--- ")).flatMap(line=>{
-      const path=line.slice(4).replace(/^([ab]\/(work|base|workspace|baseline)\/)/,"");
-      return path==="/dev/null"?[]:[path];
-    }).filter((path,i,list)=>list.indexOf(path)===i).slice(0,300);
+    let files = [];
+    if (diff !== "") {
+      const rawFiles = useLocalCli
+        ? git(["-C",root,"diff","--no-index","--raw","-z","--no-renames","--","baseline","workspace"],{allow:[1],omitOverflow:true})
+        : docker(["run","--rm","--name",names.verify,...sandbox,"--network","none",
+            "--volume",baseline+":/base:ro","--volume",workspace+":/work:ro",image,
+            "git","diff","--no-index","--raw","-z","--no-renames","--","/base","/work"],{allow:[1],omitOverflow:true});
+      if (rawFiles === null) {
+        if (diff !== null) throw new Error("Patch file list exceeds runner buffer limit");
+      } else {
+        files = parseRawDiffZ(rawFiles);
+      }
+    }
     await log("report_ready");
-    output = {status:"observed",result:{...result,base,files,diff:diff!==null&&diff.length<500000?diff:undefined,
-      patchUnavailable:diff===null||diff.length>=500000?patchSizeMessage:undefined,
+    const diffBytes = typeof diff === "string" ? Buffer.byteLength(diff, "utf8") : null;
+    const safeDiff = diffBytes !== null && diffBytes < maxPatchBytes ? diff : undefined;
+    const omittedReason = diffBytes === null || diffBytes >= maxPatchBytes ? patchSizeMessage : undefined;
+    output = {status:"observed",result:{...result,base,files,diff:safeDiff,
+      patchUnavailable:omittedReason,
+      artifact:artifactManifest(id, p.repository, base, files, diff, omittedReason),
       verification:p.intent === "coding" ? "Changes independently checked. Issue resolution and test results require review." : "Read-only report produced."}};
   } catch (error) {
     await log("error").catch(() => {});

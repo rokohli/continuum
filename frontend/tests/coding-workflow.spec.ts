@@ -140,3 +140,72 @@ test("active coding runs show live milestones and keep technical details collaps
   await event.getByText("Technical details",{exact:true}).click();
   await expect(event.locator("pre")).toContainText("provider_started");
 });
+
+test("coding run prepares verified patch apply review while keeping patch download", async ({page})=>{
+  const runId="4a77eb93-5a28-4c37-b804-124dda348c5e";
+  const applyId="9f77eb93-5a28-4c37-b804-124dda348c5e";
+  const base="1".repeat(40);
+  const digest="a".repeat(64);
+  const diff="diff --git a/baseline/app.go b/workspace/app.go\n--- a/baseline/app.go\n+++ b/workspace/app.go\n@@ -1 +1 @@\n-const v = 1\n+const v = 2\n";
+  let approved=false;
+  const codingRun={
+    id:runId,title:"Fix retry constant",tool:"coding.run",state:"observed",activity_group:"history",
+    created_at:"2026-12-21T12:00:00Z",payload_hash:"run-hash",
+    payload:{repository:"fixture/parser",intent:"coding",agent:"codex",base},
+    outcome:{summary:"Updated constant",files:["app.go"],diff},
+  };
+  const applyRun={
+    id:applyId,title:"Apply verified patch to fixture/parser",tool:"coding.apply",
+    state:approved?"verified":"approval",activity_group:approved?"history":"approval",
+    created_at:"2026-12-21T12:01:00Z",execute_until:"2099-01-01T00:00:00Z",payload_hash:"apply-hash",
+    payload:{title:"Apply verified patch to fixture/parser",repository:"fixture/parser",base,sourceRunId:runId,artifactDigest:digest,artifactBytes:diff.length,artifactFiles:["app.go"]},
+    outcome:{},
+  };
+  await page.route("**/api/**",route=>{
+    const url=new URL(route.request().url());
+    const path=url.pathname;
+    if(path==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"apply@example.test"}});
+    if(path==="/api/coding")return route.fulfill({json:{enabled:true,available:true,repositories:["fixture/parser"],providers:[]}});
+    if(path==="/api/runs"&&route.request().method()==="GET")return route.fulfill({json:[codingRun]});
+    if(path==="/api/runs"&&route.request().method()==="POST"){
+      const body=route.request().postDataJSON();
+      if(body.preview&&body.tool==="email.draft"){
+        return route.fulfill({json:{tool:"email.draft",payload:{to:"",subject:"",body:""},connection:"",sourceHash:"",description:"Draft an email in Gmail",demo:false}});
+      }
+      if(body.preview){
+        expect(body).toMatchObject({tool:"coding.apply",parentRun:runId,preview:true});
+        return route.fulfill({json:{tool:"coding.apply",payload:applyRun.payload,connection:"",sourceHash:"",description:"Apply a verified coding patch to the approved target repository",demo:false}});
+      }
+      expect(body).toMatchObject({tool:"coding.apply",parentRun:runId});
+      return route.fulfill({status:201,json:{id:applyId,hash:"apply-hash",state:"approval"}});
+    }
+    if(path==="/api/runs/"+runId)return route.fulfill({json:codingRun});
+    if(path==="/api/runs/"+applyId)return route.fulfill({json:{...applyRun,state:approved?"verified":"approval",outcome:approved?{diffVerified:true,artifactDigest:digest,verification:"Approved patch verified against base commit and applied cleanly to target checkout."}:{}}});
+    if(path==="/api/runs/"+applyId+"/approve"){
+      expect(route.request().postDataJSON()).toEqual({hash:"apply-hash"});
+      approved=true;
+      return route.fulfill({json:{state:"queued"}});
+    }
+    return route.fulfill({json:path==="/api/overview"?{hasSources:true}:path==="/api/proactive/briefing"?{suggestions:[]}:path==="/api/settings"?{}:[]});
+  });
+  await page.goto("/?view=agent");
+  await page.getByRole("button",{name:"Prepare a single action",exact:true}).click();
+  const genericDraft=page.getByRole("dialog",{name:"Prepare an action"});
+  await expect(genericDraft.getByRole("group",{name:"Action type"})).toBeVisible();
+  await expect(genericDraft.getByRole("radio",{name:"Apply verified patch"})).toHaveCount(0);
+  await genericDraft.getByRole("button",{name:"Close",exact:true}).click();
+
+  await page.goto("/?view=coding");
+  await page.getByRole("button",{name:/fixture\/parser/}).click();
+  const dialog=page.getByRole("dialog",{name:"Action details"});
+  await dialog.getByText("Suggested code changes",{exact:true}).click();
+  await expect(dialog.getByRole("button",{name:"Download patch",exact:true})).toBeVisible();
+  await dialog.getByRole("button",{name:"Prepare patch apply",exact:true}).click();
+  const draft=page.getByRole("dialog",{name:"Prepare an action"});
+  await expect(draft.getByLabel("Patch SHA-256 digest")).toHaveValue(digest);
+  await draft.getByRole("button",{name:"Request approval",exact:true}).click();
+  await expect(dialog.getByRole("status")).toHaveText("Waiting for approval");
+  await expect(dialog).toContainText(digest);
+  await dialog.getByRole("button",{name:"Approve",exact:true}).click();
+  await expect(dialog.getByRole("status")).toHaveText("Verified");
+});
