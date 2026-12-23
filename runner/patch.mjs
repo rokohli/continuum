@@ -205,11 +205,16 @@ export async function applyVerifiedPatch({ repository, patchFile, root, artifact
     const missing = expectedFiles.filter(file => !observed.has(file));
     for (let i = 0; i < missing.length; i += 500) {
       const chunk = missing.slice(i, i + 500);
+      const pathSpecs = chunk.map(file => ":(literal)" + file);
+      const modeTracked = git([
+        "-C", repository, "-c", "core.quotePath=false", "-c", "core.filemode=true",
+        "diff", "--name-only", "-z", "HEAD", "--", ...pathSpecs,
+      ]).split("\0").filter(Boolean);
       const created = git([
         "-C", repository, "-c", "core.quotePath=false", "ls-files", "--others", "-z", "--",
-        ...chunk.map(file => ":(literal)" + file),
+        ...pathSpecs,
       ]).split("\0").filter(Boolean);
-      for (const file of created) observed.add(file);
+      for (const file of [...modeTracked, ...created]) observed.add(file);
     }
     const changed = [...observed].sort();
     if (changed.length !== sortedExpected.length || changed.some((file, index) => file !== sortedExpected[index])) {

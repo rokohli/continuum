@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -218,6 +218,62 @@ test("applyVerifiedPatch handles ignore-rule removal with pre-existing ignored f
       () => applyVerifiedPatch({ repository: repo, patchFile: renamePatch, root: applyRoot, git }),
       /did not match the approved patch files/,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("applyVerifiedPatch verifies mode-only changes when core.filemode=false", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "continuum-apply-filemode-"));
+  try {
+    const repo = join(dir, "repo");
+    const applyRoot = join(dir, "apply-root");
+    await mkdir(repo);
+    await mkdir(applyRoot);
+    const git = (args, options = {}) =>
+      execFileSync("git", args, {
+        encoding: "utf8",
+        maxBuffer: 650000,
+        ...options,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          ...options.env,
+        },
+      });
+    git(["init", "-q", repo]);
+    await writeFile(join(repo, "script.sh"), "#!/bin/sh\n");
+    await writeFile(join(repo, "other.sh"), "#!/bin/sh\n");
+    await chmod(join(repo, "script.sh"), 0o644);
+    await chmod(join(repo, "other.sh"), 0o644);
+    git(["-C", repo, "add", "script.sh", "other.sh"]);
+    git(["-C", repo, "-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "init"]);
+    git(["-C", repo, "config", "core.filemode", "false"]);
+    // Simulate pre-existing mode drift on an unrelated file that is ignored under core.filemode=false.
+    await chmod(join(repo, "other.sh"), 0o755);
+    assert.equal(git(["-C", repo, "status", "--porcelain"]).trim(), "");
+
+    const patchFile = join(applyRoot, "mode-only.patch");
+    await writeFile(
+      patchFile,
+      [
+        "diff --git a/baseline/script.sh b/workspace/script.sh",
+        "old mode 100644",
+        "new mode 100755",
+        "",
+      ].join("\n"),
+    );
+
+    const appliedFiles = await applyVerifiedPatch({
+      repository: repo,
+      patchFile,
+      root: applyRoot,
+      artifactFiles: ["script.sh"],
+      git,
+    });
+    assert.deepEqual(appliedFiles, ["script.sh"]);
+    assert.equal((await stat(join(repo, "script.sh"))).mode & 0o777, 0o755);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
