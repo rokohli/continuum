@@ -635,7 +635,7 @@ function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:s
   return <Modal title="Prepare an action" close={close}>
     <div className="stack">
       {!task&&!tool&&<Choices label="Action type" value={selected} onChange={setSelected}
-        options={Object.entries(tools).filter(([key])=>key!=="task.update")}/>}
+        options={Object.entries(tools).filter(([key])=>key!=="task.update"&&(key!=="coding.apply"||!!parentRun))}/>}
       <ErrorLine error={preview.error||error}/>
       {/^(?:Connect |Connection unavailable|Authorize |Select the (?:calendar|repository))/.test(error||(preview.error?.message??""))&&
         <Button variant="outline" onClick={openConnections}>Open Connections</Button>}

@@ -169,6 +169,9 @@ test("coding run prepares verified patch apply review while keeping patch downlo
     if(path==="/api/runs"&&route.request().method()==="GET")return route.fulfill({json:[codingRun]});
     if(path==="/api/runs"&&route.request().method()==="POST"){
       const body=route.request().postDataJSON();
+      if(body.preview&&body.tool==="email.draft"){
+        return route.fulfill({json:{tool:"email.draft",payload:{to:"",subject:"",body:""},connection:"",sourceHash:"",description:"Draft an email in Gmail",demo:false}});
+      }
       if(body.preview){
         expect(body).toMatchObject({tool:"coding.apply",parentRun:runId,preview:true});
         return route.fulfill({json:{tool:"coding.apply",payload:applyRun.payload,connection:"",sourceHash:"",description:"Apply a verified coding patch to the approved target repository",demo:false}});
@@ -185,6 +188,13 @@ test("coding run prepares verified patch apply review while keeping patch downlo
     }
     return route.fulfill({json:path==="/api/overview"?{hasSources:true}:path==="/api/proactive/briefing"?{suggestions:[]}:path==="/api/settings"?{}:[]});
   });
+  await page.goto("/?view=agent");
+  await page.getByRole("button",{name:"Prepare a single action",exact:true}).click();
+  const genericDraft=page.getByRole("dialog",{name:"Prepare an action"});
+  await expect(genericDraft.getByRole("group",{name:"Action type"})).toBeVisible();
+  await expect(genericDraft.getByRole("radio",{name:"Apply verified patch"})).toHaveCount(0);
+  await genericDraft.getByRole("button",{name:"Close",exact:true}).click();
+
   await page.goto("/?view=coding");
   await page.getByRole("button",{name:/fixture\/parser/}).click();
   const dialog=page.getByRole("dialog",{name:"Action details"});
