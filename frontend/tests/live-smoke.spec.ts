@@ -119,6 +119,35 @@ test.describe("Live end-to-end browser verification (unmocked)", () => {
         "Waiting",
       );
 
+      // 4b. Confirm a project commitment and add a project objective, then verify Project Memory Overview & Goals (P1-16).
+      await page.getByRole("button", { name: /Fix delayed webhook retries/i }).click();
+      await page.getByRole("button", { name: "Confirm", exact: true }).click();
+      await expect(page.getByLabel("Change task status")).toHaveValue("open");
+      await page.getByRole("button", { name: "Close", exact: true }).click();
+      await page.getByRole("button", { name: "Memory", exact: true }).click();
+      await page.getByRole("button", { name: "Add note", exact: true }).click();
+      await page.getByLabel("Type").selectOption("decision");
+      await page.getByLabel("Project (optional)").selectOption({ label: "studio/relay" });
+      await page.getByLabel("Statement", { exact: true }).fill("Keep background jobs in Postgres for Studio Relay");
+      await page.getByRole("button", { name: "Save memory", exact: true }).click();
+      await expect(page.getByText("Memory saved", { exact: true })).toBeVisible();
+
+      await page.getByRole("button", { name: "Add note", exact: true }).click();
+      await page.getByLabel("Project (optional)").selectOption({ label: "studio/relay" });
+      await page.getByLabel("Statement", { exact: true }).fill("Objective: Keep background jobs in Postgres");
+      await page.getByRole("button", { name: "Save memory", exact: true }).click();
+      await expect(page.getByText("Memory saved", { exact: true })).toBeVisible();
+
+      await page.getByRole("navigation", { name: "Projects" }).getByRole("button", { name: "studio/relay" }).click();
+      await expect(page.getByRole("region", { name: "Next tasks" })).toContainText("Fix delayed webhook retries");
+      await expect(page.getByRole("region", { name: "Current decisions" })).toContainText(
+        "Keep background jobs in Postgres for Studio Relay",
+      );
+      await page.getByRole("group", { name: "Project views" }).getByRole("button", { name: "Work", exact: true }).click();
+      await expect(page.getByRole("region", { name: "Goals" })).toContainText("Keep background jobs in Postgres");
+      await page.reload();
+      await expect(page.getByRole("region", { name: "Next tasks" })).toContainText("Fix delayed webhook retries");
+
       // 5. Coding agent shared-memory grant issue and revoke lifecycle.
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await page.getByRole("link", { name: "Sources", exact: true }).click();
