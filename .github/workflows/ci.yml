@@ -53,7 +53,7 @@ jobs:
           python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("revision")==sys.argv[2], d' "$HEALTH" "${{ github.sha }}"
       - name: Live browser smoke verification (unmocked)
         env:
-          PLAYWRIGHT_BASE_URL: http://127.0.0.1:3000
+          PLAYWRIGHT_BASE_URL: http://localhost:3000
           PLAYWRIGHT_API_URL: http://127.0.0.1:8080
           EXPECTED_REVISION: ${{ github.sha }}
         run: npm run e2e -- tests/live-smoke.spec.ts --grep "@smoke"
