@@ -17,7 +17,7 @@ type importFact struct {
 	Type, Quote, Project, Topic, State string
 }
 
-var importProject = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?project\s*:\s*([^\n.;:]{1,120})`)
+var importProject = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:project|repository|repo)\s*:\s*([^\n.;:]+(?:\.[^\s\n.;:][^\n.;:]*)*)`)
 var projectName = regexp.MustCompile(`^[\pL\pN][\pL\pN _./-]{0,119}$`)
 var summaryDate = regexp.MustCompile(`^\[?([0-9]{4}-[0-9]{2}-[0-9]{2})\]?\s*[-–:]\s*`)
 var preferenceLine = regexp.MustCompile(`(?i)^(?:i prefer|my preference is|preference:|i like|i usually|the user prefers|user prefers|prefers|prefer)\b|(?i)^preference:`)
@@ -53,15 +53,22 @@ func importDecisionState(role, quote string) string {
 	return "approved"
 }
 
-func explicitImportProject(body string) string {
+func explicitImportProjectStatus(body string) (string, bool) {
 	project := ""
+	matched := false
 	for _, match := range importProject.FindAllStringSubmatch(body, -1) {
+		matched = true
 		name := strings.TrimSpace(match[1])
 		if !projectName.MatchString(name) || project != "" && !strings.EqualFold(name, project) {
-			return ""
+			return "", true
 		}
 		project = name
 	}
+	return project, matched && project == ""
+}
+
+func explicitImportProject(body string) string {
+	project, _ := explicitImportProjectStatus(body)
 	return project
 }
 

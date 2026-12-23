@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -174,7 +175,7 @@ func (s searchContext) ids() []string {
 
 func scanSearchResult(row pgx.CollectableRow) (searchResult, error) {
 	var s searchResult
-	err := row.Scan(&s.ID, &s.Title, &s.Body, &s.URL, &s.Kind, &s.Provider, &s.At, &s.role, &s.state, &s.projects, &s.rawBody, &s.correction, &s.decisions, &s.version)
+	err := row.Scan(&s.ID, &s.Title, &s.Body, &s.URL, &s.Kind, &s.Provider, &s.At, &s.role, &s.state, &s.projects, &s.projectIDs, &s.rawBody, &s.correction, &s.decisions, &s.version)
 	return s, err
 }
 
@@ -214,4 +215,43 @@ func (s *searchContext) inferFromEvidence(question string, citations []searchRes
 		s.Method = "evidence_candidates"
 		s.Ambiguous = len(common) == 0 && !sourceComparison.MatchString(strings.ToLower(question))
 	}
+}
+
+func disambiguateScopeByWindow(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, owner string, scope *searchContext, from, to *time.Time) error {
+	if !scope.Ambiguous || scope.Method != "ambiguous" || len(scope.Projects) < 2 || (from == nil && to == nil) {
+		return nil
+	}
+	rows, err := db.Query(ctx, `SELECT DISTINCT x.entity::text
+ FROM source_entities x
+ JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+ WHERE x.owner=$1 AND x.entity::text=ANY($2::text[]) AND NOT s.suppressed AND `+activeRelationship+`
+ AND (
+   EXISTS(SELECT 1 FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL
+     AND m.fact_at IS NOT NULL AND ($3::timestamptz IS NULL OR m.fact_at>=$3) AND ($4::timestamptz IS NULL OR m.fact_at<$4))
+   OR ((s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
+     AND ($3::timestamptz IS NULL OR s.occurred_at>=$3) AND ($4::timestamptz IS NULL OR s.occurred_at<$4))
+ )`, owner, scope.ids(), from, to)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := []string{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return err
+		}
+		matched = append(matched, id)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(matched) == 1 {
+		scope.Projects = slices.DeleteFunc(scope.Projects, func(e searchEntity) bool { return e.ID != matched[0] })
+		scope.Ambiguous = false
+		scope.Method = "temporal_disambiguation"
+	}
+	return nil
 }

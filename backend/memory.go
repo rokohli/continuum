@@ -323,8 +323,8 @@ func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone st
 			return err
 		}
 	}
-	// Stable provider IDs and normalized email addresses are used for entity identity.
-	if _, err = tx.Exec(ctx, `DELETE FROM source_entities WHERE owner=$1 AND source=$2`, owner, id); err != nil {
+	// Stable provider IDs and normalized email addresses are used for entity identity; manual overrides remain intact.
+	if _, err = tx.Exec(ctx, `DELETE FROM source_entities WHERE owner=$1 AND source=$2 AND relationship NOT IN('confirmed','excluded')`, owner, id); err != nil {
 		return err
 	}
 	for _, p := range append(append([]string{}, s.Meta.People...), s.Meta.Repository, s.Meta.Calendar) {
@@ -455,8 +455,10 @@ type searchResult struct {
 	Provider    string         `json:"provider"`
 	At          *time.Time     `json:"occurred_at"`
 	Evidence    []evidenceSpan `json:"evidence,omitempty"`
+	Projects    *[]string      `json:"projects,omitempty"`
 	role, state string
 	projects    []string
+	projectIDs  []string
 	rawBody     string
 	correction  string
 	decisions   map[string]string
@@ -620,6 +622,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		}
 		from, to = &start, &end
 	}
+	if err = disambiguateScopeByWindow(ctx, a.db, owner, &scope, from, to); err != nil {
+		internal(w, err)
+		return
+	}
 	if p.Provider == "" && !sourceComparison.MatchString(question) {
 		hasChatGPT := strings.Contains(question, "chatgpt")
 		hasClaudeCode := strings.Contains(question, "claude code") || strings.Contains(question, "claude-code")
@@ -668,11 +674,12 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END score,
  CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END time_match,
  coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) role,
- coalesce(s.metadata->>'State','') state, linked.ids projects, s.body raw_body,
+ coalesce(s.metadata->>'State','') state, linked.ids projects, linked.project_ids, s.body raw_body,
  coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id, s.xmin::text version
  FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
- LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text),'{}') ids
- FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND `+activeRelationship+`) linked ON true
+ LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text),'{}') ids,
+ coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text) FILTER (WHERE e.kind IN('project','repository')),'{}') project_ids
+ FROM source_entities x LEFT JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity) WHERE (x.owner,x.source)=(s.owner,s.id) AND `+activeRelationship+`) linked ON true
  LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user'
   AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
   ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
@@ -696,12 +703,12 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  ($7::timestamptz IS NULL AND $8::timestamptz IS NULL OR s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
  AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
  UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
- CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],m.statement,'','{}'::jsonb,m.id::text,m.xmin::text FROM memories m CROSS JOIN q
+ CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],'{}'::text[],m.statement,'','{}'::jsonb,m.id::text,m.xmin::text FROM memories m CROSS JOIN q
  WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18),
  ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 WHEN $21=ANY(projects) THEN .02 ELSE 0 END relevance
  FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
  spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
- SELECT spread.id,spread.title,left(spread.body,12000),spread.url,spread.kind,provider,spread.occurred_at,role,state,projects,raw_body,correction,decisions,
+ SELECT spread.id,spread.title,left(spread.body,12000),spread.url,spread.kind,provider,spread.occurred_at,role,state,projects,project_ids,raw_body,correction,decisions,
  version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+memoryProjectionVersion+` ELSE '' END
  FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
@@ -785,6 +792,20 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	var diagnostics *searchMetrics
 	if p.Diagnostics {
 		diagnostics = &metrics
+		for i := range results {
+			ids := slices.Clone(results[i].projectIDs)
+			if ids == nil {
+				ids = []string{}
+			}
+			results[i].Projects = &ids
+		}
+		for i := range assessment.Citations {
+			ids := slices.Clone(assessment.Citations[i].projectIDs)
+			if ids == nil {
+				ids = []string{}
+			}
+			assessment.Citations[i].Projects = &ids
+		}
 	}
 	if p.disclosureVersions != nil {
 		for _, sources := range [][]searchResult{results, assessment.Citations} {

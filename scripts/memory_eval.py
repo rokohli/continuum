@@ -2,13 +2,16 @@
 """Draft and run a private, owner-reviewed evaluation against a loopback API."""
 
 import argparse
+from datetime import datetime
 import getpass
 import http.cookiejar
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import (
@@ -19,6 +22,7 @@ from uuid import UUID
 
 STATUSES = {"supported", "partial", "conflicting", "unsupported", "no_sources", "ambiguous"}
 SUPPORTED = {"supported", "partial", "conflicting"}
+ABSTAINED = {"unsupported", "no_sources", "ambiguous"}
 
 
 def uuid(value):
@@ -136,27 +140,87 @@ def reviewed_cases(path):
                 or (status in SUPPORTED and not ids)):
             raise ValueError(f"Case {index} needs reviewed labels, including expected sources for supported claims")
         case["source_ids"] = sorted({uuid(i) for i in ids})
+        for bound in ("from", "to"):
+            raw = case.get(bound)
+            if raw not in (None, ""):
+                datetime.fromisoformat(raw.replace("Z", "+00:00"))
     return {"entity": entity or "", "conversations": conversations}, cases
+
+
+def percentile(values, fraction):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, math.ceil(len(ordered) * fraction) - 1))
+    return round(ordered[index], 2)
 
 
 def run(api, scope, cases):
     results = []
+    positive_labels = 0
+    recalled_labels = 0
+    cited_total = 0
+    cited_relevant = 0
+    status_matches = 0
+    negative_cases = 0
+    abstained = 0
+    leakage_count = 0
+    latencies = []
+    expected_entity = scope.get("entity") or ""
     for case in cases:
-        response = api.request("memory/search", scope | {
+        payload = scope | {
             "question": case["question"], "cloudConsent": False, "diagnostics": True,
-        })
+        }
+        for bound in ("from", "to"):
+            if case.get(bound):
+                payload[bound] = case[bound]
+        started = time.monotonic()
+        response = api.request("memory/search", payload)
+        latency_ms = round((time.monotonic() - started) * 1000, 2)
+        latencies.append(latency_ms)
         retrieved = {source["id"] for source in response.pop("results")}
-        cited = {source["id"] for source in response["citations"]}
+        citations = response["citations"]
+        cited = {source["id"] for source in citations}
         labeled = set(case["source_ids"])
+        if labeled:
+            positive_labels += len(labeled)
+            recalled_labels += len(labeled & retrieved)
+        else:
+            negative_cases += 1
+            if not citations and response["status"] in ABSTAINED:
+                abstained += 1
+        cited_total += len(citations)
+        cited_relevant += sum(1 for source in citations if source["id"] in labeled)
+        status_match = response["status"] == case["expected_status"]
+        if status_match:
+            status_matches += 1
+        case_entity = case.get("expected_project") or expected_entity
+        if case_entity:
+            if any("projects" not in source for source in citations):
+                raise ValueError("Search diagnostics did not return citation project associations")
+            if any(source["projects"] and case_entity not in source["projects"] for source in citations):
+                leakage_count += 1
         results.append({
-            "labels": case, "answer": response,
-            "checks": {"status_matches": response["status"] == case["expected_status"],
+            "labels": case, "answer": response, "latency_ms": latency_ms,
+            "checks": {"status_matches": status_match,
                        "missing_labeled_retrieval": sorted(labeled - retrieved),
                        "missing_labeled_citations": sorted(labeled - cited),
                        "additional_citations": sorted(cited - labeled)},
             "review": {"answer_correct": None, "citations_support_claims": None, "incorrect_conclusions": ""},
         })
-    return {"scope": scope, "cases": results}
+    summary = {
+        "cases": len(cases),
+        "positive_cases": len(cases) - negative_cases,
+        "negative_cases": negative_cases,
+        "retrieval_recall_at_k": round(recalled_labels / positive_labels, 4) if positive_labels else None,
+        "citation_precision": round(cited_relevant / cited_total, 4) if cited_total else None,
+        "status_accuracy": round(status_matches / len(cases), 4) if cases else 0.0,
+        "abstention_rate": round(abstained / negative_cases, 4) if negative_cases else None,
+        "leakage_count": leakage_count,
+        "latency_p50_ms": percentile(latencies, 0.50),
+        "latency_p95_ms": percentile(latencies, 0.95),
+    }
+    return {"scope": scope, "summary": summary, "cases": results}
 
 
 def main():
