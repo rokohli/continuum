@@ -174,11 +174,13 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 
     // 5. Active cancellation stops the CLI process and reports cancelled.
     const held = await enqueue({ agent: "codex", intent: "review", base: cleanBase, model: "fixture-codex", prompt: "HOLD" });
-    for (let i = 0; i < 25; i++) {
-      const ev = await readFile(join(held, "events.ndjson"), "utf8").catch(() => "");
-      if (ev.includes("sandbox")) break;
+    let heldEvents = "";
+    for (let i = 0; i < 50; i++) {
+      heldEvents = await readFile(join(held, "events.ndjson"), "utf8").catch(() => "");
+      if (heldEvents.includes("provider_started")) break;
       await delay(100);
     }
+    assert.match(heldEvents, /provider_started/);
     await writeFile(join(held, "cancel"), "");
     const stopped = await finish(held);
     assert.equal(stopped.status, "cancelled");

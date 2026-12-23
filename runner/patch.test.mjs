@@ -22,7 +22,7 @@ function gitNoIndex(root, extraArgs, gitFlags = []) {
 function gitApplyNumstatZ(root, patchText) {
   const patchFile = join(root, "check.patch");
   return writeFile(patchFile, patchText).then(() =>
-    execFileSync("git", ["apply", "--numstat", "-z", "-p2", patchFile], { encoding: "utf8" }),
+    execFileSync("git", ["-C", root, "apply", "--numstat", "-z", "-p2", "check.patch"], { encoding: "utf8" }),
   );
 }
 
