@@ -620,7 +620,7 @@ export function ProjectTimelines({open,project,onProject,view,onChanged,initialP
       </>}
       <div className={panel==="work"?"project-overview":"stack"}>
       {panel==="work"&&<div className="stack">
-        <section className="stack"><h3>Goals</h3>{p.objectives?.length?<ul className="project-goals">{p.objectives.map(item=><li key={item.source+item.statement}>
+        <section className="stack" aria-label="Goals"><h3>Goals</h3>{p.objectives?.length?<ul className="project-goals">{p.objectives.map(item=><li key={item.source+item.statement}>
           <p>{item.statement}</p><SourceEvidenceLink source={item.source} inspect={setEvidence}>View evidence</SourceEvidenceLink>
         </li>)}</ul>:<p className="muted">No sourced objectives yet.</p>}</section>
         <section className="stack"><h3>Open commitments <small>· {p.open_task_count??openTasks.length}</small></h3>

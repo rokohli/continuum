@@ -134,7 +134,10 @@ test("Project Memory surfaces ready work, blockers, current decisions, and origi
         {source:firstSection,section:1,excerpt:"Initial cutover work"},
         {source:secondSection,section:2,excerpt:"Verify the fallback window"},
       ]}]:matchingDecisions;
-      return route.fulfill({json:{name:"Atlas",events,objectives:[],open_task_count:26,
+      return route.fulfill({json:{name:"Atlas",events,
+        known_status:"Status: Staging cutover ready",status_source:source,
+        objectives:[{source:secondSection,statement:"Ship verified artifact handoffs"}],
+        open_task_count:26,
         tasks:url.searchParams.get("task_offset")==="25"?[{id:"older",title:"Older open commitment",status:"waiting"}]:taskPage1,
         next_tasks:[ready],blocked_tasks:[blocked],blockers:[{memory:"risk",source,title:evidence.title,statement:"Blocker: Vendor approval"}],
         open_pulls:[{source,title:"Cutover pull request"}],
@@ -150,6 +153,14 @@ test("Project Memory surfaces ready work, blockers, current decisions, and origi
   });
   await page.goto("/?view=memory&panel=overview&project="+project);
   const memory=page.getByRole("region",{name:"Project memory"});
+  const statusCard=memory.getByRole("region",{name:"Project status"});
+  const statusLink=statusCard.getByRole("link",{name:"Staging cutover ready",exact:true});
+  await expect(statusLink).toHaveAttribute("href","/?view=memory&source="+source);
+  await statusLink.click();
+  const statusReader=page.getByRole("dialog",{name:"Source evidence"});
+  await expect(statusReader.getByText(evidence.body)).toBeVisible();
+  await statusReader.getByRole("button",{name:"Close",exact:true}).click();
+  await expect(statusLink).toBeFocused();
   await expect(memory.getByRole("region",{name:"Blockers"}).getByRole("link",{name:/Vendor approval/})).toHaveAttribute("href","/?view=memory&source="+source);
   await expect(memory.getByRole("region",{name:"Blockers"}).getByRole("button",{name:/Publish the release.*Prerequisite pending/})).toBeVisible();
   const next=memory.getByRole("region",{name:"Next tasks"});
@@ -168,6 +179,15 @@ test("Project Memory surfaces ready work, blockers, current decisions, and origi
   await next.getByRole("button",{name:"View open commitments"}).click();
   await expect(memory.getByRole("region",{name:"Open pull requests"}).getByRole("link",{name:/Cutover pull request/})).toBeVisible();
   await expect(memory.getByRole("region",{name:"Agent follow-ups"}).getByRole("link",{name:/Check rollback coverage/})).toBeVisible();
+  const goals=memory.getByRole("region",{name:"Goals"});
+  await expect(goals.getByText("Ship verified artifact handoffs")).toBeVisible();
+  const goalLink=goals.getByRole("link",{name:"View evidence",exact:true});
+  await expect(goalLink).toHaveAttribute("href","/?view=memory&source="+secondSection);
+  await goalLink.click();
+  const goalReader=page.getByRole("dialog",{name:"Source evidence"});
+  await expect(goalReader.getByText("Verify the fallback window before release.",{exact:true})).toBeVisible();
+  await goalReader.getByRole("button",{name:"Close",exact:true}).click();
+  await expect(goalLink).toBeFocused();
   await memory.getByRole("button",{name:"Next",exact:true}).click();
   await expect(memory.getByRole("button",{name:/Older open commitment/})).toBeVisible();
   await memory.getByRole("button",{name:"Overview",exact:true}).click();

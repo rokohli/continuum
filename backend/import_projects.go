@@ -89,7 +89,7 @@ const timelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE 
  coalesce(m.fact_at,CASE
  WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL OR s.kind='local_file' AND m.id IS NOT NULL THEN NULL
  ELSE s.occurred_at END) AS occurred_at,
- m.id AS memory,m.statement,m.fact_type,m.decision_state,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
+ m.id AS memory,m.statement,m.fact_type,m.decision_state,m.provenance,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
 `
 const timelineJoins = ` LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)`
@@ -132,6 +132,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  )
  ), timeline AS(
  `+timelineFields+`,s.connection,
+ coalesce(m.fact_at,CASE WHEN s.kind IN('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL THEN NULL ELSE s.occurred_at END) AS recorded_at,
  CASE WHEN s.kind='local_file' THEN nullif(s.metadata->>'FilePath','') END AS file_path,
  CASE WHEN s.metadata->>'FileSection' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FileSection')::int END AS file_section,
  CASE WHEN s.metadata->>'FilePage' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FilePage')::int END AS file_page
@@ -162,8 +163,46 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  FROM visible WHERE $4 IN('sources','files') AND file_path IS NOT NULL
  GROUP BY connection,file_path
  ), project_status AS (
- SELECT statement,source FROM timeline WHERE statement ~* '^status:' AND occurred_at IS NOT NULL
- AND invalidated_at IS NULL ORDER BY occurred_at DESC,source,memory LIMIT 1
+ SELECT statement,source FROM (
+  SELECT statement,source,recorded_at,0 AS is_fallback,coalesce(memory::text,'') AS tie FROM timeline
+  WHERE statement ~* '^status:[[:space:]]*\S' AND recorded_at IS NOT NULL
+   AND invalidated_at IS NULL AND (agent IS NULL OR agent_state IN ('verified','approved'))
+   AND coalesce(provenance,'')<>'assistant_claim' AND coalesce(decision_state,'')<>'proposal'
+  UNION ALL
+  SELECT fm.statement,s.id AS source,s.occurred_at AS recorded_at,1 AS is_fallback,'' AS tie
+  FROM linked s
+  CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,status}','[]')) prop(status_value)
+  CROSS JOIN LATERAL (
+   SELECT CASE WHEN btrim(prop.status_value) ~* '^status:' THEN btrim(prop.status_value) ELSE 'Status: '||btrim(prop.status_value) END AS statement
+  ) st
+  CROSS JOIN LATERAL (
+   SELECT st.statement,
+    md5(regexp_replace(lower(btrim(st.statement)),'[[:space:][:punct:]]+',' ','g')) AS fact_key,
+    md5(regexp_replace(lower(btrim('status: '||prop.status_value)),'[[:space:][:punct:]]+',' ','g')) AS raw_fact_key
+  ) fm
+  WHERE s.kind='local_file' AND btrim(prop.status_value)<>'' AND s.occurred_at IS NOT NULL
+   AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=s.owner AND ms.source=s.id AND ms.fact_key IN('',fm.fact_key,fm.raw_fact_key))
+   AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.owner=s.owner AND m.source=s.id AND m.fact_key IN(fm.fact_key,fm.raw_fact_key) AND (m.invalidated_at IS NULL OR m.superseded_by IS NOT NULL OR m.provenance='user'))
+ ) statuses
+ ORDER BY recorded_at DESC,source,is_fallback,tie LIMIT 1
+ ), project_objectives AS (
+ SELECT DISTINCT ON (lower(statement)) source,left(statement,500) AS statement,recorded_at FROM (
+  SELECT s.id AS source,btrim(goal.objective) AS statement,s.occurred_at AS recorded_at,true AS is_frontmatter
+  FROM linked s
+  CROSS JOIN LATERAL jsonb_array_elements_text(
+   coalesce(s.metadata#>'{FileNote,properties,objective}','[]') ||
+   coalesce(s.metadata#>'{FileNote,properties,objectives}','[]')
+  ) goal(objective)
+  WHERE btrim(goal.objective)<>''
+  UNION ALL
+  SELECT source,btrim(regexp_replace(statement,'^(?:objective|goal):[[:space:]]*','','i')) AS statement,recorded_at,false AS is_frontmatter
+  FROM timeline
+  WHERE statement ~* '^(?:objective|goal):[[:space:]]*\S' AND invalidated_at IS NULL
+   AND (agent IS NULL OR agent_state IN ('verified','approved'))
+   AND coalesce(provenance,'')<>'assistant_claim' AND coalesce(decision_state,'')<>'proposal'
+ ) goals
+ WHERE btrim(statement)<>''
+ ORDER BY lower(statement),is_frontmatter DESC,recorded_at DESC NULLS LAST,source
  )
  SELECT jsonb_build_object('id',p.id,'name',p.name,
  'first_discussed',(SELECT min(occurred_at) FROM timeline),
@@ -185,10 +224,8 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
  WHERE s.kind='agent_handoff' AND s.metadata->>'State' IN('agent_reported','verified')
  AND (nullif(btrim(s.metadata#>>'{Handoff,next_action}'),'') IS NOT NULL OR nullif(btrim(s.metadata#>>'{Handoff,remaining}'),'') IS NOT NULL)
  ORDER BY s.occurred_at DESC,s.id LIMIT 3) item),'[]'),
- 'objectives',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.source,item.statement) FROM (
- SELECT DISTINCT s.id AS source,left(objective,500) AS statement FROM linked s
- CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(s.metadata#>'{FileNote,properties,objective}','[]')) goal(objective)
- ORDER BY s.id,statement LIMIT 8) item),'[]'),
+ 'objectives',coalesce((SELECT jsonb_agg(to_jsonb(item)-'recorded_at' ORDER BY item.recorded_at DESC NULLS LAST,item.source,item.statement) FROM (
+ SELECT source,statement,recorded_at FROM project_objectives ORDER BY recorded_at DESC NULLS LAST,source,statement LIMIT 8) item),'[]'),
  'related',coalesce((SELECT jsonb_agg(to_jsonb(item) ORDER BY item.kind,item.name,item.id) FROM (
  SELECT * FROM (`+relatedEntityRows+`) rows ORDER BY kind,name,id LIMIT 12) item),'[]'),
  'events',coalesce((SELECT jsonb_agg(to_jsonb(e) ORDER BY `+projectTimelineOrder+`) FROM (
