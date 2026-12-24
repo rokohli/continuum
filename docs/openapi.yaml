@@ -4,9 +4,23 @@ info:
   version: "1.0"
 servers:
   - url: http://localhost:3000/api
+  - url: http://localhost:8080/api
 security:
   - localSession: []
 paths:
+  /health/live:
+    get:
+      security: []
+      summary: Process liveness and revision metadata (also /api/health/live)
+      responses:
+        "200": {description: Live status with revision and build_time}
+  /health/ready:
+    get:
+      security: []
+      summary: Database readiness, applied schema migration, and revision metadata (also /api/health/ready)
+      responses:
+        "200": {description: Ready status with ok, revision, build_time, and schema}
+        "503": {description: Database unavailable}
   /auth/register:
     post:
       security: []
@@ -44,6 +58,21 @@ paths:
       responses:
         "200": {description: Account removed}
         "409": {description: Execution in progress}
+  /me/logout:
+    post:
+      summary: Revoke current session and clear session cookie
+      responses:
+        "200": {description: Logged out}
+  /overview:
+    get:
+      summary: Read dashboard task, approval, demo, and source-connection counts
+      responses:
+        "200": {description: Overview counts}
+  /demo:
+    post:
+      summary: Load synthetic demo workspace for the current account
+      responses:
+        "200": {description: Demo workspace loaded}
   /tasks:
     get:
       summary: Read a filtered page of owned tasks
@@ -54,6 +83,7 @@ paths:
         - {name: origin, in: query, schema: {type: string}}
         - {name: kind, in: query, schema: {type: string}}
         - {name: soon, in: query, schema: {type: boolean}}
+        - {name: activity, in: query, schema: {enum: [history]}}
         - {name: offset, in: query, schema: {type: integer, minimum: 0}}
       responses:
         "200":
@@ -97,6 +127,224 @@ paths:
       responses:
         "200": {description: Task updated}
         "400": {description: Invalid input}
+  /tasks/{id}/dependencies:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    put:
+      summary: Replace task prerequisites with owner-scoped, cycle-checked task IDs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dependencies:
+                  type: array
+                  items: {type: string, format: uuid}
+      responses:
+        "200": {description: Prerequisites updated}
+        "400": {description: Cycle or invalid dependency}
+  /assistant/route:
+    post:
+      summary: Read-only local Ollama intent router for Home requests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: {type: string, maxLength: 1000}
+      responses:
+        "200":
+          description: Routing classification
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [action]
+                properties:
+                  action: {enum: [memory, workflow, project_review, coding, clarify, fallback]}
+                  note: {type: string}
+        "400": {description: Invalid message}
+  /assistant/turn:
+    post:
+      summary: Submit a Home conversation turn (local Ollama by default; optional disclosure-gated hosted reasoning)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: {type: string, maxLength: 3000}
+                thread: {type: string, description: Thread UUID or "new"; omit to use latest thread}
+                project: {type: string, format: uuid}
+                title: {type: string, maxLength: 120}
+                requestId: {type: string, maxLength: 120}
+                replyTo: {type: integer}
+                workflow: {type: string, format: uuid}
+                run: {type: string, format: uuid}
+                recentEntity: {type: string, format: uuid}
+                hosted: {type: boolean, default: false}
+                cloudApproval: {type: string}
+                continuation: {type: string}
+      responses:
+        "200": {description: Home reply, optional workflow/run/forget proposal, or cloudDisclosure preview with continuation}
+        "400": {description: Invalid input or mismatched project thread}
+        "409": {description: Request ID reused for a different turn}
+  /assistant/threads:
+    get:
+      summary: List up to 50 owner-scoped Home threads
+      parameters:
+        - {name: project, in: query, schema: {type: string, format: uuid}}
+        - {name: id, in: query, schema: {type: string, format: uuid}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Thread summaries}
+    post:
+      summary: Create a scoped or unscoped Home thread
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string, maxLength: 120}
+                project: {type: string, format: uuid}
+      responses:
+        "201": {description: Created thread}
+  /assistant/threads/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      summary: Rename a Home thread
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: {type: string, maxLength: 120}
+      responses:
+        "200": {description: Updated thread}
+        "404": {description: Thread not found}
+    delete:
+      summary: Delete a Home thread and its turns without removing promoted memory
+      responses:
+        "200": {description: Thread deleted}
+        "404": {description: Thread not found}
+  /assistant/turns:
+    get:
+      summary: Read up to 20 recent turns for the selected or latest thread
+      parameters:
+        - {name: thread, in: query, schema: {type: string, format: uuid}}
+      responses:
+        "200": {description: Thread metadata and recent turns}
+    delete:
+      summary: Clear saved turns in the selected or latest thread
+      parameters:
+        - {name: thread, in: query, schema: {type: string, format: uuid}}
+      responses:
+        "200": {description: Thread turns cleared}
+  /assistant/turns/{turn}/promote:
+    parameters:
+      - {name: turn, in: path, required: true, schema: {type: integer, minimum: 1}}
+    post:
+      summary: Promote a Home turn's user statement into user_note memory and optional assistant claim
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                statement: {type: string}
+                title: {type: string}
+                category: {type: string}
+                kind: {type: string}
+                project: {type: [string, "null"]}
+                includeAssistant: {type: boolean, default: false}
+      responses:
+        "200": {description: Promoted user_note and optional assistant_claim records}
+        "404": {description: Conversation turn not found}
+  /memory:
+    get:
+      summary: List memories with optional conflict review and history filters
+      parameters:
+        - {name: category, in: query, schema: {type: string}}
+        - {name: history, in: query, schema: {type: boolean}}
+        - {name: view, in: query, schema: {enum: [review, decisions]}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Memory entries}
+    post:
+      summary: Capture an owner-authored preference, fact, or user_note
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [statement]
+              properties:
+                statement: {type: string}
+                title: {type: string}
+                category: {type: string}
+                kind: {type: string}
+                project: {type: string}
+      responses:
+        "200": {description: Captured memory record}
+  /memory/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      summary: Record a corrected statement superseding the memory entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [statement]
+              properties:
+                statement: {type: string, maxLength: 3000}
+      responses:
+        "200": {description: Replacement memory created}
+    delete:
+      summary: Delete a memory entry and clear its embedding
+      responses:
+        "200": {description: Memory deleted}
+  /memory/{id}/resolution:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Inspect competing decision conflict candidates
+      responses:
+        "200": {description: Decision conflict state}
+    post:
+      summary: Record reversible owner adjudication superseding competing decisions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                supersede:
+                  type: array
+                  maxItems: 49
+                  items: {type: string, format: uuid}
+      responses:
+        "200": {description: Resolution recorded}
+    delete:
+      summary: Undo an owner decision resolution
+      responses:
+        "200": {description: Resolution reverted}
   /memory/search:
     post:
       summary: Retrieve sources and assess support for a cited answer
@@ -200,6 +448,80 @@ paths:
                             match: {type: string}
                             source: {type: string, format: uuid}
                   warning: {type: string}
+  /sources/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read source detail and linked conversation metadata
+      responses:
+        "200": {description: Source record}
+        "404": {description: Source not found}
+    delete:
+      summary: Suppress source and remove exclusive derived memories and embeddings
+      responses:
+        "200": {description: Source suppressed}
+  /sources/{id}/note:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read Markdown note frontmatter properties, links, backlinks, and attachments
+      responses:
+        "200": {description: Markdown note metadata}
+  /sources/{id}/project:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      summary: Correct or confirm the project association for a source
+      responses:
+        "200": {description: Association updated}
+  /entities:
+    get:
+      summary: List evidence-backed entities
+      responses:
+        "200": {description: Entity list}
+  /entities/{id}/related:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Browse up to 12 evidence-linked entities with relationship filters
+      parameters:
+        - {name: entity_kind, in: query, schema: {type: string}}
+        - {name: relationship, in: query, schema: {type: string}}
+        - {name: entity_query, in: query, schema: {type: string}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Related entities and has_more flag}
+  /projects:
+    get:
+      summary: List projects and repositories with activity summaries
+      responses:
+        "200": {description: Project list}
+  /projects/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read project timeline, goals, ready next_tasks, blocked_tasks, decisions, and sources
+      parameters:
+        - {name: view, in: query, schema: {enum: [decisions, current-decisions, blockers, backlog-items, sources, files]}}
+        - {name: entry_query, in: query, schema: {type: string}}
+        - {name: task_query, in: query, schema: {type: string}}
+        - {name: entity_kind, in: query, schema: {type: string}}
+        - {name: relationship, in: query, schema: {type: string}}
+        - {name: entity_query, in: query, schema: {type: string}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+        - {name: task_offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Project detail}
+  /projects/{id}/export:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Export bounded owner-scoped project reference snapshot
+      parameters:
+        - {name: format, in: query, schema: {enum: [json, markdown]}}
+      responses:
+        "200": {description: Reference export}
+        "413": {description: Export exceeds 1,000 records or 1 MiB}
   /imports:
     get:
       summary: List import batches
@@ -229,6 +551,13 @@ paths:
       responses:
         "200": {description: Batch statistics and paged items}
         "404": {description: Import unavailable}
+  /imports/{id}/memories:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read extracted memory records for an import batch
+      responses:
+        "200": {description: Extracted memories}
   /imports/{id}/{action}:
     parameters:
       - $ref: "#/components/parameters/RecordId"
@@ -262,19 +591,221 @@ paths:
         "400": {description: Invalid selection, model settings, budget, or consent}
         "404": {description: Import unavailable}
         "409": {description: Action unavailable in the current state}
+  /import-conversations/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read normalized imported conversation and paged turns
+      responses:
+        "200": {description: Imported conversation}
+  /agent-grants:
+    get:
+      summary: List active workspace and project agent grants
+      responses:
+        "200": {description: Agent grants}
+  /agent-grants/{agent}:
+    parameters:
+      - {name: agent, in: path, required: true, schema: {enum: [codex, claude-code, cursor]}}
+    post:
+      summary: Issue or rotate a workspace-wide 30-day agent grant
+      responses:
+        "201": {description: Issued grant token}
+    delete:
+      summary: Revoke a workspace-wide agent grant
+      responses:
+        "200": {description: Grant revoked}
+  /projects/{id}/agent-grants/{agent}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+      - {name: agent, in: path, required: true, schema: {enum: [codex, claude-code, cursor]}}
+    post:
+      summary: Issue or rotate a project-scoped 30-day agent grant
+      responses:
+        "201": {description: Issued grant token}
+    delete:
+      summary: Revoke a project-scoped agent grant
+      responses:
+        "200": {description: Grant revoked}
+  /agent-memory:
+    get:
+      summary: Read recent scoped handoffs using an agent bearer token
+      security:
+        - agentBearer: []
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: session, in: query, schema: {type: string}}
+      responses:
+        "200": {description: Scoped project context and handoffs}
+        "401": {description: Invalid or revoked bearer token}
+    post:
+      summary: Contribute a structured agent handoff using an agent bearer token
+      security:
+        - agentBearer: []
+      responses:
+        "201": {description: Handoff recorded}
+        "401": {description: Invalid or revoked bearer token}
+  /agent-contributions:
+    get:
+      summary: List owner review queue for agent handoffs and proposed decisions
+      parameters:
+        - {name: state, in: query, schema: {type: string, default: pending}}
+        - {name: project, in: query, schema: {type: string, format: uuid}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Matching count and paged contribution events}
+  /agent-contributions/{id}/{decision}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+      - {name: decision, in: path, required: true, schema: {enum: [verify, approve, reject]}}
+    post:
+      summary: Verify or reject an agent handoff or proposed decision
+      responses:
+        "200": {description: Contribution updated}
+  /connections:
+    get:
+      summary: List provider connections with sync health and status
+      responses:
+        "200": {description: Connections list}
+  /connections/{provider}/start:
+    parameters:
+      - {name: provider, in: path, required: true, schema: {enum: [gmail, calendar, github]}}
+    post:
+      summary: Start OAuth flow with optional write scope request
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                write: {type: boolean}
+      responses:
+        "200": {description: OAuth authorization URL}
+  /oauth/{provider}/callback:
+    parameters:
+      - {name: provider, in: path, required: true, schema: {enum: [gmail, calendar, github]}}
+    get:
+      summary: Validate session-bound OAuth state and exchange tokens
+      responses:
+        "302": {description: Redirect to Connections}
+  /connections/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    patch:
+      summary: Save selected sources, exclusions, history window, and sync preferences
+      responses:
+        "200": {description: Connection updated}
+    delete:
+      summary: Disconnect provider with optional deleteData cascade
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deleteData: {type: boolean}
+      responses:
+        "200": {description: Disconnected}
+  /connections/{id}/options:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: List available calendars or repositories for the connection
+      responses:
+        "200": {description: Source options}
+  /connections/{id}/sync:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Queue an immediate connection sync
+      responses:
+        "200": {description: Sync queued}
+  /connections/{id}/cancel-sync:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Cancel pending sync for connection
+      responses:
+        "200": {description: Sync cancelled}
+  /connections/files/folders:
+    get:
+      summary: List available directories inside the configured read-only file mount
+      responses:
+        "200": {description: Folder list and write-mount status}
+        "403": {description: Folder mount not configured for this account}
   /connections/files/connect:
     post:
-      summary: Enable indexing for the preconfigured read-only folder
+      summary: Approve relative folder paths inside the preconfigured read-only mount
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                selected:
+                  type: array
+                  items: {type: string}
       responses:
         "200": {description: Local folder connection enabled}
         "403": {description: Folder access is not configured for this account}
+  /connections/files/pause:
+    post:
+      summary: Pause scheduled file indexing while preserving existing index
+      responses:
+        "200": {description: File indexing paused}
+  /connections/files/reindex:
+    post:
+      summary: Force reconciliation of approved local folders
+      responses:
+        "200": {description: Reindex scheduled}
+  /connections/files/indexed:
+    get:
+      summary: List indexed files by path in pages of 100
+      parameters:
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        "200": {description: Indexed file list}
+  /connections/files/permissions:
+    put:
+      summary: Set per-folder write permissions when explicit write mount is enabled
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [folders]
+              properties:
+                folders:
+                  type: object
+                  additionalProperties: {type: boolean}
+      responses:
+        "200": {description: Folder write permissions updated}
+        "403": {description: Write mount not enabled}
+  /connections/files/document:
+    get:
+      summary: Read an approved local document snapshot and version hash
+      parameters:
+        - {name: path, in: query, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Path, body, and version hash}
+  /connections/files/host-state:
+    get:
+      summary: Read host-synced folder configuration and file cursors
+      responses:
+        "200": {description: Host-sync state}
+  /connections/files/host-sync:
+    post:
+      summary: Push host-synced text files when container mounts are not used
+      responses:
+        "200": {description: Host files reconciled}
+        "409": {description: Account uses container folder mount or action executing}
   /runs:
     get:
       summary: List recent proposals and outcomes
       responses:
         "200": {description: Recent runs. Active standalone coding runs include a short phase when a milestone is available.}
     post:
-      summary: Preview or create a typed action proposal
+      summary: Preview or create a typed standalone action proposal
       requestBody:
         required: true
         content:
@@ -283,20 +814,37 @@ paths:
               type: object
               required: [payload]
               properties:
-                tool: {enum: [email.draft, email.send, calendar.create, github.issue, github.comment, coding.run, task.update]}
+                tool:
+                  enum:
+                    - task.update
+                    - settings.update
+                    - email.draft
+                    - email.send
+                    - calendar.create
+                    - calendar.update
+                    - calendar.delete
+                    - github.issue
+                    - github.issue.update
+                    - github.comment
+                    - coding.run
+                    - coding.apply
                 task: {type: string, format: uuid}
                 connection: {type: string, format: uuid}
+                parentRun: {type: string, format: uuid, description: Observed coding.run UUID when preparing coding.apply, coding.run, or github.comment downstream}
                 preview: {type: boolean}
+                startWork: {type: boolean}
                 sourceHash:
                   type: string
                   description: Evidence hash from preview. Supply it when saving a previewed proposal.
                 payload:
                   type: object
-                  description: Tool-specific fields. Preview can fill suggested values from task evidence.
+                  description: Tool-specific fields. Preview can fill suggested values from task or parentRun evidence.
       responses:
         "200": {description: Draft preview}
-        "201": {description: Stored proposal ID, hash and approval state}
-        "409": {description: Connection, scope, availability or evidence prerequisite unresolved}
+        "201": {description: Stored proposal ID, hash, state, autoApproved, and approvalPolicy}
+        "400": {description: Unsupported or invalid tool/payload}
+        "403": {description: Selected repository or calendar not authorized in Connections}
+        "409": {description: Connection, scope, availability, artifact, or evidence prerequisite unresolved}
   /runs/{id}:
     parameters:
       - $ref: "#/components/parameters/RecordId"
@@ -311,35 +859,213 @@ paths:
     post:
       summary: Approve the exact stored payload
       requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [hash]
-              properties:
-                hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        $ref: "#/components/requestBodies/RunHashDecision"
       responses:
         "200": {description: Queued}
-        "409": {description: Hash mismatch, expiry or state change}
+        "409": {description: Hash mismatch, expiry, overlap, or state change}
+  /runs/{id}/reject:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Reject a pending run proposal
+      requestBody:
+        $ref: "#/components/requestBodies/RunHashDecision"
+      responses:
+        "200": {description: Rejected}
+        "409": {description: Already decided}
+  /runs/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Cancel an approval, queued, or executing coding run
+      requestBody:
+        $ref: "#/components/requestBodies/RunHashDecision"
+      responses:
+        "200": {description: Cancelled or cancelling}
+        "409": {description: State cannot be cancelled}
   /runs/{id}/reconcile:
     parameters:
       - $ref: "#/components/parameters/RecordId"
     post:
       summary: Check the original receipt of an uncertain standalone provider action
       requestBody:
+        $ref: "#/components/requestBodies/RunHashDecision"
+      responses:
+        "200": {description: Read-only receipt check queued}
+        "404": {description: Run unavailable}
+        "409": {description: Hash, state, original account, grants, or retry limit prevents reconciliation}
+  /workflows:
+    get:
+      summary: List recent workflows grouped for Activity and Home
+      responses:
+        "200": {description: Workflow list}
+    post:
+      summary: Prepare an ordered workflow (up to 6 steps) or project review
+      requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [hash]
+              properties:
+                goal: {type: string}
+                task: {type: string, format: uuid}
+                source: {type: string, format: uuid}
+                restore: {type: string, format: uuid}
+                replaces: {type: string, format: uuid}
+                projectReview: {type: boolean}
+                project: {type: string}
+                checklist: {type: string}
+                calendarTiming: {type: string}
+                steps:
+                  type: array
+                  maxItems: 6
+                  items:
+                    type: object
+                    required: [tool, payload]
+                    properties:
+                      tool:
+                        enum:
+                          - file.create
+                          - file.edit
+                          - file.replace
+                          - file.move
+                          - file.rename
+                          - file.mkdir
+                          - file.restore
+                          - email.draft
+                          - calendar.create
+                          - calendar.update
+                          - calendar.delete
+                          - github.issue
+                          - github.issue.update
+                          - coding.run
+                      payload: {type: object}
+                      durationMinutes: {type: integer}
+      responses:
+        "201": {description: Workflow prepared with plan hash, version, and approval policy outcome}
+        "400": {description: Unsupported tool or invalid workflow input}
+        "409": {description: Evidence, destination, or coding prerequisites unavailable}
+  /workflows/focus:
+    get:
+      summary: Read the focused active workflow needing attention or approval
+      responses:
+        "200": {description: Focused workflow or null}
+  /workflows/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    get:
+      summary: Read workflow status, steps, events, and cancellation recovery flags
+      responses:
+        "200": {description: Workflow detail}
+        "404": {description: Workflow not found}
+  /workflows/{id}/{decision}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+      - {name: decision, in: path, required: true, schema: {enum: [approve, reject, cancel, retry, reconcile]}}
+    post:
+      summary: Decide, cancel, retry, or reconcile an uncertain cancelled step in a workflow
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hash, version]
               properties:
                 hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+                version: {type: integer}
       responses:
-        "200": {description: Read-only receipt check queued}
-        "404": {description: Run unavailable}
-        "409": {description: Hash, state, original account, grants, or retry limit prevents reconciliation}
+        "200": {description: Workflow decision applied}
+        "409": {description: Hash/version mismatch, stale evidence, expired approval, or missing provider grant}
+  /proactive/settings:
+    get:
+      summary: Read proactive monitoring, Prepare, trial, and personalization settings
+      responses:
+        "200": {description: Proactive settings}
+    put:
+      summary: Update proactive monitoring settings
+      responses:
+        "200": {description: Updated proactive settings}
+  /proactive/briefing:
+    get:
+      summary: Read active Home briefing cards and trial feedback state
+      responses:
+        "200": {description: Active briefing cards}
+  /proactive/metrics:
+    get:
+      summary: Read proactive scan counts, latency, and workflow execution totals
+      responses:
+        "200": {description: Proactive metrics}
+  /proactive/feedback:
+    get:
+      summary: List recent saved observation trial ratings with rating_revision tokens
+      responses:
+        "200": {description: Saved trial feedback history}
+  /proactive/priority-preview:
+    get:
+      summary: Preview baseline, contextual, and personalized ranking explanations
+      responses:
+        "200": {description: Priority comparison snapshot}
+  /proactive/suggestions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Submit revision-locked feedback or triage decision on a proactive suggestion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: {enum: [accept, dismiss, irrelevant, false_positive, snooze, completed, useful, resolved, clear]}
+                revision: {type: string}
+                ratingRevision: {type: string}
+      responses:
+        "200": {description: Feedback recorded}
+        "409": {description: Stale or missing revision/ratingRevision}
+  /settings:
+    get:
+      summary: Read user preferences, model config, and current approvalPolicy
+      responses:
+        "200": {description: User settings}
+    patch:
+      summary: Update user preferences, models, weekdayHours, coding provider, and limits
+      responses:
+        "200": {description: Updated user settings}
+        "400": {description: Invalid settings or unconfigured cloud model}
+  /settings/approval:
+    put:
+      summary: Set approvalPolicy tier (ask, local, or full)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approvalPolicy]
+              properties:
+                approvalPolicy: {enum: [ask, local, full]}
+      responses:
+        "200": {description: Updated settings with new approvalPolicy}
+        "400": {description: Invalid policy}
+  /audit:
+    get:
+      summary: Read the latest 100 owner audit events
+      responses:
+        "200": {description: Audit entries}
+  /diagnostics:
+    get:
+      summary: Read daily model usage/latency and active or errored background jobs
+      responses:
+        "200": {description: Diagnostics summary}
+  /coding:
+    get:
+      summary: Read coding runner availability, repositories, providers, and local CLI status
+      responses:
+        "200": {description: Coding runner registry status}
 components:
   parameters:
     RecordId:
@@ -349,6 +1075,7 @@ components:
       schema: {type: string, format: uuid}
   securitySchemes:
     localSession: {type: apiKey, in: cookie, name: continuum_session}
+    agentBearer: {type: http, scheme: bearer}
   requestBodies:
     Credentials:
       required: true
@@ -360,9 +1087,18 @@ components:
             properties:
               email: {type: string, format: email}
               password: {type: string, minLength: 12, maxLength: 256}
+    RunHashDecision:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [hash]
+            properties:
+              hash: {type: string, pattern: "^[0-9a-f]{64}$"}
   schemas:
     TaskStatus:
-      enum: [historical_candidate, suggested, open, in_progress, waiting, blocked, completed, dismissed]
+      enum: [historical_candidate, suggested, open, in_progress, waiting, awaiting_review, blocked, completed, dismissed]
     TaskInput:
       type: object
       required: [title]

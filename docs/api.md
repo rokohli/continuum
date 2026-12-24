@@ -4,18 +4,21 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 
 | Routes | Purpose |
 | --- | --- |
-| GET /health/live, /health/ready | Process and database health |
+| GET /health/live, /health/ready, /api/health/live, /api/health/ready | Process, database readiness, and revision/schema metadata (`ok`, `revision`, `build_time`, `schema`) |
 | POST /api/auth/register, /api/auth/login | Create account or authenticate with email and password |
 | GET /api/me, POST /api/me/logout, DELETE /api/me | Account ID, logout, or delete with confirmation |
 | GET /api/overview, POST /api/demo | Dashboard counts and synthetic workspace |
 | GET/POST /api/tasks, GET/PATCH /api/tasks/{id} | Filtered 50-item pages, task creation, detail and status changes |
 | PUT /api/tasks/{id}/dependencies | Replace prerequisites with owner-scoped, cycle-checked IDs |
 | POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis returns an exact `cloudDisclosure` preview. Resubmit the same search with its one-use token in `cloudApproval` within five minutes. |
+| POST /api/assistant/route | Read-only local Ollama intent router returning `{ action, note }` (`memory`, `workflow`, `project_review`, `coding`, `clarify`, or `fallback`). |
 | POST /api/assistant/turn | Home uses local reasoning by default. With configured cloud inference and `hosted:true`, a response can return `cloudDisclosure` and an opaque `continuation`. Resubmit the same message, thread selection, project, and title with that `continuation` and the preview token in `cloudApproval`. A new preview requires another approval. The continuation expires 15 minutes after the turn starts. |
 | GET/POST /api/assistant/threads | List 50 owner-scoped threads in recent order with count and project metadata, or create a thread with optional `title` and `project`. The list accepts `offset`, `project`, and `id`. |
 | PATCH/DELETE /api/assistant/threads/{id} | Rename with `{ "title": "..." }` or delete the selected thread and its turns. |
 | GET/DELETE /api/assistant/turns | Read the last 20 turns or clear the selected thread using `?thread=<uuid>`. Omission selects the owner’s latest thread. |
-| GET/POST /api/memory, PATCH/DELETE /api/memory/{id} | Timelines, preferences, correction and deletion |
+| POST /api/assistant/turns/{turn}/promote | Promote a Home turn's user statement into `user_note` memory (and optional `includeAssistant` reply into isolated `assistant_claim` memory). |
+| GET/POST /api/memory, PATCH/DELETE /api/memory/{id} | Timelines (`category`, `history`, `view=review\|decisions`, `offset`), `user_note` capture, correction, and deletion |
+| GET/POST/DELETE /api/memory/{id}/resolution | Inspect competing decisions, record reversible owner supersession (`supersede`), or undo resolution |
 | GET/DELETE /api/sources/{id}, GET /api/entities | Suppress source and derived records or browse entity references |
 | GET/POST /api/imports | List batches or preview a binary upload with provider and filename query parameters |
 | GET /api/imports/{id}, /memories | Read preview, progress, or extracted memory with evidence |
@@ -27,13 +30,16 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET /api/entities/{id}/related | Browse up to 12 evidence-linked people, projects, or repositories. Supports the project relationship filters and `offset`, with `has_more` for the next page |
 | GET /api/projects/{id}/export?format=json or format=markdown | Download an owner-scoped project reference snapshot |
 | GET /api/sources/{id}/note | Retrieve properties, indexed note links and backlinks, and attachment references for a Markdown source |
-| GET /api/proactive/feedback | Inspect the latest ratings on previously surfaced trial observations |
+| GET/PUT /api/proactive/settings, GET /api/proactive/briefing, /metrics, /priority-preview | Configure monitoring/Prepare/personalization, inspect active Home briefing cards, scan metrics, and shadow ranking comparison |
+| GET /api/proactive/feedback, POST /api/proactive/suggestions/{id} | Inspect the latest ratings on previously surfaced trial observations or submit `useful`/`resolved`/`clear`/triage feedback with revision lock |
 | GET /api/agent-contributions | Owner review queue. Defaults to `state=pending` and returns `{ count, events }` with a 50-item page and the total matching count. Each contribution includes its project ID and name. Supports `offset` and an optional `project` filter. |
 | POST /api/agent-contributions/{id}/{decision} | Verify or reject a handoff, or approve or reject a proposed decision. |
 | GET /api/agent-grants | List the signed-in owner’s agent grants with project scope and expiry |
-| POST/DELETE /api/agent-grants/{agent} | Issue or revoke one agent’s workspace grant. It covers current and future projects. |
-| POST/DELETE /api/projects/{id}/agent-grants/{agent} | Issue or revoke one project's grant for `codex` or `claude-code`. Issuing a token replaces that agent's previous token |
+| POST/DELETE /api/agent-grants/{agent} | Issue or revoke one agent’s workspace grant (`codex`, `claude-code`, or `cursor`). It covers current and future projects. |
+| POST/DELETE /api/projects/{id}/agent-grants/{agent} | Issue or revoke one project's grant for `codex`, `claude-code`, or `cursor`. Issuing a token replaces that agent's previous token |
 | GET/POST /api/agent-memory | Read recent handoffs with optional `q` search or contribute a handoff using a project bearer token |
+| GET /api/connections/files/folders, PUT /api/connections/files/permissions, GET /api/connections/files/document | Browse mounted folders, configure per-folder write permissions, and read an approved document snapshot |
+| GET /api/connections/files/host-state, POST /api/connections/files/host-sync | Inspect host-sync folder state and push host-synced local text files when container mounts are absent |
 | POST /api/connections/files/connect | Approve relative folder paths with `selected` inside the read-only mount. Omit `selected` to resume the saved selection |
 | POST /api/connections/files/pause, /reindex | Pause scheduled indexing or force a new reconciliation of the selected folders |
 | GET /api/connections/files/indexed | List indexed files by path with their type, modification time, section count and first citation. Supports `offset` in pages of 100 |
@@ -44,7 +50,10 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/POST /api/runs, GET /api/runs/{id} | Preview or create a proposal, list runs or retrieve progress and outcome |
 | POST /api/runs/{id}/approve, /reject, /cancel | Approve the exact payload with hash, reject, or cancel |
 | POST /api/runs/{id}/reconcile | With the original hash, check the outcome of an uncertain standalone provider action in the originally reviewed account |
-| GET/PATCH /api/settings, GET /api/audit, GET /api/diagnostics, GET /api/coding | Preferences, audit events and runner status |
+| GET/POST /api/workflows, GET /api/workflows/focus, GET /api/workflows/{id} | List workflows, create multi-step or project-review plans, inspect focused active approval, or read workflow detail |
+| POST /api/workflows/{id}/approve, /reject, /cancel, /retry, /reconcile | Approve, reject, cancel, retry, or check uncertain receipts with exact `hash` and `version` |
+| GET/PATCH /api/settings, PUT /api/settings/approval | Preferences (`timezone`, `inference`, `model`, `embeddingModel`, `retentionDays`, `syncMinutes`, `dailyCents`, `codingProvider`, `codingMinutes`, `weekdayHours`) and three-tier `approvalPolicy` (`ask`, `local`, `full`) |
+| GET /api/audit, GET /api/diagnostics, GET /api/coding | Audit log, model/job diagnostics, and coding runner registry/provider status |
 
 Send `thread` with the thread ID in a Home turn. Use `"new"` to start a separate thread and optionally supply a `project` ID to scope it and a `title`. Home derives a title from the first question when one is omitted. If `thread` is omitted, Home continues the latest thread or creates the first one. Completed turn responses include the thread and `turnId`. Use a prior `turnId` as `replyTo` within the same thread. A hosted preview's continuation is bound to the same thread selection and resolved thread.
 
@@ -68,7 +77,7 @@ An authorized Markdown source can declare `project: owner/repo` and `project_mem
 
 ## Tool capability matrix
 
-Every registered tool in `toolRegistry` (`backend/runs.go`) enforces typed payload validation, explicit destination/folder authorization, approval hashing, and post-write verification. Requests for tools outside this registry return HTTP 400 (`"Choose a supported tool or link a task"` / `"Choose supported Personal Actions tools"`); Home reports unsupported operations without substituting another action.
+Every registered tool (19 total) in `toolRegistry` (`backend/runs.go`) enforces typed payload validation, explicit destination/folder authorization, approval hashing, and post-write verification. Requests for tools outside this registry return HTTP 400 (`"Choose a supported tool or link a task"` / `"Choose supported Personal Actions tools"`); Home reports unsupported operations without substituting another action. `PUT /api/settings/approval` selects `ask` (manual all), `local` (auto-approves the 9 `Local` tools), or `full` (additionally auto-approves the 8 `Full` external tools up to 25 actions per rolling 24 hours; `settings.update` and `coding.apply` stay `Manual`). `coding.run` supports `codex`, `claude`, `auto` (pre-start fallback), and optional experimental read-only `grok` / `antigravity` adapters.
 
 | Tool | Surface (`Home` / `Workflow` / `Run`) | Policy Tier | Read / Evidence | Prepare | Execute | Verify | Reverse |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -131,6 +140,6 @@ python3 scripts/agent_memory.py search 'importer'
 
 The client uses the loopback API. Pass a session identifier with each contribution. Codex can also use `CODEX_THREAD_ID` when available. Workspace connections cover current and future projects in the signed-in account. The context command lists project IDs, and contributions must include the ID of the project they belong to. Use `search --project PROJECT_ID QUERY` to filter a search or `context --offset 100` to page through the project directory. Project-only tokens continue to support contributions without an explicit project ID. The grant determines which agent authored a contribution. Continuum keeps the first report when the same agent submits identical content again. Handoffs appear in the project timeline as agent reports.
 
-Each grant expires after 30 days and can be rotated or revoked independently. Revocation preserves project history. The original Codex CLI, `CONTINUUM_CODEX_TOKEN`, and `/api/projects/{id}/codex-grant` remain supported. Cursor / Grok Build has its own grant and MCP configuration. Antigravity shared-memory grant support remains pending.
+Each grant expires after 30 days and can be rotated or revoked independently. Revocation preserves project history. The original Codex CLI, `CONTINUUM_CODEX_TOKEN`, and `/api/projects/{id}/codex-grant` remain supported. Cursor / Grok Build uses the `cursor` grant slug (`POST/DELETE /api/agent-grants/cursor`, `POST/DELETE /api/projects/{id}/agent-grants/cursor`) and MCP configuration. Antigravity shared-memory grant support remains pending.
 
 For manual setup or revocation, open **Terminal setup and tokens** under **Agent shared memory**. Existing project-only grants can be managed in each project timeline. A manually issued token uses `CONTINUUM_AGENT_TOKEN` and `CONTINUUM_API_PORT`. Keep tokens out of prompts and repository files.
