@@ -135,6 +135,7 @@ type workflowPreparation struct {
 	started        time.Time
 	readVersions   map[string]string
 	project        string
+	threadProject  string
 	calls          int
 	tokens         *int
 	manualApproval bool
@@ -145,7 +146,8 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	calls, tokens := origin.calls, origin.tokens
 	req.Goal = strings.TrimSpace(req.Goal)
 	req.CalendarTiming = strings.TrimSpace(req.CalendarTiming)
-	if len(req.Goal) > 3000 || len(req.Steps) > 6 || req.Task != "" && !uuidRE.MatchString(req.Task) ||
+	if len(req.Goal) > 3000 || hasControlOrBidi(true, req.Goal, req.Checklist, req.CalendarTiming) || hasControlOrBidi(false, req.Project) ||
+		len(req.Steps) > 6 || req.Task != "" && !uuidRE.MatchString(req.Task) ||
 		req.Source != "" && !uuidRE.MatchString(req.Source) || req.Suggestion != "" && !uuidRE.MatchString(req.Suggestion) || req.Replaces != "" && !uuidRE.MatchString(req.Replaces) ||
 		req.Restore != "" && (!uuidRE.MatchString(req.Restore) || len(req.Steps) > 0 || req.Task != "" || req.Source != "" || req.Replaces != "" || req.Suggestion != "") {
 		fail(w, 400, "Choose a valid goal, evidence, and up to six ordered steps")
@@ -204,6 +206,18 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		if err != nil {
 			fail(w, 409, err.Error())
 			return
+		}
+		if !req.ProjectReview && evidence.task.Title == "" {
+			for _, step := range req.Steps {
+				if !workflowAllowed(step.Tool) {
+					continue
+				}
+				if problem := homeValidateStepAction(req.Goal, step.Tool, step.Payload, false); problem != "" {
+					a.auditSecurityFailure(ctx, owner, "Blocked workflow suggestion ("+step.Tool+"): "+problem)
+					fail(w, 409, problem)
+					return
+				}
+			}
 		}
 		if req.ProjectReview && (len(req.Steps) != 2 || req.Steps[0].Tool != "file.edit" || req.Steps[0].Payload.File == nil ||
 			req.Steps[0].Payload.File.Path != evidence.evidence.Meta.FilePath || req.Steps[1].Tool != "calendar.create" || len(req.Steps[1].Payload.Attendees) != 0) {
@@ -869,6 +883,7 @@ func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.Ra
  SELECT s.kind,s.title,left(coalesce(note.statement,s.body),400) AS excerpt,coalesce(s.metadata->>'State','') AS state
  FROM sources s LEFT JOIN LATERAL (`+currentAuthoredNote+`) note ON true
  WHERE s.owner=$1 AND NOT s.suppressed
+ AND coalesce(s.metadata->>'State','')<>'rejected'
  AND s.kind IN('local_file','issue','pull','agent_handoff','agent_decision','user_note')
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity=$2 AND `+activeRelationship+`)
  ORDER BY s.occurred_at DESC,s.id LIMIT 6)s))`, owner, project.ID, project.Name).Scan(&raw)

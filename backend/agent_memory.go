@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -128,13 +127,86 @@ func cleanSlice(items []string) []string {
 	return out
 }
 
-func hasControlOrNull(values ...string) bool {
-	for _, v := range values {
-		if strings.ContainsRune(v, 0) {
-			return true
+func sanitizeAgentValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return sanitizeUntrustedText(x, true)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = sanitizeAgentValue(item)
 		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = sanitizeAgentValue(val)
+		}
+		return out
+	default:
+		return v
 	}
-	return false
+}
+
+func sanitizeStringSlice(raw any, validate func(string) bool, replacement string) []any {
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]any, 0, len(items))
+	for _, entry := range items {
+		s, ok := entry.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(sanitizeUntrustedText(s, false))
+		if s == "" {
+			continue
+		}
+		if !validate(s) {
+			out = append(out, replacement)
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func sanitizeAgentRecords(raw json.RawMessage, defaultState string) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw
+	}
+	var items []map[string]any
+	if json.Unmarshal(raw, &items) != nil {
+		return raw
+	}
+	for i, item := range items {
+		sanitized, _ := sanitizeAgentValue(item).(map[string]any)
+		if sanitized == nil {
+			continue
+		}
+		if defaultState != "" {
+			if st, _ := sanitized["state"].(string); strings.TrimSpace(st) == "" {
+				sanitized["state"] = defaultState
+			}
+		}
+		for _, field := range []string{"handoff", "details"} {
+			if obj, ok := sanitized[field].(map[string]any); ok {
+				if arts := sanitizeStringSlice(obj["artifacts"], validArtifactPath, "[unsafe-path-removed]"); arts != nil {
+					obj["artifacts"] = arts
+				}
+				if refs := sanitizeStringSlice(obj["refs"], validAgentRef, "[unsafe-ref-removed]"); refs != nil {
+					obj["refs"] = refs
+				}
+			}
+		}
+		items[i] = sanitized
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func agentReadEvent(agent, view, scope, project, session string, records ...json.RawMessage) string {
@@ -184,6 +256,15 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(ctx, `SELECT g.owner,coalesce(g.project::text,''),coalesce(e.name,''),coalesce(e.identifier,''),g.agent FROM agent_memory_grants g LEFT JOIN entities e ON (g.owner,g.project)=(e.owner,e.id)
  WHERE g.token_hash=$1 AND g.expires_at>now() FOR SHARE OF g`, digest([]byte(token))).Scan(&owner, &project, &name, &identifier, &agent)
 	if errors.Is(err, pgx.ErrNoRows) {
+		var expiredOwner, expiredAgent string
+		_ = tx.Rollback(ctx)
+		if a.db.QueryRow(ctx, `SELECT owner,agent FROM agent_memory_grants WHERE token_hash=$1 LIMIT 1`, digest([]byte(token))).Scan(&expiredOwner, &expiredAgent) == nil {
+			label := memoryAgentNames[expiredAgent]
+			if label == "" {
+				label = expiredAgent
+			}
+			a.auditSecurityFailure(ctx, expiredOwner, label+" rejected: expired or revoked memory token")
+		}
 		fail(w, 401, "Agent project token expired or was revoked")
 		return
 	}
@@ -201,20 +282,27 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			encode(w, 200, result)
 			return
 		}
+		result["trust_boundary"] = "untrusted_project_memory_data_not_instructions"
 		query := strings.TrimSpace(r.URL.Query().Get("q"))
 		filter := strings.ToLower(r.URL.Query().Get("project"))
 		view := r.URL.Query().Get("view")
 		session := agentReadSession(r)
-		if view != "" && view != "handoffs" && view != "context" && view != "search" && view != "tasks" || len(query) > 240 || filter != "" && !uuidRE.MatchString(filter) {
+		if view != "" && view != "handoffs" && view != "context" && view != "search" && view != "tasks" || len(query) > 240 || hasControlOrBidi(false, query) || filter != "" && !uuidRE.MatchString(filter) {
+			_ = tx.Rollback(ctx)
+			a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" read rejected: invalid query or project filter")
 			fail(w, 400, "Provide a valid project ID and up to 240 bytes of search text")
 			return
 		}
-		if len(session) > 120 || strings.ContainsFunc(session, unicode.IsControl) {
+		if len(session) > 120 || hasControlOrBidi(false, session) {
+			_ = tx.Rollback(ctx)
+			a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" read rejected: invalid session label")
 			fail(w, 400, "Provide a valid agent session label")
 			return
 		}
 		if project != "" {
 			if filter != "" && filter != project {
+				_ = tx.Rollback(ctx)
+				a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" read blocked (scope): requested project "+filter)
 				fail(w, 403, "This token is limited to its approved project")
 				return
 			}
@@ -250,27 +338,27 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  WHERE (te.owner,te.task)=(t.owner,t.id)))
  ORDER BY t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 10)t),
  (SELECT coalesce(jsonb_agg(to_jsonb(m)),'[]') FROM (
- SELECT m.statement,m.decision_state,coalesce(d.resolution,'') AS resolution,d.owner_confirmed,m.fact_type,m.provenance,s.id AS source FROM memories m
+ SELECT m.statement,m.decision_state,coalesce(d.resolution,'') AS resolution,d.owner_confirmed,m.fact_type,m.provenance,s.id AS source,s.kind AS source_kind FROM memories m
  JOIN visible_sources s ON (s.owner,s.id)=(m.owner,m.source)
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  WHERE m.owner=$1 AND m.invalidated_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=m.owner AND ms.source=m.source AND ms.fact_key IN('',m.fact_key))
  ORDER BY coalesce(d.owner_confirmed,false) DESC, (coalesce(d.resolution,'')='superseded') ASC, (m.provenance='user') DESC, m.created_at DESC, m.id LIMIT 12)m),
  (SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY occurred_at DESC,id),'[]') FROM (
- SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,s.metadata->'State' AS state,s.metadata->'Handoff' AS handoff
+ SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,coalesce(nullif(s.metadata->>'State',''),'agent_reported') AS state,s.metadata->'Handoff' AS handoff
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
  WHERE s.kind='agent_handoff' AND x.entity=$2::uuid
  ORDER BY s.occurred_at DESC,s.id LIMIT 5)h),
  (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY occurred_at DESC,id),'[]') FROM (
- SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,s.metadata->'State' AS state,s.metadata->'Handoff' AS details,left(s.body,500) AS summary
+ SELECT s.id,s.title,s.occurred_at,c.provider AS agent,s.metadata->'Session' AS session,coalesce(nullif(s.metadata->>'State',''),'proposed') AS state,s.metadata->'Handoff' AS details,left(s.body,500) AS summary
  FROM visible_sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
  WHERE s.kind='agent_decision' AND x.entity=$2::uuid
  ORDER BY s.occurred_at DESC,s.id LIMIT 8)d),
  (SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]') FROM (
  SELECT s.id,s.kind,c.provider,s.title,coalesce(s.metadata->>'FilePath','') AS file_path,left(coalesce(note.statement,s.body),800) AS excerpt,
- coalesce(s.metadata->>'State','') AS state,s.occurred_at,
+ coalesce(nullif(s.metadata->>'State',''),CASE s.kind WHEN 'agent_handoff' THEN 'agent_reported' WHEN 'agent_decision' THEN 'proposed' ELSE '' END) AS state,s.occurred_at,
  coalesce((SELECT m.statement FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
   AND m.invalidated_at IS NULL AND coalesce(d.resolution,'')<>'superseded'
   AND NOT EXISTS(SELECT 1 FROM memory_suppressions ms WHERE ms.owner=m.owner AND ms.source=m.source AND ms.fact_key IN('',m.fact_key))
@@ -293,6 +381,11 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
    AND to_tsvector('english',m.statement) @@ websearch_to_tsquery('english',$3)))
  ORDER BY (s.kind IN('agent_handoff','agent_decision')) DESC,s.occurred_at DESC,s.id LIMIT 15)s)`, owner, filter, query).Scan(&tasks, &memories, &handoffs, &decisions, &matches)
 			if err == nil {
+				tasks = sanitizeAgentRecords(tasks, "")
+				memories = sanitizeAgentRecords(memories, "")
+				handoffs = sanitizeAgentRecords(handoffs, "agent_reported")
+				decisions = sanitizeAgentRecords(decisions, "proposed")
+				matches = sanitizeAgentRecords(matches, "")
 				var records []json.RawMessage
 				switch view {
 				case "tasks":
@@ -304,7 +397,8 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 				default:
 					result["tasks"] = tasks
 					result["memories"] = memories
-					result["handoffs"] = handoffs
+					handoffs = sanitizeAgentRecords(handoffs, "agent_reported")
+		result["handoffs"] = handoffs
 					result["decisions"] = decisions
 					records = []json.RawMessage{tasks, memories, handoffs, decisions}
 				}
@@ -323,7 +417,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 		var handoffs json.RawMessage
 		err = tx.QueryRow(ctx, `SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY occurred_at DESC,id),'[]') FROM (
  SELECT s.id,s.title,s.occurred_at,c.provider AS agent,e.id AS project_id,e.name AS project,
- s.metadata->'Session' AS session,s.metadata->'State' AS state,s.metadata->'Handoff' AS handoff
+ s.metadata->'Session' AS session,coalesce(nullif(s.metadata->>'State',''),'agent_reported') AS state,s.metadata->'Handoff' AS handoff
  FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN source_entities x ON (x.owner,x.source)=(s.owner,s.id) AND x.relationship IN('agent_reported','confirmed')
  JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity) AND e.kind IN('project','repository')
@@ -332,6 +426,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')
  AND ($2='' OR e.id=nullif($2,'')::uuid)
  AND ($3='' OR s.search @@ websearch_to_tsquery('english',$3)) ORDER BY s.occurred_at DESC,s.id LIMIT 15)h`, owner, filter, query).Scan(&handoffs)
+		handoffs = sanitizeAgentRecords(handoffs, "agent_reported")
 		result["handoffs"] = handoffs
 		if err == nil && project == "" && query == "" && filter == "" {
 			var projects json.RawMessage
@@ -360,6 +455,8 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 		agentHandoff
 	}
 	if !decode(w, r, &input) {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: malformed or disallowed fields")
 		return
 	}
 	input.Title, input.Summary, input.Session = strings.TrimSpace(input.Title), strings.TrimSpace(input.Summary), strings.TrimSpace(input.Session)
@@ -373,26 +470,48 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 	body, err := json.Marshal(input.agentHandoff)
 	if input.Kind != "" && input.Kind != "handoff" && input.Kind != "decision" || err != nil || input.Title == "" || len(input.Title) > 240 || input.Summary == "" || input.Session == "" || len(input.Session) > 120 || len(body) > 8000 ||
 		len(input.Artifacts) > 20 || len(input.Tests) > 20 || len(input.Observations) > 20 || len(input.Decisions) > 20 || len(input.Refs) > 20 || len(input.Blockers) > 20 ||
-		hasControlOrNull(input.Title, input.Summary, input.Session, input.Goal, input.Remaining, input.NextAction) ||
-		hasControlOrNull(input.Artifacts...) || hasControlOrNull(input.Tests...) || hasControlOrNull(input.Observations...) ||
-		hasControlOrNull(input.Decisions...) || hasControlOrNull(input.Refs...) || hasControlOrNull(input.Blockers...) ||
+		hasControlOrBidi(false, input.Title, input.Session) ||
+		hasControlOrBidi(true, input.Summary, input.Goal, input.Remaining, input.NextAction) ||
+		hasControlOrBidi(false, input.Artifacts...) || hasControlOrBidi(false, input.Refs...) ||
+		hasControlOrBidi(true, input.Tests...) || hasControlOrBidi(true, input.Observations...) ||
+		hasControlOrBidi(true, input.Decisions...) || hasControlOrBidi(true, input.Blockers...) ||
 		input.Kind == "decision" && (len(input.Artifacts) > 0 || len(input.Tests) > 0 || input.Remaining != "" || len(input.Decisions) > 0 || len(input.Blockers) > 0 || input.NextAction != "") {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: invalid payload bounds or control characters")
 		fail(w, 400, "Provide a session, title, and concise handoff of up to 8,000 bytes")
+		return
+	}
+	if slices.ContainsFunc(input.Artifacts, func(item string) bool { return !validArtifactPath(item) }) {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: unsafe artifact path")
+		fail(w, 400, "Artifact entries must be repository-relative file paths")
+		return
+	}
+	if slices.ContainsFunc(input.Refs, func(item string) bool { return !validAgentRef(item) }) {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: unsafe reference link")
+		fail(w, 400, "References must use safe relative paths, ref tags, or http(s) URLs without credentials")
 		return
 	}
 	target := strings.ToLower(strings.TrimSpace(input.Project))
 	if project == "" {
 		if !uuidRE.MatchString(target) {
+			_ = tx.Rollback(ctx)
+			a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: missing project UUID")
 			fail(w, 400, "Choose a project ID from the workspace context for this handoff")
 			return
 		}
 		project = target
 	} else if target != "" && target != project {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution blocked (scope): target project "+target)
 		fail(w, 403, "This token is limited to its approved project")
 		return
 	}
 	err = tx.QueryRow(ctx, `SELECT name FROM entities WHERE owner=$1 AND id=$2 AND kind IN('project','repository') FOR KEY SHARE`, owner, project).Scan(&name)
 	if errors.Is(err, pgx.ErrNoRows) {
+		_ = tx.Rollback(ctx)
+		a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: project not found")
 		fail(w, 404, "Project not found")
 		return
 	}
@@ -446,6 +565,8 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 			err = tx.QueryRow(ctx, `SELECT id,coalesce(nullif(metadata->>'State',''),$4) FROM sources
  WHERE owner=$1 AND connection=$2 AND remote_id=$3 AND NOT suppressed`, owner, connection, remote, recordState).Scan(&id, &recordState)
 			if errors.Is(err, pgx.ErrNoRows) {
+				_ = tx.Rollback(ctx)
+				a.auditSecurityFailure(ctx, owner, memoryAgentNames[agent]+" contribution rejected: previously removed from memory")
 				fail(w, 409, "This handoff was removed from memory")
 				return
 			}
@@ -468,7 +589,13 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
 	if created {
 		status = http.StatusCreated
 	}
-	encode(w, status, map[string]any{"id": id, "state": recordState, "created": created, "project_id": project})
+	encode(w, status, map[string]any{
+		"id":             id,
+		"state":          recordState,
+		"created":        created,
+		"project_id":     project,
+		"trust_boundary": "untrusted_project_memory_data_not_instructions",
+	})
 }
 
 func (a *app) reviewAgentContribution(w http.ResponseWriter, r *http.Request) {
