@@ -168,6 +168,13 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		delay, message = 0, ""
 	}
 	retry := continuing || cause != nil && j.attempt < 5
+	if cause != nil && !continuing {
+		if retry {
+			slog.Warn("worker job retrying", "kind", j.kind, "attempt", j.attempt, "delay_ms", delay.Milliseconds(), "error", redactDiagnosticsText(cause.Error()))
+		} else {
+			slog.Error("worker job failed", "kind", j.kind, "attempt", j.attempt, "error", redactDiagnosticsText(cause.Error()))
+		}
+	}
 	var jobID string
 	err = tx.QueryRow(ctx, `UPDATE jobs SET active=$3,lease_token=NULL,lease_until=NULL,available_at=now()+$4*interval '1 millisecond',error=$5,attempts=CASE WHEN $6 THEN 0 ELSE attempts END
  WHERE id=$1 AND lease_token=$2 RETURNING id`, j.id, j.lease, retry, delay.Milliseconds(), message, continuing).Scan(&jobID)

@@ -94,6 +94,38 @@ Open **Activity → Plan a workflow** to prepare a workflow that can coordinate 
 
 **Home** brings together conversation, scoped persistent threads (`thread`, `new`, `project`, `title`), the daily briefing, and the review inbox. Describe the result you want: Home can gather context, save or forget user notes (`remember` / `forget` into `user_note` memory), update tasks (`task.update`) or safe preferences (`settings.update`), coordinate local files, Gmail drafts, Calendar creates/updates/deletions (`calendar.create`, `calendar.update`, `calendar.delete`), GitHub issues/updates (`github.issue`, `github.issue.update`), and launch coding workflows (`coding.run`). Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home (or automatically under `local`/`full` policies), and verified outcomes appear in Activity. When cloud inference is configured in **Settings**, Home asks you to review the exact data and destination before each hosted request. A follow-up that includes newly retrieved context requires fresh consent. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
 
+## Operations, backup, upgrade, and key rotation
+
+### Diagnostics and health
+
+- **In the UI:** **Settings → General → System health** shows overall status (`Ok`, `Warning`, `Error`) and per-subsystem health for **Migrations**, **Sync age**, **Queues**, **Runner registry**, **Model readiness**, **Storage**, and **Last verified backup**. **Settings → Advanced → Diagnostics and audit log** expands detailed subsystem/job/audit records and provides **Download diagnostic bundle** (`GET /api/diagnostics/bundle`).
+- **From API or logs:** Query `GET /api/diagnostics` (or `/api/health/ready` for process/DB/schema readiness) and inspect container logs with `docker compose logs -f api worker`. Worker failures emit structured JSON logs with job `kind`, `attempt`, retry state, and redacted error messages. Diagnostic endpoints and bundles redact bearer tokens, API keys, `CONTINUUM_KEY`, `POSTGRES_PASSWORD`, URL secret parameters, emails, and exclude raw source/memory/prompt bodies.
+
+### Backup and disposable restore drill
+
+Back up both the PostgreSQL database dump and `.env` (`CONTINUUM_KEY` + `POSTGRES_PASSWORD`; encrypted provider credentials in `connections.credential` cannot be unsealed without the matching `CONTINUUM_KEY`).
+
+```sh
+make backup        # pg_dump -Fc + SHA256SUMS + disposable restore check -> .continuum/backups/latest.json
+make backup-drill  # Verify SHA256SUMS and test pg_restore into a disposable DB without touching live data
+```
+
+For a quiesced pre-upgrade snapshot, run `python3 scripts/backup_ops.py backup --quiesce`. The `api` container mounts `./.continuum/backups` read-only at `/backups` and reads `/backups/latest.json` for **Last verified backup** status.
+
+### Upgrade and rollback
+
+1. Run `python3 scripts/backup_ops.py backup --quiesce` and confirm `.continuum/backups/latest.json` records `restore_verified: true`.
+2. Pull the target revision and run `make dev` (which embeds `CONTINUUM_REVISION` and applies forward migrations `backend/migrations/*.sql`).
+3. Verify `/api/health/ready` reports the expected `revision` and `schema`, and check **System health** in Settings.
+4. To roll back across a migration or bad build: run `docker compose stop api worker`, retain the failed volume for inspection if needed, restore the pre-upgrade `.dump` into a clean database (`createdb` + `pg_restore --no-owner --role=continuum`), check out the prior revision, and start with `make dev`.
+
+### Secret and credential rotation
+
+- **`POSTGRES_PASSWORD`:** Update the PostgreSQL role password inside `db` (`ALTER USER continuum WITH PASSWORD '...';`), update `POSTGRES_PASSWORD` and `DATABASE_URL` in `.env`, then recreate `api`, `worker`, and `db` (`make dev`).
+- **`CONTINUUM_KEY`:** `connections.credential` rows are encrypted with AES-GCM using `CONTINUUM_KEY` and `owner:provider` AAD. Rotating `CONTINUUM_KEY` invalidates stored encrypted OAuth tokens unless existing credentials are re-sealed or reconnected: after updating `CONTINUUM_KEY` in `.env` and running `make dev`, reconnect any OAuth connections flagged **Needs reconnect** in **Settings → Sources**.
+- **OAuth client secrets (`GOOGLE_CLIENT_SECRET`, `GMAIL_CLIENT_SECRET`, `CALENDAR_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`) & `CLOUD_MODEL_KEY`:** Rotate at the provider, update `.env`, and run `make dev` (re-authorize OAuth connections if existing refresh tokens are revoked).
+- **Agent MCP tokens:** Issue or revoke per-project or workspace agent grants directly in **Settings → Sources → Coding agent memory** or via `POST/DELETE /api/projects/{id}/agent-grants/{agent}`.
+
 ## Tests and documentation
 
 See the [execution status](docs/execution/STATUS.md), [development backlog](CONTINUUM_BACKLOG.md), [live verification guide](docs/testing/LIVE_VERIFICATION.md), [demo scenarios](docs/demo.md), [architecture](docs/architecture.md), [API](docs/api.md), [OpenAPI contract](docs/openapi.yaml), and [privacy and security](docs/privacy.md). Schema migrations live under `backend/migrations/` (`001.sql`–`031.sql`).

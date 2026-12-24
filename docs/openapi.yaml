@@ -1058,9 +1058,14 @@ paths:
         "200": {description: Audit entries}
   /diagnostics:
     get:
-      summary: Read daily model usage/latency and active or errored background jobs
+      summary: Read overall health status (`ok`, `warning`, `error`), subsystem checks, model readiness/usage, queue stats, storage, backup receipt, and active or errored background jobs
       responses:
         "200": {description: Diagnostics summary}
+  /diagnostics/bundle:
+    get:
+      summary: Download a secret-redacted, content-free operational diagnostic bundle JSON
+      responses:
+        "200": {description: Redacted diagnostic bundle}
   /coding:
     get:
       summary: Read coding runner availability, repositories, providers, and local CLI status
