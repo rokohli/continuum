@@ -209,3 +209,94 @@ test("coding run prepares verified patch apply review while keeping patch downlo
   await dialog.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(dialog.getByRole("status")).toHaveText("Verified");
 });
+
+test("plans a coding DAG workflow, rejects cycles, and reviews dependency status", async ({ page, baseURL }) => {
+  const id = "7c2f3f48-41b4-4cc4-a92a-e63e0d8c0f11";
+  const goal = "Run parallel audits before synthesis";
+  const expectedSteps = [
+    { tool: "coding.run", dependsOn: [], payload: { repository: "fixture/api", prompt: "Audit API handlers", intent: "review", agent: "codex" } },
+    { tool: "coding.run", dependsOn: [], payload: { repository: "fixture/ui", prompt: "Audit UI components", intent: "review", agent: "claude" } },
+    { tool: "coding.run", dependsOn: [1, 2], payload: { repository: "fixture/docs", prompt: "Summarize findings", intent: "review", agent: "codex" } },
+  ];
+  let workflowState = "awaiting_approval";
+  await page.route("**/api/workflows", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [] });
+    const body = route.request().postDataJSON();
+    if (Array.isArray(body?.steps) && body.steps[0]?.dependsOn?.includes(2) && body.steps[1]?.dependsOn?.includes(1)) {
+      return route.fulfill({ status: 409, json: { error: "Coding workflow dependencies cannot contain a cycle" } });
+    }
+    expect(body).toMatchObject({ goal, steps: expectedSteps });
+    return route.fulfill({ status: 201, json: { id } });
+  });
+  await page.route("**/api/workflows/" + id, route => route.fulfill({
+    json: {
+      id, goal, state: workflowState, completion: "coding_reports", dag: true, version: 1, plan_hash: "dag-plan-hash",
+      expires_at: "2099-01-01T00:00:00Z", evidence: {},
+      steps: expectedSteps.map((step, i) => ({
+        ...step,
+        id: "dag-step-" + i,
+        workflow_step: i + 1,
+        depends_on: step.dependsOn,
+        state: workflowState === "partially_completed"
+          ? (i === 0 ? "failed" : i === 1 ? "observed" : "cancelled")
+          : "approval",
+        payload: { ...step.payload, model: "fixture-" + step.payload.agent, base: String(i + 1).repeat(40), minutes: 10 },
+        outcome: workflowState === "partially_completed" && i === 2
+          ? { error: "Blocked because prerequisite step 1 ended as failed", blockedByStep: 1 }
+          : workflowState === "partially_completed" && i === 1
+            ? { summary: "UI audit complete" }
+            : {},
+      })),
+    },
+  }));
+  await page.route("**/api/workflows/" + id + "/approve", route => {
+    expect(route.request().postDataJSON()).toEqual({ hash: "dag-plan-hash", version: 1 });
+    workflowState = "partially_completed";
+    return route.fulfill({ json: true });
+  });
+  try {
+    await page.goto("/?view=coding");
+    await page.getByLabel("Email address").fill("coding-dag-" + Date.now() + "@example.test");
+    await page.getByLabel("Password").fill("A private coding dag test passphrase");
+    await page.getByRole("button", { name: "Create account", exact: true }).click();
+    await page.getByRole("button", { name: "Plan coding workflow", exact: true }).click();
+    const planner = page.getByRole("dialog", { name: "Plan coding workflow" });
+    await planner.getByRole("textbox", { name: "Goal", exact: true }).fill(goal);
+    await planner.getByRole("radio", { name: "Dependency graph (parallel / DAG)", exact: true }).check();
+    await planner.getByRole("button", { name: "Add coding step", exact: true }).click();
+
+    for (const [i, step] of expectedSteps.entries()) {
+      const fields = planner.getByRole("group", { name: new RegExp("^Step " + (i + 1) + "\\b") });
+      await fields.getByRole("textbox", { name: "Repository" }).fill(step.payload.repository);
+      await fields.getByRole("textbox", { name: "Coding prompt" }).fill(step.payload.prompt);
+      await fields.getByRole("group", { name: "Coding provider" }).locator(`input[value="${step.payload.agent}"]`).check();
+    }
+
+    // Exercise cycle rejection from backend before fixing prerequisites to a valid diamond/fan-in DAG.
+    const step1 = planner.getByRole("group", { name: /^Step 1\b/ });
+    const step2 = planner.getByRole("group", { name: /^Step 2\b/ });
+    const step3 = planner.getByRole("group", { name: /^Step 3\b/ });
+    await step1.getByRole("checkbox", { name: "Step 2", exact: true }).check();
+    await step2.getByRole("checkbox", { name: "Step 1", exact: true }).check();
+    await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
+    await expect(planner.getByRole("alert")).toContainText("cannot contain a cycle");
+
+    await step1.getByRole("checkbox", { name: "Step 2", exact: true }).uncheck();
+    await step2.getByRole("checkbox", { name: "Step 1", exact: true }).uncheck();
+    await step3.getByRole("checkbox", { name: "Step 1", exact: true }).check();
+    await step3.getByRole("checkbox", { name: "Step 2", exact: true }).check();
+    await expect(step3.locator("legend").first()).toContainText("After step 1, 2");
+    await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
+
+    const review = page.getByRole("dialog", { name: "Action details" });
+    const graph = review.getByRole("list", { name: "Dependency graph" });
+    await expect(graph).toContainText("Step 1 · fixture/api · Ready immediately");
+    await expect(graph).toContainText("Step 2 · fixture/ui · Ready immediately");
+    await expect(graph).toContainText("Step 3 · fixture/docs · After step 1, 2");
+    await review.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(review.getByRole("status")).toHaveText("Partially complete");
+    await expect(graph).toContainText("Blocked because prerequisite step 1 ended as failed");
+  } finally {
+    await page.request.delete("/api/me", { headers: { Origin: new URL(baseURL!).origin }, data: { confirmation: "DELETE" } });
+  }
+});

@@ -137,12 +137,14 @@ func (a *app) workOne(ctx context.Context) error {
 	return a.finishJob(ctx, j, err)
 }
 func (a *app) finishJob(ctx context.Context, j job, cause error) error {
+	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
+	retry := continuing || cause != nil && j.attempt < 5
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if j.kind == "import" {
+	if j.kind == "import" || (j.kind == "run" && !retry && cause != nil) {
 		if err = lockOwner(ctx, tx, j.owner); err != nil {
 			return err
 		}
@@ -163,11 +165,9 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 	} else if cause != nil {
 		message = truncate(cause.Error(), 300)
 	}
-	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
 	if continuing {
 		delay, message = 0, ""
 	}
-	retry := continuing || cause != nil && j.attempt < 5
 	if cause != nil && !continuing {
 		if retry {
 			slog.Warn("worker job retrying", "kind", j.kind, "attempt", j.attempt, "delay_ms", delay.Milliseconds(), "error", redactDiagnosticsText(cause.Error()))
@@ -208,15 +208,18 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	if j.kind == "run" && !retry && cause != nil {
-		var state, reason string
+		var state, reason, workflowID string
 		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'uncertain' END,
  outcome=jsonb_build_object('error',CASE WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
  ELSE 'Worker could not finalize the execution' END)
  WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
  OR state='cancelled' AND tool='coding.run' AND started_at IS NOT NULL AND outcome='{}'::jsonb)
- RETURNING state,outcome->>'error'`, j.owner, j.target).Scan(&state, &reason)
+ RETURNING state,outcome->>'error',coalesce(workflow::text,'')`, j.owner, j.target).Scan(&state, &reason, &workflowID)
 		if err == nil {
 			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})
+		}
+		if err == nil && workflowID != "" && state == "failed" {
+			err = a.propagateWorkflowStop(ctx, tx, runRecord{ID: j.target, Owner: j.owner, Workflow: workflowID}, state)
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -360,6 +363,11 @@ func (a *app) execute(ctx context.Context, j job) error {
 			if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"reason": "Workflow approval or evidence changed"}); err != nil {
 				return err
 			}
+			if state == "failed" {
+				if err = a.propagateWorkflowStop(ctx, tx, r, state); err != nil {
+					return err
+				}
+			}
 			return tx.Commit(ctx)
 		}
 	}
@@ -389,6 +397,11 @@ func (a *app) execute(ctx context.Context, j job) error {
 				}
 				if err = event(ctx, tx, r.Owner, r.ID, "failed", map[string]string{"reason": reason}); err != nil {
 					return err
+				}
+				if r.Workflow != "" {
+					if err = a.propagateWorkflowStop(ctx, tx, r, "failed"); err != nil {
+						return err
+					}
 				}
 				return tx.Commit(ctx)
 			}
@@ -664,6 +677,11 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	}
 	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
 		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	if r.Workflow != "" && (state == "failed" || state == "cancelled" || state == "expired") {
+		if err = a.propagateWorkflowStop(ctx, tx, r, state); err != nil {
 			return err
 		}
 	}

@@ -942,10 +942,14 @@ paths:
                           - coding.run
                       payload: {type: object}
                       durationMinutes: {type: integer}
+                      dependsOn:
+                        type: array
+                        items: {type: integer, minimum: 1, maximum: 6}
+                        description: Optional 1-based prerequisite step numbers for bounded coding workflow DAGs
       responses:
         "201": {description: Workflow prepared with plan hash, version, and approval policy outcome}
         "400": {description: Unsupported tool or invalid workflow input}
-        "409": {description: Evidence, destination, or coding prerequisites unavailable}
+        "409": {description: Evidence, destination, dependency cycle, or coding prerequisites unavailable}
   /workflows/focus:
     get:
       summary: Read the focused active workflow needing attention or approval

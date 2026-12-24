@@ -6,20 +6,20 @@ import { ActionReview, actionLabel as label } from "./action-review";
 import type { BriefingPlan } from "./proactive";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
-import { api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
+import { actionStatus, api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
 
 const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.update", "calendar.delete", "email.draft", "github.issue", "github.issue.update"];
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
-type Step = Run & {workflow_step:number; workflow_retries:number; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
+type Step = Run & {workflow_step:number; workflow_retries:number; depends_on?:number[]|null; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
 type Workflow = {
   id:string; goal:string; version:number; state:string; created_at:string; expires_at:string; cancelled_at?:string;
-  task?:string; source?:string; replaces?:string; completion?:string; unavailable?:boolean; plan_hash:string; steps:Step[];
+  task?:string; source?:string; replaces?:string; completion?:string; dag?:boolean; unavailable?:boolean; plan_hash:string; steps:Step[];
   evidence:{taskTitle?:string;sourceTitle?:string;sourceURL?:string;sourceID?:string;project?:string;reason?:string;outcome?:string;projectSources?:{id:string;title:string}[]};
 };
 type Focus = Pick<Task,"id"|"title"|"status"|"due_at"> & {
   score:number; priority_points:number; due_points:number; project_points:number; recency_points:number; blocker_points:number; has_dependencies:boolean;
 };
-type InputStep = {key:number; tool:string; initial?:Action};
+type InputStep = {key:number; tool:string; dependsOn?:number[]; initial?:Action};
 
 function Field({title,children}:{title:string;children:ReactNode}) {
   return <label className="field"><span>{title}</span>{children}</label>;
@@ -32,6 +32,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
   const [suggestion,setSuggestion]=useState(briefingPlan?.suggestion??"");
   const [replacing,setReplacing]=useState("");
   const [codingEditor,setCodingEditor]=useState(codingOnly);
+  const [dagMode,setDagMode]=useState(false);
   const [id,setID]=useState(initialWorkflow), [busy,setBusy]=useState(false), [error,setError]=useState("");
   const [sourceQuery,setSourceQuery]=useState(""), [matches,setMatches]=useState<Source[]>([]);
   const [path,setPath]=useState(""), [document,setDocument]=useState<{body:string;path:string}>();
@@ -48,14 +49,14 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     ...(priorPlan.steps.length!==review.steps.length?["Changed the number of steps"]:[]),
     ...review.steps.flatMap((step,i)=>{
       const prior=priorPlan.steps[i];
-      return !prior||prior.tool!==step.tool||JSON.stringify(prior.payload)!==JSON.stringify(step.payload)
+      return !prior||prior.tool!==step.tool||JSON.stringify(prior.payload)!==JSON.stringify(step.payload)||JSON.stringify(prior.depends_on??null)!==JSON.stringify(step.depends_on??null)
         ? ["Step "+(i+1)+" · "+label(step.tool)] : [];
     }),
   ] : [];
   const uncertain=review?.steps.find(step=>step.state==="uncertain");
   const verifiedCount=review?.steps.filter(step=>step.state==="verified").length??0;
   function selectTask(value:string) { setTask(value);setSource("");setMatches([]);setError(""); }
-  function addStep() { setSteps([...steps,{key:nextKey,tool:codingEditor?"coding.run":"file.create"}]);setNextKey(nextKey+1); }
+  function addStep() { setSteps([...steps,{key:nextKey,tool:codingEditor?"coding.run":"file.create",dependsOn:codingEditor&&dagMode?[]:undefined}]);setNextKey(nextKey+1); }
   async function request<T>(apiPath:string,method="GET",body?:unknown) {
     setBusy(true);setError("");
     try { return await api<T>(apiPath,method,body); }
@@ -89,6 +90,14 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       } else {
         Object.assign(payload,{title:get("title"),repository:get("repository"),body:get("body")});
       }
+      if (codingEditor && dagMode) {
+        const keyToStep = new Map(steps.map((item, idx) => [item.key, idx + 1]));
+        const dependsOn = (step.dependsOn ?? [])
+          .map(depKey => keyToStep.get(depKey))
+          .filter((num): num is number => num !== undefined)
+          .sort((a, b) => a - b);
+        return {tool:step.tool,payload,dependsOn};
+      }
       return {tool:step.tool,payload};
     });
     const created=await request<{id:string}>("workflows","POST",{goal,task,source,suggestion,replaces:replacing,steps:inputs});
@@ -97,10 +106,18 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
   // TODO: Accept a conversational revision once the planner can revise a sealed version from a text instruction.
   function revise() {
     if(!review)return;
+    const isDag=Boolean(review.dag);
     setCodingEditor(codingReview);
+    setDagMode(isDag);
     selectTask(review.task??"");setSource(review.source??"");setGoal(review.goal);setReplacing(review.id);
-    setSteps(review.steps.map((step,index)=>({key:nextKey+index,tool:step.tool,initial:step.payload})));
-    setNextKey(nextKey+review.steps.length);setID("");
+    const baseKey=nextKey;
+    setSteps(review.steps.map((step,index)=>({
+      key:baseKey+index,
+      tool:step.tool,
+      dependsOn:isDag?(step.depends_on??[]).map(n=>baseKey+n-1):undefined,
+      initial:step.payload,
+    })));
+    setNextKey(baseKey+review.steps.length);setID("");
   }
   async function decide(decision:string) {
     if(!review)return;
@@ -123,8 +140,23 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {review.unavailable&&<p role="status">The source or task changed, or monitoring is paused. Check the evidence before preparing a new plan.</p>}
         {review.state==="expired"&&<p>Approval expired. Prepare a fresh proposal to review current details.</p>}
         {!chat&&review.state==="completed"&&<p>Every required change was verified.</p>}
-        {codingReview&&review.state==="awaiting_approval"&&review.steps.length>1&&
+        {codingReview&&review.state==="awaiting_approval"&&review.steps.length>1&&!review.dag&&
           <p>Each step starts after the previous step returns a matching report. Each uses its own reviewed code version and inputs.</p>}
+        {codingReview&&review.dag&&<div className="stack">
+          {review.state==="awaiting_approval"&&<p>Independent steps run concurrently within runner limits. Dependent steps wait for all prerequisite reports.</p>}
+          <ul className="history" aria-label="Dependency graph">
+            {review.steps.map(step=>{
+              const stepState=step.tool==="coding.run"&&step.state==="cancelled"?runState(step):step.state;
+              const blockedError=step.state==="cancelled"&&typeof step.outcome?.error==="string"?step.outcome.error:"";
+              return <li key={step.id}>
+                <span><strong>Step {step.workflow_step}</strong> · {step.payload.repository} ·{" "}
+                  {step.depends_on?.length?"After step "+step.depends_on.join(", "):"Ready immediately"}
+                  {review.state!=="awaiting_approval"&&" · "+actionStatus(stepState)}
+                  {blockedError&&<small>{blockedError}</small>}</span>
+              </li>;
+            })}
+          </ul>
+        </div>}
         {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
           {label(uncertain.tool)} still needs to be checked.</p>}
@@ -165,7 +197,14 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     {details.error&&<p role="alert" className="form-error">{message(details.error)}</p>}
     {!id&&<form className="flat-section stack workflow-editor" onSubmit={plan}>
       <h3>{replacing?"Revise proposal":codingEditor?"Coding steps":"Plan a workflow"}</h3>
-      {codingEditor&&<p>Each run uses its reviewed snapshot. The next run starts after a report arrives. Apply and review any suggested patches separately.</p>}
+      {codingEditor&&<p>{dagMode?"Independent steps run concurrently within runner limits. Dependent steps wait for all prerequisite reports. Apply and review any suggested patches separately.":"Each run uses its reviewed snapshot. The next run starts after a report arrives. Apply and review any suggested patches separately."}</p>}
+      {codingEditor&&<Choices label="Execution order" value={dagMode?"dag":"linear"}
+        onChange={value=>{
+          const nextDag=value==="dag";
+          setDagMode(nextDag);
+          setSteps(prev=>prev.map(item=>({...item,dependsOn:nextDag?(item.dependsOn??[]):undefined})));
+        }}
+        options={[["linear","Sequential (one after another)"],["dag","Dependency graph (parallel / DAG)"]]}/>}
       {suggestion&&source&&<p><a href={"/?view=memory&source="+source}>Inspect source attached from the daily briefing</a></p>}
       {replacing&&<p role="status">You’ll need to approve the revised proposal.</p>}
       {task&&<div className="inline"><span>Commitment · {taskDetail.data?.title??"Loading task…"}</span><Button type="button" variant="ghost" onClick={()=>selectTask("")}>Clear task</Button></div>}
@@ -181,14 +220,35 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {!!matches.length&&<Choices label="Evidence to use" value={source} onChange={setSource} list
           options={[["","Choose a source"],...matches.map(item=>[item.id,item.title] as const)]}/>}
       </Disclosure>}
-      {steps.map((step,index)=><fieldset key={step.key} className="stack">
-        <legend>Step {index+1}{index>0&&" · After step "+index}</legend>
-        {!codingEditor&&<Choices label="Action" value={step.tool}
-          onChange={value=>setSteps(steps.map(item=>item.key===step.key?{...item,tool:value,initial:undefined}:item))}
-          options={workflowTools.map(tool=>[tool,label(tool)])}/>}
-        <div><Button type="button" variant="ghost" onClick={()=>setSteps(steps.filter(item=>item.key!==step.key))}>Remove step {index+1}</Button></div>
-        <StepFields key={step.tool} id={step.key} tool={step.tool} initial={step.initial}/>
-      </fieldset>)}
+      {steps.map((step,index)=>{
+        const depNumbers=codingEditor&&dagMode
+          ?(step.dependsOn??[]).map(depKey=>steps.findIndex(item=>item.key===depKey)+1).filter(n=>n>0).sort((a,b)=>a-b)
+          :[];
+        return <fieldset key={step.key} className="stack">
+          <legend>Step {index+1}{codingEditor&&dagMode?(depNumbers.length?" · After step "+depNumbers.join(", "):" · Ready immediately"):index>0&&" · After step "+index}</legend>
+          {!codingEditor&&<Choices label="Action" value={step.tool}
+            onChange={value=>setSteps(steps.map(item=>item.key===step.key?{...item,tool:value,initial:undefined}:item))}
+            options={workflowTools.map(tool=>[tool,label(tool)])}/>}
+          {codingEditor&&dagMode&&steps.length>1&&<fieldset className="choice-field">
+            <legend>Prerequisites</legend>
+            <div className="choice-options">
+              {steps.map((other,otherIndex)=>other.key===step.key?null:<label className="choice-option" key={other.key}>
+                <input type="checkbox" checked={(step.dependsOn??[]).includes(other.key)}
+                  onChange={ev=>{
+                    const checked=ev.target.checked;
+                    setSteps(prev=>prev.map(item=>item.key!==step.key?item:{
+                      ...item,
+                      dependsOn:checked?[...(item.dependsOn??[]),other.key]:(item.dependsOn??[]).filter(k=>k!==other.key),
+                    }));
+                  }}/>
+                <span>Step {otherIndex+1}</span>
+              </label>)}
+            </div>
+          </fieldset>}
+          <div><Button type="button" variant="ghost" onClick={()=>setSteps(prev=>prev.filter(item=>item.key!==step.key).map(item=>item.dependsOn?{...item,dependsOn:item.dependsOn.filter(k=>k!==step.key)}:item))}>Remove step {index+1}</Button></div>
+          <StepFields key={step.tool} id={step.key} tool={step.tool} initial={step.initial}/>
+        </fieldset>;
+      })}
       <div className="inline"><Button type="button" variant="outline" disabled={steps.length>=6} onClick={addStep}>{codingEditor?"Add coding step":"Add explicit step"}</Button>
         <Button type="submit" disabled={busy||codingEditor&&steps.length<2}>{busy?"Working…":replacing?"Prepare new version":"Prepare workflow"}</Button>
         {replacing&&<Button type="button" variant="ghost" onClick={()=>{setID(replacing);setReplacing("");}}>Cancel revision</Button>}</div>

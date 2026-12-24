@@ -160,6 +160,7 @@ async function publish(dir, result) {
 
 async function applyPatch(dir, id, request) {
   let root;
+  let applyLock = "";
   let output = { status: "failed", result: { error: "Patch integration failed" } };
   try {
     const p = request.action;
@@ -184,6 +185,13 @@ async function applyPatch(dir, id, request) {
     const repository = await realpath(allowlist[p.repository]);
     if (git(["-C", repository, "rev-parse", "--show-toplevel"]).trim() !== repository) {
       throw new Error("Allowlist must point to the repository root");
+    }
+    const lockPath = join(spool, ".apply-lock-" + sha256(repository));
+    try {
+      await mkdir(lockPath);
+      applyLock = lockPath;
+    } catch {
+      throw new Error("Another patch integration is already active for this repository checkout");
     }
     const currentHead = git(["-C", repository, "rev-parse", "--verify", "HEAD^{commit}"]).trim();
     if (currentHead !== p.base) {
@@ -225,6 +233,7 @@ async function applyPatch(dir, id, request) {
   } catch (error) {
     output = { status: "failed", result: { error: (error instanceof Error ? error.message : "Patch integration failed").slice(0, 400) } };
   } finally {
+    if (applyLock) await rm(applyLock, { recursive: true, force: true }).catch(() => {});
     if (root) await rm(root, { recursive: true, force: true });
     await publish(dir, output);
   }
@@ -527,6 +536,11 @@ let refreshing = Promise.resolve();
 let refreshTimer;
 const active = new Map();
 try {
+  for (const entry of await readdir(spool)) {
+    if (entry.startsWith(".apply-lock-")) {
+      await rm(join(spool, entry), { recursive: true, force: true }).catch(() => {});
+    }
+  }
   await mkdir(registry,{recursive:true,mode:0o755});
   await publishRegistry();
   refreshTimer = setInterval(() => {
