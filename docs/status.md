@@ -1,4 +1,6 @@
-# Accelerated MVP status
+# Accelerated MVP status (historical baseline)
+
+> **Historical note:** This table records the initial accelerated MVP baseline on local schema/ports at that time. For current `main` and installed release status (schema `031.sql`), see [execution status](execution/STATUS.md) and [the development backlog](../CONTINUUM_BACKLOG.md).
 
 | Area | What works | Evidence and remaining work |
 | --- | --- | --- |

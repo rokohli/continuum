@@ -3,4 +3,4 @@ ARG BASE_IMAGE=continuum-coding:local
 FROM ${BASE_IMAGE}
 ARG GROK_SHA256
 COPY --chmod=0555 grok /usr/local/bin/grok
-RUN test "$(sha256sum /usr/local/bin/grok | cut -d ' ' -f 1)" = "$GROK_SHA256"
+RUN test -n "$GROK_SHA256" && printf '%s  /usr/local/bin/grok\n' "$GROK_SHA256" | sha256sum -c -

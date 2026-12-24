@@ -14,7 +14,7 @@ The web app defaults to http://localhost:3000 and the API to http://localhost:80
 
 Create an account with a password of at least 12 characters, then choose **Load demo workspace** or connect your accounts. Use `make stop` to stop the stack and retain data. **Settings → Delete account** deletes that account from the local database.
 
-If a port is occupied, set `WEB_PORT` or `API_PORT` and update `WEB_ORIGIN` or `API_ORIGIN` to exactly match in `.env`, then run `make dev` again. Use the same hostname for web and callback URLs. Use `docker compose ps` and `docker compose logs api worker web` to troubleshoot. The API exposes `/health/live` and `/health/ready`.
+If a port is occupied, set `WEB_PORT` or `API_PORT` and update `WEB_ORIGIN` or `API_ORIGIN` to exactly match in `.env`, then run `make dev` again. Use the same hostname for web and callback URLs. Use `docker compose ps` and `docker compose logs api worker web` to troubleshoot. The API exposes `/health/live`, `/health/ready`, `/api/health/live`, and `/api/health/ready` with `revision`, `build_time`, and `schema` metadata, and the web app includes `<meta name="continuum-revision">` and `X-Continuum-Revision`.
 
 ### Host development
 
@@ -48,7 +48,7 @@ Continuum supports up to 32 non-overlapping folder trees inside the operator-sel
 
 External apps in Testing that request these scopes typically receive refresh tokens that expire after seven days. Reconnect after expiry. Gmail read and compose access are restricted and Gmail send is sensitive. Public distribution can require Google verification and, for restricted data stored or transmitted on servers, a security assessment. [Google OAuth web-server guide](https://developers.google.com/identity/protocols/oauth2/web-server) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) · [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth)
 
-After authorizing Gmail writes, open a communication task and choose **Prepare action**, or choose **Activity → Prepare a single action** and select **Create Gmail draft**. Review the recipient, subject and body before approval. Continuum confirms the saved draft by reading it back and keeps its receipt in the run history. Gmail synchronization excludes draft content from Memory. Open Gmail Drafts to continue the conversation when you are ready. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
+After authorizing Gmail writes, open a communication task and choose **Prepare action**, or choose **Activity → Prepare a single action** and select **Create Gmail draft**, **Send email**, **Create Calendar event**, **Update Calendar event**, **Delete Calendar event**, **Create GitHub issue**, **Update GitHub issue**, **Comment on GitHub**, or **Update task**. Review the exact payload before approval. Under the default `ask` policy (`PUT /api/settings/approval`), every proposal requires manual confirmation; `local` auto-approves local file/task/draft tools, and `full` additionally auto-approves up to 25 external actions per rolling 24-hour window (`settings.update` and `coding.apply` remain manual). Continuum verifies saved drafts (`Message-ID`), sent messages (`SENT` label), created/updated/deleted Calendar events (`continuum` private property or cancellation tombstone), and GitHub issues/comments on read-back, keeping receipts in run history. Gmail synchronization excludes draft content from Memory. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
 
 ## GitHub
 
@@ -65,16 +65,17 @@ After authorizing Gmail writes, open a communication task and choose **Prepare a
 
 ## Coding agents
 
-Demo tasks exercise the same approval and progress UI with synthetic results for either provider. Live runs use the official SDKs and bundled runtimes. The isolated runner requires a dedicated provider API key and API billing.
+Demo tasks exercise the same approval and progress UI with synthetic results for either provider. Live runs support `local-cli` mode (default, using authenticated local `codex` / `claude` CLIs) or isolated `docker` mode (`CODING_RUNNER_MODE=docker`, using the official SDKs in `runner/Dockerfile` and optional SHA-256-verified `grok.Dockerfile` / `antigravity.Dockerfile` read-only adapters).
 
 1. Clone the repositories you want to authorize and check out their desired base commits.
 2. Copy your local account ID from Settings. Set `CODING_OWNER_ID` to it, `CODING_SPOOL=/coding`, and `CODING_REPOSITORIES=owner/repo,owner/another` in the app’s `.env`. Run `make dev`.
-3. Run `make coding-image`. Configure these environment variables in a separate host terminal.
+3. For isolated container runs, run `make coding-image` and set `CODING_RUNNER_MODE=docker`. Configure these environment variables in a separate host terminal (or register repositories with `node runner/host.mjs add-repo <path> [owner/repo]`).
    - `CODING_LOCAL_REPOS='{"owner/repo":"/absolute/local/checkout"}'`
-   - `OPENAI_API_KEY` and `CONTINUUM_CODEX_MODEL` for Codex.
+   - `OPENAI_API_KEY` and `CONTINUUM_CODEX_MODEL` for Codex (Docker mode; `local-cli` uses local CLI configuration).
    - `ANTHROPIC_API_KEY`, `CONTINUUM_CLAUDE_MODEL`, and optional `CONTINUUM_CLAUDE_BUDGET` for Claude Code. Claude defaults to $2 per session.
-4. Start `node runner/host.mjs` from this directory. The host runner needs Docker access and a daemon that supports isolated IPv4 bridge gateway mode. Keep coding keys in that terminal’s environment, outside the app’s `.env`.
-5. Prepare a technical task or choose **Activity → Coding sessions → New coding run**. Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff and review the command evidence. Review and triage use read-only snapshots. Use `git apply --check -p2 patch-file` for a live runner patch from the recorded base. [Routing and experimental providers](docs/execution/PHASE_9.md)
+   - Optional `CODING_EXPERIMENTAL_PROVIDERS=grok,antigravity` with `XAI_API_KEY` / `CONTINUUM_GROK_MODEL` or `GEMINI_API_KEY` / `CONTINUUM_ANTIGRAVITY_MODEL` / `CONTINUUM_GEMINI_MODEL` when using a SHA-256-pinned derived image.
+4. Start `node runner/host.mjs` from this directory (or manage it via `node runner/host.mjs install|status|uninstall`). Docker mode needs Docker access and a daemon that supports isolated IPv4 bridge gateway mode. Keep coding keys in that terminal’s environment, outside the app’s `.env`.
+5. Prepare a technical task or choose **Activity → Coding sessions → New coding run** (or **Plan coding workflow** for 2–6 ordered steps). Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** (`auto`) can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff, or prepare a manual-approval `coding.apply` run to verify and apply the SHA-256-sealed patch artifact to the clean base checkout (or run `git apply --check -p2 patch-file` manually). [Routing and experimental providers](docs/execution/PHASE_9.md)
 
 The inference gateway limits requests and allowed endpoints. Use provider-side project spending limits, especially for Codex. The runner attempts to stop interrupted sessions and records an uncertain outcome when shutdown cannot be confirmed. If a crash leaves `.continuum/coding/.runner-lock`, verify the old runner has stopped, remove the lock, and restart the runner to reconcile. [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) · [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/typescript)
 
@@ -91,11 +92,11 @@ Open **Activity → Plan a workflow** to prepare a workflow that can coordinate 
 
 ## Daily briefing
 
-**Home** brings together conversation, the daily briefing, and the review inbox. Describe the result you want. Home can gather context and combine supported file, Calendar, Gmail draft, and GitHub issue changes in one ordered review. Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home, and verified outcomes appear in Activity. When cloud inference is configured in **Settings**, Home asks you to review the exact data and destination before each hosted request. A follow-up that includes newly retrieved context requires fresh consent. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
+**Home** brings together conversation, scoped persistent threads (`thread`, `new`, `project`, `title`), the daily briefing, and the review inbox. Describe the result you want: Home can gather context, save or forget user notes (`remember` / `forget` into `user_note` memory), update tasks (`task.update`) or safe preferences (`settings.update`), coordinate local files, Gmail drafts, Calendar creates/updates/deletions (`calendar.create`, `calendar.update`, `calendar.delete`), GitHub issues/updates (`github.issue`, `github.issue.update`), and launch coding workflows (`coding.run`). Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home (or automatically under `local`/`full` policies), and verified outcomes appear in Activity. When cloud inference is configured in **Settings**, Home asks you to review the exact data and destination before each hosted request. A follow-up that includes newly retrieved context requires fresh consent. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
 
 ## Tests and documentation
 
-See the [implementation checklist](docs/status.md), [demo scenarios](docs/demo.md), [architecture](docs/architecture.md), [API](docs/api.md), and [privacy and security](docs/privacy.md).
+See the [execution status](docs/execution/STATUS.md), [development backlog](CONTINUUM_BACKLOG.md), [live verification guide](docs/testing/LIVE_VERIFICATION.md), [demo scenarios](docs/demo.md), [architecture](docs/architecture.md), [API](docs/api.md), [OpenAPI contract](docs/openapi.yaml), and [privacy and security](docs/privacy.md). Schema migrations live under `backend/migrations/` (`001.sql`–`031.sql`).
 
 ```sh
 (cd backend && go test ./...)
@@ -103,10 +104,13 @@ npm --prefix frontend ci
 npm --prefix runner ci
 npm --prefix frontend run check
 npm --prefix runner run check
+(cd runner && node --test *.test.mjs)
+python3 -m unittest discover -s scripts -p "test_*.py"
 (cd frontend && npx playwright install chromium)
 npm --prefix frontend run e2e
 make coding-image
 node runner/sandbox-test.mjs
+make verify-smoke
 ```
 
 Set `TEST_DATABASE_URL` to a disposable pgvector database to include the Go integration tests. Standard tests use mocked provider transport. The browser test requires the running stack and creates a synthetic account. Set `PLAYWRIGHT_BASE_URL` if you changed the web port.

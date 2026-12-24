@@ -1,6 +1,8 @@
 # Continuum execution roadmap
 
-The first cycle started at `85fa738` with Home execution and Codex shared memory. The owner later authorized Phases 7–9. For the next session, start with [the exact worktree and ordered verification plan](HANDOFF.md). The milestones below describe dependency and acceptance criteria. The installed stack remains on migration 019.
+> **Current `main` alignment (December 2026):** Phases 1–9 from the December 2–3 integration plan below have been merged into `main`, schema migrations are now at `001.sql`–`031.sql`, and release gate `P0-01` is closed on the live stack (`031.sql`). Use [execution status](STATUS.md) for current `main` vs installed release status and [the development backlog](../../CONTINUUM_BACKLOG.md) for active open work (`P0-02`–`P0-08`, `P1-06`–`P1-09`, `P1-14`–`P1-15`, `P1-17`, `P1-19`–`P1-20`, `P1-22`–`P1-24`, `P2-*`, `P3-*`). The narrative below is preserved as the historical December 2–3 integration roadmap.
+
+The first cycle started at `85fa738` with Home execution and Codex shared memory. The owner later authorized Phases 7–9. Historically, the session resumed from [the exact worktree and ordered verification plan](HANDOFF.md) while the earlier installed stack was on migration 019. The milestones below describe dependency and acceptance criteria.
 
 | Milestone | Depends on | Acceptance |
 | --- | --- | --- |
@@ -27,4 +29,4 @@ Run integration against disposable data first. Record live verification separate
 - The trial collects explicit ratings, and the initial ranker can be compared in shadow. Build inspection and correction before using those labels for learning. Compare learned ranking to the same candidate baseline and keep personal preferences distinct from source facts by provenance.
 - The new work extends the plan after the Home and Codex deliverables. Independent work can advance against disposable fixtures while live trial activation and live provider approvals remain owner-controlled. Phase 9 still requires verified provider isolation, cancellation, accounting and a fixed-provider comparison.
 
-The next integration order is Phase 7B dirty verification, committed Phase 7A and Phase 8 integration, then completing and integrating the dirty Phase 9 linear workflow branch. Verify fresh and upgraded databases through migrations 021 and 022 and full product fixtures before any rollout review.
+*Historical December 2–3 integration order (completed into `main`; retained for provenance):* Phase 7B dirty verification, committed Phase 7A and Phase 8 integration, then completing and integrating the dirty Phase 9 linear workflow branch through migrations 021 and 022 before rollout review. Current migrations extend through `031.sql`.
