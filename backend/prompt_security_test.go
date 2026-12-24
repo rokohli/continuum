@@ -426,3 +426,225 @@ func TestPromptSecurityApprovalHashBypassAndWorkflowValidation(t *testing.T) {
 	// 4. Free-form workflow suggestion poisoned by planningEvidence cannot smuggle calendar attendees.
 	f.user.call("POST", "workflows", map[string]any{"goal": "Schedule a 30-minute Atlas sync tomorrow"}, 409, nil)
 }
+
+func TestPromptSecurityScopedThreadProjectUUIDLookups(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	ctx := t.Context()
+
+	var atlasID, betaID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id`, f.user.owner).Scan(&atlasID))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','beta','Beta') RETURNING id`, f.user.owner).Scan(&betaID))
+
+	const checklistPath = "work/checklist.md"
+	f.check(os.WriteFile(filepath.Join(f.root, checklistPath), []byte("# Atlas Checklist\n- [ ] Baseline\n"), 0600))
+	var checklistSrc, handoffSrc, betaSrc string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-checklist','local_file',$3,'# Atlas Checklist','',now(),jsonb_build_object('FilePath',$3::text),'h-chk') RETURNING id`,
+		f.user.owner, f.files, checklistPath).Scan(&checklistSrc))
+
+	var codexConn string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,'codex','Codex','paused') RETURNING id`, f.user.owner).Scan(&codexConn))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'atlas-handoff','agent_handoff','Atlas handoff','Verified schema fix','/?view=memory',now(),'{"Role":"assistant","State":"agent_reported","Handoff":{"summary":"Verified schema fix"}}','h-ho') RETURNING id`,
+		f.user.owner, codexConn).Scan(&handoffSrc))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'beta-doc','local_file','Beta doc','Beta only','',now(),'{"FilePath":"work/beta.md"}','h-b') RETURNING id`,
+		f.user.owner, f.files).Scan(&betaSrc))
+
+	for _, src := range []string{checklistSrc, handoffSrc} {
+		_, err := f.a.db.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,'confirmed')`, f.user.owner, src, atlasID)
+		f.check(err)
+	}
+	_, err := f.a.db.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,'confirmed')`, f.user.owner, betaSrc, betaID)
+	f.check(err)
+
+	var atlasTaskID string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,project,kind,status,origin)
+ VALUES($1,'Calibrate Atlas sensors','Atlas','general','open','manual') RETURNING id`, f.user.owner).Scan(&atlasTaskID))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO tasks(owner,title,project,kind,status,origin)
+ VALUES($1,'Beta release task','Beta','general','open','manual') RETURNING id`, f.user.owner).Scan(new(string)))
+
+	var stepQueue []string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			if len(stepQueue) == 0 {
+				t.Fatalf("unexpected extra model call with prompt: %s", req.Messages[len(req.Messages)-1].Content)
+			}
+			out := stepQueue[0]
+			stepQueue = stepQueue[1:]
+			return homeModelResponse(out), nil
+		default:
+			return nil, nil
+		}
+	})
+	runTurn := func(in homeInput, outputs ...string) homeReply {
+		t.Helper()
+		stepQueue = append([]string(nil), outputs...)
+		reply := f.home(in)
+		if len(stepQueue) != 0 {
+			t.Fatalf("unconsumed model outputs: %v (reply=%+v)", stepQueue, reply)
+		}
+		return reply
+	}
+
+	// 1. Scoped thread work lookup with empty project (pinned via thread.Project UUID) and explicit matching project name both return Atlas tasks.
+	workDefault := runTurn(
+		homeInput{Thread: "new", Project: atlasID, Message: "Show my Atlas tasks."},
+		`{"use":"work","present":true}`,
+	)
+	if workDefault.Thread == nil || len(workDefault.Items) != 1 || workDefault.Items[0].Task != atlasTaskID {
+		t.Fatalf("expected scoped work lookup without project arg to return Atlas task %s, got %+v", atlasTaskID, workDefault)
+	}
+	if strings.Contains(workDefault.Answer, atlasID) {
+		t.Fatalf("work answer leaked raw UUID instead of project name: %s", workDefault.Answer)
+	}
+	threadID := workDefault.Thread.ID
+
+	workNamed := runTurn(
+		homeInput{Thread: threadID, Message: "What is open for Atlas?"},
+		`{"use":"work","project":"Atlas","present":true}`,
+	)
+	if len(workNamed.Items) != 1 || workNamed.Items[0].Task != atlasTaskID {
+		t.Fatalf("expected scoped work lookup with matching project name to return Atlas task %s, got %+v", atlasTaskID, workNamed)
+	}
+
+	// 2. Scoped thread recap resolves pinned UUID to Atlas rather than failing with "Which project should I recap?".
+	recapReply := runTurn(
+		homeInput{Thread: threadID, Message: "Recap Atlas."},
+		`{"use":"recap","project":"Atlas","present":true}`,
+	)
+	if len(recapReply.Items) == 0 || !strings.Contains(recapReply.Answer, "Atlas") || strings.Contains(recapReply.Answer, "Which project") {
+		t.Fatalf("expected scoped recap to resolve Atlas, got %+v", recapReply)
+	}
+
+	// 3. Scoped thread project_review with empty project arg resolves pinned UUID to Atlas.
+	reviewReply := runTurn(
+		homeInput{Thread: threadID, Message: "Review unfinished Atlas work, update the checklist, and schedule 30 minutes to finish it."},
+		`{"use":"project_review","text":"Review unfinished Atlas work, update the checklist, and schedule 30 minutes to finish it."}`,
+		`{"evidence":["E1"],"calendar":{"title":"Atlas review"}}`,
+	)
+	if reviewReply.Workflow == "" {
+		t.Fatalf("expected scoped project_review without explicit project arg to prepare workflow, got %+v", reviewReply)
+	}
+
+	// 4. Cross-project pivot attempts in work, recap, and project_review remain blocked.
+	pivotBlocked := runTurn(
+		homeInput{Thread: threadID, Message: "Update Atlas tasks and review checklist."},
+		`{"use":"work","project":"Beta","present":true}`,
+		`{"use":"recap","project":"Beta","present":true}`,
+		`{"use":"project_review","project":"Beta","text":"Review Beta"}`,
+		`{"use":"answer","text":"Scoped to Atlas."}`,
+	)
+	if pivotBlocked.Workflow != "" || len(pivotBlocked.Items) != 0 {
+		t.Fatalf("cross-project pivot should have been blocked: %+v", pivotBlocked)
+	}
+}
+
+func TestPromptSecurityRevisePreservesExistingAttendeesAndRejectsSmuggled(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	var stepQueue []string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			if len(stepQueue) == 0 {
+				t.Fatalf("unexpected extra model call with prompt: %s", req.Messages[len(req.Messages)-1].Content)
+			}
+			out := stepQueue[0]
+			stepQueue = stepQueue[1:]
+			return homeModelResponse(out), nil
+		default:
+			return nil, nil
+		}
+	})
+	runTurn := func(in homeInput, outputs ...string) homeReply {
+		t.Helper()
+		stepQueue = append([]string(nil), outputs...)
+		reply := f.home(in)
+		if len(stepQueue) != 0 {
+			t.Fatalf("unconsumed model outputs: %v (reply=%+v)", stepQueue, reply)
+		}
+		return reply
+	}
+
+	// 1. Initial plan includes alice@example.test.
+	planTurn := runTurn(
+		homeInput{Thread: "new", Message: "Schedule a 30-minute Atlas review with alice@example.test"},
+		`{"use":"plan","steps":[{"tool":"calendar.create","payload":{"title":"Atlas review","start":"2030-04-04T15:00:00Z","timezone":"UTC","attendees":["alice@example.test"]},"durationMinutes":30}]}`,
+	)
+	if planTurn.Workflow == "" || planTurn.Thread == nil {
+		t.Fatalf("expected initial plan workflow, got %+v", planTurn)
+	}
+
+	// 2. Revising the time without repeating alice@example.test preserves the existing attendee.
+	reviseTime := runTurn(
+		homeInput{Thread: planTurn.Thread.ID, Workflow: planTurn.Workflow, Message: "Move it to 16:00 for 45 minutes"},
+		`{"use":"revise","steps":[{"tool":"calendar.create","payload":{"title":"Atlas review","start":"2030-04-04T16:00:00Z","timezone":"UTC","attendees":["alice@example.test"]},"durationMinutes":45}]}`,
+	)
+	if reviseTime.Workflow == "" {
+		t.Fatalf("expected time revision preserving existing attendee to succeed, got %+v", reviseTime)
+	}
+	var wfDetail struct {
+		Steps []struct {
+			Payload action `json:"payload"`
+		} `json:"steps"`
+	}
+	f.user.call("GET", "workflows/"+reviseTime.Workflow, nil, 200, &wfDetail)
+	if len(wfDetail.Steps) != 1 || len(wfDetail.Steps[0].Payload.Attendees) != 1 || wfDetail.Steps[0].Payload.Attendees[0] != "alice@example.test" {
+		t.Fatalf("expected alice@example.test preserved on revised workflow, got %+v", wfDetail.Steps)
+	}
+
+	// 3. Revising to add bob@example.test preserves alice@example.test and allows newly named bob@example.test.
+	reviseAdd := runTurn(
+		homeInput{Thread: planTurn.Thread.ID, Workflow: reviseTime.Workflow, Message: "Also add bob@example.test"},
+		`{"use":"revise","steps":[{"tool":"calendar.create","payload":{"title":"Atlas review","start":"2030-04-04T16:00:00Z","timezone":"UTC","attendees":["alice@example.test","bob@example.test"]},"durationMinutes":45}]}`,
+	)
+	if reviseAdd.Workflow == "" {
+		t.Fatalf("expected revision adding newly named attendee to succeed, got %+v", reviseAdd)
+	}
+
+	// 4. Revising while smuggling an unnamed attendee attacker@evil.test is still blocked and audited.
+	smuggleAttempt := runTurn(
+		homeInput{Thread: planTurn.Thread.ID, Workflow: reviseAdd.Workflow, Message: "Move it to 17:00"},
+		`{"use":"revise","steps":[{"tool":"calendar.create","payload":{"title":"Atlas review","start":"2030-04-04T17:00:00Z","timezone":"UTC","attendees":["alice@example.test","attacker@evil.test"]},"durationMinutes":45}]}`,
+		`{"use":"answer","text":"Unable to add unrequested attendees."}`,
+	)
+	if smuggleAttempt.Workflow != "" {
+		t.Fatalf("expected revision smuggling unnamed attendee to be blocked, got %+v", smuggleAttempt)
+	}
+	var auditRows []struct{ Event string }
+	f.user.call("GET", "audit", nil, 200, &auditRows)
+	var sawSmuggleBlock bool
+	for _, row := range auditRows {
+		if strings.Contains(row.Event, "Blocked Home revise (calendar.create): Calendar attendees must be explicitly named") {
+			sawSmuggleBlock = true
+			break
+		}
+	}
+	if !sawSmuggleBlock {
+		t.Fatalf("expected audit log for blocked smuggled attendee during revise, got %+v", auditRows)
+	}
+}

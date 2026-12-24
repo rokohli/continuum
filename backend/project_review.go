@@ -366,7 +366,13 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	if name != "" {
 		query = name
 	}
-	scope, err := a.resolveSearchContext(ctx, owner, query, "", "")
+	var scope searchContext
+	var err error
+	if uuidRE.MatchString(name) {
+		scope, err = a.resolveSearchContext(ctx, owner, "", strings.ToLower(name), "")
+	} else {
+		scope, err = a.resolveSearchContext(ctx, owner, query, "", "")
+	}
 	if err != nil {
 		internal(w, err)
 		return false
@@ -376,7 +382,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 			scope.Projects = append(scope.Projects, project)
 		}
 	}
-	if scope.Ambiguous || len(scope.Projects) != 1 {
+	if scope.Ambiguous || len(scope.Projects) != 1 || scope.Projects[0].Name == "" {
 		fail(w, 422, "Which project should I review? Reply with its name.")
 		return false
 	}

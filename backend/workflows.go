@@ -212,7 +212,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				if !workflowAllowed(step.Tool) {
 					continue
 				}
-				if problem := homeValidateStepAction(req.Goal, step.Tool, step.Payload, false); problem != "" {
+				if problem := homeValidateStepAction(req.Goal, step.Tool, step.Payload, false, homeProposalContext{}); problem != "" {
 					a.auditSecurityFailure(ctx, owner, "Blocked workflow suggestion ("+step.Tool+"): "+problem)
 					fail(w, 409, problem)
 					return

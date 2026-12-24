@@ -1243,23 +1243,25 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			provider = ""
 		}
 		if project != "" {
-			scope, err := a.resolveSearchContext(ctx, owner, project, "", "")
-			if err != nil {
-				return nil, nil, "Project context is temporarily unavailable."
-			}
 			if origin.threadProject != "" {
-				if len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
+				if ok, err := a.homeMatchesThreadProject(ctx, owner, project, origin.threadProject); err != nil || !ok {
 					a.auditSecurityFailure(ctx, owner, "Blocked Home search: cross-project pivot outside thread scope")
 					return nil, nil, "This conversation is scoped to its current project."
 				}
 				entity = origin.threadProject
-			} else if len(scope.Projects) > 1 {
-				return scope, nil, ""
-			} else if len(scope.Projects) == 1 && !scope.Ambiguous {
-				entity = scope.Projects[0].ID
-			} else if len(scope.Projects) == 1 {
-				priorProject = scope.Projects[0].ID
-				priorProjectOnlyRanks = true
+			} else {
+				scope, err := a.resolveSearchContext(ctx, owner, project, "", "")
+				if err != nil {
+					return nil, nil, "Project context is temporarily unavailable."
+				}
+				if len(scope.Projects) > 1 {
+					return scope, nil, ""
+				} else if len(scope.Projects) == 1 && !scope.Ambiguous {
+					entity = scope.Projects[0].ID
+				} else if len(scope.Projects) == 1 {
+					priorProject = scope.Projects[0].ID
+					priorProjectOnlyRanks = true
+				}
 			}
 		} else if origin.threadProject != "" {
 			entity = origin.threadProject
@@ -1328,8 +1330,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return nil, nil, "Only prepare a project review when the user asks to review, update, or schedule project work."
 		}
 		if origin.threadProject != "" && strings.TrimSpace(c.Project) != "" {
-			scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
-			if err != nil || len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
+			if ok, err := a.homeMatchesThreadProject(ctx, owner, c.Project, origin.threadProject); err != nil || !ok {
 				a.auditSecurityFailure(ctx, owner, "Blocked Home project_review: cross-project pivot outside thread scope")
 				return nil, nil, "This conversation is scoped to its current project."
 			}
@@ -1339,7 +1340,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			goal = in.Message
 		}
 		projectArg := c.Project
-		if projectArg == "" && origin.threadProject != "" {
+		if origin.threadProject != "" {
 			projectArg = origin.threadProject
 		}
 		return a.prepareHomeProjectReview(r, workflowInput{
@@ -1445,12 +1446,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		projectFilter := c.Project
 		if origin.threadProject != "" {
-			if strings.TrimSpace(projectFilter) != "" {
-				scope, err := a.resolveSearchContext(ctx, owner, projectFilter, "", "")
-				if err != nil || len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
-					a.auditSecurityFailure(ctx, owner, "Blocked Home work: cross-project pivot outside thread scope")
-					return nil, nil, "This conversation is scoped to its current project."
-				}
+			if ok, err := a.homeMatchesThreadProject(ctx, owner, projectFilter, origin.threadProject); err != nil || !ok {
+				a.auditSecurityFailure(ctx, owner, "Blocked Home work: cross-project pivot outside thread scope")
+				return nil, nil, "This conversation is scoped to its current project."
 			}
 			projectFilter = origin.threadProject
 		}
@@ -1467,13 +1465,12 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		return homeReadResult(result, c.Present)
 	case "recap":
-		if strings.TrimSpace(c.Project) == "" || len(c.Project) > 240 || hasControlOrBidi(false, c.Project) {
+		if (origin.threadProject == "" && strings.TrimSpace(c.Project) == "") || len(c.Project) > 240 || hasControlOrBidi(false, c.Project) {
 			return nil, nil, "Supply a project name."
 		}
 		projectFilter := c.Project
 		if origin.threadProject != "" {
-			scope, err := a.resolveSearchContext(ctx, owner, projectFilter, "", "")
-			if err != nil || len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
+			if ok, err := a.homeMatchesThreadProject(ctx, owner, projectFilter, origin.threadProject); err != nil || !ok {
 				a.auditSecurityFailure(ctx, owner, "Blocked Home recap: cross-project pivot outside thread scope")
 				return nil, nil, "This conversation is scoped to its current project."
 			}
@@ -1504,6 +1501,10 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			!slices.ContainsFunc(observations, func(o homeObservation) bool { return o.Capability == "agenda" }) {
 			return nil, nil, "Call agenda first to inspect the calendar before proposing Calendar changes."
 		}
+		priorProposal := homeProposalContext{}
+		if c.Use == "revise" {
+			priorProposal = a.homePriorProposalContext(ctx, owner, in.Workflow, proposal)
+		}
 		req := workflowInput{Goal: in.Message, Steps: c.Steps}
 		for i := range req.Steps {
 			step := &req.Steps[i]
@@ -1511,7 +1512,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				a.auditSecurityFailure(ctx, owner, "Blocked Home "+c.Use+": disallowed tool "+step.Tool)
 				return nil, nil, "Choose registered workflow steps."
 			}
-			if problem := homeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise"); problem != "" {
+			if problem := homeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise", priorProposal); problem != "" {
 				a.auditSecurityFailure(ctx, owner, "Blocked Home "+c.Use+" ("+step.Tool+"): "+problem)
 				return nil, nil, problem
 			}
@@ -1587,7 +1588,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			a.auditSecurityFailure(ctx, owner, "Blocked Home run ("+c.Tool+"): read-only user request")
 			return nil, nil, "Only prepare an action when the user explicitly requests it."
 		}
-		if problem := homeValidateStepAction(in.Message, c.Tool, c.Payload, false); problem != "" {
+		if problem := homeValidateStepAction(in.Message, c.Tool, c.Payload, false, homeProposalContext{}); problem != "" {
 			a.auditSecurityFailure(ctx, owner, "Blocked Home run ("+c.Tool+"): "+problem)
 			return nil, nil, problem
 		}
@@ -1616,12 +1617,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		project := strings.TrimSpace(c.Project)
 		if origin.threadProject != "" {
-			if project != "" {
-				scope, err := a.resolveSearchContext(ctx, owner, project, "", "")
-				if err != nil || len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
-					a.auditSecurityFailure(ctx, owner, "Blocked Home remember: cross-project pivot outside thread scope")
-					return nil, nil, "This conversation is scoped to its current project."
-				}
+			if ok, err := a.homeMatchesThreadProject(ctx, owner, project, origin.threadProject); err != nil || !ok {
+				a.auditSecurityFailure(ctx, owner, "Blocked Home remember: cross-project pivot outside thread scope")
+				return nil, nil, "This conversation is scoped to its current project."
 			}
 			project = origin.threadProject
 		} else if scope := *lastContext; project == "" && !scope.Ambiguous && len(scope.Projects) == 1 && scope.Method != "recent_context" {
@@ -1687,12 +1685,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		}
 		var projectID string
 		if origin.threadProject != "" {
-			if strings.TrimSpace(c.Project) != "" {
-				scope, err := a.resolveSearchContext(ctx, owner, c.Project, "", "")
-				if err != nil || len(scope.Projects) != 1 || scope.Projects[0].ID != origin.threadProject {
-					a.auditSecurityFailure(ctx, owner, "Blocked Home forget: cross-project pivot outside thread scope")
-					return nil, nil, "This conversation is scoped to its current project."
-				}
+			if ok, err := a.homeMatchesThreadProject(ctx, owner, c.Project, origin.threadProject); err != nil || !ok {
+				a.auditSecurityFailure(ctx, owner, "Blocked Home forget: cross-project pivot outside thread scope")
+				return nil, nil, "This conversation is scoped to its current project."
 			}
 			projectID = origin.threadProject
 		} else if strings.TrimSpace(c.Project) != "" {
@@ -1818,39 +1813,135 @@ func homeExplicitRepos(message string) []string {
 	return repos
 }
 
-func homeValidateStepAction(message, tool string, p action, allowRevise bool) string {
+func (a *app) homeMatchesThreadProject(ctx context.Context, owner, candidate, threadProject string) (bool, error) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" || threadProject == "" {
+		return true, nil
+	}
+	if strings.EqualFold(candidate, threadProject) {
+		return true, nil
+	}
+	if uuidRE.MatchString(candidate) {
+		return false, nil
+	}
+	scope, err := a.resolveSearchContext(ctx, owner, candidate, "", "")
+	if err != nil {
+		return false, err
+	}
+	if len(scope.Projects) == 1 && scope.Projects[0].ID == threadProject {
+		return true, nil
+	}
+	if len(scope.Projects) == 0 {
+		var matched bool
+		err = a.db.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM entities WHERE owner=$1 AND id=$2::uuid AND (lower(name)=lower($3) OR lower(identifier)=lower($3))
+)`, owner, threadProject, candidate).Scan(&matched)
+		return matched, err
+	}
+	return false, nil
+}
+
+type homeProposalContext struct {
+	hasSend         bool
+	sendRecipients  []string
+	draftRecipients []string
+	attendees       []string
+	githubRepos     []string
+	codingRepos     []string
+}
+
+func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID string, raw json.RawMessage) homeProposalContext {
+	if len(raw) == 0 || string(raw) == "null" {
+		return homeProposalContext{}
+	}
+	var pending struct {
+		NeedsFreshContext bool                `json:"needsFreshContext"`
+		Steps             []workflowStepInput `json:"steps"`
+	}
+	if json.Unmarshal(raw, &pending) != nil {
+		return homeProposalContext{}
+	}
+	if pending.NeedsFreshContext && uuidRE.MatchString(workflowID) {
+		rows, err := a.db.Query(ctx, `SELECT r.tool,r.payload FROM workflows w
+ JOIN runs r ON (r.owner,r.workflow)=(w.owner,w.id)
+ WHERE w.owner=$1 AND w.id=$2 AND w.approved_at IS NULL AND w.cancelled_at IS NULL AND w.expires_at>now()
+ ORDER BY r.workflow_step`, owner, workflowID)
+		if err != nil {
+			return homeProposalContext{}
+		}
+		defer rows.Close()
+		pending.Steps = nil
+		for rows.Next() {
+			var step workflowStepInput
+			if rows.Scan(&step.Tool, &step.Payload) == nil {
+				pending.Steps = append(pending.Steps, step)
+			}
+		}
+	}
+	var out homeProposalContext
+	for _, step := range pending.Steps {
+		switch step.Tool {
+		case "email.send":
+			out.hasSend = true
+			if step.Payload.To != "" && !containsFold(out.sendRecipients, step.Payload.To) {
+				out.sendRecipients = append(out.sendRecipients, step.Payload.To)
+			}
+		case "email.draft":
+			if step.Payload.To != "" && !containsFold(out.draftRecipients, step.Payload.To) {
+				out.draftRecipients = append(out.draftRecipients, step.Payload.To)
+			}
+		case "calendar.create", "calendar.update":
+			for _, att := range step.Payload.Attendees {
+				if att != "" && !containsFold(out.attendees, att) {
+					out.attendees = append(out.attendees, att)
+				}
+			}
+		case "github.issue", "github.issue.update", "github.comment":
+			if step.Payload.Repository != "" && !containsFold(out.githubRepos, step.Payload.Repository) {
+				out.githubRepos = append(out.githubRepos, step.Payload.Repository)
+			}
+		case "coding.run":
+			if step.Payload.Repository != "" && !containsFold(out.codingRepos, step.Payload.Repository) {
+				out.codingRepos = append(out.codingRepos, step.Payload.Repository)
+			}
+		}
+	}
+	return out
+}
+
+func homeValidateStepAction(message, tool string, p action, allowRevise bool, prior homeProposalContext) string {
 	explicitEmails := homeEmailAddrRE.FindAllString(message, -1)
 	explicitRepos := homeExplicitRepos(message)
 	switch tool {
 	case "email.send":
-		if !homeSendIntentRE.MatchString(message) {
+		if !(allowRevise && prior.hasSend) && !homeSendIntentRE.MatchString(message) {
 			return "Only send email when the user explicitly asks to send one."
 		}
-		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) {
+		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.sendRecipients, p.To)) {
 			return "Email recipient must match the destination specified in your request."
 		}
 	case "email.draft":
 		if !allowRevise && !homeEmailIntentRE.MatchString(message) {
 			return "Only draft email when the user asks to write or draft an email."
 		}
-		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) {
+		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.draftRecipients, p.To)) {
 			return "Email recipient must match the destination specified in your request."
 		}
 	case "calendar.create", "calendar.update":
 		for _, att := range p.Attendees {
-			if !containsFold(explicitEmails, att) {
+			if !containsFold(explicitEmails, att) && !(allowRevise && containsFold(prior.attendees, att)) {
 				return "Calendar attendees must be explicitly named in your request."
 			}
 		}
 	case "github.issue", "github.issue.update", "github.comment":
-		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) {
+		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.githubRepos, p.Repository)) {
 			return "GitHub repository must match the repository named in your request."
 		}
 	case "coding.run":
 		if !allowRevise && !homeCodingIntentRE.MatchString(message) {
 			return "Only start a coding run when the user requests coding, review, or triage."
 		}
-		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) {
+		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.codingRepos, p.Repository)) {
 			return "Coding repository must match the repository named in your request."
 		}
 	case "settings.update":
