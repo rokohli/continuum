@@ -155,6 +155,9 @@ test.describe("Live end-to-end browser verification (unmocked)", () => {
       await expect(systemHealth).toBeVisible();
       await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Migrations");
       await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Last verified backup");
+      await page.getByRole("link", { name: "AI and models", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Local models & embeddings" })).toBeVisible();
+      await expect(page.getByText("Ollama endpoint", { exact: true })).toBeVisible();
       await page.getByRole("link", { name: "Advanced", exact: true }).click();
       await page.getByRole("button", { name: "Diagnostics and audit log", exact: true }).click();
       await expect(page.getByRole("list", { name: "Subsystem diagnostics" })).toContainText("Storage");

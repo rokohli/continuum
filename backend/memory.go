@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"math"
 	"net/http"
@@ -579,8 +580,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	model := "demo-hash-v1"
 	vector := demoVector(strings.Join(useful, " "))
 	warning := ""
+	retrievalStatus := "keyword_only"
 	if mode.noVector {
 		model = ""
+		vector = []float32{0}
 	} else if cfg.EmbeddingModel != "" {
 		stage = time.Now()
 		model, err = a.localModelIdentity(ctx, cfg.EmbeddingModel)
@@ -590,11 +593,63 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		metrics.EmbeddingUS = time.Since(stage).Microseconds()
 		if err != nil {
 			model = ""
-			warning = "Local embeddings unavailable. Keyword retrieval continued."
+			vector = []float32{0}
+			switch {
+			case errors.Is(err, errRemoteModelBlocked):
+				retrievalStatus = "degraded_remote_blocked"
+				warning = "Remote embedding models are blocked for private memory. Keyword retrieval continued."
+			case errors.Is(err, errModelMissing):
+				retrievalStatus = "degraded_model_unavailable"
+				warning = fmt.Sprintf("Embedding model %q is unavailable in local Ollama. Keyword retrieval continued.", cfg.EmbeddingModel)
+			default:
+				retrievalStatus = "degraded_unavailable"
+				warning = "Local embeddings unavailable. Keyword retrieval continued."
+			}
+		} else {
+			retrievalStatus = "hybrid"
+			var totalEmbeddable, matched, mismatchedSameModel int
+			var otherModelMismatch, rebuilding bool
+			if statusErr := a.db.QueryRow(ctx, `SELECT
+ count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
+ count(e.source) FILTER(WHERE e.dimensions=$3 AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
+ count(e.source) FILTER(WHERE e.dimensions<>$3 AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
+ EXISTS(SELECT 1 FROM embeddings old WHERE old.owner=$1 AND old.model<>$2 AND old.dimensions<>$3),
+ EXISTS(SELECT 1 FROM jobs j WHERE j.owner=$1 AND j.kind='embed' AND j.active)
+ FROM sources s
+ LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$2)
+ WHERE s.owner=$1 AND NOT s.suppressed`, owner, model, len(vector)).
+				Scan(&totalEmbeddable, &matched, &mismatchedSameModel, &otherModelMismatch, &rebuilding); statusErr == nil {
+				switch {
+				case mismatchedSameModel > 0:
+					retrievalStatus = "degraded_dimension_mismatch"
+					warning = fmt.Sprintf("Stored embeddings use a different dimension than %s (%d dims). Keyword retrieval continued until reindex finishes.", cfg.EmbeddingModel, len(vector))
+				case totalEmbeddable > 0 && matched < totalEmbeddable:
+					if rebuilding {
+						retrievalStatus = "rebuilding"
+						if otherModelMismatch {
+							warning = fmt.Sprintf("Embeddings are rebuilding for %d-dim %s (%d/%d sources indexed); keyword retrieval covers unindexed sources without mixing prior dimensions.", len(vector), cfg.EmbeddingModel, matched, totalEmbeddable)
+						} else {
+							warning = fmt.Sprintf("Embeddings are rebuilding (%d/%d sources indexed). Keyword retrieval remains active.", matched, totalEmbeddable)
+						}
+					} else if matched == 0 {
+						if otherModelMismatch {
+							retrievalStatus = "degraded_dimension_mismatch"
+							warning = fmt.Sprintf("Stored embeddings use a different dimension than %s (%d dims). Keyword retrieval continued until reindex finishes.", cfg.EmbeddingModel, len(vector))
+						} else {
+							retrievalStatus = "degraded_not_indexed"
+							warning = "Local embeddings are not built yet for the active model. Keyword retrieval continued."
+						}
+					} else {
+						retrievalStatus = "partial"
+						warning = fmt.Sprintf("Local embeddings cover %d of %d sources. Keyword retrieval covers the rest.", matched, totalEmbeddable)
+					}
+				}
+			}
 		}
 	}
 	if len(useful) == 0 && model == "demo-hash-v1" {
 		model = ""
+		vector = []float32{0}
 	}
 	from, to := p.From, p.To
 	if from == nil && to == nil && (sixMonths || strings.Contains(question, "yesterday") || strings.Contains(question, "last week") || strings.Contains(question, "last month") || strings.Contains(question, "today")) {
@@ -818,15 +873,19 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 			}
 		}
 	}
+	if fallbackReason == "" && (strings.HasPrefix(retrievalStatus, "degraded_") || retrievalStatus == "rebuilding") {
+		fallbackReason = retrievalStatus
+	}
 	encode(w, 200, struct {
 		searchEvidence
-		Results        []searchResult    `json:"results"`
-		Context        searchContext     `json:"context"`
-		Warning        string            `json:"warning"`
-		FallbackReason string            `json:"fallback_reason,omitempty"`
-		Diagnostics    *searchMetrics    `json:"diagnostics,omitempty"`
-		Disclosure     *memoryDisclosure `json:"cloudDisclosure,omitempty"`
-	}{assessment, results, scope, warning, fallbackReason, diagnostics, disclosure})
+		Results         []searchResult    `json:"results"`
+		Context         searchContext     `json:"context"`
+		Warning         string            `json:"warning"`
+		FallbackReason  string            `json:"fallback_reason,omitempty"`
+		RetrievalStatus string            `json:"retrieval_status,omitempty"`
+		Diagnostics     *searchMetrics    `json:"diagnostics,omitempty"`
+		Disclosure      *memoryDisclosure `json:"cloudDisclosure,omitempty"`
+	}{assessment, results, scope, warning, fallbackReason, retrievalStatus, diagnostics, disclosure})
 }
 
 func requestedFactTypes(question string) []string {
