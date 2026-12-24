@@ -1,8 +1,8 @@
-.PHONY: init dev stop test coding-image browser-mcp verify-smoke
+.PHONY: init dev stop test coding-image browser-mcp verify-smoke backup backup-drill
 init:
-	@mkdir -p .continuum/coding/registry .continuum/verification
+	@mkdir -p .continuum/coding/registry .continuum/verification .continuum/backups
 	@chmod 700 .continuum .continuum/coding .continuum/verification
-	@chmod 755 .continuum/coding/registry
+	@chmod 755 .continuum/coding/registry .continuum/backups
 	@./init-env.sh
 
 dev: init
@@ -26,3 +26,9 @@ browser-mcp:
 
 verify-smoke:
 	./scripts/verify_live.sh
+
+backup:
+	python3 scripts/backup_ops.py backup
+
+backup-drill:
+	python3 scripts/backup_ops.py drill

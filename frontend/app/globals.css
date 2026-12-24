@@ -126,9 +126,9 @@ small { font-size:.82rem; color:var(--dim); }
 .pill>span:empty { height:5px; width:5px; border-radius:99px; background:currentColor; }
 .pill.demo-pill,.state-suggested,.state-approval,.state-observed { background:var(--accent); color:var(--accent-ink); }
 .state-open,.state-executing,.state-in_progress,.state-queued { background:var(--blue); color:var(--blue-ink); }
-.state-verified,.state-connected,.state-completed { background:var(--green); color:var(--green-ink); }
-.state-waiting,.state-awaiting_review,.state-uncertain,.state-expired { background:var(--amber); color:var(--amber-ink); }
-.state-blocked,.state-failed,.state-rejected { background:var(--red); color:var(--red-ink); }
+.state-verified,.state-connected,.state-completed,.state-ok { background:var(--green); color:var(--green-ink); }
+.state-waiting,.state-awaiting_review,.state-uncertain,.state-expired,.state-warning { background:var(--amber); color:var(--amber-ink); }
+.state-blocked,.state-failed,.state-rejected,.state-error { background:var(--red); color:var(--red-ink); }
 .empty { display:grid; justify-items:center; text-align:center; gap:7px; padding:36px 17px; }
 .empty-icon { display:grid; place-items:center; background:var(--neutral); color:var(--dim); width:46px; height:46px; border-radius:12px; margin-bottom:4px; }
 .empty p,.muted { color:var(--muted); }

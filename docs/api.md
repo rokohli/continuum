@@ -53,7 +53,7 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/POST /api/workflows, GET /api/workflows/focus, GET /api/workflows/{id} | List workflows, create multi-step or project-review plans, inspect focused active approval, or read workflow detail |
 | POST /api/workflows/{id}/approve, /reject, /cancel, /retry, /reconcile | Approve, reject, cancel, retry, or check uncertain receipts with exact `hash` and `version` |
 | GET/PATCH /api/settings, PUT /api/settings/approval | Preferences (`timezone`, `inference`, `model`, `embeddingModel`, `retentionDays`, `syncMinutes`, `dailyCents`, `codingProvider`, `codingMinutes`, `weekdayHours`) and three-tier `approvalPolicy` (`ask`, `local`, `full`) |
-| GET /api/audit, GET /api/diagnostics, GET /api/coding | Audit log, model/job diagnostics, and coding runner registry/provider status |
+| GET /api/audit, GET /api/diagnostics, GET /api/diagnostics/bundle, GET /api/coding | Audit log, subsystem health (`migrations`, `sync`, `queues`, `runner`, `models`, `storage`, `backup` with `ok`/`warning`/`error`), secret-redacted diagnostic bundle download, and coding runner registry/provider status |
 
 Send `thread` with the thread ID in a Home turn. Use `"new"` to start a separate thread and optionally supply a `project` ID to scope it and a `title`. Home derives a title from the first question when one is omitted. If `thread` is omitted, Home continues the latest thread or creates the first one. Completed turn responses include the thread and `turnId`. Use a prior `turnId` as `replyTo` within the same thread. A hosted preview's continuation is bound to the same thread selection and resolved thread.
 

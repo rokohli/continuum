@@ -150,6 +150,25 @@ test.describe("Live end-to-end browser verification (unmocked)", () => {
 
       // 5. Coding agent shared-memory grant issue and revoke lifecycle.
       await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.getByRole("link", { name: "General", exact: true }).click();
+      const systemHealth = page.getByRole("region", { name: "System health" });
+      await expect(systemHealth).toBeVisible();
+      await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Migrations");
+      await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Last verified backup");
+      await page.getByRole("link", { name: "Advanced", exact: true }).click();
+      await page.getByRole("button", { name: "Diagnostics and audit log", exact: true }).click();
+      await expect(page.getByRole("list", { name: "Subsystem diagnostics" })).toContainText("Storage");
+      const [bundleDownload] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByRole("button", { name: "Download diagnostic bundle", exact: true }).click(),
+      ]);
+      expect(bundleDownload.suggestedFilename()).toMatch(/^continuum-diagnostics-.*\.json$/);
+      const bundleRes = await page.request.get("/api/diagnostics/bundle");
+      expect(bundleRes.status()).toBe(200);
+      const bundleJson = (await bundleRes.json()) as { subsystems?: { id: string }[]; redactions?: string[] };
+      expect(bundleJson.subsystems?.length).toBe(7);
+      expect(bundleJson.redactions?.length).toBeGreaterThan(0);
+
       await page.getByRole("link", { name: "Sources", exact: true }).click();
       await page.getByRole("button", { name: "Manage coding agents", exact: true }).click();
       await page.getByText("Manual & project-scoped tokens", { exact: true }).click();

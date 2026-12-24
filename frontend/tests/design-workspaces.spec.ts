@@ -541,3 +541,65 @@ test("Knowledge capture distinguishes provenance, promotes thread turns, and con
   await expect(page.getByText("Forgot: “Atlas freeze starts Dec 20.”.",{exact:true})).toBeVisible();
   expect(forgotten).toBeTruthy();
 });
+
+test("Settings System health distinguishes warnings from errors and downloads redacted diagnostic bundle",async ({page})=>{
+  let bundleHits=0;
+  await page.route("**/api/**",route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"owner-diag",email:"owner@example.test"}});
+    if(url.pathname==="/api/settings")return route.fulfill({json:{timezone:"America/Los_Angeles",inference:"ollama",model:"",embeddingModel:"",retentionDays:365,syncMinutes:20,dailyCents:100,codingProvider:"codex",codingMinutes:10,approvalPolicy:"ask"}});
+    if(url.pathname==="/api/connections")return route.fulfill({json:[{id:"c1",provider:"github",account:"rokohli",scopes:"repo",status:"connected",error:"reconnect required",needs_reconnect:true,config:{}}]});
+    if(url.pathname==="/api/diagnostics"){
+      return route.fulfill({json:{
+        status:"error",
+        revision:"rev123",
+        schema:"031.sql",
+        models:{requests:4,tokens:1200,reservedCents:0,failures:1,averageLatencyMs:420},
+        jobs:[{kind:"sync",attempts:2,active:false,error:"oauth [REDACTED_TOKEN]",provider:"github",created_at:"2026-12-23T01:00:00Z"}],
+        subsystems:[
+          {id:"migrations",name:"Migrations",status:"ok",summary:"Schema 031.sql (31/31 applied)"},
+          {id:"sync",name:"Sync age",status:"error",summary:"1 connected source(s) blocked or require reconnect"},
+          {id:"queues",name:"Queues",status:"error",summary:"1 failed jobs require attention"},
+          {id:"runner",name:"Runner registry",status:"warning",summary:"Runner heartbeat stale (240s ago)"},
+          {id:"models",name:"Model readiness",status:"warning",summary:"1 failures in 4 requests today",detail:"4 reqs · 1200 tokens · 420 ms avg"},
+          {id:"storage",name:"Storage",status:"ok",summary:"DB 12.4 MiB · 40 active sources"},
+          {id:"backup",name:"Last verified backup",status:"warning",summary:"Last verified backup is 18 days old"},
+        ],
+      }});
+    }
+    if(url.pathname==="/api/diagnostics/bundle"){
+      bundleHits++;
+      return route.fulfill({json:{
+        generated_at:"2026-12-24T04:00:00Z",
+        status:"error",
+        redactions:["credentials","oauth_tokens","bearer_tokens"],
+        audit:[{id:1,event:"Rotated token [REDACTED_TOKEN]",created_at:"2026-12-23T01:00:00Z"}],
+      }});
+    }
+    if(url.pathname==="/api/audit")return route.fulfill({json:[{id:1,event:"Signed in",created_at:"2026-12-23T01:00:00Z"}]});
+    if(url.pathname==="/api/proactive/settings")return route.fulfill({json:{enabled:false,sources:[],confidence:70,cadenceMinutes:60,prepare:false,personalize:false}});
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:[]});
+  });
+
+  await page.goto("/?view=settings#models-privacy");
+  const health=page.getByRole("region",{name:"System health"});
+  await expect(health).toBeVisible();
+  await expect(health.locator(".state-error").first()).toContainText("Error");
+  const subsystemList=health.getByRole("list",{name:"Subsystem health"});
+  await expect(subsystemList).toContainText("Migrations");
+  await expect(subsystemList).toContainText("1 connected source(s) blocked or require reconnect");
+  await expect(subsystemList).toContainText("Runner heartbeat stale (240s ago)");
+  await expect(subsystemList.locator(".state-ok")).toHaveCount(2);
+  await expect(subsystemList.locator(".state-warning")).toHaveCount(3);
+  await expect(subsystemList.locator(".state-error")).toHaveCount(2);
+
+  await page.getByRole("link",{name:"Advanced",exact:true}).click();
+  await page.getByRole("button",{name:"Diagnostics and audit log",exact:true}).click();
+  await expect(page.getByRole("list",{name:"Subsystem diagnostics"})).toContainText("Last verified backup is 18 days old");
+  const [download]=await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button",{name:"Download diagnostic bundle",exact:true}).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^continuum-diagnostics-.*\.json$/);
+  expect(bundleHits).toBe(1);
+});

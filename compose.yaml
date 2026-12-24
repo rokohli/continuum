@@ -22,8 +22,10 @@ services:
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
       CODING_REGISTRY: /coding-registry/status.json
+      CONTINUUM_BACKUP_STATUS: /backups/latest.json
     volumes:
       - ./.continuum/coding/registry:/coding-registry:ro
+      - ./.continuum/backups:/backups:ro
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:
