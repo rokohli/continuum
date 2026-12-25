@@ -448,7 +448,9 @@ test("targets explicit parallel steps on reconcile and renders exhausted-recover
   const review = page.getByRole("article", { name: "Action review" });
   const graph = review.getByRole("list", { name: "Dependency graph" });
 
-  // Both parallel steps are checkable; explicitly target step 2 from the Dependency graph list.
+  // Both parallel steps are checkable; explicitly target step 2 from the Dependency graph list without duplicate footer button.
+  await expect(review).toContainText("2 coding runs still need to be checked.");
+  await expect(review.getByRole("button", { name: "Check coding result", exact: true })).toHaveCount(0);
   const step1Check = graph.getByRole("button", { name: "Check coding result for step 1" });
   const step2Check = graph.getByRole("button", { name: "Check coding result for step 2" });
   await expect(step1Check).toBeVisible();
@@ -457,6 +459,7 @@ test("targets explicit parallel steps on reconcile and renders exhausted-recover
 
   // Now only Step 1 remains uncertain and it has exhausted all 2 recovery checks while Steps 2-3 are observed.
   await expect(review).toContainText("Step 2 reconciled explicitly");
+  await expect(review).toContainText("2 of 3 reports ready.");
   await expect(review.getByText("still needs to be checked", { exact: false })).toHaveCount(0);
   await expect(review).toContainText("Automatic recovery checks exhausted (2 of 2 used)");
   await expect(graph.getByRole("listitem").nth(0)).toContainText("Recovery checks exhausted (2 of 2 used)");

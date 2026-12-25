@@ -550,8 +550,10 @@ func TestCodingDAGReconcileSkipsExhaustedSteps(t *testing.T) {
 	workStep(d.Steps[2].ID, `{"status":"observed","result":{"summary":"Follow-up ok","provider":"codex","model":"fixture-codex","base":"`+base+`"}}`)
 	load(prop.ID, "waiting", "uncertain", "observed", "observed")
 
-	// Negative step parameter is rejected with 400.
+	// Negative or out-of-range step parameter is rejected with 400, and step targeting on cancel is rejected with 400.
 	user.call("POST", "workflows/"+prop.ID+"/reconcile", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": -1}, 400, nil)
+	user.call("POST", "workflows/"+prop.ID+"/reconcile", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": 99}, 400, nil)
+	user.call("POST", "workflows/"+prop.ID+"/cancel", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": 1}, 400, nil)
 
 	// Cancelling a workflow whose remaining uncertain step has exhausted recovery (and cannot be checked after cancel)
 	// transitions out of waiting to cancelled instead of wedging in waiting.
@@ -650,6 +652,17 @@ func TestWorkflowStatusCancelledWithUncertainRecovery(t *testing.T) {
 	user.call("GET", "workflows/"+calWFID, nil, 200, &detail)
 	if detail.State != "waiting" {
 		t.Fatalf("expected waiting with 1 retry remaining after cancel, got %q", detail.State)
+	}
+	// Disconnecting the provider connection while cancelled transitions out of waiting to cancelled instead of wedging.
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET status='disconnected' WHERE owner=$1 AND id=$2`, user.owner, connID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("GET", "workflows/"+calWFID, nil, 200, &detail)
+	if detail.State != "cancelled" {
+		t.Fatalf("expected cancelled when provider connection is disconnected after cancel, got %q", detail.State)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET status='connected' WHERE owner=$1 AND id=$2`, user.owner, connID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := a.db.Exec(ctx, `UPDATE runs SET workflow_retries=2 WHERE owner=$1 AND workflow=$2`, user.owner, calWFID); err != nil {
 		t.Fatal(err)

@@ -17,7 +17,7 @@ const workflowReviewUnavailable = `(s.state='awaiting_approval' AND EXISTS(SELEC
  AND NOT EXISTS(SELECT 1 FROM proactive_suggestions prior WHERE (prior.owner,prior.task)=(cur.owner,cur.task)
  AND (prior.dismissed_at IS NOT NULL OR prior.snoozed_until>now()))))`
 
-const workflowCancelledProviderCheck = `(r.reviewed_account<>'' AND coalesce(c.provider IN('gmail','calendar','github'),false)
+const workflowCancelledProviderCheck = `(r.reviewed_account<>'' AND c.status='connected' AND coalesce(c.provider IN('gmail','calendar','github'),false)
  AND (c.provider<>'github' OR r.payload ?& ARRAY['repositoryId','repositoryOwnerId']))`
 
 func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +69,8 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) {
 		return
 	}
-	if input.Step < 0 {
+	decision := r.PathValue("decision")
+	if input.Step < 0 || (input.Step > 0 && decision != "retry" && decision != "reconcile") {
 		fail(w, 400, "Invalid workflow step")
 		return
 	}
@@ -90,9 +91,9 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	var planHash, approvedHash, completion string
 	var cancelled, expired bool
-	var version int
-	err = tx.QueryRow(ctx, `SELECT plan_hash,approved_hash,cancelled_at IS NOT NULL,expires_at<=now(),version,completion
- FROM workflows WHERE owner=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&planHash, &approvedHash, &cancelled, &expired, &version, &completion)
+	var version, stepCount int
+	err = tx.QueryRow(ctx, `SELECT plan_hash,approved_hash,cancelled_at IS NOT NULL,expires_at<=now(),version,completion,step_count
+ FROM workflows WHERE owner=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&planHash, &approvedHash, &cancelled, &expired, &version, &completion, &stepCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Workflow not found")
 		return
@@ -101,7 +102,10 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	decision := r.PathValue("decision")
+	if input.Step > stepCount {
+		fail(w, 400, "Invalid workflow step")
+		return
+	}
 	if (cancelled && decision != "reconcile") || input.Version != version || input.Hash != planHash {
 		fail(w, 409, "Workflow changed or was cancelled")
 		return

@@ -3,7 +3,7 @@ CREATE OR REPLACE VIEW workflow_status AS
  CASE
  WHEN w.cancelled_at IS NOT NULL AND bool_or(
   r.state='uncertain' AND r.workflow_retries<2
-  AND r.reviewed_account<>'' AND coalesce(c.provider IN('gmail','calendar','github'),false)
+  AND r.reviewed_account<>'' AND c.status='connected' AND coalesce(c.provider IN('gmail','calendar','github'),false)
   AND (c.provider<>'github' OR r.payload ?& ARRAY['repositoryId','repositoryOwnerId'])
  ) THEN 'waiting'
  WHEN w.cancelled_at IS NOT NULL AND bool_or(r.state='executing' OR

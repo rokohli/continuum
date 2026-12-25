@@ -58,7 +58,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
   const uncertain=checkableUncertain[0];
   const uncheckableUncertain=review?.steps.filter(step=>step.state==="uncertain"&&!canReconcile(step))??[];
   const exhaustedUncertain=uncheckableUncertain.filter(step=>(step.workflow_retries??0)>=2);
-  const verifiedCount=review?.steps.filter(step=>step.state==="verified").length??0;
+  const verifiedCount=review?.steps.filter(step=>step.state===(codingReview?"observed":"verified")).length??0;
   function selectTask(value:string) { setTask(value);setSource("");setMatches([]);setError(""); }
   function addStep() { setSteps([...steps,{key:nextKey,tool:codingEditor?"coding.run":"file.create",dependsOn:codingEditor&&dagMode?[]:undefined}]);setNextKey(nextKey+1); }
   async function request<T>(apiPath:string,method="GET",body?:unknown) {
@@ -137,7 +137,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
   return <section className="stack">
     {id&&details.isPending&&<p role="status">Loading proposal…</p>}
     {error&&<p role="alert" className="form-error">{error}</p>}
-    {/^(?:Connect |Authorize |Select the (?:calendar|repository))/.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
+    {/^(?:Connect |Authorize |Select the (?:calendar|repository))|originally reviewed account/i.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
     {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
     {review&&<ActionReview standalone={standalone} title={review.goal} state={review.state} version={review.version} steps={review.steps.map(step=>step.tool==="coding.run"&&step.state==="cancelled"?{...step,state:runState(step)}:step)}
       expires={review.expires_at} unavailable={review.unavailable} chat={chat}
@@ -169,9 +169,12 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
           </ul>
         </div>}
         {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
-        {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
-          {label(uncertain.tool)} still needs to be checked.</p>}
-        {!uncertain&&uncheckableUncertain.length>0&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
+        {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} {codingReview?"reports ready":"changes verified"}. </>}
+          {codingReview&&review.dag&&checkableUncertain.length>1?`${checkableUncertain.length} coding runs still need to be checked.`:`${label(uncertain.tool)} still needs to be checked.`}</p>}
+        {uncertain&&exhaustedUncertain.length>0&&<p>{exhaustedUncertain.length===1
+          ?`Step ${exhaustedUncertain[0].workflow_step} exhausted automatic recovery checks (2 of 2 used).`
+          :`${exhaustedUncertain.length} steps exhausted automatic recovery checks (2 of 2 used).`}</p>}
+        {!uncertain&&uncheckableUncertain.length>0&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} {codingReview?"reports ready":"changes verified"}. </>}
           {exhaustedUncertain.length>0
             ?(codingReview
               ?(review.cancelled_at
@@ -207,7 +210,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         </>}
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
-        {review.state==="waiting"&&uncertain&&canReconcile(uncertain)&&
+        {review.state==="waiting"&&uncertain&&canReconcile(uncertain)&&!(codingReview&&review.dag&&checkableUncertain.length>1)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile",uncertain.workflow_step)}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
         {!review.cancelled_at&&["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
