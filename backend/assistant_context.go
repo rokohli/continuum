@@ -436,8 +436,8 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 		return reply, nil
 	}
 	selected, question := "", name
-	if uuidRE.MatchString(name) {
-		selected, question = strings.ToLower(name), ""
+	if trimmed := strings.TrimSpace(name); uuidRE.MatchString(trimmed) {
+		selected, question = strings.ToLower(trimmed), ""
 	}
 	scope, err := a.resolveSearchContext(ctx, owner, question, selected, "")
 	if err != nil {

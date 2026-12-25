@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"maps"
 	"math/big"
 	"net/http"
@@ -1494,6 +1495,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return nil, nil, "Propose between one and six registered workflow steps."
 		}
 		hasProposal := len(proposal) != 0 && string(proposal) != "null"
+		if c.Use == "revise" && !hasProposal {
+			return nil, nil, "There is no unapproved workflow to revise."
+		}
 		if !homeAllowsWriteCapability(c.Use, in.Message, hasProposal, c.Steps, len(observations) > 0) {
 			a.auditSecurityFailure(ctx, owner, "Blocked Home "+c.Use+": read-only user request")
 			return nil, nil, "Only prepare or revise actions when the user requests a change."
@@ -1543,9 +1547,6 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			}
 		}
 		if c.Use == "revise" {
-			if !hasProposal {
-				return nil, nil, "There is no unapproved workflow to revise."
-			}
 			req.Replaces = in.Workflow
 		}
 		for _, id := range c.Sources {
@@ -1762,7 +1763,7 @@ var homeSettingsIntentRE = regexp.MustCompile(`(?i)\b(settings?|preferences?|tim
 var homeEmailAddrRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 var homeRepoTokenRE = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:#[0-9]+)?\b`)
 var homeURLTokenRE = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
-var homeGitHubHostPathRE = regexp.MustCompile(`(?i)\b(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\]]*)?`)
+var homeGitHubHostPathRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\]]*)?`)
 
 var homeReadOnlyQueryRE = regexp.MustCompile(`(?i)^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:summarize|explain|read|check|list|find|show|tell|what|which|when|where|who|how|did|do|does|have|has|is|are|was|were)\b`)
 
@@ -1801,6 +1802,20 @@ func homeAllowsWriteCapability(use, message string, hasProposal bool, steps []wo
 	return true
 }
 
+func homeGitHubNonRepoRoute(segment string) bool {
+	switch strings.ToLower(segment) {
+	case "about", "account", "advisories", "apps", "blog", "codespaces", "collections",
+		"contact", "copilot", "customer-stories", "dashboard", "edu", "enterprise",
+		"enterprises", "events", "explore", "features", "gist", "gists", "issues",
+		"join", "login", "logout", "marketplace", "new", "notifications", "organizations",
+		"orgs", "password_reset", "pricing", "pulls", "readme", "resources", "search",
+		"security", "sessions", "settings", "signup", "site", "solutions", "sponsors",
+		"support", "team", "topics", "trending", "users", "watching":
+		return true
+	}
+	return false
+}
+
 func homeExplicitRepos(message string) []string {
 	var repos []string
 	addRepo := func(slug string) {
@@ -1813,8 +1828,17 @@ func homeExplicitRepos(message string) []string {
 		trimmed := strings.TrimRight(raw, ".,;:!?)'\"]")
 		if u, err := url.Parse(trimmed); err == nil {
 			host := strings.ToLower(u.Hostname())
-			if host == "github.com" || host == "www.github.com" {
-				parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+			parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+			switch host {
+			case "github.com", "www.github.com":
+				if len(parts) >= 2 && parts[0] != "" && parts[1] != "" && !homeGitHubNonRepoRoute(parts[0]) {
+					addRepo(parts[0] + "/" + parts[1])
+				}
+			case "api.github.com":
+				if len(parts) >= 3 && strings.EqualFold(parts[0], "repos") && parts[1] != "" && parts[2] != "" {
+					addRepo(parts[1] + "/" + parts[2])
+				}
+			case "raw.githubusercontent.com":
 				if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
 					addRepo(parts[0] + "/" + parts[1])
 				}
@@ -1823,20 +1847,25 @@ func homeExplicitRepos(message string) []string {
 		return " "
 	})
 	stripped = homeGitHubHostPathRE.ReplaceAllStringFunc(stripped, func(raw string) string {
-		if m := homeGitHubHostPathRE.FindStringSubmatch(strings.TrimRight(raw, ".,;:!?)'\"]")); len(m) == 3 {
+		if m := homeGitHubHostPathRE.FindStringSubmatch(strings.TrimRight(raw, ".,;:!?)'\"]")); len(m) == 3 && !homeGitHubNonRepoRoute(m[1]) {
 			addRepo(m[1] + "/" + m[2])
 		}
 		return " "
 	})
-	for _, m := range homeRepoTokenRE.FindAllStringSubmatch(stripped, -1) {
-		slug := strings.ToLower(m[1])
+	for _, idx := range homeRepoTokenRE.FindAllStringSubmatchIndex(stripped, -1) {
+		start, end := idx[0], idx[1]
+		if (start > 0 && stripped[start-1] == '/') || (end < len(stripped) && stripped[end] == '/') {
+			continue
+		}
+		slug := strings.ToLower(stripped[idx[2]:idx[3]])
+		if owner, _, ok := strings.Cut(slug, "/"); !ok || strings.Contains(owner, ".") {
+			continue
+		}
 		switch strings.ToLower(slug[max(0, strings.LastIndexByte(slug, '.')):]) {
 		case ".md", ".markdown", ".txt", ".json", ".csv", ".log", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".yaml", ".yml":
 			continue
 		}
-		if validRepo(slug) && !slices.Contains(repos, slug) {
-			repos = append(repos, slug)
-		}
+		addRepo(slug)
 	}
 	return repos
 }
@@ -1852,6 +1881,15 @@ func (a *app) homeMatchesThreadProject(ctx context.Context, owner, candidate, th
 	if uuidRE.MatchString(candidate) {
 		return false, nil
 	}
+	var matched bool
+	if err := a.db.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM entities WHERE owner=$1 AND id=$2::uuid AND (lower(name)=lower($3) OR lower(identifier)=lower($3))
+)`, owner, threadProject, candidate).Scan(&matched); err != nil {
+		return false, err
+	}
+	if matched {
+		return true, nil
+	}
 	scope, err := a.resolveSearchContext(ctx, owner, candidate, "", "")
 	if err != nil {
 		return false, err
@@ -1859,18 +1897,13 @@ func (a *app) homeMatchesThreadProject(ctx context.Context, owner, candidate, th
 	if len(scope.Projects) == 1 && scope.Projects[0].ID == threadProject {
 		return true, nil
 	}
-	if len(scope.Projects) == 0 {
-		var matched bool
-		err = a.db.QueryRow(ctx, `SELECT EXISTS(
- SELECT 1 FROM entities WHERE owner=$1 AND id=$2::uuid AND (lower(name)=lower($3) OR lower(identifier)=lower($3))
-)`, owner, threadProject, candidate).Scan(&matched)
-		return matched, err
-	}
 	return false, nil
 }
 
 type homeProposalContext struct {
 	hasSend         bool
+	hasDraft        bool
+	hasCoding       bool
 	sendRecipients  []string
 	draftRecipients []string
 	attendees       []string
@@ -1886,7 +1919,8 @@ func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID st
 		NeedsFreshContext bool                `json:"needsFreshContext"`
 		Steps             []workflowStepInput `json:"steps"`
 	}
-	if json.Unmarshal(raw, &pending) != nil {
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		slog.Warn("home prior proposal decode failed", "workflow", workflowID, "error", err)
 		return homeProposalContext{}
 	}
 	if pending.NeedsFreshContext && uuidRE.MatchString(workflowID) {
@@ -1895,15 +1929,22 @@ func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID st
  WHERE w.owner=$1 AND w.id=$2 AND w.approved_at IS NULL AND w.cancelled_at IS NULL AND w.expires_at>now()
  ORDER BY r.workflow_step`, owner, workflowID)
 		if err != nil {
+			slog.Warn("home prior proposal lookup failed", "workflow", workflowID, "error", err)
 			return homeProposalContext{}
 		}
 		defer rows.Close()
 		pending.Steps = nil
 		for rows.Next() {
 			var step workflowStepInput
-			if rows.Scan(&step.Tool, &step.Payload) == nil {
-				pending.Steps = append(pending.Steps, step)
+			if err := rows.Scan(&step.Tool, &step.Payload); err != nil {
+				slog.Warn("home prior proposal scan failed", "workflow", workflowID, "error", err)
+				return homeProposalContext{}
 			}
+			pending.Steps = append(pending.Steps, step)
+		}
+		if err := rows.Err(); err != nil {
+			slog.Warn("home prior proposal rows failed", "workflow", workflowID, "error", err)
+			return homeProposalContext{}
 		}
 	}
 	var out homeProposalContext
@@ -1915,6 +1956,7 @@ func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID st
 				out.sendRecipients = append(out.sendRecipients, step.Payload.To)
 			}
 		case "email.draft":
+			out.hasDraft = true
 			if step.Payload.To != "" && !containsFold(out.draftRecipients, step.Payload.To) {
 				out.draftRecipients = append(out.draftRecipients, step.Payload.To)
 			}
@@ -1929,6 +1971,7 @@ func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID st
 				out.githubRepos = append(out.githubRepos, step.Payload.Repository)
 			}
 		case "coding.run":
+			out.hasCoding = true
 			if step.Payload.Repository != "" && !containsFold(out.codingRepos, step.Payload.Repository) {
 				out.codingRepos = append(out.codingRepos, step.Payload.Repository)
 			}
@@ -1949,7 +1992,7 @@ func homeValidateStepAction(message, tool string, p action, allowRevise bool, pr
 			return "Email recipient must match the destination specified in your request."
 		}
 	case "email.draft":
-		if !allowRevise && !homeEmailIntentRE.MatchString(message) {
+		if !(allowRevise && prior.hasDraft) && !homeEmailIntentRE.MatchString(message) {
 			return "Only draft email when the user asks to write or draft an email."
 		}
 		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.draftRecipients, p.To)) {
@@ -1966,7 +2009,7 @@ func homeValidateStepAction(message, tool string, p action, allowRevise bool, pr
 			return "GitHub repository must match the repository named in your request."
 		}
 	case "coding.run":
-		if !allowRevise && !homeCodingIntentRE.MatchString(message) {
+		if !(allowRevise && prior.hasCoding) && !homeCodingIntentRE.MatchString(message) {
 			return "Only start a coding run when the user requests coding, review, or triage."
 		}
 		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.codingRepos, p.Repository)) {
