@@ -945,7 +945,7 @@ func enqueueEmbedJobsTx(ctx context.Context, tx pgx.Tx, owner string) error {
      OR (c.provider NOT IN ('files','chatgpt','claude','continuum','codex','claude-code','cursor','grok','antigravity') AND c.status='connected')
    )
  ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
- SET available_at=now(), attempts=0, error=''`, owner, filesOwner(owner))
+ SET available_at=now(), lease_token=NULL, lease_until=NULL, attempts=0, error=''`, owner, filesOwner(owner))
 	return err
 }
 

@@ -424,6 +424,75 @@ func TestRebuildEmbeddingsMultiBatchPagination(t *testing.T) {
 	}
 }
 
+func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	ctx := t.Context()
+	t.Setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+	var connID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,status) VALUES($1,'gmail','connected') RETURNING id`, owner.owner).Scan(&connID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := a.db.Exec(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,$3,'mail',$4,$5,'',now(),'{}',$6)`,
+			owner.owner, connID, fmt.Sprintf("r-%d", i), fmt.Sprintf("Source %d", i), fmt.Sprintf("Body content %d", i), fmt.Sprintf("h-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[
+				{"name":"embed-a:latest","digest":"1111111111111111111111111111111111111111","capabilities":["embedding"],"details":{"embedding_length":4}},
+				{"name":"embed-b:latest","digest":"2222222222222222222222222222222222222222","capabilities":["embedding"],"details":{"embedding_length":4}}
+			]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/embed":
+			return respond(200, `{"embeddings":[[0.5,0.5,0.5,0.5]]}`), nil
+		default:
+			return respond(404, `{}`), nil
+		}
+	})
+
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "embed-a"}, 200, nil)
+
+	// Claim the embed job as an in-flight worker and run embedConnection for embed-a.
+	var j job
+	j.owner, j.kind, j.target, j.attempt = owner.owner, "embed", connID, 1
+	if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute',attempts=1
+ WHERE owner=$1 AND kind='embed' AND target=$2 AND active RETURNING id,lease_token`, owner.owner, connID).Scan(&j.id, &j.lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.embedConnection(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+
+	// While the worker is finishing, the user switches to embed-b.
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "embed-b"}, 200, nil)
+
+	// The stale worker finishes and calls finishJob with its old lease token; it must not deactivate the new reindex request.
+	if err := a.finishJob(ctx, j, nil); err != nil {
+		t.Fatal(err)
+	}
+	var active bool
+	if err := a.db.QueryRow(ctx, `SELECT active FROM jobs WHERE id=$1`, j.id).Scan(&active); err != nil || !active {
+		t.Fatalf("expected embed job to remain active after stale worker finishJob: active=%v err=%v", active, err)
+	}
+
+	// Next worker pass picks up the invalidated job and indexes all sources with embed-b.
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var indexedB int
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM embeddings WHERE owner=$1 AND model='ollama:embed-b:latest@2222222222222222222222222222222222222222'`, owner.owner).Scan(&indexedB); err != nil || indexedB != 3 {
+		t.Fatalf("expected 3 embeddings for embed-b after reindex pass, got %d (%v)", indexedB, err)
+	}
+}
+
 func TestLocalModelAndEmbeddingLifecycleLive(t *testing.T) {
 	base := strings.TrimSpace(os.Getenv("P212_BENCH_OLLAMA"))
 	if base == "" {
