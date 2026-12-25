@@ -1758,12 +1758,16 @@ var homeCodingActionVerbRE = regexp.MustCompile(`(?i)\b(review|triage|debug|audi
 var homeReviseIntentRE = regexp.MustCompile(`(?i)\b(actually|instead|leave|keep|switch|revise|replace|omit|drop|shorter|longer|earlier|later|extend|shorten)\b`)
 var homeSendIntentRE = regexp.MustCompile(`(?i)\b(send|reply|respond)\b`)
 var homeEmailIntentRE = regexp.MustCompile(`(?i)\b(email|mail|draft|reply|respond|message|send)\b`)
+var homeCalendarIntentRE = regexp.MustCompile(`(?i)\b(calendar|schedule|event|meeting|appointment|invite|reschedule|book|reserve|slot|session|block\s+time)\b`)
+var homeGitHubIntentRE = regexp.MustCompile(`(?i)\b(github|issue|pr|pull\s+request|comment|repo(?:sitory)?)\b`)
 var homeCodingIntentRE = regexp.MustCompile(`(?i)\b(cod(?:e|ing)|repo(?:sitory)?|review|triage|debug|fix|patch|test|implement|refactor|investigate|bug|pr|pull\s+request|issue|branch|commit)\b`)
 var homeSettingsIntentRE = regexp.MustCompile(`(?i)\b(settings?|preferences?|timezone|time\s+zone|weekday|hours|sync|retention|coding\s+minutes|coding\s+provider|provider)\b`)
 var homeEmailAddrRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 var homeRepoTokenRE = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:#[0-9]+)?\b`)
-var homeURLTokenRE = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
-var homeGitHubHostPathRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\]]*)?`)
+var homeURLTokenRE = regexp.MustCompile(`(?i)\b(?:https?|ssh|git\+ssh)://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
+var homeGitHubHostPathRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\],]*)?`)
+var homeGitHubAPIHostPathRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])api\.github\.com/repos/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\],]*)?`)
+var homeGitHubRawHostPathRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])raw\.githubusercontent\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\],]*)?`)
 
 var homeReadOnlyQueryRE = regexp.MustCompile(`(?i)^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:summarize|explain|read|check|list|find|show|tell|what|which|when|where|who|how|did|do|does|have|has|is|are|was|were)\b`)
 
@@ -1774,7 +1778,8 @@ func homeAllowsWriteCapability(use, message string, hasProposal bool, steps []wo
 	}
 	hasNonCodingVerb := homeNonCodingActionVerbRE.MatchString(prompt)
 	hasCodingVerb := homeCodingActionVerbRE.MatchString(prompt) && !calendarQuestion.MatchString(prompt)
-	if homeReadOnlyQueryRE.MatchString(prompt) && !hasNonCodingVerb && !hasCodingVerb {
+	if homeReadOnlyQueryRE.MatchString(prompt) && !hasNonCodingVerb && !hasCodingVerb &&
+		!(use == "revise" && hasProposal && homeReviseIntentRE.MatchString(prompt)) {
 		return false
 	}
 	switch use {
@@ -1852,6 +1857,18 @@ func homeExplicitRepos(message string) []string {
 		}
 		return " "
 	})
+	stripped = homeGitHubAPIHostPathRE.ReplaceAllStringFunc(stripped, func(raw string) string {
+		if m := homeGitHubAPIHostPathRE.FindStringSubmatch(strings.TrimRight(raw, ".,;:!?)'\"]")); len(m) == 3 {
+			addRepo(m[1] + "/" + m[2])
+		}
+		return " "
+	})
+	stripped = homeGitHubRawHostPathRE.ReplaceAllStringFunc(stripped, func(raw string) string {
+		if m := homeGitHubRawHostPathRE.FindStringSubmatch(strings.TrimRight(raw, ".,;:!?)'\"]")); len(m) == 3 {
+			addRepo(m[1] + "/" + m[2])
+		}
+		return " "
+	})
 	for _, idx := range homeRepoTokenRE.FindAllStringSubmatchIndex(stripped, -1) {
 		start, end := idx[0], idx[1]
 		if (start > 0 && stripped[start-1] == '/') || (end < len(stripped) && stripped[end] == '/') {
@@ -1862,7 +1879,10 @@ func homeExplicitRepos(message string) []string {
 			continue
 		}
 		switch strings.ToLower(slug[max(0, strings.LastIndexByte(slug, '.')):]) {
-		case ".md", ".markdown", ".txt", ".json", ".csv", ".log", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".yaml", ".yml":
+		case ".md", ".markdown", ".txt", ".json", ".csv", ".log", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".yaml", ".yml",
+			".css", ".scss", ".less", ".html", ".htm", ".sql", ".sh", ".bash", ".zsh", ".rb", ".rs", ".java",
+			".c", ".cpp", ".cc", ".h", ".hpp", ".toml", ".lock", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+			".pdf", ".xml", ".env", ".ini", ".cfg", ".conf", ".jsx", ".vue", ".svelte":
 			continue
 		}
 		addRepo(slug)
@@ -1877,6 +1897,9 @@ func (a *app) homeMatchesThreadProject(ctx context.Context, owner, candidate, th
 	}
 	if strings.EqualFold(candidate, threadProject) {
 		return true, nil
+	}
+	if !uuidRE.MatchString(threadProject) {
+		return false, nil
 	}
 	if uuidRE.MatchString(candidate) {
 		return false, nil
@@ -1903,6 +1926,8 @@ func (a *app) homeMatchesThreadProject(ctx context.Context, owner, candidate, th
 type homeProposalContext struct {
 	hasSend         bool
 	hasDraft        bool
+	hasCalendar     bool
+	hasGitHub       bool
 	hasCoding       bool
 	sendRecipients  []string
 	draftRecipients []string
@@ -1960,13 +1985,15 @@ func (a *app) homePriorProposalContext(ctx context.Context, owner, workflowID st
 			if step.Payload.To != "" && !containsFold(out.draftRecipients, step.Payload.To) {
 				out.draftRecipients = append(out.draftRecipients, step.Payload.To)
 			}
-		case "calendar.create", "calendar.update":
+		case "calendar.create", "calendar.update", "calendar.delete":
+			out.hasCalendar = true
 			for _, att := range step.Payload.Attendees {
 				if att != "" && !containsFold(out.attendees, att) {
 					out.attendees = append(out.attendees, att)
 				}
 			}
 		case "github.issue", "github.issue.update", "github.comment":
+			out.hasGitHub = true
 			if step.Payload.Repository != "" && !containsFold(out.githubRepos, step.Payload.Repository) {
 				out.githubRepos = append(out.githubRepos, step.Payload.Repository)
 			}
@@ -1988,31 +2015,41 @@ func homeValidateStepAction(message, tool string, p action, allowRevise bool, pr
 		if !(allowRevise && prior.hasSend) && !homeSendIntentRE.MatchString(message) {
 			return "Only send email when the user explicitly asks to send one."
 		}
-		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.sendRecipients, p.To)) {
+		if p.To != "" && ((len(explicitEmails) > 0 && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.sendRecipients, p.To))) ||
+			(allowRevise && len(explicitEmails) == 0 && len(prior.sendRecipients) > 0 && !containsFold(prior.sendRecipients, p.To))) {
 			return "Email recipient must match the destination specified in your request."
 		}
 	case "email.draft":
 		if !(allowRevise && prior.hasDraft) && !homeEmailIntentRE.MatchString(message) {
 			return "Only draft email when the user asks to write or draft an email."
 		}
-		if len(explicitEmails) > 0 && p.To != "" && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.draftRecipients, p.To)) {
+		if p.To != "" && ((len(explicitEmails) > 0 && !containsFold(explicitEmails, p.To) && !(allowRevise && containsFold(prior.draftRecipients, p.To))) ||
+			(allowRevise && len(explicitEmails) == 0 && len(prior.draftRecipients) > 0 && !containsFold(prior.draftRecipients, p.To))) {
 			return "Email recipient must match the destination specified in your request."
 		}
-	case "calendar.create", "calendar.update":
+	case "calendar.create", "calendar.update", "calendar.delete":
+		if allowRevise && !prior.hasCalendar && !homeCalendarIntentRE.MatchString(message) {
+			return "Only change calendar events when the user asks to schedule or update an event."
+		}
 		for _, att := range p.Attendees {
 			if !containsFold(explicitEmails, att) && !(allowRevise && containsFold(prior.attendees, att)) {
 				return "Calendar attendees must be explicitly named in your request."
 			}
 		}
 	case "github.issue", "github.issue.update", "github.comment":
-		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.githubRepos, p.Repository)) {
+		if allowRevise && !prior.hasGitHub && !homeGitHubIntentRE.MatchString(message) {
+			return "Only update GitHub issues when the user requests a GitHub action."
+		}
+		if p.Repository != "" && ((len(explicitRepos) > 0 && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.githubRepos, p.Repository))) ||
+			(allowRevise && len(explicitRepos) == 0 && len(prior.githubRepos) > 0 && !containsFold(prior.githubRepos, p.Repository))) {
 			return "GitHub repository must match the repository named in your request."
 		}
 	case "coding.run":
 		if !(allowRevise && prior.hasCoding) && !homeCodingIntentRE.MatchString(message) {
 			return "Only start a coding run when the user requests coding, review, or triage."
 		}
-		if len(explicitRepos) > 0 && p.Repository != "" && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.codingRepos, p.Repository)) {
+		if p.Repository != "" && ((len(explicitRepos) > 0 && !containsFold(explicitRepos, p.Repository) && !(allowRevise && containsFold(prior.codingRepos, p.Repository))) ||
+			(allowRevise && len(explicitRepos) == 0 && len(prior.codingRepos) > 0 && !containsFold(prior.codingRepos, p.Repository))) {
 			return "Coding repository must match the repository named in your request."
 		}
 	case "settings.update":
