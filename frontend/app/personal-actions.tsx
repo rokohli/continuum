@@ -53,7 +53,8 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         ? ["Step "+(i+1)+" · "+label(step.tool)] : [];
     }),
   ] : [];
-  const uncertain=review?.steps.find(step=>step.state==="uncertain");
+  const canReconcile=(step:Step)=>step.state==="uncertain"&&(step.workflow_retries??0)<2&&(!review?.cancelled_at||Boolean(step.can_check_after_cancel));
+  const uncertain=review?.steps.find(canReconcile)??review?.steps.find(step=>step.state==="uncertain");
   const verifiedCount=review?.steps.filter(step=>step.state==="verified").length??0;
   function selectTask(value:string) { setTask(value);setSource("");setMatches([]);setError(""); }
   function addStep() { setSteps([...steps,{key:nextKey,tool:codingEditor?"coding.run":"file.create",dependsOn:codingEditor&&dagMode?[]:undefined}]);setNextKey(nextKey+1); }
@@ -186,7 +187,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         </>}
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
-        {review.state==="waiting"&&uncertain&&uncertain.workflow_retries<2&&(!review.cancelled_at||uncertain.can_check_after_cancel)&&
+        {review.state==="waiting"&&uncertain&&canReconcile(uncertain)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
         {!review.cancelled_at&&["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>

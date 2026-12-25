@@ -454,3 +454,99 @@ func TestCodingApplyOverlapProtection(t *testing.T) {
 		t.Fatalf("overlapping apply wrote request.json: %v", statErr)
 	}
 }
+
+func TestCodingDAGReconcileSkipsExhaustedSteps(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	spool, base := setupCodingDAGFixture(t, a, user.owner, "fixture/one", "fixture/two", "fixture/three")
+
+	type workflowView struct {
+		State string
+		Steps []struct {
+			ID, State       string
+			WorkflowRetries int `json:"workflow_retries"`
+		}
+	}
+	load := func(id, state string, wantStates ...string) workflowView {
+		t.Helper()
+		var detail workflowView
+		user.call("GET", "workflows/"+id, nil, 200, &detail)
+		if detail.State != state || len(detail.Steps) != len(wantStates) {
+			t.Fatalf("unexpected workflow state %q (want %q): %+v", detail.State, state, detail)
+		}
+		for i, want := range wantStates {
+			if detail.Steps[i].State != want {
+				t.Fatalf("step %d state=%q want=%q (detail=%+v)", i+1, detail.Steps[i].State, want, detail)
+			}
+		}
+		return detail
+	}
+	workStep := func(stepID, receipt string) {
+		t.Helper()
+		if receipt != "" {
+			dir := filepath.Join(spool, stepID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := atomicFile(filepath.Join(dir, "result.json"), []byte(receipt)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		j := job{owner: user.owner, target: stepID, kind: "run", attempt: 1}
+		if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute'
+ WHERE owner=$1 AND target=$2 AND active RETURNING id,lease_token`, user.owner, stepID).Scan(&j.id, &j.lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.execute(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishJob(ctx, j, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	steps := []workflowStepInput{
+		{Tool: "coding.run", DependsOn: []int{}, Payload: action{Repository: "fixture/one", Agent: "codex", Intent: "review", Prompt: "Check parser"}},
+		{Tool: "coding.run", DependsOn: []int{}, Payload: action{Repository: "fixture/two", Agent: "claude", Intent: "review", Prompt: "Check docs"}},
+		{Tool: "coding.run", DependsOn: []int{2}, Payload: action{Repository: "fixture/three", Agent: "codex", Intent: "review", Prompt: "Follow-up docs"}},
+	}
+	var prop struct {
+		ID, Hash string
+		Version  int
+	}
+	user.call("POST", "workflows", workflowInput{Goal: "Parallel reconcile DAG", Steps: steps}, 201, &prop)
+	approval := map[string]any{"hash": prop.Hash, "version": prop.Version}
+	user.call("POST", "workflows/"+prop.ID+"/approve", approval, 200, nil)
+	d := load(prop.ID, "running", "queued", "queued", "approval")
+
+	// Both parallel root steps end up uncertain.
+	workStep(d.Steps[0].ID, `{"status":"observed","result":{"summary":"Wrong provider","provider":"claude","model":"fixture-claude","base":"`+base+`"}}`)
+	workStep(d.Steps[1].ID, `{"status":"observed","result":{"summary":"Wrong provider","provider":"codex","model":"fixture-codex","base":"`+base+`"}}`)
+	load(prop.ID, "waiting", "uncertain", "uncertain", "approval")
+
+	// Step 1 uses both of its recovery checks and stays uncertain.
+	for i := 0; i < 2; i++ {
+		_ = os.Remove(filepath.Join(spool, d.Steps[0].ID, "request.json"))
+		user.call("POST", "workflows/"+prop.ID+"/reconcile", approval, 200, nil)
+		workStep(d.Steps[0].ID, `{"status":"observed","result":{"summary":"Still mismatched","provider":"claude","model":"fixture-claude","base":"`+base+`"}}`)
+	}
+	afterExhausted := load(prop.ID, "waiting", "uncertain", "uncertain", "approval")
+	if afterExhausted.Steps[0].WorkflowRetries != 2 || afterExhausted.Steps[1].WorkflowRetries != 0 {
+		t.Fatalf("unexpected retry counts after exhausting step 1: %+v", afterExhausted.Steps)
+	}
+
+	// Explicit targeting of exhausted step 1 is rejected.
+	user.call("POST", "workflows/"+prop.ID+"/reconcile", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": 1}, 409, nil)
+
+	// Default reconcile skips exhausted step 1, checks step 2, and releases step 3.
+	_ = os.Remove(filepath.Join(spool, d.Steps[1].ID, "request.json"))
+	user.call("POST", "workflows/"+prop.ID+"/reconcile", approval, 200, nil)
+	workStep(d.Steps[1].ID, `{"status":"observed","result":{"summary":"Docs ok","provider":"claude","model":"fixture-claude","base":"`+base+`"}}`)
+	afterStep2 := load(prop.ID, "waiting", "uncertain", "observed", "queued")
+	if afterStep2.Steps[1].WorkflowRetries != 1 {
+		t.Fatalf("expected step 2 workflow_retries=1, got %+v", afterStep2.Steps)
+	}
+	workStep(d.Steps[2].ID, `{"status":"observed","result":{"summary":"Follow-up ok","provider":"codex","model":"fixture-codex","base":"`+base+`"}}`)
+	load(prop.ID, "waiting", "uncertain", "observed", "observed")
+}

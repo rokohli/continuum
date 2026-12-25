@@ -64,8 +64,13 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Hash    string
 		Version int
+		Step    int
 	}
 	if !decode(w, r, &input) {
+		return
+	}
+	if input.Step < 0 {
+		fail(w, 400, "Invalid workflow step")
 		return
 	}
 	ctx, owner, id := r.Context(), uid(r), sqlID(r)
@@ -206,8 +211,12 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			var target, stage, tool string
 			err = tx.QueryRow(ctx, `SELECT r.id,r.state,r.tool FROM runs r LEFT JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id)
  WHERE r.owner=$1 AND r.workflow=$2 AND r.state=$3
+ AND r.workflow_retries<2
+ AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.owner=r.owner AND j.kind='run' AND j.target=r.id AND j.active)
+ AND ($5=0 OR r.workflow_step=$5)
+ AND ($3<>'failed' OR (r.tool NOT LIKE 'file.%' AND coalesce(r.outcome->>'retryable','true')='true'))
  AND (NOT $4 OR r.state='uncertain' AND `+workflowCancelledProviderCheck+`)
- ORDER BY r.workflow_step LIMIT 1`, owner, id, wantState, cancelled).Scan(&target, &stage, &tool)
+ ORDER BY r.workflow_step LIMIT 1`, owner, id, wantState, cancelled, input.Step).Scan(&target, &stage, &tool)
 			if err != nil || decision == "retry" && (stage != "failed" || !workflowRetryable(ctx, tx, owner, target)) || decision == "reconcile" && stage != "uncertain" {
 				fail(w, 409, "This step has no safe retry for that operation")
 				return

@@ -300,3 +300,67 @@ test("plans a coding DAG workflow, rejects cycles, and reviews dependency status
     await page.request.delete("/api/me", { headers: { Origin: new URL(baseURL!).origin }, data: { confirmation: "DELETE" } });
   }
 });
+
+test("skips exhausted uncertain steps when reconciling a coding DAG workflow", async ({ page }) => {
+  const id = "8d3a1c19-7a04-4e6a-9870-3b2a58c2c8e1";
+  const endpoint = "/api/workflows/" + id;
+  const plan = { hash: "dag-reconcile-hash", version: 1 };
+  let reconciled = false;
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return route.fulfill({ json: { id: "fixture-owner", email: "dag-reconcile@example.test" } });
+    if (path === "/api/assistant/turns") return route.fulfill({ json: [] });
+    if (path === "/api/assistant/turn") return route.fulfill({ json: { turnId: 1, workflow: id } });
+    if (path === endpoint + "/reconcile") {
+      expect(route.request().postDataJSON()).toEqual(plan);
+      reconciled = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint) return route.fulfill({
+      json: {
+        id,
+        goal: "Parallel DAG recovery",
+        state: "waiting",
+        completion: "coding_reports",
+        dag: true,
+        version: plan.version,
+        plan_hash: plan.hash,
+        expires_at: "2099-01-01T00:00:00Z",
+        evidence: {},
+        steps: [
+          {
+            id: "step-1",
+            workflow_step: 1,
+            workflow_retries: 2,
+            depends_on: [],
+            tool: "coding.run",
+            state: "uncertain",
+            payload: { repository: "fixture/one", agent: "codex", intent: "review" },
+            outcome: { error: "Receipt mismatch" },
+          },
+          {
+            id: "step-2",
+            workflow_step: 2,
+            workflow_retries: reconciled ? 1 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: reconciled ? "observed" : "uncertain",
+            payload: { repository: "fixture/two", agent: "claude", intent: "review" },
+            outcome: reconciled ? { summary: "Step 2 recovered" } : { error: "Awaiting receipt check" },
+          },
+        ],
+      },
+    });
+    return route.fulfill({ json: path === "/api/overview" ? { hasSources: true } : path === "/api/proactive/briefing" ? { suggestions: [] } : path === "/api/settings" ? {} : [] });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Parallel DAG recovery");
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const review = page.getByRole("article", { name: "Action review" });
+  const checkButton = review.getByRole("button", { name: "Check coding result", exact: true });
+  await expect(checkButton).toBeVisible();
+  await checkButton.click();
+  await expect(review).toContainText("Step 2 recovered");
+  expect(reconciled).toBe(true);
+});
