@@ -312,7 +312,7 @@ test("skips exhausted uncertain steps when reconciling a coding DAG workflow", a
     if (path === "/api/assistant/turns") return route.fulfill({ json: [] });
     if (path === "/api/assistant/turn") return route.fulfill({ json: { turnId: 1, workflow: id } });
     if (path === endpoint + "/reconcile") {
-      expect(route.request().postDataJSON()).toEqual(plan);
+      expect(route.request().postDataJSON()).toEqual({ ...plan, step: 2 });
       reconciled = true;
       return route.fulfill({ json: true });
     }
@@ -358,9 +358,113 @@ test("skips exhausted uncertain steps when reconciling a coding DAG workflow", a
   await page.getByLabel("Ask Continuum").fill("Parallel DAG recovery");
   await page.getByRole("button", { name: "Ask", exact: true }).click();
   const review = page.getByRole("article", { name: "Action review" });
+  const graph = review.getByRole("list", { name: "Dependency graph" });
+  await expect(graph.getByRole("listitem").nth(0)).toContainText("Recovery checks exhausted (2 of 2 used)");
+  await expect(graph.getByRole("button", { name: "Check coding result for step 1" })).toHaveCount(0);
+  await expect(graph.getByRole("button", { name: "Check coding result for step 2" })).toBeVisible();
   const checkButton = review.getByRole("button", { name: "Check coding result", exact: true });
   await expect(checkButton).toBeVisible();
   await checkButton.click();
   await expect(review).toContainText("Step 2 recovered");
   expect(reconciled).toBe(true);
+});
+
+test("targets explicit parallel steps on reconcile and renders exhausted-recovery state without dead-end", async ({ page }) => {
+  const id = "9e4b2d20-8b15-4f7b-a981-4c3b69d3d9f2";
+  const endpoint = "/api/workflows/" + id;
+  const plan = { hash: "dag-explicit-step-hash", version: 1 };
+  let step2Observed = false;
+  let step1Exhausted = false;
+  let cancelled = false;
+
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return route.fulfill({ json: { id: "fixture-owner", email: "dag-explicit@example.test" } });
+    if (path === "/api/assistant/turns") return route.fulfill({ json: [] });
+    if (path === "/api/assistant/turn") return route.fulfill({ json: { turnId: 1, workflow: id } });
+    if (path === endpoint + "/reconcile") {
+      expect(route.request().postDataJSON()).toEqual({ ...plan, step: 2 });
+      step2Observed = true;
+      step1Exhausted = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint + "/cancel") {
+      expect(route.request().postDataJSON()).toEqual(plan);
+      cancelled = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint) return route.fulfill({
+      json: {
+        id,
+        goal: "Explicit parallel DAG recovery",
+        state: cancelled ? "cancelled" : "waiting",
+        cancelled_at: cancelled ? "2026-12-24T12:00:00Z" : undefined,
+        completion: "coding_reports",
+        dag: true,
+        version: plan.version,
+        plan_hash: plan.hash,
+        expires_at: "2099-01-01T00:00:00Z",
+        evidence: {},
+        steps: [
+          {
+            id: "step-1",
+            workflow_step: 1,
+            workflow_retries: step1Exhausted ? 2 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: "uncertain",
+            payload: { repository: "fixture/one", agent: "codex", intent: "review" },
+            outcome: { error: "Receipt mismatch" },
+          },
+          {
+            id: "step-2",
+            workflow_step: 2,
+            workflow_retries: step2Observed ? 1 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: step2Observed ? "observed" : "uncertain",
+            payload: { repository: "fixture/two", agent: "claude", intent: "review" },
+            outcome: step2Observed ? { summary: "Step 2 reconciled explicitly" } : { error: "Awaiting receipt check" },
+          },
+          {
+            id: "step-3",
+            workflow_step: 3,
+            workflow_retries: 0,
+            depends_on: [2],
+            tool: "coding.run",
+            state: step2Observed ? "observed" : "approval",
+            payload: { repository: "fixture/three", agent: "codex", intent: "review" },
+            outcome: step2Observed ? { summary: "Step 3 completed" } : {},
+          },
+        ],
+      },
+    });
+    return route.fulfill({ json: path === "/api/overview" ? { hasSources: true } : path === "/api/proactive/briefing" ? { suggestions: [] } : path === "/api/settings" ? {} : [] });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Explicit parallel DAG recovery");
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const review = page.getByRole("article", { name: "Action review" });
+  const graph = review.getByRole("list", { name: "Dependency graph" });
+
+  // Both parallel steps are checkable; explicitly target step 2 from the Dependency graph list.
+  const step1Check = graph.getByRole("button", { name: "Check coding result for step 1" });
+  const step2Check = graph.getByRole("button", { name: "Check coding result for step 2" });
+  await expect(step1Check).toBeVisible();
+  await expect(step2Check).toBeVisible();
+  await step2Check.click();
+
+  // Now only Step 1 remains uncertain and it has exhausted all 2 recovery checks while Steps 2-3 are observed.
+  await expect(review).toContainText("Step 2 reconciled explicitly");
+  await expect(review.getByText("still needs to be checked", { exact: false })).toHaveCount(0);
+  await expect(review).toContainText("Automatic recovery checks exhausted (2 of 2 used)");
+  await expect(graph.getByRole("listitem").nth(0)).toContainText("Recovery checks exhausted (2 of 2 used)");
+  await expect(review.getByRole("button", { name: /Check coding result/ })).toHaveCount(0);
+
+  // Cancel remaining steps remains available and moves the workflow out of waiting.
+  await review.getByRole("button", { name: "Cancel remaining steps", exact: true }).click();
+  await expect(review.getByRole("status")).toHaveText("Cancelled");
+  expect(step2Observed).toBe(true);
+  expect(cancelled).toBe(true);
 });

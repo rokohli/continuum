@@ -549,4 +549,113 @@ func TestCodingDAGReconcileSkipsExhaustedSteps(t *testing.T) {
 	}
 	workStep(d.Steps[2].ID, `{"status":"observed","result":{"summary":"Follow-up ok","provider":"codex","model":"fixture-codex","base":"`+base+`"}}`)
 	load(prop.ID, "waiting", "uncertain", "observed", "observed")
+
+	// Negative step parameter is rejected with 400.
+	user.call("POST", "workflows/"+prop.ID+"/reconcile", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": -1}, 400, nil)
+
+	// Cancelling a workflow whose remaining uncertain step has exhausted recovery (and cannot be checked after cancel)
+	// transitions out of waiting to cancelled instead of wedging in waiting.
+	user.call("POST", "workflows/"+prop.ID+"/cancel", approval, 200, nil)
+	load(prop.ID, "cancelled", "uncertain", "observed", "observed")
+}
+
+func TestWorkflowStatusCancelledWithUncertainRecovery(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+	spool, base := setupCodingDAGFixture(t, a, user.owner, "fixture/one", "fixture/two")
+
+	// 1. Explicit step targeting reconciles Step 2 even when Step 1 is also uncertain and checkable.
+	steps := []workflowStepInput{
+		{Tool: "coding.run", DependsOn: []int{}, Payload: action{Repository: "fixture/one", Agent: "codex", Intent: "review", Prompt: "Check parser"}},
+		{Tool: "coding.run", DependsOn: []int{}, Payload: action{Repository: "fixture/two", Agent: "claude", Intent: "review", Prompt: "Check docs"}},
+	}
+	var prop struct {
+		ID, Hash string
+		Version  int
+	}
+	user.call("POST", "workflows", workflowInput{Goal: "Explicit step reconcile", Steps: steps}, 201, &prop)
+	approval := map[string]any{"hash": prop.Hash, "version": prop.Version}
+	user.call("POST", "workflows/"+prop.ID+"/approve", approval, 200, nil)
+	var detail struct {
+		State string
+		Steps []struct {
+			ID, State       string
+			WorkflowRetries int `json:"workflow_retries"`
+		}
+	}
+	user.call("GET", "workflows/"+prop.ID, nil, 200, &detail)
+	workStep := func(stepID, receipt string) {
+		t.Helper()
+		dir := filepath.Join(spool, stepID)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicFile(filepath.Join(dir, "result.json"), []byte(receipt)); err != nil {
+			t.Fatal(err)
+		}
+		j := job{owner: user.owner, target: stepID, kind: "run", attempt: 1}
+		if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute'
+ WHERE owner=$1 AND target=$2 AND active RETURNING id,lease_token`, user.owner, stepID).Scan(&j.id, &j.lease); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.execute(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishJob(ctx, j, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workStep(detail.Steps[0].ID, `{"status":"observed","result":{"summary":"Wrong provider","provider":"claude","model":"fixture-claude","base":"`+base+`"}}`)
+	workStep(detail.Steps[1].ID, `{"status":"observed","result":{"summary":"Wrong provider","provider":"codex","model":"fixture-codex","base":"`+base+`"}}`)
+
+	// Explicitly reconcile Step 2 while Step 1 is still uncertain with 0 retries.
+	_ = os.Remove(filepath.Join(spool, detail.Steps[1].ID, "request.json"))
+	user.call("POST", "workflows/"+prop.ID+"/reconcile", map[string]any{"hash": prop.Hash, "version": prop.Version, "step": 2}, 200, nil)
+	workStep(detail.Steps[1].ID, `{"status":"observed","result":{"summary":"Step 2 ok","provider":"claude","model":"fixture-claude","base":"`+base+`"}}`)
+	user.call("GET", "workflows/"+prop.ID, nil, 200, &detail)
+	if detail.State != "waiting" || detail.Steps[0].State != "uncertain" || detail.Steps[0].WorkflowRetries != 0 ||
+		detail.Steps[1].State != "observed" || detail.Steps[1].WorkflowRetries != 1 {
+		t.Fatalf("unexpected state after explicit step 2 reconcile: %+v", detail)
+	}
+
+	// Cancelling the coding workflow with an unexhausted uncertain step (!can_check_after_cancel) transitions out of waiting to cancelled.
+	user.call("POST", "workflows/"+prop.ID+"/cancel", approval, 200, nil)
+	user.call("GET", "workflows/"+prop.ID, nil, 200, &detail)
+	if detail.State != "cancelled" {
+		t.Fatalf("expected cancelled state when coding uncertain step cannot be checked after cancel, got %q", detail.State)
+	}
+
+	// 2. Cancelled provider workflow stays waiting while can_check_after_cancel && workflow_retries < 2,
+	//    and transitions to cancelled once recovery checks are exhausted (workflow_retries = 2).
+	credential, _ := json.Marshal(token{Access: "fixture"})
+	cfg, _ := json.Marshal(connectionConfig{Selected: []string{"primary"}})
+	var connID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,credential,scopes,account,config)
+ VALUES($1,'calendar',$2,$3,'owner@example.test',$4) RETURNING id`, user.owner, a.seal(credential, user.owner+":calendar"), calendarWrite, cfg).Scan(&connID); err != nil {
+		t.Fatal(err)
+	}
+	calPayload, _ := json.Marshal(action{Title: "Review", Calendar: "primary"})
+	calHash := digest(calPayload)
+	var calWFID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO workflows(owner,goal,plan_hash,approved_hash,approved_at,cancelled_at,step_count)
+ VALUES($1,'Cancel calendar recovery exhaustion',$2,$2,now(),now(),1) RETURNING id`, user.owner, calHash).Scan(&calWFID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO runs(owner,workflow,workflow_step,connection,tool,payload,payload_hash,state,reviewed_account,workflow_retries,approved_at)
+ VALUES($1,$2,1,$3,'calendar.create',$4,$5,'uncertain','owner@example.test',1,now())`,
+		user.owner, calWFID, connID, calPayload, calHash); err != nil {
+		t.Fatal(err)
+	}
+	user.call("GET", "workflows/"+calWFID, nil, 200, &detail)
+	if detail.State != "waiting" {
+		t.Fatalf("expected waiting with 1 retry remaining after cancel, got %q", detail.State)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE runs SET workflow_retries=2 WHERE owner=$1 AND workflow=$2`, user.owner, calWFID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("GET", "workflows/"+calWFID, nil, 200, &detail)
+	if detail.State != "cancelled" {
+		t.Fatalf("expected cancelled once workflow_retries=2 after cancel, got %q", detail.State)
+	}
 }

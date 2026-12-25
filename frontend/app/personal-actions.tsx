@@ -54,7 +54,10 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     }),
   ] : [];
   const canReconcile=(step:Step)=>step.state==="uncertain"&&(step.workflow_retries??0)<2&&(!review?.cancelled_at||Boolean(step.can_check_after_cancel));
-  const uncertain=review?.steps.find(canReconcile)??review?.steps.find(step=>step.state==="uncertain");
+  const checkableUncertain=review?.steps.filter(canReconcile)??[];
+  const uncertain=checkableUncertain[0];
+  const uncheckableUncertain=review?.steps.filter(step=>step.state==="uncertain"&&!canReconcile(step))??[];
+  const exhaustedUncertain=uncheckableUncertain.filter(step=>(step.workflow_retries??0)>=2);
   const verifiedCount=review?.steps.filter(step=>step.state==="verified").length??0;
   function selectTask(value:string) { setTask(value);setSource("");setMatches([]);setError(""); }
   function addStep() { setSteps([...steps,{key:nextKey,tool:codingEditor?"coding.run":"file.create",dependsOn:codingEditor&&dagMode?[]:undefined}]);setNextKey(nextKey+1); }
@@ -120,9 +123,11 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     })));
     setNextKey(baseKey+review.steps.length);setID("");
   }
-  async function decide(decision:string) {
+  async function decide(decision:string, step?:number) {
     if(!review)return;
-    const changed=await request<boolean>("workflows/"+review.id+"/"+decision,"POST",{hash:review.plan_hash,version:review.version});
+    const payload:{hash:string;version:number;step?:number}={hash:review.plan_hash,version:review.version};
+    if(step!==undefined)payload.step=step;
+    const changed=await request<boolean>("workflows/"+review.id+"/"+decision,"POST",payload);
     if(changed)await client.invalidateQueries();
   }
   async function restore(step:Step) {
@@ -149,11 +154,16 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
             {review.steps.map(step=>{
               const stepState=step.tool==="coding.run"&&step.state==="cancelled"?runState(step):step.state;
               const blockedError=step.state==="cancelled"&&typeof step.outcome?.error==="string"?step.outcome.error:"";
+              const checkable=review.state==="waiting"&&canReconcile(step);
+              const exhausted=step.state==="uncertain"&&!canReconcile(step)&&(step.workflow_retries??0)>=2;
               return <li key={step.id}>
                 <span><strong>Step {step.workflow_step}</strong> · {step.payload.repository} ·{" "}
                   {step.depends_on?.length?"After step "+step.depends_on.join(", "):"Ready immediately"}
                   {review.state!=="awaiting_approval"&&" · "+actionStatus(stepState)}
+                  {exhausted&&" · Recovery checks exhausted (2 of 2 used)"}
                   {blockedError&&<small>{blockedError}</small>}</span>
+                {checkable&&<Button variant="outline" disabled={busy} aria-label={"Check coding result for step "+step.workflow_step}
+                  onClick={()=>void decide("reconcile",step.workflow_step)}>Check coding result</Button>}
               </li>;
             })}
           </ul>
@@ -161,6 +171,16 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {review.state==="reports_ready"&&<p>All coding reports are ready. Review any suggested changes before applying them.</p>}
         {uncertain&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
           {label(uncertain.tool)} still needs to be checked.</p>}
+        {!uncertain&&uncheckableUncertain.length>0&&<p>{verifiedCount>0&&<><strong>Partially complete.</strong> {verifiedCount} of {review.steps.length} changes verified. </>}
+          {exhaustedUncertain.length>0
+            ?(codingReview
+              ?(review.cancelled_at
+                ?"Automatic recovery checks exhausted (2 of 2 used). Inspect the coding receipt before preparing a new workflow."
+                :"Automatic recovery checks exhausted (2 of 2 used). Inspect the coding receipt or cancel remaining steps before preparing a new workflow.")
+              :(review.cancelled_at
+                ?"Automatic recovery checks exhausted (2 of 2 used). Check the original account before repeating this action."
+                :"Automatic recovery checks exhausted (2 of 2 used). Check the original account or cancel remaining steps before repeating this action."))
+            :"Automatic recovery is unavailable for the cancelled step. Check the original result before repeating this action."}</p>}
         {!chat&&(review.evidence?.taskTitle||review.evidence?.sourceTitle||review.evidence?.reason||!!review.evidence?.projectSources?.length)&&
           <Disclosure label="Supporting sources" defaultOpen={!!review.evidence.project}>
             {review.evidence.reason&&<p>{review.evidence.reason}</p>}
@@ -188,7 +208,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
         {!codingReview&&["failed","partially_completed"].includes(review.state)&&review.steps.some(step=>step.state==="failed"&&!step.tool.startsWith("file.")&&step.workflow_retries<2&&step.outcome?.retryable!==false)&&
           <Button variant="outline" disabled={busy} onClick={()=>void decide("retry")}>Retry failed step</Button>}
         {review.state==="waiting"&&uncertain&&canReconcile(uncertain)&&
-          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile",uncertain.workflow_step)}>{codingReview?"Check coding result":uncertain.tool==="calendar.create"||uncertain.tool==="calendar.update"||uncertain.tool==="calendar.delete"?"Check calendar outcome":"Check outcome"}</Button>}
         {!review.cancelled_at&&["running","waiting","failed","partially_completed"].includes(review.state)&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel remaining steps</Button>}
         {review.steps.filter(step=>step.state==="verified"&&["file.edit","file.replace","file.restore"].includes(step.tool)).map(step=>
           <Button key={step.id} variant="outline" disabled={busy} onClick={()=>void restore(step)}>Review restore{step.payload.file?.displayPath?" · "+step.payload.file.displayPath:""}</Button>)}

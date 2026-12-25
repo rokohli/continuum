@@ -968,7 +968,7 @@ paths:
       - $ref: "#/components/parameters/RecordId"
       - {name: decision, in: path, required: true, schema: {enum: [approve, reject, cancel, retry, reconcile]}}
     post:
-      summary: Decide, cancel, retry, or reconcile an uncertain cancelled step in a workflow
+      summary: Decide, cancel, retry, or reconcile an uncertain step in a workflow
       requestBody:
         required: true
         content:
@@ -979,8 +979,10 @@ paths:
               properties:
                 hash: {type: string, pattern: "^[0-9a-f]{64}$"}
                 version: {type: integer}
+                step: {type: integer, minimum: 0, description: Optional 1-based workflow step number to target on retry or reconcile (0 or omitted selects the first eligible step)}
       responses:
         "200": {description: Workflow decision applied}
+        "400": {description: Invalid workflow step}
         "409": {description: Hash/version mismatch, stale evidence, expired approval, or missing provider grant}
   /proactive/settings:
     get:
