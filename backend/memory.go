@@ -609,15 +609,17 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 			retrievalStatus = "hybrid"
 			var totalEmbeddable, matched, mismatchedSameModel int
 			var otherModelMismatch, rebuilding bool
-			if statusErr := a.db.QueryRow(ctx, `SELECT
- count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
- count(e.source) FILTER(WHERE e.dimensions=$3 AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
- count(e.source) FILTER(WHERE e.dimensions<>$3 AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))),
+			statusQuery := `SELECT
+ count(*),
+ count(e.source) FILTER(WHERE e.dimensions=$3),
+ count(e.source) FILTER(WHERE e.dimensions<>$3),
  EXISTS(SELECT 1 FROM embeddings old WHERE old.owner=$1 AND old.model<>$2 AND old.dimensions<>$3),
  EXISTS(SELECT 1 FROM jobs j WHERE j.owner=$1 AND j.kind='embed' AND j.active)
  FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$2)
- WHERE s.owner=$1 AND NOT s.suppressed`, owner, model, len(vector)).
+ WHERE s.owner=$1 AND ` + embeddableSourcePredicate("$4")
+			if statusErr := a.db.QueryRow(ctx, statusQuery, owner, model, len(vector), filesOwner(owner)).
 				Scan(&totalEmbeddable, &matched, &mismatchedSameModel, &otherModelMismatch, &rebuilding); statusErr == nil {
 				switch {
 				case mismatchedSameModel > 0:

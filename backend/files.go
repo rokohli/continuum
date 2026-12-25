@@ -874,7 +874,9 @@ func (a *app) hostSyncFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if settingsCfg.EmbeddingModel != "" {
-		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2) ON CONFLICT DO NOTHING`, owner, connID); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2)
+ ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
+ SET generation=CASE WHEN jobs.lease_token IS NOT NULL THEN jobs.generation+1 ELSE jobs.generation END`, owner, connID); err != nil {
 			internal(w, err)
 			return
 		}

@@ -18,6 +18,7 @@ import (
 type job struct {
 	id, owner, kind, target, lease string
 	attempt                        int
+	generation                     int64
 }
 
 func (a *app) worker(ctx context.Context) {
@@ -84,7 +85,7 @@ func (a *app) workOne(ctx context.Context) error {
 	err := a.db.QueryRow(ctx, `WITH ready AS(SELECT id FROM jobs WHERE active AND available_at<=now() AND (lease_until IS NULL OR lease_until<=now())
  ORDER BY CASE WHEN kind='run' THEN 0 ELSE 1 END,available_at LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE jobs SET lease_until=now()+interval '30 seconds',lease_token=gen_random_uuid(),attempts=attempts+1 FROM ready WHERE jobs.id=ready.id
- RETURNING jobs.id,jobs.owner,jobs.kind,jobs.target,jobs.lease_token,jobs.attempts`).Scan(&j.id, &j.owner, &j.kind, &j.target, &j.lease, &j.attempt)
+ RETURNING jobs.id,jobs.owner,jobs.kind,jobs.target,jobs.lease_token,jobs.attempts,jobs.generation`).Scan(&j.id, &j.owner, &j.kind, &j.target, &j.lease, &j.attempt, &j.generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -176,8 +177,14 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	var jobID string
-	err = tx.QueryRow(ctx, `UPDATE jobs SET active=$3,lease_token=NULL,lease_until=NULL,available_at=now()+$4*interval '1 millisecond',error=$5,attempts=CASE WHEN $6 THEN 0 ELSE attempts END
- WHERE id=$1 AND lease_token=$2 RETURNING id`, j.id, j.lease, retry, delay.Milliseconds(), message, continuing).Scan(&jobID)
+	err = tx.QueryRow(ctx, `UPDATE jobs
+ SET active=CASE WHEN generation<>$7 THEN true ELSE $3 END,
+     lease_token=NULL,
+     lease_until=NULL,
+     available_at=CASE WHEN generation<>$7 THEN now() ELSE now()+$4*interval '1 millisecond' END,
+     error=CASE WHEN generation<>$7 THEN '' ELSE $5 END,
+     attempts=CASE WHEN generation<>$7 OR $6 THEN 0 ELSE attempts END
+ WHERE id=$1 AND lease_token=$2 RETURNING id`, j.id, j.lease, retry, delay.Milliseconds(), message, continuing, j.generation).Scan(&jobID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -314,7 +321,9 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 		return err
 	}
 	if p.EmbeddingModel != "" {
-		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2) ON CONFLICT DO NOTHING`, j.owner, j.target); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2)
+ ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
+ SET generation=CASE WHEN jobs.lease_token IS NOT NULL THEN jobs.generation+1 ELSE jobs.generation END`, j.owner, j.target); err != nil {
 			return err
 		}
 	}

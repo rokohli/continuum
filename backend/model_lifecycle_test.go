@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -442,6 +443,11 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 		}
 	}
 
+	var inFlight, maxInFlight, embedACalls, embedBCalls atomic.Int32
+	firstStarted := make(chan struct{})
+	var firstOnce sync.Once
+	releaseFirst := make(chan struct{})
+
 	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/api/tags":
@@ -452,6 +458,31 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 		case "/api/show":
 			return respond(200, `{}`), nil
 		case "/api/embed":
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			var req struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.Model, "embed-a") {
+				embedACalls.Add(1)
+				firstOnce.Do(func() {
+					close(firstStarted)
+					select {
+					case <-releaseFirst:
+					case <-time.After(5 * time.Second):
+					}
+				})
+			} else if strings.Contains(req.Model, "embed-b") {
+				embedBCalls.Add(1)
+			}
 			return respond(200, `{"embeddings":[[0.5,0.5,0.5,0.5]]}`), nil
 		default:
 			return respond(404, `{}`), nil
@@ -460,30 +491,61 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 
 	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "embed-a"}, 200, nil)
 
-	// Claim the embed job as an in-flight worker and run embedConnection for embed-a.
-	var j job
-	j.owner, j.kind, j.target, j.attempt = owner.owner, "embed", connID, 1
-	if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute',attempts=1
- WHERE owner=$1 AND kind='embed' AND target=$2 AND active RETURNING id,lease_token`, owner.owner, connID).Scan(&j.id, &j.lease); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.embedConnection(ctx, j); err != nil {
-		t.Fatal(err)
+	// Start Worker 1 via workOne and pause it mid-batch inside /api/embed for embed-a.
+	worker1Err := make(chan error, 1)
+	go func() {
+		worker1Err <- a.workOne(ctx)
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Worker 1 to enter /api/embed")
 	}
 
-	// While the worker is finishing, the user switches to embed-b.
+	// While Worker 1 is mid-batch, switch to embed-b and then request an explicit reindex.
 	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "embed-b"}, 200, nil)
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "embed-b", "reindex": true}, 200, nil)
 
-	// The stale worker finishes and calls finishJob with its old lease token; it must not deactivate the new reindex request.
-	if err := a.finishJob(ctx, j, nil); err != nil {
+	// Lease must remain held by Worker 1 with incremented generation so no sibling worker runs concurrently.
+	var leased bool
+	var gen int64
+	if err := a.db.QueryRow(ctx, `SELECT lease_token IS NOT NULL AND lease_until > now(), generation
+ FROM jobs WHERE owner=$1 AND kind='embed' AND target=$2 AND active`, owner.owner, connID).Scan(&leased, &gen); err != nil {
 		t.Fatal(err)
 	}
-	var active bool
-	if err := a.db.QueryRow(ctx, `SELECT active FROM jobs WHERE id=$1`, j.id).Scan(&active); err != nil || !active {
-		t.Fatalf("expected embed job to remain active after stale worker finishJob: active=%v err=%v", active, err)
+	if !leased || gen != 2 {
+		t.Fatalf("expected active lease to remain intact with generation=2, got leased=%v gen=%d", leased, gen)
 	}
 
-	// Next worker pass picks up the invalidated job and indexes all sources with embed-b.
+	// Competing workers in the pool must not claim the leased job while Worker 1 is still mid-batch.
+	for i := 0; i < 2; i++ {
+		if err := a.workOne(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected no duplicate concurrent embed execution, maxInFlight=%d", got)
+	}
+	if got := embedBCalls.Load(); got != 0 {
+		t.Fatalf("expected no embed-b calls before Worker 1 released lease, got %d", got)
+	}
+
+	// Release Worker 1 so embedConnection and finishJob complete; job must stay active and re-queued immediately.
+	close(releaseFirst)
+	if err := <-worker1Err; err != nil {
+		t.Fatal(err)
+	}
+	var active, hasLease bool
+	var attempts int
+	if err := a.db.QueryRow(ctx, `SELECT active, lease_token IS NOT NULL, attempts FROM jobs WHERE owner=$1 AND kind='embed' AND target=$2`,
+		owner.owner, connID).Scan(&active, &hasLease, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if !active || hasLease || attempts != 0 {
+		t.Fatalf("expected re-queued embed job after mid-flight reindex, got active=%v hasLease=%v attempts=%d", active, hasLease, attempts)
+	}
+
+	// Next worker pass picks up the re-queued job and indexes all sources with embed-b.
 	if err := a.workOne(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -491,6 +553,123 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM embeddings WHERE owner=$1 AND model='ollama:embed-b:latest@2222222222222222222222222222222222222222'`, owner.owner).Scan(&indexedB); err != nil || indexedB != 3 {
 		t.Fatalf("expected 3 embeddings for embed-b after reindex pass, got %d (%v)", indexedB, err)
 	}
+	if err := a.db.QueryRow(ctx, `SELECT active FROM jobs WHERE owner=$1 AND kind='embed' AND target=$2`, owner.owner, connID).Scan(&active); err != nil || active {
+		t.Fatalf("expected embed job to deactivate after converging on embed-b, active=%v err=%v", active, err)
+	}
+	if maxInFlight.Load() != 1 || embedACalls.Load() == 0 || embedBCalls.Load() != 3 {
+		t.Fatalf("unexpected concurrency/call counts: maxInFlight=%d embedA=%d embedB=%d", maxInFlight.Load(), embedACalls.Load(), embedBCalls.Load())
+	}
+}
+
+func TestEmbeddingDenominatorsAndResolvedErrorLifecycle(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	ctx := t.Context()
+	t.Setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+	var gmailConn, disconnectedConn, filesNoHostSync string
+	if err := a.db.QueryRow(ctx, `WITH
+ g AS (INSERT INTO connections(owner,provider,status) VALUES($1,'gmail','connected') RETURNING id),
+ d AS (INSERT INTO connections(owner,provider,status) VALUES($1,'github','disconnected') RETURNING id),
+ f AS (INSERT INTO connections(owner,provider,status,config) VALUES($1,'files','connected','{}') RETURNING id),
+ s1 AS (INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+   SELECT $1,g.id,'mail-1','mail','Alpha Battery','Meridian Power supplies the Alpha battery pack.','',now(),'{}','h1' FROM g),
+ s2 AS (INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+   SELECT $1,g.id,'mail-2','mail','Beta Telemetry','Protobuf frames travel over UART.','',now(),'{}','h2' FROM g),
+ s3 AS (INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+   SELECT $1,g.id,'mail-empty','mail','   ',E'\n\t ','',now(),'{}','h3' FROM g),
+ s4 AS (INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+   SELECT $1,d.id,'mail-disc','mail','Disconnected Source','Unembeddable disconnected connection body.','',now(),'{}','h4' FROM d),
+ s5 AS (INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+   SELECT $1,f.id,'file-local','local_file','Local File','Unembeddable files connection without hostSync.','',now(),'{}','h5' FROM f)
+ SELECT g.id,d.id,f.id FROM g,d,f`, owner.owner).Scan(&gmailConn, &disconnectedConn, &filesNoHostSync); err != nil {
+		t.Fatal(err)
+	}
+	_ = filesNoHostSync
+
+	var failEmbed atomic.Bool
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"all-minilm:latest","digest":"1111111111111111111111111111111111111111","capabilities":["embedding"],"details":{"embedding_length":4}}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/embed":
+			if failEmbed.Load() {
+				return respond(500, `{"error":"temporary embed failure"}`), nil
+			}
+			return respond(200, `{"embeddings":[[0.5,0.5,0.5,0.5]]}`), nil
+		default:
+			return respond(404, `{}`), nil
+		}
+	})
+
+	// 1. Only the 2 non-empty sources on the embeddable connection count toward TotalSources and ActiveJobs.
+	failEmbed.Store(true)
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "all-minilm"}, 200, nil)
+
+	type lifecycleResp struct {
+		Lifecycle *modelLifecycle `json:"lifecycle"`
+	}
+	getEmbeddingLifecycle := func() embeddingLifecycleStatus {
+		var lc lifecycleResp
+		owner.call("GET", "settings?lifecycle=1", nil, 200, &lc)
+		return lc.Lifecycle.Embedding
+	}
+	emb := getEmbeddingLifecycle()
+	if emb.TotalSources != 2 || emb.ActiveJobs != 1 || emb.PendingSources != 2 {
+		t.Fatalf("expected 2 embeddable sources and 1 active job, got %+v", emb)
+	}
+
+	// 2. Drive the embed job through 5 failures so a historical failed job exists.
+	for i := 0; i < 5; i++ {
+		if _, err := a.db.Exec(ctx, `UPDATE jobs SET available_at=now() WHERE owner=$1 AND kind='embed' AND active`, owner.owner); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.workOne(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emb = getEmbeddingLifecycle()
+	if emb.Status != "partial" || emb.FailedJobs != 1 || emb.LastError == "" {
+		t.Fatalf("expected partial status with 1 failed job and lastError, got %+v", emb)
+	}
+
+	// Also insert an old failed job for the disconnected connection to verify ready clears resolved/stale errors.
+	if _, err := a.db.Exec(ctx, `INSERT INTO jobs(owner,kind,target,active,error,created_at) VALUES($1,'embed',$2,false,'old disconnected failure',now()-interval '1 hour')`,
+		owner.owner, disconnectedConn); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Recover Ollama and trigger reindex; active reindex supersedes prior error, and ready leaves zero failedJobs/lastError.
+	failEmbed.Store(false)
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "all-minilm", "reindex": true}, 200, nil)
+	emb = getEmbeddingLifecycle()
+	if emb.Status != "rebuilding" || emb.FailedJobs != 0 || emb.LastError != "" {
+		t.Fatalf("expected rebuilding with cleared lastError after reindex queued, got %+v", emb)
+	}
+
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	emb = getEmbeddingLifecycle()
+	if emb.Status != "ready" || emb.TotalSources != 2 || emb.IndexedSources != 2 ||
+		emb.PendingSources != 0 || emb.Percent != 100 ||
+		emb.FailedJobs != 0 || emb.LastError != "" {
+		t.Fatalf("expected ready 2/2 with 0 failedJobs and empty lastError, got %+v", emb)
+	}
+
+	// 4. Hybrid search reports clean "hybrid" without partial/degraded warning despite empty-body and non-embeddable sources.
+	var searchOut struct {
+		RetrievalStatus string         `json:"retrieval_status"`
+		Warning         string         `json:"warning"`
+		Results         []searchResult `json:"results"`
+	}
+	owner.call("POST", "memory/search", map[string]string{"question": "Alpha battery pack"}, 200, &searchOut)
+	if searchOut.RetrievalStatus != "hybrid" || searchOut.Warning != "" || len(searchOut.Results) == 0 {
+		t.Fatalf("expected clean hybrid status with results, got %+v", searchOut)
+	}
+	_ = gmailConn
 }
 
 func TestLocalModelAndEmbeddingLifecycleLive(t *testing.T) {

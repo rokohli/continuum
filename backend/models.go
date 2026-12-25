@@ -931,21 +931,35 @@ func canEmbedConnection(owner string, c connection) bool {
 	}
 }
 
+// embeddableConnectionPredicate returns the SQL predicate for embeddable connections,
+// matching canEmbedConnection.
+func embeddableConnectionPredicate(filesOwnerParam string) string {
+	return fmt.Sprintf(`(
+   (c.provider='files' AND c.status='connected' AND (coalesce((c.config->>'hostSync')::boolean,false) OR %s::boolean))
+   OR (c.provider IN ('chatgpt','claude') AND c.status IN ('connected','import'))
+   OR (c.provider IN ('continuum','codex','claude-code','cursor','grok','antigravity') AND c.status IN ('connected','paused'))
+   OR (c.provider NOT IN ('files','chatgpt','claude','continuum','codex','claude-code','cursor','grok','antigravity') AND c.status='connected')
+ )`, filesOwnerParam)
+}
+
+// embeddableSourcePredicate returns the SQL predicate for non-suppressed,
+// non-empty sources on embeddable connections, matching canEmbedConnection.
+func embeddableSourcePredicate(filesOwnerParam string) string {
+	return `NOT s.suppressed
+ AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))
+ AND ` + embeddableConnectionPredicate(filesOwnerParam)
+}
+
 func enqueueEmbedJobsTx(ctx context.Context, tx pgx.Tx, owner string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target)
+	query := `INSERT INTO jobs(owner,kind,target)
  SELECT DISTINCT s.owner,'embed',s.connection
  FROM sources s
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- WHERE s.owner=$1 AND NOT s.suppressed
-   AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))
-   AND (
-     (c.provider='files' AND c.status='connected' AND (coalesce((c.config->>'hostSync')::boolean,false) OR $2::boolean))
-     OR (c.provider IN ('chatgpt','claude') AND c.status IN ('connected','import'))
-     OR (c.provider IN ('continuum','codex','claude-code','cursor','grok','antigravity') AND c.status IN ('connected','paused'))
-     OR (c.provider NOT IN ('files','chatgpt','claude','continuum','codex','claude-code','cursor','grok','antigravity') AND c.status='connected')
-   )
+ WHERE s.owner=$1 AND ` + embeddableSourcePredicate("$2") + `
  ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
- SET available_at=now(), lease_token=NULL, lease_until=NULL, attempts=0, error=''`, owner, filesOwner(owner))
+ SET available_at=now(), attempts=0, error='', generation=jobs.generation+1`
+	_, err := tx.Exec(ctx, query, owner, filesOwner(owner))
 	return err
 }
 
@@ -984,7 +998,7 @@ func (a *app) rebuildEmbeddings(ctx context.Context, owner, conn, model string) 
 	}
 	rows, err := a.db.Query(ctx, `SELECT s.id::text,s.content_hash,s.title||' '||s.body FROM sources s
  WHERE s.owner=$1 AND s.connection=$2 AND NOT s.suppressed
- AND btrim(s.title||' '||s.body)<>''
+ AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
  AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))
  AND NOT EXISTS(SELECT 1 FROM embeddings e WHERE (e.owner,e.source,e.model,e.content_hash)=(s.owner,s.id,$3,s.content_hash) AND ($4::int=0 OR e.dimensions=$4))
  ORDER BY s.occurred_at DESC,s.id LIMIT 24`, owner, conn, modelID, expectedDim)
@@ -1206,10 +1220,11 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
 	}
 
 	// Stored embeddings & reindex progress.
-	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM sources s
- WHERE s.owner=$1 AND NOT s.suppressed
-   AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))`,
-		owner).Scan(&out.Embedding.TotalSources); err != nil {
+	ownerIsFiles := filesOwner(owner)
+	totalQuery := `SELECT count(*) FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.owner=$1 AND ` + embeddableSourcePredicate("$2")
+	if err := a.db.QueryRow(ctx, totalQuery, owner, ownerIsFiles).Scan(&out.Embedding.TotalSources); err != nil {
 		return modelLifecycle{}, err
 	}
 	groupRows, err := a.db.Query(ctx, `SELECT e.model, e.dimensions, count(*)
@@ -1234,11 +1249,19 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
 	}
 
 	var lastErr string
-	if err := a.db.QueryRow(ctx, `SELECT
+	jobsQuery := `WITH latest AS MATERIALIZED (
+ SELECT DISTINCT ON (j.target) j.active, j.error, j.created_at
+ FROM jobs j
+ JOIN connections c ON (c.owner,c.id)=(j.owner,j.target)
+ WHERE j.owner=$1 AND j.kind='embed' AND ` + embeddableConnectionPredicate("$2") + `
+ ORDER BY j.target, j.active DESC, j.created_at DESC
+)
+SELECT
  count(*) FILTER(WHERE active),
  count(*) FILTER(WHERE NOT active AND error<>''),
- coalesce((SELECT error FROM jobs WHERE owner=$1 AND kind='embed' AND error<>'' ORDER BY created_at DESC LIMIT 1),'')
- FROM jobs WHERE owner=$1 AND kind='embed'`, owner).
+ coalesce((array_agg(error ORDER BY active DESC, created_at DESC) FILTER(WHERE error<>''))[1],'')
+FROM latest`
+	if err := a.db.QueryRow(ctx, jobsQuery, owner, ownerIsFiles).
 		Scan(&out.Embedding.ActiveJobs, &out.Embedding.FailedJobs, &lastErr); err != nil {
 		return modelLifecycle{}, err
 	}
@@ -1311,14 +1334,14 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
 		out.Embedding.Dimension = dim
 
 		var indexed, mismatched int
-		if err := a.db.QueryRow(ctx, `SELECT
+		indexedQuery := `SELECT
  count(e.source) FILTER(WHERE $3=0 OR e.dimensions=$3),
  count(e.source) FILTER(WHERE $3>0 AND e.dimensions<>$3)
  FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$2)
- WHERE s.owner=$1 AND NOT s.suppressed
-   AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))`,
-			owner, identity, dim).Scan(&indexed, &mismatched); err != nil {
+ WHERE s.owner=$1 AND ` + embeddableSourcePredicate("$4")
+		if err := a.db.QueryRow(ctx, indexedQuery, owner, identity, dim, ownerIsFiles).Scan(&indexed, &mismatched); err != nil {
 			return modelLifecycle{}, err
 		}
 		out.Embedding.IndexedSources = indexed
@@ -1369,6 +1392,8 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
 			}
 		default:
 			out.Embedding.Status = "ready"
+			out.Embedding.FailedJobs = 0
+			out.Embedding.LastError = ""
 			if dim > 0 {
 				out.Embedding.Message = fmt.Sprintf("Ready (%d-dim vectors, %d/%d sources indexed).", dim, indexed, out.Embedding.TotalSources)
 			} else {
