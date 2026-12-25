@@ -613,7 +613,10 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  count(*),
  count(e.source) FILTER(WHERE e.dimensions=$3),
  count(e.source) FILTER(WHERE e.dimensions<>$3),
- EXISTS(SELECT 1 FROM embeddings old WHERE old.owner=$1 AND old.model<>$2 AND old.dimensions<>$3),
+ EXISTS(SELECT 1 FROM embeddings old
+  JOIN sources s ON (s.owner,s.id)=(old.owner,old.source)
+  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+  WHERE old.owner=$1 AND old.model<>$2 AND old.dimensions<>$3 AND ` + embeddableSourcePredicate("$4") + `),
  EXISTS(SELECT 1 FROM jobs j WHERE j.owner=$1 AND j.kind='embed' AND j.active)
  FROM sources s
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)

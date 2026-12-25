@@ -635,9 +635,32 @@ func TestEmbeddingDenominatorsAndResolvedErrorLifecycle(t *testing.T) {
 		t.Fatalf("expected partial status with 1 failed job and lastError, got %+v", emb)
 	}
 
-	// Also insert an old failed job for the disconnected connection to verify ready clears resolved/stale errors.
-	if _, err := a.db.Exec(ctx, `INSERT INTO jobs(owner,kind,target,active,error,created_at) VALUES($1,'embed',$2,false,'old disconnected failure',now()-interval '1 hour')`,
-		owner.owner, disconnectedConn); err != nil {
+	// Also insert an old failed job for the disconnected connection AND a connected sourceless connection
+	// to verify neither pollutes FailedJobs/LastError during rebuilding/none.
+	var sourcelessConn string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,status) VALUES($1,'calendar','connected') RETURNING id`, owner.owner).Scan(&sourcelessConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO jobs(owner,kind,target,active,error,created_at) VALUES
+ ($1,'embed',$2,false,'old disconnected failure',now()-interval '1 hour'),
+ ($1,'embed',$3,false,'sourceless connection failure',now()-interval '30 minutes')`,
+		owner.owner, disconnectedConn, sourcelessConn); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert incompatible 8-dim embeddings on the disconnected source and a memory-suppressed source;
+	// neither may pollute StoredGroups or trigger dimension_mismatch.
+	var suppressedSrc string
+	if err := a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'mail-suppressed','mail','Suppressed','Suppressed body','',now(),'{}','hs') RETURNING id`, owner.owner, gmailConn).Scan(&suppressedSrc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO memory_suppressions(owner,source) VALUES($1,$2)`, owner.owner, suppressedSrc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO embeddings(owner,source,model,content_hash,dimensions,value)
+ SELECT $1,id,'ollama:old-8d:latest@3333333333333333333333333333333333333333',content_hash,8,'[1,0,0,0,0,0,0,0]'::vector
+ FROM sources WHERE owner=$1 AND remote_id IN('mail-disc','mail-suppressed')`, owner.owner); err != nil {
 		t.Fatal(err)
 	}
 
@@ -645,9 +668,25 @@ func TestEmbeddingDenominatorsAndResolvedErrorLifecycle(t *testing.T) {
 	failEmbed.Store(false)
 	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "all-minilm", "reindex": true}, 200, nil)
 	emb = getEmbeddingLifecycle()
-	if emb.Status != "rebuilding" || emb.FailedJobs != 0 || emb.LastError != "" {
-		t.Fatalf("expected rebuilding with cleared lastError after reindex queued, got %+v", emb)
+	if emb.Status != "rebuilding" || emb.FailedJobs != 0 || emb.LastError != "" || len(emb.StoredGroups) != 0 {
+		t.Fatalf("expected rebuilding with cleared lastError and no unembeddable storedGroups after reindex queued, got %+v", emb)
 	}
+	var unindexedSearch struct {
+		RetrievalStatus string `json:"retrieval_status"`
+	}
+	// Even with active job temporarily inactive, incompatible vectors on unembeddable sources must not report degraded_dimension_mismatch.
+	if _, err := a.db.Exec(ctx, `UPDATE jobs SET active=false WHERE owner=$1 AND kind='embed' AND active`, owner.owner); err != nil {
+		t.Fatal(err)
+	}
+	owner.call("POST", "memory/search", map[string]string{"question": "Alpha battery pack"}, 200, &unindexedSearch)
+	if unindexedSearch.RetrievalStatus != "degraded_not_indexed" {
+		t.Fatalf("expected degraded_not_indexed instead of dimension mismatch from suppressed/disconnected sources, got %+v", unindexedSearch)
+	}
+	emb = getEmbeddingLifecycle()
+	if emb.Status != "partial" {
+		t.Fatalf("expected partial status (not dimension_mismatch) when incompatible embeddings belong only to unembeddable sources, got %+v", emb)
+	}
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": "all-minilm", "reindex": true}, 200, nil)
 
 	if err := a.workOne(ctx); err != nil {
 		t.Fatal(err)
@@ -669,7 +708,39 @@ func TestEmbeddingDenominatorsAndResolvedErrorLifecycle(t *testing.T) {
 	if searchOut.RetrievalStatus != "hybrid" || searchOut.Warning != "" || len(searchOut.Results) == 0 {
 		t.Fatalf("expected clean hybrid status with results, got %+v", searchOut)
 	}
-	_ = gmailConn
+
+	// 5. Clearing embeddingModel reports status="none" with cleared FailedJobs/LastError,
+	//    and enqueueConnectionEmbedJobTx resets backoff/attempts/error while bumping generation.
+	owner.call("PATCH", "settings", map[string]any{"inference": "ollama", "embeddingModel": ""}, 200, nil)
+	emb = getEmbeddingLifecycle()
+	if emb.Status != "none" || emb.FailedJobs != 0 || emb.LastError != "" {
+		t.Fatalf("expected status none with cleared error metadata, got %+v", emb)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO jobs(owner,kind,target,active,available_at,attempts,error,generation)
+ VALUES($1,'embed',$2,true,now()+interval '5 minutes',4,'backoff error',1)`, owner.owner, gmailConn); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueueConnectionEmbedJobTx(ctx, tx, owner.owner, gmailConn); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var readyNow bool
+	var attempts int
+	var jobErr string
+	var gen int64
+	if err := a.db.QueryRow(ctx, `SELECT available_at<=now(), attempts, error, generation FROM jobs WHERE owner=$1 AND kind='embed' AND target=$2 AND active`,
+		owner.owner, gmailConn).Scan(&readyNow, &attempts, &jobErr, &gen); err != nil {
+		t.Fatal(err)
+	}
+	if !readyNow || attempts != 0 || jobErr != "" || gen != 2 {
+		t.Fatalf("expected enqueueConnectionEmbedJobTx to reset backoff and bump generation, got ready=%v attempts=%d err=%q gen=%d", readyNow, attempts, jobErr, gen)
+	}
 }
 
 func TestLocalModelAndEmbeddingLifecycleLive(t *testing.T) {

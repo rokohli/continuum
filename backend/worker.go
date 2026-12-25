@@ -321,9 +321,7 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 		return err
 	}
 	if p.EmbeddingModel != "" {
-		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2)
- ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
- SET generation=CASE WHEN jobs.lease_token IS NOT NULL THEN jobs.generation+1 ELSE jobs.generation END`, j.owner, j.target); err != nil {
+		if err = enqueueConnectionEmbedJobTx(ctx, tx, j.owner, j.target); err != nil {
 			return err
 		}
 	}

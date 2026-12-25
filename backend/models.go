@@ -942,13 +942,26 @@ func embeddableConnectionPredicate(filesOwnerParam string) string {
  )`, filesOwnerParam)
 }
 
+// embeddableSourceContentPredicate returns the SQL predicate for non-suppressed,
+// non-empty sources that are eligible for embedding.
+func embeddableSourceContentPredicate() string {
+	return `NOT s.suppressed
+ AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
+ AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))`
+}
+
 // embeddableSourcePredicate returns the SQL predicate for non-suppressed,
 // non-empty sources on embeddable connections, matching canEmbedConnection.
 func embeddableSourcePredicate(filesOwnerParam string) string {
-	return `NOT s.suppressed
- AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
- AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))
+	return embeddableSourceContentPredicate() + `
  AND ` + embeddableConnectionPredicate(filesOwnerParam)
+}
+
+func enqueueConnectionEmbedJobTx(ctx context.Context, tx pgx.Tx, owner, connID string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2)
+ ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
+ SET available_at=now(), attempts=0, error='', generation=jobs.generation+1`, owner, connID)
+	return err
 }
 
 func enqueueEmbedJobsTx(ctx context.Context, tx pgx.Tx, owner string) error {
@@ -1227,12 +1240,14 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
 	if err := a.db.QueryRow(ctx, totalQuery, owner, ownerIsFiles).Scan(&out.Embedding.TotalSources); err != nil {
 		return modelLifecycle{}, err
 	}
-	groupRows, err := a.db.Query(ctx, `SELECT e.model, e.dimensions, count(*)
+	storedGroupsQuery := `SELECT e.model, e.dimensions, count(*)
  FROM embeddings e
  JOIN sources s ON (s.owner,s.id)=(e.owner,e.source)
- WHERE e.owner=$1 AND NOT s.suppressed
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE e.owner=$1 AND ` + embeddableSourcePredicate("$2") + `
  GROUP BY e.model, e.dimensions
- ORDER BY count(*) DESC, e.model, e.dimensions`, owner)
+ ORDER BY count(*) DESC, e.model, e.dimensions`
+	groupRows, err := a.db.Query(ctx, storedGroupsQuery, owner, ownerIsFiles)
 	if err != nil {
 		return modelLifecycle{}, err
 	}
@@ -1254,6 +1269,7 @@ func (a *app) collectModelLifecycle(ctx context.Context, owner string, cfg setti
  FROM jobs j
  JOIN connections c ON (c.owner,c.id)=(j.owner,j.target)
  WHERE j.owner=$1 AND j.kind='embed' AND ` + embeddableConnectionPredicate("$2") + `
+   AND EXISTS(SELECT 1 FROM sources s WHERE (s.owner,s.connection)=(c.owner,c.id) AND ` + embeddableSourceContentPredicate() + `)
  ORDER BY j.target, j.active DESC, j.created_at DESC
 )
 SELECT
@@ -1273,6 +1289,8 @@ FROM latest`
 	switch {
 	case wantEmbed == "":
 		out.Embedding.Status = "none"
+		out.Embedding.FailedJobs = 0
+		out.Embedding.LastError = ""
 		out.Embedding.Message = "No embedding model configured. Memory retrieval uses keyword (BM25) search."
 	case isRemoteOllamaName(wantEmbed):
 		out.Embedding.Status = "remote_blocked"
