@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -1760,6 +1761,8 @@ var homeCodingIntentRE = regexp.MustCompile(`(?i)\b(cod(?:e|ing)|repo(?:sitory)?
 var homeSettingsIntentRE = regexp.MustCompile(`(?i)\b(settings?|preferences?|timezone|time\s+zone|weekday|hours|sync|retention|coding\s+minutes|coding\s+provider|provider)\b`)
 var homeEmailAddrRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 var homeRepoTokenRE = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:#[0-9]+)?\b`)
+var homeURLTokenRE = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
+var homeGitHubHostPathRE = regexp.MustCompile(`(?i)\b(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\]]*)?`)
 
 var homeReadOnlyQueryRE = regexp.MustCompile(`(?i)^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:summarize|explain|read|check|list|find|show|tell|what|which|when|where|who|how|did|do|does|have|has|is|are|was|were)\b`)
 
@@ -1800,7 +1803,32 @@ func homeAllowsWriteCapability(use, message string, hasProposal bool, steps []wo
 
 func homeExplicitRepos(message string) []string {
 	var repos []string
-	for _, m := range homeRepoTokenRE.FindAllStringSubmatch(message, -1) {
+	addRepo := func(slug string) {
+		slug = strings.ToLower(strings.TrimSuffix(slug, ".git"))
+		if validRepo(slug) && !slices.Contains(repos, slug) {
+			repos = append(repos, slug)
+		}
+	}
+	stripped := homeURLTokenRE.ReplaceAllStringFunc(message, func(raw string) string {
+		trimmed := strings.TrimRight(raw, ".,;:!?)'\"]")
+		if u, err := url.Parse(trimmed); err == nil {
+			host := strings.ToLower(u.Hostname())
+			if host == "github.com" || host == "www.github.com" {
+				parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+				if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+					addRepo(parts[0] + "/" + parts[1])
+				}
+			}
+		}
+		return " "
+	})
+	stripped = homeGitHubHostPathRE.ReplaceAllStringFunc(stripped, func(raw string) string {
+		if m := homeGitHubHostPathRE.FindStringSubmatch(strings.TrimRight(raw, ".,;:!?)'\"]")); len(m) == 3 {
+			addRepo(m[1] + "/" + m[2])
+		}
+		return " "
+	})
+	for _, m := range homeRepoTokenRE.FindAllStringSubmatch(stripped, -1) {
 		slug := strings.ToLower(m[1])
 		switch strings.ToLower(slug[max(0, strings.LastIndexByte(slug, '.')):]) {
 		case ".md", ".markdown", ".txt", ".json", ".csv", ".log", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".yaml", ".yml":

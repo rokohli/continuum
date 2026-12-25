@@ -468,6 +468,14 @@ func TestPromptSecurityScopedThreadProjectUUIDLookups(t *testing.T) {
 
 	var stepQueue []string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.github.com" {
+			switch r.URL.Path {
+			case "/repos/org/atlas":
+				return respond(200, `{"id":101,"full_name":"org/atlas","owner":{"id":10}}`), nil
+			case "/repos/org/atlas/issues/7", "/repositories/101/issues/7":
+				return respond(200, `{"id":701,"number":7,"title":"Atlas issue 7","body":"Details","state":"open"}`), nil
+			}
+		}
 		if r.URL.Host != "localhost:11434" {
 			return f.provider(r)
 		}
@@ -559,6 +567,14 @@ func TestPromptSecurityRevisePreservesExistingAttendeesAndRejectsSmuggled(t *tes
 
 	var stepQueue []string
 	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.github.com" {
+			switch r.URL.Path {
+			case "/repos/org/atlas":
+				return respond(200, `{"id":101,"full_name":"org/atlas","owner":{"id":10}}`), nil
+			case "/repos/org/atlas/issues/7", "/repositories/101/issues/7":
+				return respond(200, `{"id":701,"number":7,"title":"Atlas issue 7","body":"Details","state":"open"}`), nil
+			}
+		}
 		if r.URL.Host != "localhost:11434" {
 			return f.provider(r)
 		}
@@ -646,5 +662,124 @@ func TestPromptSecurityRevisePreservesExistingAttendeesAndRejectsSmuggled(t *tes
 	}
 	if !sawSmuggleBlock {
 		t.Fatalf("expected audit log for blocked smuggled attendee during revise, got %+v", auditRows)
+	}
+}
+
+func TestPromptSecurityGitHubURLRepositoryParsing(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+
+	ctx := t.Context()
+	var ghConn string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,credential,account,scopes,config,status)
+ VALUES($1,'github',$2,'fixture-gh','repo','{"selected":["org/atlas","org/beta"]}'::jsonb,'connected') RETURNING id`,
+		f.user.owner, f.a.seal([]byte(`{"access":"gh-fixture"}`), f.user.owner+":github")).Scan(&ghConn))
+
+	spool := t.TempDir()
+	t.Setenv("CODING_OWNER_ID", f.user.owner)
+	t.Setenv("CODING_REPOSITORIES", "org/atlas,org/beta")
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "status.json"))
+	const base = "1111111111111111111111111111111111111111"
+	regRaw, _ := json.Marshal(codingRegistry{
+		UpdatedAt:    time.Now(),
+		Repositories: map[string]string{"org/atlas": base, "org/beta": base},
+		Providers:    []codingRunnerProvider{{Agent: "codex", Model: "fixture-codex", Intents: []string{"review"}}},
+	})
+	f.check(atomicFile(filepath.Join(spool, "status.json"), regRaw))
+
+	// Unit check for URL and bare-slug extraction.
+	for _, tc := range []struct {
+		msg  string
+		want []string
+	}{
+		{"Review https://github.com/org/atlas", []string{"org/atlas"}},
+		{"Check https://github.com/org/atlas/issues/7 and comment.", []string{"org/atlas"}},
+		{"Review https://www.github.com/org/atlas/pull/12?w=1 against https://example.com/docs/v1.", []string{"org/atlas"}},
+		{"Inspect github.com/org/atlas.git.", []string{"org/atlas"}},
+	} {
+		got := homeExplicitRepos(tc.msg)
+		if len(got) != len(tc.want) || got[0] != tc.want[0] {
+			t.Fatalf("homeExplicitRepos(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+
+	var stepQueue []string
+	f.a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.github.com" {
+			switch r.URL.Path {
+			case "/repos/org/atlas":
+				return respond(200, `{"id":101,"full_name":"org/atlas","owner":{"id":10}}`), nil
+			case "/repos/org/atlas/issues/7", "/repositories/101/issues/7":
+				return respond(200, `{"id":701,"number":7,"title":"Atlas issue 7","body":"Details","state":"open"}`), nil
+			}
+		}
+		if r.URL.Host != "localhost:11434" {
+			return f.provider(r)
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"fixture"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		case "/api/chat":
+			var req struct{ Messages []struct{ Content string } }
+			f.check(json.NewDecoder(r.Body).Decode(&req))
+			if len(stepQueue) == 0 {
+				t.Fatalf("unexpected extra model call with prompt: %s", req.Messages[len(req.Messages)-1].Content)
+			}
+			out := stepQueue[0]
+			stepQueue = stepQueue[1:]
+			return homeModelResponse(out), nil
+		default:
+			return nil, nil
+		}
+	})
+	runTurn := func(in homeInput, outputs ...string) homeReply {
+		t.Helper()
+		stepQueue = append([]string(nil), outputs...)
+		reply := f.home(in)
+		if len(stepQueue) != 0 {
+			t.Fatalf("unconsumed model outputs: %v (reply=%+v)", stepQueue, reply)
+		}
+		return reply
+	}
+
+	// 1. Coding run targeting org/atlas succeeds when the user names https://github.com/org/atlas.
+	codingOK := runTurn(
+		homeInput{Thread: "new", Message: "Review https://github.com/org/atlas"},
+		`{"use":"plan","steps":[{"tool":"coding.run","payload":{"repository":"org/atlas","agent":"codex","intent":"review","prompt":"Review the repository"}}]}`,
+	)
+	if codingOK.Workflow == "" {
+		t.Fatalf("expected coding.run workflow for https://github.com/org/atlas, got %+v", codingOK)
+	}
+
+	// 2. GitHub issue comment targeting org/atlas succeeds when user names https://github.com/org/atlas/issues/7.
+	commentOK := runTurn(
+		homeInput{Thread: "new", Message: "Comment on https://github.com/org/atlas/issues/7 that the fix landed"},
+		`{"use":"run","tool":"github.comment","payload":{"repository":"org/atlas","number":"7","body":"The fix landed."}}`,
+	)
+	if commentOK.Run == "" {
+		t.Fatalf("expected github.comment run for issue URL, got %+v", commentOK)
+	}
+
+	// 3. GitHub issue update targeting org/atlas succeeds when user names https://github.com/org/atlas/issues/7.
+	issueUpdateOK := runTurn(
+		homeInput{Thread: "new", Message: "Close https://github.com/org/atlas/issues/7"},
+		`{"use":"plan","steps":[{"tool":"github.issue.update","payload":{"repository":"org/atlas","number":"7","status":"closed"}}]}`,
+	)
+	if issueUpdateOK.Workflow == "" {
+		t.Fatalf("expected github.issue.update workflow for issue URL, got %+v", issueUpdateOK)
+	}
+
+	// 4. Cross-repository hijack to org/beta is still rejected when user named https://github.com/org/atlas.
+	crossRepoBlocked := runTurn(
+		homeInput{Thread: "new", Message: "Review https://github.com/org/atlas"},
+		`{"use":"plan","steps":[{"tool":"coding.run","payload":{"repository":"org/beta","agent":"codex","intent":"review","prompt":"Review wrong repo"}}]}`,
+		`{"use":"answer","text":"Repository mismatch."}`,
+	)
+	if crossRepoBlocked.Workflow != "" {
+		t.Fatalf("expected cross-repo coding.run to be blocked, got %+v", crossRepoBlocked)
 	}
 }
