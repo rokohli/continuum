@@ -874,7 +874,7 @@ func (a *app) hostSyncFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if settingsCfg.EmbeddingModel != "" {
-		if _, err = tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2) ON CONFLICT DO NOTHING`, owner, connID); err != nil {
+		if err = enqueueConnectionEmbedJobTx(ctx, tx, owner, connID); err != nil {
 			internal(w, err)
 			return
 		}

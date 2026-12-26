@@ -209,3 +209,265 @@ test("coding run prepares verified patch apply review while keeping patch downlo
   await dialog.getByRole("button",{name:"Approve",exact:true}).click();
   await expect(dialog.getByRole("status")).toHaveText("Verified");
 });
+
+test("plans a coding DAG workflow, rejects cycles, and reviews dependency status", async ({ page, baseURL }) => {
+  const id = "7c2f3f48-41b4-4cc4-a92a-e63e0d8c0f11";
+  const goal = "Run parallel audits before synthesis";
+  const expectedSteps = [
+    { tool: "coding.run", dependsOn: [], payload: { repository: "fixture/api", prompt: "Audit API handlers", intent: "review", agent: "codex" } },
+    { tool: "coding.run", dependsOn: [], payload: { repository: "fixture/ui", prompt: "Audit UI components", intent: "review", agent: "claude" } },
+    { tool: "coding.run", dependsOn: [1, 2], payload: { repository: "fixture/docs", prompt: "Summarize findings", intent: "review", agent: "codex" } },
+  ];
+  let workflowState = "awaiting_approval";
+  await page.route("**/api/workflows", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [] });
+    const body = route.request().postDataJSON();
+    if (Array.isArray(body?.steps) && body.steps[0]?.dependsOn?.includes(2) && body.steps[1]?.dependsOn?.includes(1)) {
+      return route.fulfill({ status: 409, json: { error: "Coding workflow dependencies cannot contain a cycle" } });
+    }
+    expect(body).toMatchObject({ goal, steps: expectedSteps });
+    return route.fulfill({ status: 201, json: { id } });
+  });
+  await page.route("**/api/workflows/" + id, route => route.fulfill({
+    json: {
+      id, goal, state: workflowState, completion: "coding_reports", dag: true, version: 1, plan_hash: "dag-plan-hash",
+      expires_at: "2099-01-01T00:00:00Z", evidence: {},
+      steps: expectedSteps.map((step, i) => ({
+        ...step,
+        id: "dag-step-" + i,
+        workflow_step: i + 1,
+        depends_on: step.dependsOn,
+        state: workflowState === "partially_completed"
+          ? (i === 0 ? "failed" : i === 1 ? "observed" : "cancelled")
+          : "approval",
+        payload: { ...step.payload, model: "fixture-" + step.payload.agent, base: String(i + 1).repeat(40), minutes: 10 },
+        outcome: workflowState === "partially_completed" && i === 2
+          ? { error: "Blocked because prerequisite step 1 ended as failed", blockedByStep: 1 }
+          : workflowState === "partially_completed" && i === 1
+            ? { summary: "UI audit complete" }
+            : {},
+      })),
+    },
+  }));
+  await page.route("**/api/workflows/" + id + "/approve", route => {
+    expect(route.request().postDataJSON()).toEqual({ hash: "dag-plan-hash", version: 1 });
+    workflowState = "partially_completed";
+    return route.fulfill({ json: true });
+  });
+  try {
+    await page.goto("/?view=coding");
+    await page.getByLabel("Email address").fill("coding-dag-" + Date.now() + "@example.test");
+    await page.getByLabel("Password").fill("A private coding dag test passphrase");
+    await page.getByRole("button", { name: "Create account", exact: true }).click();
+    await page.getByRole("button", { name: "Plan coding workflow", exact: true }).click();
+    const planner = page.getByRole("dialog", { name: "Plan coding workflow" });
+    await planner.getByRole("textbox", { name: "Goal", exact: true }).fill(goal);
+    await planner.getByRole("radio", { name: "Dependency graph (parallel / DAG)", exact: true }).check();
+    await planner.getByRole("button", { name: "Add coding step", exact: true }).click();
+
+    for (const [i, step] of expectedSteps.entries()) {
+      const fields = planner.getByRole("group", { name: new RegExp("^Step " + (i + 1) + "\\b") });
+      await fields.getByRole("textbox", { name: "Repository" }).fill(step.payload.repository);
+      await fields.getByRole("textbox", { name: "Coding prompt" }).fill(step.payload.prompt);
+      await fields.getByRole("group", { name: "Coding provider" }).locator(`input[value="${step.payload.agent}"]`).check();
+    }
+
+    // Exercise cycle rejection from backend before fixing prerequisites to a valid diamond/fan-in DAG.
+    const step1 = planner.getByRole("group", { name: /^Step 1\b/ });
+    const step2 = planner.getByRole("group", { name: /^Step 2\b/ });
+    const step3 = planner.getByRole("group", { name: /^Step 3\b/ });
+    await step1.getByRole("checkbox", { name: "Step 2", exact: true }).check();
+    await step2.getByRole("checkbox", { name: "Step 1", exact: true }).check();
+    await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
+    await expect(planner.getByRole("alert")).toContainText("cannot contain a cycle");
+
+    await step1.getByRole("checkbox", { name: "Step 2", exact: true }).uncheck();
+    await step2.getByRole("checkbox", { name: "Step 1", exact: true }).uncheck();
+    await step3.getByRole("checkbox", { name: "Step 1", exact: true }).check();
+    await step3.getByRole("checkbox", { name: "Step 2", exact: true }).check();
+    await expect(step3.locator("legend").first()).toContainText("After step 1, 2");
+    await planner.getByRole("button", { name: "Prepare workflow", exact: true }).click();
+
+    const review = page.getByRole("dialog", { name: "Action details" });
+    const graph = review.getByRole("list", { name: "Dependency graph" });
+    await expect(graph).toContainText("Step 1 · fixture/api · Ready immediately");
+    await expect(graph).toContainText("Step 2 · fixture/ui · Ready immediately");
+    await expect(graph).toContainText("Step 3 · fixture/docs · After step 1, 2");
+    await review.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(review.getByRole("status")).toHaveText("Partially complete");
+    await expect(graph).toContainText("Blocked because prerequisite step 1 ended as failed");
+  } finally {
+    await page.request.delete("/api/me", { headers: { Origin: new URL(baseURL!).origin }, data: { confirmation: "DELETE" } });
+  }
+});
+
+test("skips exhausted uncertain steps when reconciling a coding DAG workflow", async ({ page }) => {
+  const id = "8d3a1c19-7a04-4e6a-9870-3b2a58c2c8e1";
+  const endpoint = "/api/workflows/" + id;
+  const plan = { hash: "dag-reconcile-hash", version: 1 };
+  let reconciled = false;
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return route.fulfill({ json: { id: "fixture-owner", email: "dag-reconcile@example.test" } });
+    if (path === "/api/assistant/turns") return route.fulfill({ json: [] });
+    if (path === "/api/assistant/turn") return route.fulfill({ json: { turnId: 1, workflow: id } });
+    if (path === endpoint + "/reconcile") {
+      expect(route.request().postDataJSON()).toEqual({ ...plan, step: 2 });
+      reconciled = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint) return route.fulfill({
+      json: {
+        id,
+        goal: "Parallel DAG recovery",
+        state: "waiting",
+        completion: "coding_reports",
+        dag: true,
+        version: plan.version,
+        plan_hash: plan.hash,
+        expires_at: "2099-01-01T00:00:00Z",
+        evidence: {},
+        steps: [
+          {
+            id: "step-1",
+            workflow_step: 1,
+            workflow_retries: 2,
+            depends_on: [],
+            tool: "coding.run",
+            state: "uncertain",
+            payload: { repository: "fixture/one", agent: "codex", intent: "review" },
+            outcome: { error: "Receipt mismatch" },
+          },
+          {
+            id: "step-2",
+            workflow_step: 2,
+            workflow_retries: reconciled ? 1 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: reconciled ? "observed" : "uncertain",
+            payload: { repository: "fixture/two", agent: "claude", intent: "review" },
+            outcome: reconciled ? { summary: "Step 2 recovered" } : { error: "Awaiting receipt check" },
+          },
+        ],
+      },
+    });
+    return route.fulfill({ json: path === "/api/overview" ? { hasSources: true } : path === "/api/proactive/briefing" ? { suggestions: [] } : path === "/api/settings" ? {} : [] });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Parallel DAG recovery");
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const review = page.getByRole("article", { name: "Action review" });
+  const graph = review.getByRole("list", { name: "Dependency graph" });
+  await expect(graph.getByRole("listitem").nth(0)).toContainText("Recovery checks exhausted (2 of 2 used)");
+  await expect(graph.getByRole("button", { name: "Check coding result for step 1" })).toHaveCount(0);
+  await expect(graph.getByRole("button", { name: "Check coding result for step 2" })).toBeVisible();
+  const checkButton = review.getByRole("button", { name: "Check coding result", exact: true });
+  await expect(checkButton).toBeVisible();
+  await checkButton.click();
+  await expect(review).toContainText("Step 2 recovered");
+  expect(reconciled).toBe(true);
+});
+
+test("targets explicit parallel steps on reconcile and renders exhausted-recovery state without dead-end", async ({ page }) => {
+  const id = "9e4b2d20-8b15-4f7b-a981-4c3b69d3d9f2";
+  const endpoint = "/api/workflows/" + id;
+  const plan = { hash: "dag-explicit-step-hash", version: 1 };
+  let step2Observed = false;
+  let step1Exhausted = false;
+  let cancelled = false;
+
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/me") return route.fulfill({ json: { id: "fixture-owner", email: "dag-explicit@example.test" } });
+    if (path === "/api/assistant/turns") return route.fulfill({ json: [] });
+    if (path === "/api/assistant/turn") return route.fulfill({ json: { turnId: 1, workflow: id } });
+    if (path === endpoint + "/reconcile") {
+      expect(route.request().postDataJSON()).toEqual({ ...plan, step: 2 });
+      step2Observed = true;
+      step1Exhausted = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint + "/cancel") {
+      expect(route.request().postDataJSON()).toEqual(plan);
+      cancelled = true;
+      return route.fulfill({ json: true });
+    }
+    if (path === endpoint) return route.fulfill({
+      json: {
+        id,
+        goal: "Explicit parallel DAG recovery",
+        state: cancelled ? "cancelled" : "waiting",
+        cancelled_at: cancelled ? "2026-12-24T12:00:00Z" : undefined,
+        completion: "coding_reports",
+        dag: true,
+        version: plan.version,
+        plan_hash: plan.hash,
+        expires_at: "2099-01-01T00:00:00Z",
+        evidence: {},
+        steps: [
+          {
+            id: "step-1",
+            workflow_step: 1,
+            workflow_retries: step1Exhausted ? 2 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: "uncertain",
+            payload: { repository: "fixture/one", agent: "codex", intent: "review" },
+            outcome: { error: "Receipt mismatch" },
+          },
+          {
+            id: "step-2",
+            workflow_step: 2,
+            workflow_retries: step2Observed ? 1 : 0,
+            depends_on: [],
+            tool: "coding.run",
+            state: step2Observed ? "observed" : "uncertain",
+            payload: { repository: "fixture/two", agent: "claude", intent: "review" },
+            outcome: step2Observed ? { summary: "Step 2 reconciled explicitly" } : { error: "Awaiting receipt check" },
+          },
+          {
+            id: "step-3",
+            workflow_step: 3,
+            workflow_retries: 0,
+            depends_on: [2],
+            tool: "coding.run",
+            state: step2Observed ? "observed" : "approval",
+            payload: { repository: "fixture/three", agent: "codex", intent: "review" },
+            outcome: step2Observed ? { summary: "Step 3 completed" } : {},
+          },
+        ],
+      },
+    });
+    return route.fulfill({ json: path === "/api/overview" ? { hasSources: true } : path === "/api/proactive/briefing" ? { suggestions: [] } : path === "/api/settings" ? {} : [] });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Ask Continuum").fill("Explicit parallel DAG recovery");
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const review = page.getByRole("article", { name: "Action review" });
+  const graph = review.getByRole("list", { name: "Dependency graph" });
+
+  // Both parallel steps are checkable; explicitly target step 2 from the Dependency graph list without duplicate footer button.
+  await expect(review).toContainText("2 coding runs still need to be checked.");
+  await expect(review.getByRole("button", { name: "Check coding result", exact: true })).toHaveCount(0);
+  const step1Check = graph.getByRole("button", { name: "Check coding result for step 1" });
+  const step2Check = graph.getByRole("button", { name: "Check coding result for step 2" });
+  await expect(step1Check).toBeVisible();
+  await expect(step2Check).toBeVisible();
+  await step2Check.click();
+
+  // Now only Step 1 remains uncertain and it has exhausted all 2 recovery checks while Steps 2-3 are observed.
+  await expect(review).toContainText("Step 2 reconciled explicitly");
+  await expect(review).toContainText("2 of 3 reports ready.");
+  await expect(review.getByText("still needs to be checked", { exact: false })).toHaveCount(0);
+  await expect(review).toContainText("Automatic recovery checks exhausted (2 of 2 used)");
+  await expect(graph.getByRole("listitem").nth(0)).toContainText("Recovery checks exhausted (2 of 2 used)");
+  await expect(review.getByRole("button", { name: /Check coding result/ })).toHaveCount(0);
+
+  // Cancel remaining steps remains available and moves the workflow out of waiting.
+  await review.getByRole("button", { name: "Cancel remaining steps", exact: true }).click();
+  await expect(review.getByRole("status")).toHaveText("Cancelled");
+  expect(step2Observed).toBe(true);
+  expect(cancelled).toBe(true);
+});

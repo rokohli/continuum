@@ -283,5 +283,6 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
       </>}
     />}
     {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}
+    {state==="uncertain"&&run&&!run.can_reconcile&&(run.tool==="coding.run"||run.tool==="coding.apply")&&<p className="muted">Inspect the runner receipt or repository state before making another request.</p>}
   </div>;
 }

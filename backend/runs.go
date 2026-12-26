@@ -1480,9 +1480,12 @@ func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 	err := a.db.QueryRow(r.Context(), `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
  'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]')),
- coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account
- AND c.provider IN('gmail','calendar','github') AND r.workflow_retries<2 AND NOT EXISTS(SELECT 1 FROM jobs j
- WHERE (j.owner,j.target)=(r.owner,r.id) AND j.kind='run' AND j.active),false),
+ coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.approved_at IS NOT NULL AND r.workflow_retries<2
+ AND NOT EXISTS(SELECT 1 FROM jobs j WHERE (j.owner,j.target)=(r.owner,r.id) AND j.kind='run' AND j.active)
+ AND (
+   (r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
+   OR (r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
+ ),false),
  coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.payload
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r)).
 		Scan(&result, &canReconcile, &c.Provider, &c.Status, &c.Scopes, &c.Config, &tool, &payload)
@@ -1494,9 +1497,14 @@ func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	eligible := providerRunAllowed(tool, c, payload)
-	if c.Provider == "github" {
-		eligible = githubRecoveryCandidate(c, payload)
+	var eligible bool
+	if tool == "coding.run" || tool == "coding.apply" {
+		eligible = c.Provider == "" && codingRecoveryAllowed(uid(r), payload)
+	} else {
+		eligible = providerRunAllowed(tool, c, payload)
+		if c.Provider == "github" {
+			eligible = githubRecoveryCandidate(c, payload)
+		}
 	}
 	result["can_reconcile"], _ = json.Marshal(canReconcile && eligible)
 	encode(w, 200, result)
@@ -1519,12 +1527,13 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	}
 	var payload action
 	var state, hash, tool, base, agent, model, wireModel string
-	var demo bool
+	var approved, connectionless, demo bool
 	var until time.Time
 	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,payload,coalesce(payload->>'base',''),
  coalesce(payload->>'agent',''),coalesce(payload->>'model',''),coalesce(payload->>'wireModel',''),
+ approved_at IS NOT NULL,connection IS NULL,
  EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo')
- FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &payload, &base, &agent, &model, &wireModel, &demo)
+ FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &payload, &base, &agent, &model, &wireModel, &approved, &connectionless, &demo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		fail(w, 404, "Run not found")
 		return
@@ -1578,14 +1587,25 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "This action has no matching uncertain outcome")
 			return
 		}
-		allowed, err := a.providerRecoveryAllowed(ctx, tx, owner, id, tool)
-		if err != nil {
-			internal(w, err)
-			return
-		}
-		if !allowed {
-			fail(w, 409, "The originally reviewed account or destination is unavailable")
-			return
+		if tool == "coding.run" || tool == "coding.apply" {
+			if demo || !approved || !connectionless {
+				fail(w, 409, "This action has no matching uncertain outcome")
+				return
+			}
+			if !codingRecoveryAllowed(owner, payload) {
+				fail(w, 409, "The configured runner or repository is unavailable")
+				return
+			}
+		} else {
+			allowed, err := a.providerRecoveryAllowed(ctx, tx, owner, id, tool)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			if !allowed {
+				fail(w, 409, "The originally reviewed account or destination is unavailable")
+				return
+			}
 		}
 		reserved, err := reserveRunRecovery(ctx, tx, owner, id)
 		if err != nil {
@@ -1635,6 +1655,10 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encode(w, 200, map[string]string{"state": stage})
+}
+
+func codingRecoveryAllowed(owner string, payload action) bool {
+	return codingSpool() != "" && codingOwner(owner) && allowedCodingRepo(payload.Repository)
 }
 
 func (a *app) providerRecoveryAllowed(ctx context.Context, tx pgx.Tx, owner, id, tool string) (bool, error) {

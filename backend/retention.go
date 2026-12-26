@@ -72,8 +72,11 @@ func (a *app) removeConsumedCodingFiles(ctx context.Context) error {
 		}
 		var running bool
 		if err = a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE target=$1 AND kind='run' AND active)
- OR $2 AND EXISTS(SELECT 1 FROM runs r JOIN workflows w ON (w.owner,w.id)=(r.owner,r.workflow)
- WHERE r.id=$1 AND r.tool='coding.run' AND r.state='uncertain' AND r.workflow_retries<2 AND w.cancelled_at IS NULL)`,
+ OR $2 AND EXISTS(
+  SELECT 1 FROM runs r LEFT JOIN workflows w ON (w.owner,w.id)=(r.owner,r.workflow)
+  WHERE r.id=$1 AND r.tool IN('coding.run','coding.apply') AND r.state='uncertain' AND r.workflow_retries<2
+  AND (r.workflow IS NULL OR w.cancelled_at IS NULL)
+ )`,
 			entry.Name(), time.Since(info.ModTime()) < 24*time.Hour).Scan(&running); err != nil {
 			return err
 		}
