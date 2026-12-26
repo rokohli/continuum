@@ -794,6 +794,17 @@ func TestPromptSecurityGitHubURLRepositoryParsing(t *testing.T) {
 	if crossRepoBlocked.Workflow != "" {
 		t.Fatalf("expected cross-repo coding.run to be blocked, got %+v", crossRepoBlocked)
 	}
+
+	// 5. Audit and inspect requests survive both homeAllowsWriteCapability and homeValidateStepAction.
+	for _, msg := range []string{"Audit org/atlas", "Inspect org/atlas", "Can you inspect org/atlas?"} {
+		reply := runTurn(
+			homeInput{Thread: "new", Message: msg},
+			`{"use":"plan","steps":[{"tool":"coding.run","payload":{"repository":"org/atlas","agent":"codex","intent":"review","prompt":"Inspect the repository"}}]}`,
+		)
+		if reply.Workflow == "" {
+			t.Fatalf("expected coding.run workflow for %q, got %+v", msg, reply)
+		}
+	}
 }
 
 func TestPromptSecurityReviseIntentChecks(t *testing.T) {
