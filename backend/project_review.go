@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -359,8 +359,7 @@ func renderProjectReview(doc *reviewDocument, ids []string) (string, error) {
 	return before + section + suffix, nil
 }
 
-func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req workflowInput, evidence *workflowContext) bool {
-	ctx, owner := r.Context(), uid(r)
+func (a *app) prepareProjectReview(ctx context.Context, owner string, req workflowInput, evidence *workflowContext) (*checklistPromptInfo, *serviceError) {
 	name := strings.TrimSpace(req.Project)
 	query := req.Goal
 	if name != "" {
@@ -374,8 +373,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		scope, err = a.resolveSearchContext(ctx, owner, query, "", "")
 	}
 	if err != nil {
-		internal(w, err)
-		return false
+		return nil, svcInternal(err)
 	}
 	if name == "" && (strings.Contains(strings.ToLower(query), "my project") || strings.Contains(strings.ToLower(query), "this project")) && len(scope.Projects) == 0 && len(scope.catalog) == 1 {
 		for _, project := range scope.catalog {
@@ -383,8 +381,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		}
 	}
 	if scope.Ambiguous || len(scope.Projects) != 1 || scope.Projects[0].Name == "" {
-		fail(w, 422, "Which project should I review? Reply with its name.")
-		return false
+		return nil, svcFail(422, "Which project should I review? Reply with its name.")
 	}
 	project := scope.Projects[0]
 	rows, err := a.db.Query(ctx, `SELECT DISTINCT ON (s.metadata->>'FilePath') s.id,s.title,s.url,s.metadata->>'FilePath'
@@ -393,8 +390,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  AND s.kind='local_file' AND s.metadata->>'FilePath' ~* '(^|/)checklist\.(md|txt)$'
  ORDER BY s.metadata->>'FilePath',s.id LIMIT 8`, owner, project.ID)
 	if err != nil {
-		internal(w, err)
-		return false
+		return nil, svcInternal(err)
 	}
 	checklists, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (checklistFile, error) {
 		var item checklistFile
@@ -402,8 +398,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		return item, err
 	})
 	if err != nil {
-		internal(w, err)
-		return false
+		return nil, svcInternal(err)
 	}
 	checklists = slices.DeleteFunc(checklists, func(file checklistFile) bool {
 		if !validActionPath(file.path, false) {
@@ -413,30 +408,24 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		return err == nil && snapshot.version == ""
 	})
 	if len(checklists) == 0 {
-		fail(w, 409, "Link one indexed checklist.md or checklist.txt to "+project.Name+" in Memory, then try again.")
-		return false
+		return nil, svcFail(409, "Link one indexed checklist.md or checklist.txt to "+project.Name+" in Memory, then try again.")
 	}
 	file, ok := chooseChecklist(checklists, req.Checklist)
 	// Home resolves numbered replies against the choices it showed and sends the exact path.
 	if !ok || req.Checklist != "" && req.Checklist != file.path {
-		if home, ok := w.(*homeCapture); ok {
-			home.checklistProject = project.Name
-			for _, file := range checklists {
-				home.checklistPaths = append(home.checklistPaths, file.path)
-			}
+		paths := make([]string, 0, len(checklists))
+		for _, f := range checklists {
+			paths = append(paths, f.path)
 		}
-		fail(w, 422, checklistChoices(project.Name, checklists))
-		return false
+		return &checklistPromptInfo{Project: project.Name, Paths: paths}, svcFail(422, checklistChoices(project.Name, checklists))
 	}
 	c, err := a.workflowConnection(ctx, owner, "files")
 	if err != nil || !validActionPath(file.path, false) || !fileReadable(c, file.path) || !fileWritable(c, file.path, true) {
-		fail(w, 409, "Authorize file editing for the project checklist before planning")
-		return false
+		return nil, svcFail(409, "Authorize file editing for the project checklist before planning")
 	}
 	snapshot, err := inspectActionFile(file.path)
 	if err != nil || snapshot.version == "" {
-		fail(w, 409, "The project checklist could not be read safely")
-		return false
+		return nil, svcFail(409, "The project checklist could not be read safely")
 	}
 	var taskJSON, sourceJSON json.RawMessage
 	err = a.db.QueryRow(ctx, `SELECT
@@ -459,8 +448,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
  CROSS JOIN LATERAL (`+projectReviewSupersessions+`) decisions)s)
  FROM entities e WHERE e.owner=$1 AND e.id=$2`, owner, project.ID, file.path).Scan(&taskJSON, &sourceJSON)
 	if err != nil {
-		internal(w, err)
-		return false
+		return nil, svcInternal(err)
 	}
 	var sources []reviewRecord
 	var tasks []reviewTask
@@ -468,8 +456,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 		err = json.Unmarshal(taskJSON, &tasks)
 	}
 	if err != nil {
-		internal(w, err)
-		return false
+		return nil, svcInternal(err)
 	}
 	for i := range sources {
 		sources[i].omitSuperseded()
@@ -477,8 +464,7 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	tasks, sources = focusReviewEvidence(req.Goal, tasks, sources)
 	entries := reviewEntries(tasks, sources)
 	if len(entries) == 0 {
-		fail(w, 409, "I couldn’t find enough linked project evidence to update the checklist")
-		return false
+		return nil, svcFail(409, "I couldn’t find enough linked project evidence to update the checklist")
 	}
 	for _, s := range sources {
 		s.reviewSource.Hash = s.ContentHash
@@ -491,5 +477,5 @@ func (a *app) prepareProjectReview(w http.ResponseWriter, r *http.Request, req w
 	evidence.projectID = project.ID
 	evidence.evidence = source{ID: file.id, Title: file.title, URL: file.url, Meta: metadata{FilePath: file.path}}
 	evidence.reason = "Prepared from the current checklist and linked project evidence. Review the changes before approval."
-	return true
+	return nil, nil
 }

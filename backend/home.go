@@ -203,7 +203,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 			cfg.Model, err = a.localChatModel(ctx)
 		}
 		if err != nil || a.localModel(ctx, cfg.Model) != nil {
-			finish(a.homeUnavailableFallback(r, owner, cfg, thread, in, started))
+			finish(a.homeUnavailableFallback(ctx, owner, cfg, thread, in, started))
 			return
 		}
 	}
@@ -241,7 +241,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hosted == nil && in.ReplyTo > 0 {
-		if reply, err := a.homeChecklistReply(r, thread.ID, in.ReplyTo, in.Message, &scope, started); err != nil {
+		if reply, err := a.homeChecklistReply(ctx, owner, thread.ID, in.ReplyTo, in.Message, &scope, started); err != nil {
 			internal(w, err)
 			return
 		} else if reply != nil {
@@ -418,7 +418,7 @@ func (a *app) homeTurn(w http.ResponseWriter, r *http.Request) {
 		}) {
 			replay = &workflowHomeReplay{Versions: in.disclosureVersions, Scope: homeHistoryScope(nil, scope), Question: in.Message, RecentEntity: in.RecentEntity, Project: thread.Project}
 		}
-		result, reply, problem := a.homeUse(r, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
+		result, reply, problem := a.homeUse(ctx, owner, cfg, in, proposal, choice, observations, evidence, &lastContext, workflowPreparation{
 			started: started, readVersions: versions, threadProject: thread.Project, calls: calls, tokens: tokens, manualApproval: hosted != nil, homeReplay: replay})
 		if reply != nil {
 			reply.historyScope = historyScope
@@ -631,10 +631,10 @@ func (a *app) finishHomeTurn(w http.ResponseWriter, ctx context.Context, owner s
 	encode(w, 200, reply)
 }
 
-func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, message string, scope *searchContext, started time.Time) (*homeReply, error) {
+func (a *app) homeChecklistReply(ctx context.Context, owner, thread string, replyTo int64, message string, scope *searchContext, started time.Time) (*homeReply, error) {
 	var selection *homeChecklistFollowup
-	err := a.db.QueryRow(r.Context(), `SELECT (SELECT reply->'checklist_followup' FROM home_turns
- WHERE owner=$1 AND id=$2 AND thread_id=$3)`, uid(r), replyTo, thread).Scan(&selection)
+	err := a.db.QueryRow(ctx, `SELECT (SELECT reply->'checklist_followup' FROM home_turns
+ WHERE owner=$1 AND id=$2 AND thread_id=$3)`, owner, replyTo, thread).Scan(&selection)
 	if err != nil || selection == nil {
 		return nil, err
 	}
@@ -647,7 +647,6 @@ func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, 
 		return nil, nil
 	}
 	selection.Request.Checklist = file.path
-	owner, ctx := uid(r), r.Context()
 	if selection.Request.Goal != selection.UserGoal || selection.Request.CalendarTiming != "" {
 		tx, err := a.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 		if err != nil {
@@ -662,7 +661,7 @@ func (a *app) homeChecklistReply(r *http.Request, thread string, replyTo int64, 
 			return &homeReply{assistantReply: assistantReply{Answer: "The context for that checklist choice changed. Please restate what you want updated and when to schedule it."}, Question: true}, nil
 		}
 	}
-	_, reply, problem := a.prepareHomeProjectReview(r, selection.Request, scope, workflowPreparation{started: started, homeReplay: selection.Replay}, selection.UserGoal)
+	_, reply, problem := a.prepareHomeProjectReview(ctx, owner, selection.Request, scope, workflowPreparation{started: started, homeReplay: selection.Replay}, selection.UserGoal)
 	if reply == nil {
 		reply = &homeReply{assistantReply: assistantReply{Answer: problem}}
 	}
@@ -1158,8 +1157,7 @@ func currentHomeReplay(ctx context.Context, tx pgx.Tx, owner string, replay *wor
 	return current, err
 }
 
-func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json.RawMessage, c homeChoice, observations []homeObservation, evidence map[string]searchResult, lastContext **searchContext, origin workflowPreparation) (any, *homeReply, string) {
-	ctx, owner := r.Context(), uid(r)
+func (a *app) homeUse(ctx context.Context, owner string, cfg settings, in homeInput, proposal json.RawMessage, c homeChoice, observations []homeObservation, evidence map[string]searchResult, lastContext **searchContext, origin workflowPreparation) (any, *homeReply, string) {
 	reply := homeReply{}
 	switch c.Use {
 	case "show":
@@ -1306,12 +1304,20 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 				priorProjectOnlyRanks = scope.Method == "recent_context"
 			}
 		}
-		var response homeCapture
-		a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
+		searchRes, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{noSynthesis: true}, memorySearchInput{
 			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: provider, priorProject: priorProject, priorProjectOnlyRanks: priorProjectOnlyRanks, disclosureVersions: in.disclosureVersions})
-		var result homeSearchObservation
-		if problem := response.read(&result); problem != "" {
-			return nil, nil, problem
+		if svcErr != nil {
+			return nil, nil, homeServiceProblem(svcErr)
+		}
+		result := homeSearchObservation{
+			assistantReply: assistantReply{
+				Answer:    searchRes.Answer,
+				Status:    searchRes.Status,
+				Citations: searchRes.Citations,
+				Context:   &searchRes.Context,
+				Warning:   searchRes.Warning,
+			},
+			Results: searchRes.Results,
 		}
 		for i := range result.Results {
 			result.Results[i].URL = sanitizeDisplayURL(result.Results[i].URL)
@@ -1371,7 +1377,7 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if origin.threadProject != "" {
 			projectArg = origin.threadProject
 		}
-		return a.prepareHomeProjectReview(r, workflowInput{
+		return a.prepareHomeProjectReview(ctx, owner, workflowInput{
 			ProjectReview:  true,
 			Goal:           goal,
 			Project:        projectArg,
@@ -1386,20 +1392,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		return homeReadResult(assistantReply{Answer: result}, c.Present)
 	case "status":
 		if in.Workflow != "" && !(in.statusRunFirst && in.Run != "") {
-			request := r.Clone(ctx)
-			request.SetPathValue("id", in.Workflow)
-			var response homeCapture
-			a.workflowDetail(&response, request)
-			var workflow struct {
-				State string
-				Steps []struct {
-					Tool, State string
-					Payload     struct{ Repository string }
-					Outcome     struct{ Verification, URL, Summary, Error string }
-				}
-			}
-			if problem := response.read(&workflow); problem != "" {
-				return nil, nil, problem
+			workflow, svcErr := a.GetWorkflow(ctx, owner, in.Workflow)
+			if svcErr != nil {
+				return nil, nil, homeServiceProblem(svcErr)
 			}
 			result := assistantReply{Answer: "The workflow status is " + strings.ReplaceAll(workflow.State, "_", " ") + "."}
 			if workflow.State == "reports_ready" {
@@ -1430,16 +1425,9 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			return homeReadResult(result, c.Present)
 		}
 		if in.Run != "" {
-			request := r.Clone(ctx)
-			request.SetPathValue("id", in.Run)
-			var response homeCapture
-			a.runDetail(&response, request)
-			var runView struct {
-				Tool, State string
-				Outcome     struct{ Verification, Summary, Error, URL string }
-			}
-			if problem := response.read(&runView); problem != "" {
-				return nil, nil, problem
+			runView, svcErr := a.GetRun(ctx, owner, in.Run)
+			if svcErr != nil {
+				return nil, nil, homeServiceProblem(svcErr)
 			}
 			result := assistantReply{Answer: "The action status is " + strings.ReplaceAll(runView.State, "_", " ") + "."}
 			detail := runView.State
@@ -1588,12 +1576,11 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 		if len(c.Sources) == 1 {
 			req.Source = c.Sources[0]
 		}
-		var response homeCapture
 		if scope := *lastContext; !scope.Ambiguous && len(scope.Projects) == 1 {
 			origin.project = scope.Projects[0].Name
 		}
-		a.prepareWorkflowInput(&response, r, req, origin)
-		result, prepared, problem := response.prepared(false)
+		prepRes, svcErr := a.PrepareWorkflow(ctx, owner, req, origin)
+		result, prepared, problem := homePreparedReply(prepRes, svcErr, false)
 		if prepared != nil && prepared.Workflow != "" {
 			prepared.Replaces, prepared.Context = req.Replaces, *lastContext
 			for i := len(observations) - 1; i >= 0; i-- {
@@ -1634,9 +1621,8 @@ func (a *app) homeUse(r *http.Request, cfg settings, in homeInput, proposal json
 			}
 			return nil, nil, "Look up the task with work first so you have its exact task ID."
 		}
-		var response homeCapture
-		a.planRunInput(&response, r, runInput{Task: c.Task, Tool: c.Tool, Payload: c.Payload})
-		result, prepared, problem := response.prepared(true)
+		runRes, svcErr := a.PlanRun(ctx, owner, runInput{Task: c.Task, Tool: c.Tool, Payload: c.Payload})
+		result, prepared, problem := homePreparedReply(runRes.Prepared, svcErr, true)
 		if prepared != nil && prepared.Run != "" {
 			prepared.Context = *lastContext
 		}
@@ -2210,54 +2196,37 @@ func homeCalendarStep(step *workflowStepInput) string {
 	return ""
 }
 
-// Capture the same validation and preparation responses used by the public API.
-type homeCapture struct {
-	bytes.Buffer
-	status           int
-	checklistProject string
-	checklistPaths   []string
-}
-
-func (a *app) prepareHomeProjectReview(r *http.Request, req workflowInput, scope *searchContext, origin workflowPreparation, userGoal string) (any, *homeReply, string) {
-	var response homeCapture
-	a.prepareWorkflowInput(&response, r, req, origin)
-	result, prepared, problem := response.prepared(false)
-	if response.status == 422 && problem != "" {
-		reply := &homeReply{assistantReply: assistantReply{Answer: problem, Context: scope}, Question: true}
-		if len(response.checklistPaths) > 0 {
-			req.Project = response.checklistProject
-			reply.checklist = &homeChecklistFollowup{Request: req, Paths: response.checklistPaths, Replay: origin.homeReplay, UserGoal: userGoal}
+func (a *app) prepareHomeProjectReview(ctx context.Context, owner string, req workflowInput, scope *searchContext, origin workflowPreparation, userGoal string) (any, *homeReply, string) {
+	res, svcErr := a.PrepareWorkflow(ctx, owner, req, origin)
+	if svcErr != nil && svcErr.Status == 422 && svcErr.Message != "" {
+		reply := &homeReply{assistantReply: assistantReply{Answer: svcErr.Message, Context: scope}, Question: true}
+		if svcErr.Checklist != nil && len(svcErr.Checklist.Paths) > 0 {
+			req.Project = svcErr.Checklist.Project
+			reply.checklist = &homeChecklistFollowup{Request: req, Paths: svcErr.Checklist.Paths, Replay: origin.homeReplay, UserGoal: userGoal}
 		}
 		return nil, reply, ""
 	}
+	result, prepared, problem := homePreparedReply(res, svcErr, false)
 	if prepared != nil && prepared.Workflow != "" {
 		prepared.Context = scope
 	}
 	return result, prepared, problem
 }
 
-func (c *homeCapture) Header() http.Header  { return make(http.Header) }
-func (c *homeCapture) WriteHeader(code int) { c.status = code }
-
-func (c *homeCapture) read(out any) string {
-	if c.status >= 200 && c.status < 300 && json.Unmarshal(c.Bytes(), out) == nil {
+func homeServiceProblem(err *serviceError) string {
+	if err == nil {
 		return ""
 	}
-	var problem struct{ Error string }
-	if c.status >= 400 && c.status < 500 && json.Unmarshal(c.Bytes(), &problem) == nil && problem.Error != "" {
-		return problem.Error
+	if err.Status >= 400 && err.Status < 500 && err.Message != "" {
+		return err.Message
 	}
 	return "The operation could not be confirmed."
 }
 
-func (c *homeCapture) prepared(run bool) (any, *homeReply, string) {
-	var result struct {
-		ID             string
-		AutoApproved   bool
-		ApprovalPolicy string
-	}
-	if problem := c.read(&result); problem != "" || !uuidRE.MatchString(result.ID) {
-		if c.status >= 500 || problem == "" {
+func homePreparedReply(result preparedRecordResult, svcErr *serviceError, run bool) (any, *homeReply, string) {
+	if svcErr != nil || !uuidRE.MatchString(result.ID) {
+		problem := homeServiceProblem(svcErr)
+		if svcErr == nil || svcErr.Status >= 500 || problem == "" {
 			// An ambiguous persistence result must never be retried by the model.
 			return nil, &homeReply{assistantReply: assistantReply{Answer: "I couldn’t confirm whether the review was saved. Check Activity before trying again."}, View: "agent"}, ""
 		}
@@ -2457,8 +2426,7 @@ func cloudModelConfigured() bool {
 		os.Getenv("CLOUD_MODEL_URL") != "" && os.Getenv("CLOUD_MODEL_NAME") != ""
 }
 
-func (a *app) homeUnavailableFallback(r *http.Request, owner string, cfg settings, thread assistantThread, in homeInput, started time.Time) homeReply {
-	ctx := r.Context()
+func (a *app) homeUnavailableFallback(ctx context.Context, owner string, cfg settings, thread assistantThread, in homeInput, started time.Time) homeReply {
 	if !homeWriteIntent(in.Message) {
 		if reply, handled, err := a.assistantContext(ctx, owner, in.Message, cfg.Timezone, started); err == nil && handled {
 			if reply.Warning == "" {
@@ -2467,24 +2435,26 @@ func (a *app) homeUnavailableFallback(r *http.Request, owner string, cfg setting
 			return homeReply{assistantReply: reply}
 		}
 		if question := strings.TrimSpace(in.Message); question != "" && len(question) <= 1000 {
-			var response homeCapture
-			a.searchMemoryInput(&response, r, retrievalMode{noSynthesis: true}, memorySearchInput{
+			res, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{noSynthesis: true}, memorySearchInput{
 				Question: question, Entity: thread.Project,
 			})
-			var result struct {
-				assistantReply
-				Results []searchResult `json:"results"`
-			}
-			if response.read(&result) == "" && (result.Status == "supported" || result.Status == "partial" || result.Status == "conflicting" || result.Status == "attributed" || len(result.Citations) > 0 || len(result.Results) > 0) {
-				if len(result.Citations) == 0 && len(result.Results) > 0 {
-					result.Citations = result.Results[:min(3, len(result.Results))]
+			if svcErr == nil && (res.Status == "supported" || res.Status == "partial" || res.Status == "conflicting" || res.Status == "attributed" || len(res.Citations) > 0 || len(res.Results) > 0) {
+				reply := assistantReply{
+					Answer:    res.Answer,
+					Status:    res.Status,
+					Citations: res.Citations,
+					Context:   &res.Context,
+					Warning:   res.Warning,
 				}
-				if result.Answer == "" && len(result.Citations) > 0 {
-					result.Answer = "Local Ollama is unavailable, so synthesis is offline. Top matching sources: " + result.Citations[0].Title
+				if len(reply.Citations) == 0 && len(res.Results) > 0 {
+					reply.Citations = res.Results[:min(3, len(res.Results))]
 				}
-				result.Warning = "Local Ollama is unavailable. Showing local Memory search results without AI synthesis."
-				sanitizeAssistantReplyURLs(&result.assistantReply)
-				return homeReply{assistantReply: result.assistantReply, View: "settings"}
+				if reply.Answer == "" && len(reply.Citations) > 0 {
+					reply.Answer = "Local Ollama is unavailable, so synthesis is offline. Top matching sources: " + reply.Citations[0].Title
+				}
+				reply.Warning = "Local Ollama is unavailable. Showing local Memory search results without AI synthesis."
+				sanitizeAssistantReplyURLs(&reply)
+				return homeReply{assistantReply: reply, View: "settings"}
 			}
 		}
 	}

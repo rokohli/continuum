@@ -228,3 +228,52 @@ func uid(r *http.Request) string   { return r.Context().Value(ownerContext{}).(s
 func sqlID(r *http.Request) string { return strings.ToLower(r.PathValue("id")) }
 
 type ownerContext struct{}
+
+type checklistPromptInfo struct {
+	Project string
+	Paths   []string
+}
+
+type preparedRecordResult struct {
+	ID             string `json:"id"`
+	Hash           string `json:"hash"`
+	Version        int    `json:"version,omitempty"`
+	State          string `json:"state"`
+	AutoApproved   bool   `json:"autoApproved"`
+	ApprovalPolicy string `json:"approvalPolicy"`
+}
+
+type serviceError struct {
+	Status    int
+	Message   string
+	Code      string
+	Err       error
+	Checklist *checklistPromptInfo
+}
+
+func svcFail(status int, message string) *serviceError {
+	return &serviceError{Status: status, Message: message}
+}
+
+func svcCode(status int, message, code string) *serviceError {
+	return &serviceError{Status: status, Message: message, Code: code}
+}
+
+func svcInternal(err error) *serviceError {
+	return &serviceError{Status: 500, Err: err}
+}
+
+func writeServiceError(w http.ResponseWriter, err *serviceError) {
+	if err == nil {
+		return
+	}
+	if err.Status >= 500 {
+		internal(w, err.Err)
+		return
+	}
+	if err.Code != "" {
+		encode(w, err.Status, map[string]string{"error": err.Message, "code": err.Code})
+		return
+	}
+	fail(w, err.Status, err.Message)
+}

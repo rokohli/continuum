@@ -503,49 +503,62 @@ type memorySearchInput struct {
 	priorProjectOnlyRanks                          bool
 }
 
-func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
-	var p memorySearchInput
-	if decode(w, r, &p) {
-		a.searchMemoryInput(w, r, mode, p)
-	}
+type memorySearchResult struct {
+	searchEvidence
+	Results         []searchResult    `json:"results"`
+	Context         searchContext     `json:"context"`
+	Warning         string            `json:"warning"`
+	FallbackReason  string            `json:"fallback_reason,omitempty"`
+	RetrievalStatus string            `json:"retrieval_status,omitempty"`
+	Diagnostics     *searchMetrics    `json:"diagnostics,omitempty"`
+	Disclosure      *memoryDisclosure `json:"cloudDisclosure,omitempty"`
 }
 
-func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode retrievalMode, p memorySearchInput) {
+func (a *app) searchMemory(w http.ResponseWriter, r *http.Request, mode retrievalMode) {
+	var p memorySearchInput
+	if !decode(w, r, &p) {
+		return
+	}
+	res, quick, svcErr := a.SearchMemory(r.Context(), uid(r), mode, p)
+	if svcErr != nil {
+		writeServiceError(w, svcErr)
+		return
+	}
+	if quick != nil {
+		encode(w, 200, quick)
+		return
+	}
+	encode(w, 200, res)
+}
+
+func (a *app) SearchMemory(ctx context.Context, owner string, mode retrievalMode, p memorySearchInput) (memorySearchResult, *assistantReply, *serviceError) {
 	start := time.Now()
 	metrics := searchMetrics{}
 	p.Question = strings.TrimSpace(p.Question)
 	if p.Question == "" || len(p.Question) > 1000 {
-		fail(w, 400, "Enter a question of up to 1,000 bytes")
-		return
+		return memorySearchResult{}, nil, svcFail(400, "Enter a question of up to 1,000 bytes")
 	}
-	ctx := r.Context()
-	owner := uid(r)
 	if p.Entity != "" && !uuidRE.MatchString(p.Entity) || p.RecentEntity != "" && !uuidRE.MatchString(p.RecentEntity) || p.From != nil && p.To != nil && !p.From.Before(*p.To) {
-		fail(w, 400, "Invalid search filters")
-		return
+		return memorySearchResult{}, nil, svcFail(400, "Invalid search filters")
 	}
 	if len(p.Conversations) > 20 || slices.ContainsFunc(p.Conversations, func(id string) bool { return !uuidRE.MatchString(id) }) {
-		fail(w, 400, "Select up to 20 valid conversation IDs")
-		return
+		return memorySearchResult{}, nil, svcFail(400, "Select up to 20 valid conversation IDs")
 	}
 	if p.Conversations == nil {
 		p.Conversations = []string{}
 	}
 	cfg, err := a.loadSettings(ctx, owner)
 	if err != nil {
-		internal(w, err)
-		return
+		return memorySearchResult{}, nil, svcInternal(err)
 	}
 	p.Entity, p.RecentEntity = strings.ToLower(p.Entity), strings.ToLower(p.RecentEntity)
 	if p.Assistant && p.Kind == "" && p.Provider == "" && p.Entity == "" && p.From == nil && p.To == nil && len(p.Conversations) == 0 {
 		reply, handled, err := a.assistantContext(ctx, owner, p.Question, cfg.Timezone, start)
 		if err != nil {
-			internal(w, err)
-			return
+			return memorySearchResult{}, nil, svcInternal(err)
 		}
 		if handled {
-			encode(w, 200, reply)
-			return
+			return memorySearchResult{}, &reply, nil
 		}
 	}
 	stage := time.Now()
@@ -556,8 +569,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	if !mode.noResolution || p.Entity != "" {
 		scope, err = a.resolveSearchContext(ctx, owner, p.Question, p.Entity, p.RecentEntity)
 		if err != nil {
-			internal(w, err)
-			return
+			return memorySearchResult{}, nil, svcInternal(err)
 		}
 	}
 	if p.priorProject != "" && !p.priorProjectOnlyRanks && len(scope.Projects) == 0 {
@@ -683,8 +695,7 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 		from, to = &start, &end
 	}
 	if err = disambiguateScopeByWindow(ctx, a.db, owner, &scope, from, to); err != nil {
-		internal(w, err)
-		return
+		return memorySearchResult{}, nil, svcInternal(err)
 	}
 	if p.Provider == "" && !sourceComparison.MatchString(question) {
 		hasChatGPT := strings.Contains(question, "chatgpt")
@@ -774,13 +785,11 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
 		owner, useful, model, vectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, requestedFactTypes(question), p.Provider == "" && (sixMonths || sourceComparison.MatchString(question)), mode.noLexical, scope.ids(), !mode.noLexical && openIssueQuestion(p.Question), p.Conversations, discussion.date != "", p.disclosureVersions != nil || !mode.noSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.priorProject, preferredProject)
 	if err != nil {
-		internal(w, err)
-		return
+		return memorySearchResult{}, nil, svcInternal(err)
 	}
 	results, err := pgx.CollectRows(rows, scanSearchResult)
 	if err != nil {
-		internal(w, err)
-		return
+		return memorySearchResult{}, nil, svcInternal(err)
 	}
 	metrics.RetrievalUS = time.Since(stage).Microseconds()
 	stage = time.Now()
@@ -881,16 +890,16 @@ func (a *app) searchMemoryInput(w http.ResponseWriter, r *http.Request, mode ret
 	if fallbackReason == "" && (strings.HasPrefix(retrievalStatus, "degraded_") || retrievalStatus == "rebuilding") {
 		fallbackReason = retrievalStatus
 	}
-	encode(w, 200, struct {
-		searchEvidence
-		Results         []searchResult    `json:"results"`
-		Context         searchContext     `json:"context"`
-		Warning         string            `json:"warning"`
-		FallbackReason  string            `json:"fallback_reason,omitempty"`
-		RetrievalStatus string            `json:"retrieval_status,omitempty"`
-		Diagnostics     *searchMetrics    `json:"diagnostics,omitempty"`
-		Disclosure      *memoryDisclosure `json:"cloudDisclosure,omitempty"`
-	}{assessment, results, scope, warning, fallbackReason, retrievalStatus, diagnostics, disclosure})
+	return memorySearchResult{
+		searchEvidence:  assessment,
+		Results:         results,
+		Context:         scope,
+		Warning:         warning,
+		FallbackReason:  fallbackReason,
+		RetrievalStatus: retrievalStatus,
+		Diagnostics:     diagnostics,
+		Disclosure:      disclosure,
+	}, nil, nil
 }
 
 func requestedFactTypes(question string) []string {

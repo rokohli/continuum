@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -45,19 +46,59 @@ func (a *app) workflows(w http.ResponseWriter, r *http.Request) {
  SELECT * FROM grouped ORDER BY (activity_group<>'history') DESC,created_at DESC,id LIMIT 50)p`, uid(r))
 }
 
+type workflowDetailStep struct {
+	Tool    string `json:"tool"`
+	State   string `json:"state"`
+	Payload struct {
+		Repository string `json:"repository"`
+	} `json:"payload"`
+	Outcome struct {
+		Verification string `json:"verification"`
+		URL          string `json:"url"`
+		Summary      string `json:"summary"`
+		Error        string `json:"error"`
+	} `json:"outcome"`
+}
+
+type workflowDetailView struct {
+	Raw   json.RawMessage        `json:"-"`
+	State string                 `json:"state"`
+	Steps []workflowDetailStep   `json:"steps"`
+}
+
 func (a *app) workflowDetail(w http.ResponseWriter, r *http.Request) {
-	if !uuidRE.MatchString(sqlID(r)) {
-		fail(w, 404, "Workflow not found")
+	detail, svcErr := a.GetWorkflow(r.Context(), uid(r), sqlID(r))
+	if svcErr != nil {
+		writeServiceError(w, svcErr)
 		return
 	}
-	a.query(w, r, `SELECT to_jsonb(w)-'owner'-'approved_hash'-'source_hash'||jsonb_build_object('state',s.state,'unavailable',`+workflowReviewUnavailable+`,'steps',(
+	encode(w, 200, detail.Raw)
+}
+
+func (a *app) GetWorkflow(ctx context.Context, owner, id string) (workflowDetailView, *serviceError) {
+	if !uuidRE.MatchString(id) {
+		return workflowDetailView{}, svcFail(404, "Workflow not found")
+	}
+	var raw json.RawMessage
+	err := a.db.QueryRow(ctx, `SELECT to_jsonb(w)-'owner'-'approved_hash'-'source_hash'||jsonb_build_object('state',s.state,'unavailable',`+workflowReviewUnavailable+`,'steps',(
  SELECT coalesce(jsonb_agg((to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,'account',coalesce(nullif(r.reviewed_account,''),c.account),
  'can_check_after_cancel',`+workflowCancelledProviderCheck+`,'finished_at',(
  SELECT max(e.created_at) FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state),'events',(
  SELECT coalesce(jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id),'[]') FROM run_events e WHERE (e.owner,e.run)=(r.owner,r.id)
  )) ORDER BY r.workflow_step),'[]')
  FROM runs r LEFT JOIN connections c ON (r.owner,r.connection)=(c.owner,c.id) WHERE (r.owner,r.workflow)=(w.owner,w.id)))
- FROM workflows w JOIN workflow_status s USING(owner,id) WHERE w.owner=$1 AND w.id=$2`, uid(r), sqlID(r))
+ FROM workflows w JOIN workflow_status s USING(owner,id) WHERE w.owner=$1 AND w.id=$2`, owner, id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(raw) == 0) {
+		return workflowDetailView{}, svcFail(404, "Workflow not found")
+	}
+	if err != nil {
+		return workflowDetailView{}, svcInternal(err)
+	}
+	detail := workflowDetailView{Raw: raw}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		return workflowDetailView{}, svcInternal(err)
+	}
+	return detail, nil
 }
 
 func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
