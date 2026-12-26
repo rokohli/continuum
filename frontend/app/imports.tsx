@@ -6,6 +6,7 @@ import { Choices, Disclosure } from "../components/choices";
 import { Modal } from "../components/modal";
 import { Button, Input, Textarea } from "../components/ui";
 import { api, date, pretty, safeLink, type AssistantThread, type Memory, type Source, type Task } from "./api";
+import { invalidateImports, invalidateMemory } from "./query-keys";
 
 type Batch = {
   id: string; provider: string; filename: string; status: string; created_at: string; started_at?: string;
@@ -147,7 +148,7 @@ function ImportBatch({id,notify,close}:{id:string;notify:(text:string)=>void;clo
   const shownItems=b?.items.filter(item=>b.status==="preview"||item.selected)??[];
   async function mutate(path:string,method:string,body:unknown,success:string) {
     setBusy(true);setError(undefined);
-    try {await api(path,method,body);await client.invalidateQueries();notify(success);return true;}
+    try {await api(path,method,body);await invalidateImports(client);notify(success);return true;}
     catch(e){setError(e);return false;}finally{setBusy(false);}
   }
   async function configure(event:FormEvent<HTMLFormElement>) {
@@ -239,7 +240,7 @@ export function ImportedConversation({source,conversation,onChanged}:{source:str
   const note=useQuery({queryKey:["file-note",source],queryFn:()=>api<NoteDetails>("sources/"+source+"/note"),enabled:selected?.metadata.FileType==="markdown"}).data;
   async function correctProject(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();setBusy(true);setError(undefined);
-    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});onChanged();await client.invalidateQueries();}
+    try {await api("sources/"+source+"/project","PATCH",{project:new FormData(e.currentTarget).get("project")});onChanged();await invalidateMemory(client);}
     catch(e){setError(e);}finally{setBusy(false);}
   }
   const c=thread.data;
@@ -387,7 +388,7 @@ export function DecisionResolution({id,chosen,onChanged,expanded=false,inline=fa
       await api(chosen?path:"memory/"+choice+"/resolution",chosen?"DELETE":"POST",chosen?undefined:{supersede:target?.filter(item=>item.id!==choice).map(item=>item.id)});
       onChanged();
       setReview(false);
-      await client.invalidateQueries();
+      await invalidateMemory(client);
     } catch(e) {
       setError(e);
       if(!chosen)void query.refetch();

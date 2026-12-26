@@ -31,9 +31,7 @@ const projectExportQuery = `WITH project AS (
  THEN s.metadata#>'{FileNote,links}' ELSE '[]'::jsonb END AS note_targets
  FROM project p JOIN sources s ON s.owner=$1 JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE NOT s.suppressed AND EXISTS (SELECT 1 FROM source_entities x
- WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,p.id) AND x.relationship<>'excluded'
- AND (x.relationship='confirmed' OR NOT EXISTS (SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))
+ WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,p.id) AND ` + activeRelationship + `)
  ORDER BY s.id LIMIT ($3::int+1)
  ), memory_rows AS MATERIALIZED (
  SELECT m.id,m.source,m.category,m.statement,m.provenance,m.confidence,m.extractor,m.created_at,
@@ -44,8 +42,7 @@ const projectExportQuery = `WITH project AS (
  ORDER BY m.id LIMIT ($3::int+1)
  ), relationships AS MATERIALIZED (
  SELECT x.source,x.entity,x.relationship FROM source_rows s JOIN source_entities x ON x.owner=$1 AND x.source=s.id
- WHERE x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS (SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded'))
+ WHERE ` + activeRelationship + `
  ORDER BY x.source,x.entity,x.relationship LIMIT ($3::int+1)
  ), related_entities AS MATERIALIZED (
  SELECT e.id,e.kind,e.name FROM entities e WHERE e.owner=$1

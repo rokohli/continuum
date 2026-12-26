@@ -152,8 +152,8 @@ def _valid_agent_ref(item):
 def _sanitize_display_url(raw):
     if not isinstance(raw, str):
         return ""
-    trimmed = _strip_unsafe_control(raw.strip(), allow_multiline=False)
-    if not trimmed or len(trimmed) > 2048:
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 2048 or _has_unsafe_control(trimmed, allow_multiline=False):
         return ""
     if MEMORY_SOURCE_URL_RE.match(trimmed):
         return trimmed

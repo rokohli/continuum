@@ -1,4 +1,4 @@
-.PHONY: init dev stop test coding-image browser-mcp verify-smoke backup backup-drill
+.PHONY: init dev stop test test-clean coding-image browser-mcp verify-smoke backup backup-drill
 init:
 	@mkdir -p .continuum/coding/registry .continuum/verification .continuum/backups
 	@chmod 700 .continuum .continuum/coding .continuum/verification
@@ -26,6 +26,10 @@ browser-mcp:
 
 verify-smoke:
 	./scripts/verify_live.sh
+
+test-clean:
+	@containers=$$(docker ps -a --format '{{.Names}}' | grep -E '^continuum-(integration|more|test|.*preview|.*browser)-' || true); \
+	if [ -n "$$containers" ]; then docker rm -f $$containers; else echo "No orphaned Continuum test containers found."; fi
 
 backup:
 	python3 scripts/backup_ops.py backup

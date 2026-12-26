@@ -871,8 +871,7 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
  AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Sources') evidence(id,hash)
  WHERE NOT EXISTS(SELECT 1 FROM sources s WHERE s.owner=$1 AND s.id=evidence.id::uuid AND NOT s.suppressed AND `+workflowSourceCurrentSQL("$1", "$6", "evidence.hash", "s")+`
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,(($7::jsonb)->>'Project')::uuid)
- AND x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))))
+ AND `+activeRelationship+`)))
  AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Tasks') evidence(id,hash)
  WHERE NOT EXISTS(SELECT 1 FROM tasks t JOIN entities e ON e.owner=t.owner
  WHERE e.owner=$1 AND e.id=(($7::jsonb)->>'Project')::uuid AND t.id=evidence.id::uuid

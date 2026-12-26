@@ -145,30 +145,6 @@ paths:
       responses:
         "200": {description: Prerequisites updated}
         "400": {description: Cycle or invalid dependency}
-  /assistant/route:
-    post:
-      summary: Read-only local Ollama intent router for Home requests
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [message]
-              properties:
-                message: {type: string, maxLength: 1000}
-      responses:
-        "200":
-          description: Routing classification
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [action]
-                properties:
-                  action: {enum: [memory, workflow, project_review, coding, clarify, fallback]}
-                  note: {type: string}
-        "400": {description: Invalid message}
   /assistant/turn:
     post:
       summary: Submit a Home conversation turn (local Ollama by default; optional disclosure-gated hosted reasoning)

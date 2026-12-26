@@ -27,7 +27,8 @@ type homeInput struct {
 	Message, RecentEntity, Workflow, Run string
 	Thread, ThreadID, Project, Title     string
 	RequestID                            string
-	History                              []homeExchange
+	// History is retained only for strict JSON compatibility; persisted home_turns are always authoritative.
+	History []homeExchange
 	ReplyTo                          int64
 	CloudConsent                     bool
 	Hosted                           bool
@@ -2119,7 +2120,7 @@ func (a *app) findForgetCandidates(ctx context.Context, owner, query, projectID 
  WHERE m.owner=$1 AND m.invalidated_at IS NULL
  AND (s.id IS NULL OR NOT s.suppressed)
  AND ($3='' OR (s.id IS NOT NULL AND EXISTS(
-   SELECT 1 FROM source_entities se WHERE (se.owner,se.source,se.entity)=(m.owner,s.id,$3::uuid) AND se.relationship<>'excluded'
+   SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(m.owner,s.id,$3::uuid) AND `+activeRelationship+`
  )))
  AND (($4<>'' AND to_tsvector('english',m.statement||' '||coalesce(s.title,'')) @@ to_tsquery('english',$4))
    OR ($4='' AND to_tsvector('english',m.statement||' '||coalesce(s.title,'')) @@ websearch_to_tsquery('english',$2))

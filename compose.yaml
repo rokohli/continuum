@@ -23,6 +23,8 @@ services:
       LISTEN_ADDR: 0.0.0.0:8080
       CODING_REGISTRY: /coding-registry/status.json
       CONTINUUM_BACKUP_STATUS: /backups/latest.json
+      CONTINUUM_TEST_MODE: ${CONTINUUM_TEST_MODE:-}
+      CONTINUUM_AUTH_RATE_LIMIT: ${CONTINUUM_AUTH_RATE_LIMIT:-}
     volumes:
       - ./.continuum/coding/registry:/coding-registry:ro
       - ./.continuum/backups:/backups:ro

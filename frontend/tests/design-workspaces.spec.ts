@@ -757,3 +757,51 @@ test("Settings Computer-use safety gate supports emergency stop, clear, and host
   await gate.getByRole("button",{name:"Clear emergency stop",exact:true}).click();
   await expect(gate).toContainText("Gated & disabled");
 });
+
+test("scoped React Query invalidation avoids unrelated refetches when saving memory",async ({page})=>{
+  const requestedPaths:string[]=[];
+  const saved:{id:string;source:string;category:string;statement:string;provenance:string;confidence:number;created_at:string;title:string;provider:string}[]=[];
+
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    requestedPaths.push(`${method} ${url.pathname}`);
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"owner-qk",email:"owner@example.test"}});
+    if(url.pathname==="/api/overview")return route.fulfill({json:{hasSources:true,counts:{sources:0,memories:saved.length,open_tasks:0}}});
+    if(url.pathname==="/api/memory"&&method==="GET")return route.fulfill({json:saved});
+    if(url.pathname==="/api/memory"&&method==="POST"){
+      const body=route.request().postDataJSON() as {statement:string;kind?:string};
+      const entry={
+        id:"mem-"+(saved.length+1),
+        source:"src-"+(saved.length+1),
+        category:body.kind==="decision"?"semantic":"preference",
+        statement:body.statement,
+        provenance:"user",
+        confidence:1,
+        created_at:"2026-12-26T00:00:00Z",
+        title:"Preference",
+        provider:"continuum",
+      };
+      saved.unshift(entry);
+      return route.fulfill({status:201,json:entry});
+    }
+    if(url.pathname==="/api/proactive/briefing")return route.fulfill({json:{enabled:false,suggestions:[]}});
+    return route.fulfill({json:[]});
+  });
+
+  await page.goto("/?view=memory");
+  await expect(page.getByRole("button",{name:"Add preference",exact:true})).toBeVisible();
+
+  requestedPaths.length=0;
+  await page.getByRole("button",{name:"Add preference",exact:true}).click();
+  await page.getByLabel("Statement",{exact:true}).fill("Keep query invalidation strictly scoped.");
+  await page.getByRole("button",{name:"Save memory",exact:true}).click();
+  await expect(page.getByText("Memory saved",{exact:true})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Keep query invalidation strictly scoped.",exact:true})).toBeVisible();
+
+  expect(requestedPaths).toContain("POST /api/memory");
+  expect(requestedPaths).toContain("GET /api/memory");
+  expect(requestedPaths).not.toContain("GET /api/me");
+  expect(requestedPaths).not.toContain("GET /api/connections");
+  expect(requestedPaths).not.toContain("GET /api/assistant/threads");
+});
