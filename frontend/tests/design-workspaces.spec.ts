@@ -603,3 +603,102 @@ test("Settings System health distinguishes warnings from errors and downloads re
   expect(download.suggestedFilename()).toMatch(/^continuum-diagnostics-.*\.json$/);
   expect(bundleHits).toBe(1);
 });
+
+test("Settings AI and models surfaces discovered models, embedding identity, dimension isolation, and reindex progress",async ({page})=>{
+  let currentSettings={
+    timezone:"America/Los_Angeles",
+    inference:"ollama",
+    model:"qwen3:4b",
+    embeddingModel:"all-minilm",
+    retentionDays:365,
+    syncMinutes:20,
+    dailyCents:100,
+    codingProvider:"codex",
+    codingMinutes:10,
+    approvalPolicy:"ask",
+  };
+  let indexedSources=12;
+  let embedStatus="rebuilding";
+  let reindexRequests=0;
+
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"owner-models",email:"models@example.test"}});
+    if(url.pathname==="/api/settings"&&route.request().method()==="PATCH"){
+      const body=route.request().postDataJSON() as Record<string,unknown>;
+      currentSettings={
+        ...currentSettings,
+        model:typeof body.model==="string"?body.model:currentSettings.model,
+        embeddingModel:typeof body.embeddingModel==="string"?body.embeddingModel:currentSettings.embeddingModel,
+      };
+      if(body.reindex===true){
+        reindexRequests++;
+        indexedSources=24;
+        embedStatus="ready";
+      }
+      return route.fulfill({json:currentSettings});
+    }
+    if(url.pathname==="/api/settings"){
+      if(url.searchParams.get("lifecycle")==="1"){
+        return route.fulfill({json:{
+          ...currentSettings,
+          lifecycle:{
+            ollamaReachable:true,
+            ollamaEndpoint:"http://127.0.0.1:11434",
+            memoryBudgetBytes:3758096384,
+            recommendedModel:"qwen3:4b",
+            chatModels:[
+              {name:"qwen3:4b",sizeBytes:2497293931,fitsMemoryBudget:true,recommended:true},
+              {name:"qwen2.5:3b",sizeBytes:1929912432,fitsMemoryBudget:true},
+            ],
+            embeddingModels:[
+              {name:"all-minilm:latest",sizeBytes:45960996,embeddingLength:384,fitsMemoryBudget:true},
+              {name:"nomic-embed-text:latest",sizeBytes:274302450,embeddingLength:768,fitsMemoryBudget:true},
+            ],
+            selectedModel:{configured:currentSettings.model,effective:currentSettings.model||"qwen3:4b",status:"ready",message:"Ready."},
+            embedding:{
+              configured:currentSettings.embeddingModel,
+              identity:"ollama:all-minilm:latest@1b226e2802dbb772b5fc32a58f103ca1804ef7501331012de126ab22f67475ef",
+              status:embedStatus,
+              dimension:384,
+              totalSources:24,
+              indexedSources,
+              pendingSources:24-indexedSources,
+              mismatchedSources:0,
+              percent:Math.round((indexedSources*100)/24),
+              activeJobs:embedStatus==="rebuilding"?1:0,
+              failedJobs:0,
+              storedGroups:[
+                {model:"ollama:all-minilm:latest@1b226e2802dbb772b5fc32a58f103ca1804ef7501331012de126ab22f67475ef",dimensions:384,count:indexedSources},
+                {model:"demo-hash-v1",dimensions:128,count:10},
+              ],
+              message:embedStatus==="rebuilding"?"Rebuilding embeddings (12/24 sources indexed). Keyword retrieval remains active.":"Ready (384-dim vectors, 24/24 sources indexed).",
+            },
+          },
+        }});
+      }
+      return route.fulfill({json:currentSettings});
+    }
+    if(url.pathname==="/api/diagnostics"){
+      return route.fulfill({json:{models:{requests:2,tokens:800,reservedCents:0,failures:0,averageLatencyMs:310}}});
+    }
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:[]});
+  });
+
+  await page.goto("/?view=settings#models");
+  await expect(page.getByRole("heading",{name:"Local models & embeddings"})).toBeVisible();
+  await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
+  await expect(page.getByRole("button",{name:/qwen3:4b.*Recommended/})).toBeVisible();
+  await expect(page.getByRole("button",{name:/nomic-embed-text:latest.*768d/})).toBeVisible();
+  await expect(page.getByText("ollama:all-minilm:latest@1b226e2802dbb772b5fc32a58f103ca1804ef7501331012de126ab22f67475ef").first()).toBeVisible();
+  await expect(page.getByText("384 dims")).toBeVisible();
+  await expect(page.getByLabel("Embedding index · 12 / 24 (50%)")).toBeVisible();
+  await expect(page.getByRole("list",{name:"Stored vector indexes"})).toContainText("128d · 10 sources");
+
+  await page.getByRole("button",{name:/qwen2\.5:3b/}).click();
+  await expect(page.getByLabel("Reasoning model")).toHaveValue("qwen2.5:3b");
+
+  await page.getByRole("button",{name:"Rebuild embeddings",exact:true}).click();
+  await expect.poll(()=>reindexRequests).toBe(1);
+  await expect(page.getByLabel("Embedding index · 24 / 24 (100%)")).toBeVisible();
+});
