@@ -1,3 +1,4 @@
+import { isComputerUseTool, redactComputerUseReceipt, validateComputerUseDispatch } from "./computer-gate.mjs";
 import { codingMilestone } from "./milestones.mjs";
 import { applyVerifiedPatch, artifactManifest, assertSafeSymlinkTarget, maxPatchBytes, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
 import { spawn, spawnSync } from "node:child_process";
@@ -315,6 +316,14 @@ async function run(dir, id) {
   }
   if (request.kind === "apply") {
     await applyPatch(dir, id, request);
+    return;
+  }
+  if (request.kind === "computer-use" || isComputerUseTool(request?.action?.tool)) {
+    const check = validateComputerUseDispatch(request);
+    await publish(dir, redactComputerUseReceipt({
+      status: "failed",
+      result: { error: check.reason || "Computer-use execution is disabled by policy" },
+    }));
     return;
   }
   let root, repository, branch, checkout, usedDocker = false;
