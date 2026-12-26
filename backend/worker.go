@@ -138,12 +138,14 @@ func (a *app) workOne(ctx context.Context) error {
 	return a.finishJob(ctx, j, err)
 }
 func (a *app) finishJob(ctx context.Context, j job, cause error) error {
+	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
+	retry := continuing || cause != nil && j.attempt < 5
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if j.kind == "import" {
+	if j.kind == "import" || (j.kind == "run" && !retry && cause != nil) {
 		if err = lockOwner(ctx, tx, j.owner); err != nil {
 			return err
 		}
@@ -164,11 +166,9 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 	} else if cause != nil {
 		message = truncate(cause.Error(), 300)
 	}
-	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
 	if continuing {
 		delay, message = 0, ""
 	}
-	retry := continuing || cause != nil && j.attempt < 5
 	if cause != nil && !continuing {
 		if retry {
 			slog.Warn("worker job retrying", "kind", j.kind, "attempt", j.attempt, "delay_ms", delay.Milliseconds(), "error", redactDiagnosticsText(cause.Error()))
@@ -215,15 +215,18 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 		}
 	}
 	if j.kind == "run" && !retry && cause != nil {
-		var state, reason string
+		var state, reason, workflowID string
 		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'uncertain' END,
  outcome=jsonb_build_object('error',CASE WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
  ELSE 'Worker could not finalize the execution' END)
  WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
  OR state='cancelled' AND tool='coding.run' AND started_at IS NOT NULL AND outcome='{}'::jsonb)
- RETURNING state,outcome->>'error'`, j.owner, j.target).Scan(&state, &reason)
+ RETURNING state,outcome->>'error',coalesce(workflow::text,'')`, j.owner, j.target).Scan(&state, &reason, &workflowID)
 		if err == nil {
 			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})
+		}
+		if err == nil && workflowID != "" && state == "failed" {
+			err = a.propagateWorkflowStop(ctx, tx, runRecord{ID: j.target, Owner: j.owner, Workflow: workflowID}, state)
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -340,7 +343,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	}
 	var raw []byte
 	var started *time.Time
-	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,started_at,coalesce(workflow::text,''),reviewed_account,tool='coding.run' AND workflow_retries>0
+	err = tx.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(connection::text,''),tool,payload,payload_hash,state,provider_ref,execute_until,started_at,coalesce(workflow::text,''),reviewed_account,tool IN('coding.run','coding.apply') AND workflow_retries>0
  FROM runs WHERE owner=$1 AND id=$2 AND EXISTS (
  SELECT 1 FROM jobs WHERE id=$3 AND lease_token=$4 AND active AND lease_until>now()
  ) FOR UPDATE`, j.owner, j.target, j.id, j.lease).Scan(&r.Task, &r.Connection, &r.Tool, &raw, &r.Hash, &r.State, &r.Ref, &r.Expires, &started, &r.Workflow, &r.ReviewedAccount, &r.CheckCodingReceipt)
@@ -366,6 +369,11 @@ func (a *app) execute(ctx context.Context, j job) error {
 			}
 			if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"reason": "Workflow approval or evidence changed"}); err != nil {
 				return err
+			}
+			if state == "failed" {
+				if err = a.propagateWorkflowStop(ctx, tx, r, state); err != nil {
+					return err
+				}
 			}
 			return tx.Commit(ctx)
 		}
@@ -396,6 +404,11 @@ func (a *app) execute(ctx context.Context, j job) error {
 				}
 				if err = event(ctx, tx, r.Owner, r.ID, "failed", map[string]string{"reason": reason}); err != nil {
 					return err
+				}
+				if r.Workflow != "" {
+					if err = a.propagateWorkflowStop(ctx, tx, r, "failed"); err != nil {
+						return err
+					}
 				}
 				return tx.Commit(ctx)
 			}
@@ -438,17 +451,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 
 	if r.Tool == "coding.run" {
 		if r.CheckCodingReceipt {
-			if codingSpool() == "" || !codingOwner(r.Owner) || !allowedCodingRepo(r.Payload.Repository) {
-				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "The configured runner or repository is unavailable"}})
-			}
-			result, state, err := readCodingReceipt(filepath.Join(codingSpool(), r.ID), r)
-			if errors.Is(err, os.ErrNotExist) {
-				return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "No final runner receipt is available"}})
-			}
-			if err != nil {
-				return err
-			}
-			return a.finishRun(ctx, j, r, state, result)
+			return a.checkCodingSpoolReceipt(ctx, j, r, readCodingReceipt, "No final runner receipt is available")
 		}
 		if c.Provider == "demo" {
 			result := effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Synthetic agent fixture ran locally", "files": []string{"retry.go"}, "tests": []string{"fixture unit suite: passed"}, "diff": "diff --git a/retry.go b/retry.go\n--- a/retry.go\n+++ b/retry.go\n@@ -1 +1 @@\n-const retrySeconds = 60\n+const retrySeconds = 5\n", "summary": "Synthetic retry-delay proposal. Review is required."}}
@@ -466,6 +469,9 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return a.finishRun(ctx, j, r, state, result)
 	}
 	if r.Tool == "coding.apply" {
+		if r.CheckCodingReceipt {
+			return a.checkCodingSpoolReceipt(ctx, j, r, readCodingApplyReceipt, "No final patch apply receipt is available")
+		}
 		if c.Provider == "demo" {
 			_, _, _, art, tests, err := a.loadVerifiedCodingArtifact(ctx, r.Owner, r.Payload.SourceRunID, r.Payload.Repository)
 			if err != nil || art.Digest != r.Payload.ArtifactDigest || art.Bytes != r.Payload.ArtifactBytes {
@@ -594,6 +600,20 @@ func (a *app) execute(ctx context.Context, j job) error {
 
 var errAutomaticApprovalChanged = errors.New("Approval policy changed before execution")
 
+func (a *app) checkCodingSpoolReceipt(ctx context.Context, j job, r runRecord, readReceipt func(string, runRecord) (effect, string, error), missingMsg string) error {
+	if !codingRecoveryAllowed(r.Owner, r.Payload) {
+		return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": "The configured runner or repository is unavailable"}})
+	}
+	result, state, err := readReceipt(filepath.Join(codingSpool(), r.ID), r)
+	if errors.Is(err, os.ErrNotExist) {
+		return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{"error": missingMsg}})
+	}
+	if err != nil {
+		return err
+	}
+	return a.finishRun(ctx, j, r, state, result)
+}
+
 func (a *app) writeEffectWithApproval(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
 	if !r.Automatic {
 		return a.writeEffect(ctx, c, tok, r)
@@ -671,6 +691,11 @@ func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, st
 	}
 	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
 		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	if r.Workflow != "" && (state == "failed" || state == "cancelled" || state == "expired") {
+		if err = a.propagateWorkflowStop(ctx, tx, r, state); err != nil {
 			return err
 		}
 	}

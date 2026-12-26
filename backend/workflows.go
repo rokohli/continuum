@@ -17,6 +17,7 @@ type workflowStepInput struct {
 	Tool            string `json:"tool"`
 	Payload         action `json:"payload"`
 	DurationMinutes int    `json:"durationMinutes,omitempty"`
+	DependsOn       []int  `json:"dependsOn"`
 }
 
 type workflowInput struct {
@@ -28,6 +29,7 @@ type workflowInput struct {
 
 type workflowPlan struct {
 	ID, Goal, Task, Source, SourceHash, Completion, Replaces string
+	DAG                                                      bool `json:",omitempty"`
 	TaskVersion                                              *time.Time
 	Version                                                  int
 	Steps                                                    []workflowSeal
@@ -44,6 +46,7 @@ type workflowProjectEvidence struct {
 type workflowSeal struct {
 	ID, Tool, Connection, Hash string
 	Position                   int
+	DependsOn                  []int  `json:",omitempty"`
 	Account                    string `json:"Account,omitempty"`
 }
 
@@ -163,6 +166,15 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		fail(w, 400, "A coding workflow needs one to six explicit coding steps")
 		return
 	}
+	if !coding && slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.DependsOn != nil }) {
+		fail(w, 400, "Dependencies are only supported for coding workflows")
+		return
+	}
+	codingDAG, depStatus, depErr := validateCodingWorkflowDAG(req.Steps)
+	if depErr != nil {
+		fail(w, depStatus, depErr.Error())
+		return
+	}
 	evidence, err := a.workflowEvidence(ctx, owner, req)
 	if err != nil {
 		fail(w, 409, err.Error())
@@ -237,7 +249,11 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	steps := make([]preparedWorkflowStep, 0, len(req.Steps))
 	if coding {
 		completion = "coding_reports"
-		evidence.reason = "Each step uses its own reviewed repository snapshot. A runner report releases the next step."
+		if codingDAG {
+			evidence.reason = "Each step uses its own reviewed repository snapshot. Independent steps run concurrently within runner limits; dependent steps wait for prerequisite reports."
+		} else {
+			evidence.reason = "Each step uses its own reviewed repository snapshot. A runner report releases the next step."
+		}
 	}
 	for _, step := range req.Steps {
 		if step.Tool == "coding.run" {
@@ -320,7 +336,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		internal(w, err)
 		return
 	}
-	plan := workflowPlan{Goal: req.Goal, Task: req.Task, TaskVersion: evidence.taskVersion, Source: evidence.evidence.ID, SourceHash: evidence.sourceHash, Version: 1, Completion: completion, Replaces: req.Replaces}
+	plan := workflowPlan{Goal: req.Goal, Task: req.Task, TaskVersion: evidence.taskVersion, Source: evidence.evidence.ID, SourceHash: evidence.sourceHash, Version: 1, Completion: completion, Replaces: req.Replaces, DAG: codingDAG}
 	if req.ProjectReview {
 		// The file step seals the current checklist version. Its own write may refresh the index before Calendar runs.
 		plan.Source, plan.SourceHash = "", ""
@@ -428,7 +444,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 			}
 			_, err = tx.Exec(ctx, `UPDATE workflows SET approved_hash=plan_hash,approved_at=now(),expires_at=least(expires_at,now()+interval '30 minutes') WHERE owner=$1 AND id=$2`, owner, plan.ID)
 			if err == nil {
-				err = queueWorkflowStepData(ctx, tx, owner, plan.ID, plan.Steps[0].ID, "queued", map[string]string{
+				err = queueWorkflowEntrySteps(ctx, tx, owner, plan, map[string]string{
 					"workflow":     plan.ID,
 					"actor":        "policy",
 					"autoApproved": policyTag,
@@ -485,17 +501,22 @@ func storeWorkflow(ctx context.Context, tx pgx.Tx, owner string, plan *workflowP
 		}
 	}
 	raw, _ := json.Marshal(details)
-	err := tx.QueryRow(ctx, `INSERT INTO workflows(owner,goal,task,source,source_hash,evidence,planning_ms,model_calls,model_tokens,completion,step_count,version,replaces,task_version)
- VALUES($1,$2,nullif($3,'')::uuid,nullif($4,'')::uuid,$5,$6,$7,$8,$9,$10,$11,$12,nullif($13,'')::uuid,$14) RETURNING id`,
-		owner, plan.Goal, plan.Task, plan.Source, plan.SourceHash, raw, elapsed.Milliseconds(), calls, tokens, plan.Completion, len(steps), plan.Version, plan.Replaces, plan.TaskVersion).Scan(&plan.ID)
+	err := tx.QueryRow(ctx, `INSERT INTO workflows(owner,goal,task,source,source_hash,evidence,planning_ms,model_calls,model_tokens,completion,step_count,version,replaces,task_version,dag)
+ VALUES($1,$2,nullif($3,'')::uuid,nullif($4,'')::uuid,$5,$6,$7,$8,$9,$10,$11,$12,nullif($13,'')::uuid,$14,$15) RETURNING id`,
+		owner, plan.Goal, plan.Task, plan.Source, plan.SourceHash, raw, elapsed.Milliseconds(), calls, tokens, plan.Completion, len(steps), plan.Version, plan.Replaces, plan.TaskVersion, plan.DAG).Scan(&plan.ID)
 	if err != nil {
 		return "", err
 	}
 	for i, step := range steps {
 		raw, _ := json.Marshal(step.spec.Payload)
-		seal := workflowSeal{Tool: step.spec.Tool, Connection: step.connection, Hash: digest(raw), Position: i + 1, Account: step.account}
-		err = tx.QueryRow(ctx, `INSERT INTO runs(owner,connection,tool,payload,payload_hash,state,workflow,workflow_step,source,reviewed_account)
- VALUES($1,nullif($2,'')::uuid,$3,$4,$5,'approval',$6,$7,nullif($8,'')::uuid,$9) RETURNING id`, owner, seal.Connection, seal.Tool, raw, seal.Hash, plan.ID, seal.Position, plan.Source, seal.Account).Scan(&seal.ID)
+		var deps []int
+		if plan.DAG {
+			deps = make([]int, len(step.spec.DependsOn))
+			copy(deps, step.spec.DependsOn)
+		}
+		seal := workflowSeal{Tool: step.spec.Tool, Connection: step.connection, Hash: digest(raw), Position: i + 1, DependsOn: deps, Account: step.account}
+		err = tx.QueryRow(ctx, `INSERT INTO runs(owner,connection,tool,payload,payload_hash,state,workflow,workflow_step,source,reviewed_account,depends_on)
+ VALUES($1,nullif($2,'')::uuid,$3,$4,$5,'approval',$6,$7,nullif($8,'')::uuid,$9,$10) RETURNING id`, owner, seal.Connection, seal.Tool, raw, seal.Hash, plan.ID, seal.Position, plan.Source, seal.Account, deps).Scan(&seal.ID)
 		if err == nil {
 			err = event(ctx, tx, owner, seal.ID, "approval", map[string]string{"workflow": plan.ID})
 		}
@@ -686,14 +707,73 @@ func workflowHash(p workflowPlan) string {
 	return digest(raw)
 }
 
+func validateCodingWorkflowDAG(steps []workflowStepInput) (bool, int, error) {
+	if len(steps) == 0 || !slices.ContainsFunc(steps, func(s workflowStepInput) bool { return s.DependsOn != nil }) {
+		return false, 0, nil
+	}
+	n := len(steps)
+	edges := make([][]int, n+1)
+	for i := range steps {
+		stepNum := i + 1
+		normalized := make([]int, 0, len(steps[i].DependsOn))
+		for _, dep := range steps[i].DependsOn {
+			if dep < 1 || dep > n {
+				return false, 400, errors.New("Choose valid prerequisite step numbers")
+			}
+			if dep == stepNum {
+				return false, 409, errors.New("Coding workflow dependencies cannot contain a cycle")
+			}
+			normalized = append(normalized, dep)
+		}
+		slices.Sort(normalized)
+		normalized = slices.Compact(normalized)
+		steps[i].DependsOn = normalized
+		edges[stepNum] = normalized
+	}
+	if hasWorkflowCycle(n, edges) {
+		return false, 409, errors.New("Coding workflow dependencies cannot contain a cycle")
+	}
+	return true, 0, nil
+}
+
+func hasWorkflowCycle(n int, deps [][]int) bool {
+	indeg := make([]int, n+1)
+	children := make([][]int, n+1)
+	for step := 1; step <= n; step++ {
+		indeg[step] = len(deps[step])
+		for _, dep := range deps[step] {
+			children[dep] = append(children[dep], step)
+		}
+	}
+	queue := make([]int, 0, n)
+	for step := 1; step <= n; step++ {
+		if indeg[step] == 0 {
+			queue = append(queue, step)
+		}
+	}
+	visited := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		for _, child := range children[cur] {
+			indeg[child]--
+			if indeg[child] == 0 {
+				queue = append(queue, child)
+			}
+		}
+	}
+	return visited != n
+}
+
 func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflowPlan, error) {
 	p := workflowPlan{ID: id}
-	err := tx.QueryRow(ctx, `SELECT goal,coalesce(task::text,''),coalesce(source::text,''),source_hash,version,completion,coalesce(replaces::text,''),task_version,evidence->'projectEvidenceSeal'
- FROM workflows WHERE owner=$1 AND id=$2`, owner, id).Scan(&p.Goal, &p.Task, &p.Source, &p.SourceHash, &p.Version, &p.Completion, &p.Replaces, &p.TaskVersion, &p.ProjectEvidence)
+	err := tx.QueryRow(ctx, `SELECT goal,coalesce(task::text,''),coalesce(source::text,''),source_hash,version,completion,coalesce(replaces::text,''),task_version,evidence->'projectEvidenceSeal',dag
+ FROM workflows WHERE owner=$1 AND id=$2`, owner, id).Scan(&p.Goal, &p.Task, &p.Source, &p.SourceHash, &p.Version, &p.Completion, &p.Replaces, &p.TaskVersion, &p.ProjectEvidence, &p.DAG)
 	if err != nil {
 		return p, err
 	}
-	rows, err := tx.Query(ctx, `SELECT id,tool,coalesce(connection::text,''),payload_hash,workflow_step,payload,reviewed_account FROM runs
+	rows, err := tx.Query(ctx, `SELECT id,tool,coalesce(connection::text,''),payload_hash,workflow_step,payload,reviewed_account,depends_on FROM runs
  WHERE owner=$1 AND workflow=$2 ORDER BY workflow_step`, owner, id)
 	if err != nil {
 		return p, err
@@ -702,7 +782,7 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 	for rows.Next() {
 		var seal workflowSeal
 		var raw []byte
-		if err = rows.Scan(&seal.ID, &seal.Tool, &seal.Connection, &seal.Hash, &seal.Position, &raw, &seal.Account); err != nil {
+		if err = rows.Scan(&seal.ID, &seal.Tool, &seal.Connection, &seal.Hash, &seal.Position, &raw, &seal.Account, &seal.DependsOn); err != nil {
 			return p, err
 		}
 		var payload action
@@ -714,6 +794,9 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 				!sealedCodingSnapshot(payload.Base, payload.Agent, payload.Model, payload.WireModel)) {
 			return p, errors.New("Workflow coding snapshot changed")
 		}
+		if !p.DAG && seal.DependsOn != nil || p.DAG && (p.Completion != "coding_reports" || seal.DependsOn == nil) {
+			return p, errors.New("Workflow dependencies changed")
+		}
 		var canonical string
 		canonical, err = actionHash(raw, payload)
 		if err != nil || seal.Hash != canonical {
@@ -721,7 +804,26 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 		}
 		p.Steps = append(p.Steps, seal)
 	}
-	return p, rows.Err()
+	if err := rows.Err(); err != nil {
+		return p, err
+	}
+	if p.DAG {
+		edges := make([][]int, len(p.Steps)+1)
+		for _, step := range p.Steps {
+			prev := 0
+			for _, dep := range step.DependsOn {
+				if dep < 1 || dep > len(p.Steps) || dep == step.Position || dep <= prev {
+					return p, errors.New("Workflow dependencies changed")
+				}
+				prev = dep
+			}
+			edges[step.Position] = step.DependsOn
+		}
+		if hasWorkflowCycle(len(p.Steps), edges) {
+			return p, errors.New("Workflow dependencies changed")
+		}
+	}
+	return p, nil
 }
 
 func actionHash(raw []byte, p action) (string, error) {

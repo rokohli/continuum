@@ -432,7 +432,7 @@ test("Home can check an uncertain Calendar outcome after cancelling remaining st
     if(pathname==="/api/assistant/turn")return route.fulfill({json:{turnId:1,workflow:id}});
     if(pathname===endpoint+"/reconcile"){
       expect(route.request().method()).toBe("POST");
-      expect(route.request().postDataJSON()).toEqual(approved);
+      expect(route.request().postDataJSON()).toEqual({...approved,step:2});
       checked=true;
       return route.fulfill({json:true});
     }

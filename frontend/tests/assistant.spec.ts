@@ -161,7 +161,7 @@ test("prepared workflow and recovery surfaces share one exact review", async ({p
     await route.fulfill({json:true});
   });
   await page.route("**/api/workflows/"+id+"/reconcile",async route=>{
-    expect(route.request().postDataJSON()).toEqual({hash,version:1});
+    expect(route.request().postDataJSON()).toEqual({hash,version:1,step:1});
     recoveries++;
     state="completed";
     steps.forEach(step=>step.state="verified");

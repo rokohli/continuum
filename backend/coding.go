@@ -606,6 +606,7 @@ func codingApprovalOverlaps(ctx context.Context, tx pgx.Tx, owner, id string, wo
              candidate.payload->>'agent',candidate.payload->>'model',candidate.payload->>'wireModel']))
  AND (active.state='executing' OR active.state='queued' AND active.execute_until>now()
    OR active.state='cancelled' AND active.started_at IS NOT NULL AND active.outcome='{}'::jsonb
+   OR (candidate.tool='coding.apply' AND active.state='uncertain')
    OR active.state='approval' AND EXISTS(
      SELECT 1 FROM workflows w JOIN workflow_status s USING(owner,id)
      WHERE (w.owner,w.id)=(active.owner,active.workflow) AND w.expires_at>now() AND s.state IN('running','waiting'))))`,
@@ -719,6 +720,9 @@ func (a *app) executeCodingApply(ctx context.Context, j job, r runRecord) (effec
 			stageFor(r.State == "executing" || r.State == "cancelled"), nil
 	}
 	deadline, state, err := a.dispatchCodingRequest(ctx, j, r, requestPath, map[string]any{"id": r.ID, "kind": "apply", "action": r.Payload, "patch": diff, "tests": tests})
+	if errors.Is(err, errCodingApplyOverlap) {
+		return effect{result: map[string]any{"error": err.Error(), "retryable": false}}, stageFor(r.State == "cancelled"), nil
+	}
 	if err != nil || state == "" {
 		return effect{}, "", err
 	}
@@ -789,6 +793,38 @@ func (a *app) pollCodingSpool(ctx context.Context, r runRecord, dir, requestPath
 	}
 }
 
+var errCodingApplyOverlap = errors.New("Another patch integration is already active for this repository")
+
+func (a *app) codingApplyDispatchOverlap(ctx context.Context, tx pgx.Tx, r runRecord) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT id::text,state FROM runs
+ WHERE owner=$1 AND id<>$2 AND tool='coding.apply' AND connection IS NULL
+ AND lower(payload->>'repository')=lower($3)
+ AND (state IN('executing','uncertain') OR state='cancelled' AND started_at IS NOT NULL AND outcome='{}'::jsonb)`,
+		r.Owner, r.ID, r.Payload.Repository)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	spool := codingSpool()
+	for rows.Next() {
+		var otherID, otherState string
+		if err := rows.Scan(&otherID, &otherState); err != nil {
+			return false, err
+		}
+		if otherState == "uncertain" || otherState == "cancelled" {
+			return true, nil
+		}
+		if spool != "" {
+			if _, statErr := os.Stat(filepath.Join(spool, otherID, "request.json")); statErr == nil {
+				if _, resErr := os.Stat(filepath.Join(spool, otherID, "result.json")); errors.Is(resErr, os.ErrNotExist) {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
 func (a *app) dispatchCoding(ctx context.Context, j job, r runRecord, path string) (time.Time, string, error) {
 	return a.dispatchCodingRequest(ctx, j, r, path, map[string]any{"id": r.ID, "action": r.Payload})
 }
@@ -821,6 +857,15 @@ func (a *app) dispatchCodingRequest(ctx context.Context, j job, r runRecord, pat
 	// Publish while holding the same owner lock as cancellation.
 	if state == "executing" && time.Now().Before(deadline) {
 		if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			if r.Tool == "coding.apply" {
+				overlap, err := a.codingApplyDispatchOverlap(ctx, tx, r)
+				if err != nil {
+					return deadline, "", err
+				}
+				if overlap {
+					return deadline, "", errCodingApplyOverlap
+				}
+			}
 			if r.Automatic {
 				policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
 				if err != nil {
