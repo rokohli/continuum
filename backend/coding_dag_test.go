@@ -672,3 +672,145 @@ func TestWorkflowStatusCancelledWithUncertainRecovery(t *testing.T) {
 		t.Fatalf("expected cancelled once workflow_retries=2 after cancel, got %q", detail.State)
 	}
 }
+
+func TestCodingApplyReceiptReconciliation(t *testing.T) {
+	a := fixtureApp(t)
+	user, other := register(t, a), register(t, a)
+	ctx := t.Context()
+	spool, base := setupCodingDAGFixture(t, a, user.owner, "fixture/one")
+
+	seedApply := func(fileName, line string) (string, string, string, int) {
+		t.Helper()
+		patch := "diff --git a/baseline/" + fileName + " b/workspace/" + fileName + "\n--- a/baseline/" + fileName + "\n+++ b/workspace/" + fileName + "\n@@ -0,0 +1 @@\n+" + line + "\n"
+		patchDigest := digest([]byte(patch))
+		var src struct{ ID, Hash string }
+		user.call("POST", "runs", map[string]any{
+			"tool":    "coding.run",
+			"payload": action{Repository: "fixture/one", Agent: "codex", Intent: "coding", Prompt: "Create " + fileName},
+		}, 201, &src)
+		user.call("POST", "runs/"+src.ID+"/approve", map[string]string{"hash": src.Hash}, 200, nil)
+		receipt, _ := json.Marshal(map[string]any{
+			"status": "observed",
+			"result": map[string]any{
+				"summary": "Created " + fileName, "provider": "codex", "model": "fixture-codex", "base": base,
+				"files": []string{fileName}, "diff": patch,
+				"artifact": map[string]any{
+					"kind": "patch", "runId": src.ID, "repository": "fixture/one", "base": base,
+					"status": "ready", "digest": patchDigest, "bytes": len(patch), "files": []string{fileName},
+				},
+			},
+		})
+		if err := os.MkdirAll(filepath.Join(spool, src.ID), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicFile(filepath.Join(spool, src.ID, "result.json"), receipt); err != nil {
+			t.Fatal(err)
+		}
+		var j job
+		if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute'
+ WHERE owner=$1 AND target=$2 AND active RETURNING id,lease_token`, user.owner, src.ID).Scan(&j.id, &j.lease); err != nil {
+			t.Fatal(err)
+		}
+		j.owner, j.kind, j.target, j.attempt = user.owner, "run", src.ID, 1
+		if err := a.execute(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishJob(ctx, j, nil); err != nil {
+			t.Fatal(err)
+		}
+		var apply struct{ ID, Hash string }
+		user.call("POST", "runs", map[string]any{"tool": "coding.apply", "parentRun": src.ID, "payload": action{}}, 201, &apply)
+		return apply.ID, apply.Hash, patchDigest, len(patch)
+	}
+
+	workApply := func(runID string) {
+		t.Helper()
+		var j job
+		if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute'
+ WHERE owner=$1 AND target=$2 AND active RETURNING id,lease_token`, user.owner, runID).Scan(&j.id, &j.lease); err != nil {
+			t.Fatal(err)
+		}
+		j.owner, j.kind, j.target, j.attempt = user.owner, "run", runID, 1
+		if err := a.execute(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishJob(ctx, j, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	apply1ID, apply1Hash, patch1Digest, patch1Bytes := seedApply("a.go", "package a")
+	apply2ID, apply2Hash, _, _ := seedApply("b.go", "package b")
+	user.call("POST", "runs/"+apply1ID+"/approve", map[string]string{"hash": apply1Hash}, 200, nil)
+	if _, err := a.db.Exec(ctx, `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, apply1ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE runs SET state='uncertain',started_at=now(),outcome='{"error":"Runner timed out"}'::jsonb WHERE owner=$1 AND id=$2`, user.owner, apply1ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uncertain coding.apply exposes can_reconcile and blocks overlapping apply2.
+	var detail struct {
+		State        string
+		CanReconcile bool `json:"can_reconcile"`
+		Outcome      map[string]any
+	}
+	user.call("GET", "runs/"+apply1ID, nil, 200, &detail)
+	if detail.State != "uncertain" || !detail.CanReconcile {
+		t.Fatalf("expected uncertain coding.apply with can_reconcile=true, got %+v", detail)
+	}
+	user.call("POST", "runs/"+apply2ID+"/approve", map[string]string{"hash": apply2Hash}, 409, nil)
+	other.call("POST", "runs/"+apply1ID+"/reconcile", map[string]string{"hash": apply1Hash}, 404, nil)
+	user.call("POST", "runs/"+apply1ID+"/reconcile", map[string]string{"hash": strings.Repeat("0", 64)}, 409, nil)
+
+	// First check without a receipt on disk stays uncertain (and does not dispatch a new request).
+	user.call("POST", "runs/"+apply1ID+"/reconcile", map[string]string{"hash": apply1Hash}, 200, nil)
+	workApply(apply1ID)
+	if _, err := os.Stat(filepath.Join(spool, apply1ID, "request.json")); !os.IsNotExist(err) {
+		t.Fatalf("reconcile unexpectedly wrote a new request.json: %v", err)
+	}
+	user.call("GET", "runs/"+apply1ID, nil, 200, &detail)
+	if detail.State != "uncertain" || !detail.CanReconcile {
+		t.Fatalf("expected uncertain with 1 retry remaining, got %+v", detail)
+	}
+	user.call("POST", "runs/"+apply2ID+"/approve", map[string]string{"hash": apply2Hash}, 409, nil)
+
+	// Subsequent definitive verified receipt resolves apply1 and releases apply2.
+	if err := os.MkdirAll(filepath.Join(spool, apply1ID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	verifiedReceipt, _ := json.Marshal(map[string]any{
+		"status": "verified",
+		"result": map[string]any{
+			"repository": "fixture/one", "base": base, "artifactDigest": patch1Digest, "artifactBytes": patch1Bytes,
+			"files": []string{"a.go"}, "diffVerified": true, "verification": "Applied cleanly",
+		},
+	})
+	if err := atomicFile(filepath.Join(spool, apply1ID, "result.json"), verifiedReceipt); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs/"+apply1ID+"/reconcile", map[string]string{"hash": apply1Hash}, 200, nil)
+	workApply(apply1ID)
+	user.call("GET", "runs/"+apply1ID, nil, 200, &detail)
+	if detail.State != "verified" || detail.CanReconcile {
+		t.Fatalf("expected verified coding.apply with can_reconcile=false, got %+v", detail)
+	}
+	user.call("POST", "runs/"+apply2ID+"/approve", map[string]string{"hash": apply2Hash}, 200, nil)
+
+	// Also verify exhausting both recovery checks on an uncertain coding.apply disables can_reconcile and rejects a 3rd reconcile.
+	if _, err := a.db.Exec(ctx, `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, apply2ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE runs SET state='uncertain',started_at=now(),outcome='{"error":"Runner timed out"}'::jsonb WHERE owner=$1 AND id=$2`, user.owner, apply2ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		user.call("POST", "runs/"+apply2ID+"/reconcile", map[string]string{"hash": apply2Hash}, 200, nil)
+		workApply(apply2ID)
+	}
+	user.call("GET", "runs/"+apply2ID, nil, 200, &detail)
+	if detail.State != "uncertain" || detail.CanReconcile {
+		t.Fatalf("expected exhausted uncertain coding.apply with can_reconcile=false, got %+v", detail)
+	}
+	user.call("POST", "runs/"+apply2ID+"/reconcile", map[string]string{"hash": apply2Hash}, 409, nil)
+}
