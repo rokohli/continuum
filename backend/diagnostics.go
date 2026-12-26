@@ -83,16 +83,21 @@ type diagnosticsSummary struct {
 	ModelReadiness map[string]any              `json:"model_readiness"`
 	Storage        map[string]any              `json:"storage"`
 	Backup         diagnosticsBackupReceipt    `json:"backup"`
+	ComputerUse    map[string]any              `json:"computer_use"`
 	Connections    []diagnosticsSyncConnection `json:"-"`
 }
 
 var (
-	diagBearerRE   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	diagPrefixedRE = regexp.MustCompile(`\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xai|ctm|ya29|AIza)[A-Za-z0-9_-]{8,}`)
-	diagQuerySecRE = regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization)=)[^&\s"']+`)
-	diagEnvSecRE   = regexp.MustCompile(`(?i)\b(CONTINUUM_KEY|POSTGRES_PASSWORD|CLOUD_MODEL_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|XAI_API_KEY|GEMINI_API_KEY|GITHUB_CLIENT_SECRET|GOOGLE_CLIENT_SECRET|GMAIL_CLIENT_SECRET|CALENDAR_CLIENT_SECRET)\s*=\s*[^\s"']+`)
-	diagLongTokRE  = regexp.MustCompile(`\b[A-Za-z0-9_-]{32,}\b`)
-	diagEmailRE    = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	diagBearerRE         = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	diagPrefixedRE       = regexp.MustCompile(`\b(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xai|ctm|ya29|AIza|cu)[A-Za-z0-9_-]{8,}`)
+	diagQuerySecRE       = regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization|session|session_id|cookie)=)[^&\s"']+`)
+	diagEnvSecRE         = regexp.MustCompile(`(?i)\b(CONTINUUM_KEY|POSTGRES_PASSWORD|CLOUD_MODEL_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|XAI_API_KEY|GEMINI_API_KEY|GITHUB_CLIENT_SECRET|GOOGLE_CLIENT_SECRET|GMAIL_CLIENT_SECRET|CALENDAR_CLIENT_SECRET)\s*=\s*[^\s"']+`)
+	diagLongTokRE        = regexp.MustCompile(`\b[A-Za-z0-9_-]{32,}\b`)
+	diagEmailRE          = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	diagDataURIImgRE     = regexp.MustCompile(`(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}`)
+	diagCookieHdrRE      = regexp.MustCompile(`(?im)\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]+`)
+	diagAuthHdrRE        = regexp.MustCompile(`(?im)\b(authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n]+`)
+	diagSecretFieldRE    = regexp.MustCompile(`(?i)\b(password|passwd|passcode|otp|mfa_code|pin|cvv|cvc|ssn|session_id|sessionid|cookie|secret|api_key|token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)`)
 )
 
 func redactDiagnosticsText(raw string) string {
@@ -100,6 +105,10 @@ func redactDiagnosticsText(raw string) string {
 	if s == "" {
 		return ""
 	}
+	s = diagDataURIImgRE.ReplaceAllString(s, "[REDACTED_IMAGE]")
+	s = diagCookieHdrRE.ReplaceAllString(s, "$1: [REDACTED]")
+	s = diagAuthHdrRE.ReplaceAllString(s, "$1: [REDACTED]")
+	s = diagSecretFieldRE.ReplaceAllString(s, "$1=[REDACTED]")
 	s = diagBearerRE.ReplaceAllString(s, "$1 [REDACTED]")
 	s = diagPrefixedRE.ReplaceAllString(s, "[REDACTED_TOKEN]")
 	s = diagQuerySecRE.ReplaceAllString(s, "$1[REDACTED]")
@@ -632,6 +641,21 @@ func (a *app) collectDiagnostics(ctx context.Context, owner string) (diagnostics
 	backup := inspectBackupStatus(latestSchema)
 	out.Backup = backup
 
+	if cuPolicy, cuErr := a.loadComputerUsePolicyTx(ctx, a.db, owner); cuErr == nil {
+		out.ComputerUse = map[string]any{
+			"gated":             true,
+			"runtime_available": cuPolicy.RuntimeAvailable,
+			"browser_enabled":   cuPolicy.BrowserEnabled,
+			"desktop_enabled":   cuPolicy.DesktopEnabled,
+			"allow_writes":      cuPolicy.AllowWrites,
+			"emergency_stop":    cuPolicy.EmergencyStop,
+			"isolated_profile":  cuPolicy.IsolatedProfile,
+			"credential_mode":   cuPolicy.CredentialMode,
+			"paired_hosts":      cuPolicy.PairedHosts,
+			"policy_version":    cuPolicy.PolicyVersion,
+		}
+	}
+
 	out.Subsystems = []subsystemHealth{
 		{ID: "migrations", Name: "Migrations", Status: migStatus, Summary: migSummary},
 		{ID: "sync", Name: "Sync age", Status: syncStatus, Summary: syncSummary},
@@ -733,6 +757,7 @@ func (a *app) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 		"model_readiness": summary.ModelReadiness,
 		"storage":         summary.Storage,
 		"backup":          summary.Backup,
+		"computer_use":    summary.ComputerUse,
 		"models":          summary.Models,
 		"jobs":            summary.Jobs,
 		"recent_runs":     recentRuns,
@@ -760,6 +785,8 @@ func (a *app) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 			"memory_statements",
 			"prompts_and_payloads",
 			"emails",
+			"cookies",
+			"screenshots",
 		},
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="continuum-diagnostics-%s.json"`, now.Format("20060102T150405Z")))

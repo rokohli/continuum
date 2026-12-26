@@ -702,3 +702,58 @@ test("Settings AI and models surfaces discovered models, embedding identity, dim
   await expect.poll(()=>reindexRequests).toBe(1);
   await expect(page.getByLabel("Embedding index · 24 / 24 (100%)")).toBeVisible();
 });
+
+test("Settings Computer-use safety gate supports emergency stop, clear, and host revocation",async ({page})=>{
+  let policy={
+    browserEnabled:false,desktopEnabled:false,allowWrites:false,allowDownloads:false,allowUploads:false,
+    isolatedProfile:true,credentialMode:"owner_takeover_only",allowedOrigins:[],allowedApps:[],
+    emergencyStop:false,stopReason:"",policyVersion:1,pairedHosts:1,runtimeAvailable:false,
+  };
+  let hosts=[
+    {id:"11111111-1111-4111-8111-111111111111",label:"MacBook Pro",profileId:"continuum-work",status:"paired",browserAllowed:true,desktopAllowed:false},
+  ];
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"owner-cu",email:"owner@example.test"}});
+    if(url.pathname==="/api/settings")return route.fulfill({json:{timezone:"America/Los_Angeles",inference:"ollama",model:"",embeddingModel:"",retentionDays:365,syncMinutes:20,dailyCents:100,codingProvider:"codex",codingMinutes:10,approvalPolicy:"full"}});
+    if(url.pathname==="/api/computer-use/policy"){
+      if(method==="PUT"){
+        const body=route.request().postDataJSON() as {clearEmergencyStop?:boolean};
+        policy={...policy,emergencyStop:body.clearEmergencyStop?false:policy.emergencyStop,stopReason:body.clearEmergencyStop?"":policy.stopReason,policyVersion:policy.policyVersion+1};
+      }
+      return route.fulfill({json:policy});
+    }
+    if(url.pathname==="/api/computer-use/stop"&&method==="POST"){
+      policy={...policy,emergencyStop:true,stopReason:"Owner engaged emergency stop from Settings",policyVersion:policy.policyVersion+1};
+      return route.fulfill({json:policy});
+    }
+    if(url.pathname==="/api/computer-use/hosts"){
+      return route.fulfill({json:hosts});
+    }
+    if(url.pathname==="/api/computer-use/hosts/11111111-1111-4111-8111-111111111111"&&method==="DELETE"){
+      hosts=hosts.map(h=>({...h,status:"revoked"}));
+      policy={...policy,pairedHosts:0,policyVersion:policy.policyVersion+1};
+      return route.fulfill({json:hosts[0]});
+    }
+    if(url.pathname==="/api/diagnostics")return route.fulfill({json:{status:"ok",subsystems:[],models:{requests:0,tokens:0,reservedCents:0,failures:0,averageLatencyMs:0},jobs:[]}});
+    if(url.pathname==="/api/proactive/settings")return route.fulfill({json:{enabled:false,sources:[],confidence:70,cadenceMinutes:60,prepare:false,personalize:false}});
+    return route.fulfill({json:url.pathname==="/api/overview"?{hasSources:true}:url.pathname==="/api/proactive/briefing"?{suggestions:[]}:[]});
+  });
+
+  await page.goto("/?view=settings#models-privacy");
+  const gate=page.getByRole("region",{name:"Computer-use safety gate"});
+  await expect(gate).toBeVisible();
+  await expect(gate).toContainText("Gated & disabled");
+  await expect(gate).toContainText("Isolated profile · Owner takeover only");
+  await expect(gate.getByRole("list",{name:"Paired computer-use hosts"})).toContainText("MacBook Pro");
+
+  await gate.getByRole("button",{name:"Revoke host",exact:true}).click();
+  await expect(gate.getByRole("list",{name:"Paired computer-use hosts"})).toHaveCount(0);
+
+  await gate.getByRole("button",{name:"Engage emergency stop",exact:true}).click();
+  await expect(gate).toContainText("Emergency stop active");
+
+  await gate.getByRole("button",{name:"Clear emergency stop",exact:true}).click();
+  await expect(gate).toContainText("Gated & disabled");
+});

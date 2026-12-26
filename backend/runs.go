@@ -395,6 +395,11 @@ func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput) {
 	ctx, owner := r.Context(), uid(r)
+	if isComputerUseTool(req.Tool) {
+		a.auditSecurityFailure(ctx, owner, "Blocked un-gated computer-use run proposal: "+redactComputerUseText(req.Tool))
+		fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+		return
+	}
 	if fileActionKind(req.Tool) || req.Payload.File != nil {
 		fail(w, 400, "Propose file actions in Personal Actions")
 		return
@@ -1545,6 +1550,12 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	stage := ""
 	switch r.PathValue("decision") {
 	case "approve":
+		if isComputerUseTool(tool) {
+			_ = tx.Rollback(ctx)
+			a.auditSecurityFailure(ctx, owner, "Blocked computer-use run approval: "+redactComputerUseText(tool))
+			fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+			return
+		}
 		if state != "approval" || hash != input.Hash || !until.After(time.Now()) {
 			_ = tx.Rollback(ctx)
 			a.auditSecurityFailure(ctx, owner, "Rejected "+tool+" approval "+id+": hash mismatch, expired, or invalid state")

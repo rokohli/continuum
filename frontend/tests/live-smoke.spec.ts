@@ -155,6 +155,15 @@ test.describe("Live end-to-end browser verification (unmocked)", () => {
       await expect(systemHealth).toBeVisible();
       await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Migrations");
       await expect(systemHealth.getByRole("list", { name: "Subsystem health" })).toContainText("Last verified backup");
+      const cuGate = page.getByRole("region", { name: "Computer-use safety gate" });
+      await expect(cuGate).toBeVisible();
+      await expect(cuGate).toContainText("Gated & disabled");
+      await cuGate.getByRole("button", { name: "Engage emergency stop", exact: true }).click();
+      await expect(cuGate).toContainText("Emergency stop active");
+      await page.reload();
+      await expect(page.getByRole("region", { name: "Computer-use safety gate" })).toContainText("Emergency stop active");
+      await page.getByRole("region", { name: "Computer-use safety gate" }).getByRole("button", { name: "Clear emergency stop", exact: true }).click();
+      await expect(page.getByRole("region", { name: "Computer-use safety gate" })).toContainText("Gated & disabled");
       await page.getByRole("link", { name: "AI and models", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Local models & embeddings" })).toBeVisible();
       await expect(page.getByText("Ollama endpoint", { exact: true })).toBeVisible();

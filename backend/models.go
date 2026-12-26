@@ -64,6 +64,9 @@ func isLocalPolicyTool(tool string) bool {
 }
 
 func policyAllowsStep(policy, tool string) bool {
+	if isComputerUseTool(tool) {
+		return false
+	}
 	switch policy {
 	case "local":
 		return isLocalPolicyTool(tool)
