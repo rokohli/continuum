@@ -83,11 +83,18 @@ func (a *app) assistantContext(ctx context.Context, owner, question, zone string
 }
 
 func (a *app) projectRecap(ctx context.Context, owner, name string) (assistantReply, error) {
-	scope, err := a.resolveSearchContext(ctx, owner, name, "", "")
+	trimmed := strings.TrimSpace(name)
+	var scope searchContext
+	var err error
+	if uuidRE.MatchString(trimmed) {
+		scope, err = a.resolveSearchContext(ctx, owner, "", strings.ToLower(trimmed), "")
+	} else {
+		scope, err = a.resolveSearchContext(ctx, owner, name, "", "")
+	}
 	if err != nil {
 		return assistantReply{}, err
 	}
-	if scope.Ambiguous || len(scope.Projects) != 1 {
+	if scope.Ambiguous || len(scope.Projects) != 1 || scope.Projects[0].Name == "" {
 		return assistantReply{Answer: "Which project should I recap? Use its project name or repository."}, nil
 	}
 	project := scope.Projects[0]
@@ -428,9 +435,16 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 		}
 		return reply, nil
 	}
-	scope, err := a.resolveSearchContext(ctx, owner, name, "", "")
+	selected, question := "", name
+	if trimmed := strings.TrimSpace(name); uuidRE.MatchString(trimmed) {
+		selected, question = strings.ToLower(trimmed), ""
+	}
+	scope, err := a.resolveSearchContext(ctx, owner, question, selected, "")
 	if err != nil {
 		return assistantReply{}, err
+	}
+	if selected != "" && (len(scope.Projects) != 1 || scope.Projects[0].Name == "") {
+		return assistantReply{Answer: "I couldn’t find tracked work for that project."}, nil
 	}
 	reply := assistantReply{Context: &scope}
 	guess := ""
@@ -466,14 +480,23 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 		reply.Answer = "Which project should I pull up? I found " + strings.Join(names, ", ") + "."
 		return reply, nil
 	}
-	labels := []string{strings.ToLower(name)}
+	var labels []string
+	if selected == "" {
+		labels = []string{strings.ToLower(name)}
+	}
 	if len(scope.Projects) == 1 {
 		project := scope.Projects[0]
 		name = project.Name
-		if guess != "" {
+		if guess != "" || len(labels) == 0 {
 			labels = []string{strings.ToLower(name)}
 		} else {
 			labels = append(labels, strings.ToLower(name))
+		}
+		if selected != "" {
+			var ident string
+			if err := a.db.QueryRow(ctx, `SELECT lower(identifier) FROM entities WHERE owner=$1 AND id=$2::uuid`, owner, project.ID).Scan(&ident); err == nil && ident != "" && !slices.Contains(labels, ident) {
+				labels = append(labels, ident)
+			}
 		}
 	}
 	rows, err := a.db.Query(ctx, `SELECT t.id,t.title,t.status,t.kind,t.origin,coalesce(t.project,''),

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"net/mail"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -100,6 +102,161 @@ var issueNumber = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 var messageID = regexp.MustCompile(`^<[a-zA-Z0-9._%+=/-]+@[a-zA-Z0-9.-]+>$`)
 var shaRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var memorySourceURLRE = regexp.MustCompile(`^/\?view=memory&(?:source|conversation)=[0-9a-f-]{36}$`)
+var markdownLinkTargetRE = regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
+var unsafeURISchemeRE = regexp.MustCompile(`(?i)(?:^|[\s(<"'])((?:javascript|vbscript|data|blob|file|about|chrome|view-source)\s*:)`)
+
+var allowedExternalLinkHosts = map[string]bool{
+	"github.com":          true,
+	"mail.google.com":     true,
+	"www.google.com":      true,
+	"calendar.google.com": true,
+}
+
+var dangerousRefSchemes = map[string]bool{
+	"javascript": true, "vbscript": true, "data": true, "file": true, "blob": true,
+	"about": true, "chrome": true, "view-source": true, "jar": true, "php": true,
+	"phar": true, "ftp": true, "ldap": true, "ldaps": true, "smb": true,
+	"ssh": true, "telnet": true, "gopher": true, "ms-msdt": true, "intent": true,
+}
+
+var allowedRefPrefixes = map[string]bool{
+	"commit": true, "run": true, "base": true, "model": true, "artifact": true,
+	"issue": true, "pr": true, "pull": true, "branch": true, "tag": true,
+	"task": true, "source": true, "workflow": true, "tests_provenance": true, "sha256": true,
+}
+
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
+}
+
+func isUnsafeControlRune(r rune, allowNewlineTab bool) bool {
+	if isBidiControl(r) {
+		return true
+	}
+	if allowNewlineTab && (r == '\n' || r == '\r' || r == '\t') {
+		return false
+	}
+	return unicode.IsControl(r)
+}
+
+func hasControlOrBidi(allowNewlineTab bool, values ...string) bool {
+	for _, v := range values {
+		if strings.ContainsFunc(v, func(r rune) bool { return isUnsafeControlRune(r, allowNewlineTab) }) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeUntrustedText(s string, allowNewlineTab bool) string {
+	if !hasControlOrBidi(allowNewlineTab, s) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if isUnsafeControlRune(r, allowNewlineTab) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// sanitizeDisplayURL restricts clickable external URLs to known provider HTTPS origins and internal Memory routes.
+func sanitizeDisplayURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || hasControlOrBidi(false, trimmed) {
+		return ""
+	}
+	if memorySourceURLRE.MatchString(trimmed) {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if !allowedExternalLinkHosts[host] {
+		return ""
+	}
+	return u.String()
+}
+
+func containsUnsafeURI(text string) bool {
+	if unsafeURISchemeRE.MatchString(text) {
+		return true
+	}
+	for _, match := range markdownLinkTargetRE.FindAllStringSubmatch(text, -1) {
+		target := strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) || unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, match[1])
+		lower := strings.ToLower(target)
+		if prefix, _, ok := strings.Cut(lower, ":"); ok && dangerousRefSchemes[prefix] {
+			return true
+		}
+	}
+	return false
+}
+
+func validArtifactPath(item string) bool {
+	if item == "" || item == "." || len(item) > 512 || hasControlOrBidi(false, item) {
+		return false
+	}
+	if strings.HasPrefix(item, "~") || strings.ContainsAny(item, `\:`) || !fs.ValidPath(item) {
+		return false
+	}
+	return true
+}
+
+func validAgentRef(item string) bool {
+	if item == "" || len(item) > 512 || hasControlOrBidi(false, item) {
+		return false
+	}
+	if strings.HasPrefix(item, "/") || strings.HasPrefix(item, "~") || strings.ContainsRune(item, '\\') {
+		return false
+	}
+	if strings.Contains(item, "://") {
+		u, err := url.Parse(item)
+		if err != nil || u.User != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+			return false
+		}
+		return true
+	}
+	for _, seg := range strings.Split(item, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	if prefix, rest, ok := strings.Cut(item, ":"); ok {
+		normalized := strings.ToLower(strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) || unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, prefix))
+		if dangerousRefSchemes[normalized] || strings.TrimSpace(rest) == "" {
+			return false
+		}
+		if allowedRefPrefixes[normalized] {
+			return !strings.Contains(rest, "..")
+		}
+		return validArtifactPath(prefix)
+	}
+	return true
+}
+
+func (a *app) auditSecurityFailure(ctx context.Context, owner, event string) {
+	if a == nil || a.db == nil || !uuidRE.MatchString(owner) {
+		return
+	}
+	clean := truncate(strings.TrimSpace(sanitizeUntrustedText(event, false)), 240)
+	if clean == "" {
+		return
+	}
+	_, _ = a.db.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, clean)
+}
 
 func safeMailbox(addr string) bool {
 	parsed, err := mail.ParseAddress(addr)
@@ -131,7 +288,7 @@ func validateCalendarFields(p action, requireFutureStart bool) bool {
 	loc, e3 := time.LoadLocation(p.Timezone)
 	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour ||
 		(requireFutureStart && !start.After(time.Now())) || (!requireFutureStart && !end.After(time.Now())) ||
-		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 {
+		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 || hasControlOrBidi(false, p.Title, p.Calendar) {
 		return false
 	}
 	_, startOffset := start.Zone()
@@ -150,8 +307,15 @@ func validateCalendarFields(p action, requireFutureStart bool) bool {
 }
 
 func validateAction(tool string, p action) bool {
-	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 || strings.ContainsAny(p.Subject, "\r\n\x00") {
+	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 ||
+		hasControlOrBidi(false, p.Title, p.Subject, p.To, p.Repository, p.Calendar, p.EventID, p.Thread) ||
+		hasControlOrBidi(true, p.Body, p.Prompt) {
 		return false
+	}
+	for _, af := range p.ArtifactFiles {
+		if !validArtifactPath(af) {
+			return false
+		}
 	}
 	switch tool {
 	case "task.update":
@@ -1382,6 +1546,8 @@ func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	switch r.PathValue("decision") {
 	case "approve":
 		if state != "approval" || hash != input.Hash || !until.After(time.Now()) {
+			_ = tx.Rollback(ctx)
+			a.auditSecurityFailure(ctx, owner, "Rejected "+tool+" approval "+id+": hash mismatch, expired, or invalid state")
 			fail(w, 409, "Approval changed, expired, or was already decided")
 			return
 		}
@@ -1681,9 +1847,11 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			return effect{}, errors.New("Calendar event fields differ from the approved payload")
 		}
 		synced := normalizeCalendarEvent(p.Calendar, v.calendarEvent)
+		safeURL := sanitizeDisplayURL(v.HTMLLink)
+		synced.URL = safeURL
 		return effect{
 			ref:    v.ID,
-			result: map[string]any{"verification": msg, "url": v.HTMLLink},
+			result: map[string]any{"verification": msg, "url": safeURL},
 			synced: &synced,
 		}, nil
 	case "github.issue.update":
@@ -1695,9 +1863,11 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			return effect{}, errors.New("GitHub issue or its fields differ from the approved update")
 		}
 		synced := normalizeGitHubIssue(p.Repository, c.Account, v)
+		safeURL := sanitizeDisplayURL(v.HTMLURL)
+		synced.URL = safeURL
 		return effect{
 			ref:    fmt.Sprint(v.Number),
-			result: map[string]any{"verification": "GitHub confirmed the updated issue", "url": v.HTMLURL},
+			result: map[string]any{"verification": "GitHub confirmed the updated issue", "url": safeURL},
 			synced: &synced,
 		}, nil
 	case "calendar.delete":
@@ -1722,9 +1892,11 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 		}
 		if v.ID == p.EventID && v.Status == "cancelled" {
 			synced := normalizeCalendarEvent(p.Calendar, v)
+			safeURL := sanitizeDisplayURL(v.HTMLLink)
+			synced.URL = safeURL
 			return effect{
 				ref:    p.EventID,
-				result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": v.HTMLLink},
+				result: map[string]any{"verification": "Event was deleted from the selected calendar", "url": safeURL},
 				synced: &synced,
 			}, nil
 		}
@@ -1745,9 +1917,10 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 			PullRequest *struct{} `json:"pull_request"`
 		}
 		githubSource := func(v receipt) *source {
+			safeURL := sanitizeDisplayURL(v.HTMLURL)
 			if r.Tool == "github.comment" {
 				s := normalizeGitHubComment(p.Repository, "/issues/comments", "discussion", gitComment{
-					ID: v.ID, Body: v.Body, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, User: v.User,
+					ID: v.ID, Body: v.Body, HTMLURL: safeURL, UpdatedAt: v.UpdatedAt, User: v.User,
 				})
 				return &s
 			}
@@ -1756,7 +1929,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				state = "open"
 			}
 			s := normalizeGitHubIssue(p.Repository, c.Account, gitIssue{
-				Number: v.Number, Title: v.Title, Body: v.Body, State: state, HTMLURL: v.HTMLURL, UpdatedAt: v.UpdatedAt, Assignees: v.Assignees,
+				Number: v.Number, Title: v.Title, Body: v.Body, State: state, HTMLURL: safeURL, UpdatedAt: v.UpdatedAt, Assignees: v.Assignees,
 			})
 			return &s
 		}
@@ -1784,7 +1957,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, e
 			}
 			if matchRef(v) == r.Ref {
-				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": v.HTMLURL}, githubSource(v)}, nil
+				return effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": sanitizeDisplayURL(v.HTMLURL)}, githubSource(v)}, nil
 			}
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
@@ -1830,7 +2003,7 @@ func (a *app) reconcile(ctx context.Context, c connection, tok string, r runReco
 				return effect{}, err
 			}
 			if ref := matchRef(candidate); ref != "" {
-				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": candidate.HTMLURL}, githubSource(candidate)}, nil
+				return effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": sanitizeDisplayURL(candidate.HTMLURL)}, githubSource(candidate)}, nil
 			}
 		}
 	}
