@@ -110,6 +110,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await page.reload();
   await expect(page.getByRole("heading",{name:"Threads"})).toBeVisible();
   await input.fill("What have you prepared for me?");
+  await expect(conversation.getByRole("button",{name:"Ask"})).toBeEnabled();
   await input.press("Enter");
   await conversation.getByRole("button",{name:"Go to review inbox"}).click();
   const inbox = page.getByRole("region",{name:"Needs your approval"});
