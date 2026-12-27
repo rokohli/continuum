@@ -392,6 +392,21 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	if !recovering {
+		if isComputerUseTool(r.Tool) {
+			const reason = "Browser and desktop automation tools are disabled by the computer-use security gate"
+			if _, err = tx.Exec(ctx, `UPDATE runs SET state='failed',outcome=jsonb_build_object('error',$3::text,'retryable',false) WHERE owner=$1 AND id=$2`, r.Owner, r.ID, reason); err != nil {
+				return err
+			}
+			if err = event(ctx, tx, r.Owner, r.ID, "failed", map[string]string{"reason": reason}); err != nil {
+				return err
+			}
+			if r.Workflow != "" {
+				if err = a.propagateWorkflowStop(ctx, tx, r, "failed"); err != nil {
+					return err
+				}
+			}
+			return tx.Commit(ctx)
+		}
 		if r.Automatic {
 			policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
 			if err != nil {

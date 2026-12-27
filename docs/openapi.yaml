@@ -1057,6 +1057,48 @@ paths:
       responses:
         "200": {description: Updated settings with new approvalPolicy}
         "400": {description: Invalid policy}
+  /computer-use/policy:
+    get:
+      summary: Read computer-use security gate policy (disabled by default)
+      responses:
+        "200": {description: Current computer-use gate policy and paired host count}
+    put:
+      summary: Update scoped origins/apps, transfer gates, or clear emergency stop
+      responses:
+        "200": {description: Updated computer-use policy}
+        "400": {description: Invalid or unsafe origin, app, profile, or credential policy}
+  /computer-use/stop:
+    post:
+      summary: Engage persistent computer-use emergency stop and cancel pending/active computer-use runs
+      responses:
+        "200": {description: Emergency stop engaged}
+  /computer-use/hosts:
+    get:
+      summary: List paired and revoked trusted computer-use hosts
+      responses:
+        "200": {description: Computer-use host pairings}
+    post:
+      summary: Pair a trusted host with an isolated continuum-* profile and SHA-256 fingerprint
+      responses:
+        "201": {description: Host paired with one-time pairingToken}
+        "400": {description: Invalid fingerprint or non-isolated profile}
+        "403": {description: Emergency stop is active}
+  /computer-use/hosts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    delete:
+      summary: Revoke a paired computer-use host and cancel runs pinned to it
+      responses:
+        "200": {description: Host revoked}
+        "404": {description: Active paired host not found}
+  /computer-use/evaluate:
+    post:
+      summary: Evaluate a computer-use proposal or verify an exact-payload approval seal against the P0-08 gate
+      responses:
+        "200": {description: Proposal meets policy gate and returns canonical approvalHash}
+        "400": {description: Unsafe characters or URI schemes}
+        "403": {description: Blocked by disabled mode, emergency stop, revoked host, out-of-scope origin/app, or untrusted source}
+        "409": {description: Owner takeover required or approval invalidated by changed destination, payload, host, or policy}
   /audit:
     get:
       summary: Read the latest 100 owner audit events

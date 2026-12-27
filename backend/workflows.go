@@ -270,6 +270,11 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		}
 	}
 	for _, step := range req.Steps {
+		if isComputerUseTool(step.Tool) {
+			a.auditSecurityFailure(ctx, owner, "Blocked un-gated computer-use workflow step: "+redactComputerUseText(step.Tool))
+			fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+			return
+		}
 		if step.Tool == "coding.run" {
 			if !coding {
 				fail(w, 400, "Coding steps must be explicitly requested")

@@ -119,7 +119,12 @@ func (a *app) routes() http.Handler {
 		"GET /api/proactive/priority-preview":  a.observationPriorityPreview,
 		"POST /api/proactive/suggestions/{id}": a.proactiveFeedback,
 		"GET /api/settings":                    a.settings, "PATCH /api/settings": a.saveSettings, "PUT /api/settings/approval": a.setApprovalPolicy,
-		"GET /api/audit": a.auditLog, "GET /api/diagnostics": a.diagnostics, "GET /api/diagnostics/bundle": a.diagnosticsBundle, "GET /api/coding": a.codingInfo,
+		"GET /api/computer-use/policy":         a.computerUsePolicyHandler, "PUT /api/computer-use/policy": a.computerUsePolicyHandler,
+		"POST /api/computer-use/stop":          a.computerUseStop,
+		"GET /api/computer-use/hosts":          a.computerUseHosts, "POST /api/computer-use/hosts": a.computerUseHosts,
+		"DELETE /api/computer-use/hosts/{id}":  a.computerUseRevokeHost,
+		"POST /api/computer-use/evaluate":      a.computerUseEvaluate,
+		"GET /api/audit":                       a.auditLog, "GET /api/diagnostics": a.diagnostics, "GET /api/diagnostics/bundle": a.diagnosticsBundle, "GET /api/coding": a.codingInfo,
 	}
 	for pattern, handler := range handlers {
 		router.HandleFunc(pattern, a.protected(handler))

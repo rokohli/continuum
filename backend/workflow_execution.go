@@ -160,6 +160,14 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if decision == "approve" {
+			for _, step := range plan.Steps {
+				if isComputerUseTool(step.Tool) {
+					_ = tx.Rollback(ctx)
+					a.auditSecurityFailure(ctx, owner, "Blocked computer-use workflow approval: "+redactComputerUseText(step.Tool))
+					fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+					return
+				}
+			}
 			if completion == "coding_reports" {
 				overlaps, err := codingApprovalOverlaps(ctx, tx, owner, id, true)
 				if err != nil {

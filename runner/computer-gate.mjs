@@ -1,0 +1,185 @@
+// Enforced pre-enablement computer-use security gate and receipt redaction for runner/host.mjs (P0-08).
+
+const BLOCKED_APPS = new Set([
+  "terminal", "iterm", "iterm2", "com.apple.terminal", "com.googlecode.iterm2",
+  "sudo", "su", "osascript", "bash", "zsh", "sh", "powershell", "pwsh", "cmd", "cmd.exe",
+  "regedit", "taskmgr", "keychain", "keychain access", "com.apple.keychainaccess",
+  "system settings", "system preferences", "com.apple.systempreferences",
+  "1password", "com.1password.1password", "bitwarden", "lastpass", "keepass", "keepassxc", "dashlane",
+  "gnome-terminal", "konsole", "xdg-open",
+]);
+
+const BLOCKED_PROFILE_MARKERS = [
+  "google/chrome", "mozilla/firefox", "library/safari", "microsoft/edge",
+  "bravesoftware", "user data", "default profile", ".config/chromium", ".config/google-chrome",
+];
+
+const BLOCKED_TRANSFER_EXTS = new Set([
+  ".app", ".bat", ".cmd", ".com", ".cpl", ".csh", ".dll", ".dmg", ".exe", ".hta",
+  ".jar", ".js", ".jse", ".ksh", ".mjs", ".msi", ".msp", ".pkg", ".ps1", ".psm1",
+  ".py", ".rb", ".scr", ".sh", ".vbe", ".vbs", ".wsf", ".zsh", ".bash",
+]);
+
+const STRIPPED_ENV_KEYS = new Set([
+  "CONTINUUM_KEY", "POSTGRES_PASSWORD", "DATABASE_URL", "CLOUD_MODEL_KEY",
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
+  "GITHUB_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET", "GMAIL_CLIENT_SECRET",
+  "CALENDAR_CLIENT_SECRET", "CODING_LOCAL_REPOS", "COOKIE", "SESSION_SECRET",
+]);
+
+const SAFE_PROFILE_RE = /^continuum-[a-z0-9][a-z0-9_-]{1,62}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function isComputerUseTool(tool) {
+  const lower = String(tool ?? "").trim().toLowerCase();
+  return lower.startsWith("browser.") || lower.startsWith("desktop.") || lower.startsWith("computer.");
+}
+
+export function isIsolatedProfileId(profileId) {
+  const raw = String(profileId ?? "").trim();
+  if (!raw || raw.includes("..") || /[/\\]/.test(raw)) return false;
+  const lower = raw.toLowerCase();
+  if (BLOCKED_PROFILE_MARKERS.some(m => lower.includes(m))) return false;
+  return SAFE_PROFILE_RE.test(lower);
+}
+
+export function sanitizeComputerUseEnv(env = process.env) {
+  const clean = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (STRIPPED_ENV_KEYS.has(upper) || /(?:SECRET|TOKEN|PASSWORD|COOKIE|PRIVATE_KEY|API_KEY)/.test(upper)) {
+      continue;
+    }
+    clean[k] = v;
+  }
+  return clean;
+}
+
+export function redactComputerUseText(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi, "[REDACTED_IMAGE]");
+  s = s.replace(/\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
+  s = s.replace(/\b(authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
+  s = s.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
+  s = s.replace(/\b(password|passwd|passcode|otp|mfa_code|pin|cvv|cvc|ssn|session_id|sessionid|cookie|secret|api_key|token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]");
+  s = s.replace(/([?&](?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization|session|session_id|cookie)=)[^&\s"']+/gi, "$1[REDACTED]");
+  return s.slice(0, 400);
+}
+
+export function redactComputerUseReceipt(receipt) {
+  if (!receipt || typeof receipt !== "object") return receipt;
+  const clone = structuredClone(receipt);
+  const scrub = (node, keyName = "") => {
+    if (typeof node === "string") {
+      if (/(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|screenshot)/i.test(keyName)) {
+        return "[REDACTED]";
+      }
+      return redactComputerUseText(node);
+    }
+    if (Array.isArray(node)) {
+      return node.map(item => scrub(item, keyName));
+    }
+    if (node && typeof node === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(node)) {
+        out[k] = scrub(v, k);
+      }
+      return out;
+    }
+    return node;
+  };
+  return scrub(clone);
+}
+
+export function validateComputerUseDispatch(request, policy = null) {
+  if (!request || typeof request !== "object") {
+    return { allowed: false, reason: "Invalid computer-use request" };
+  }
+  const action = request.action && typeof request.action === "object" ? request.action : {};
+  const tool = String(action.tool ?? request.tool ?? "").trim();
+  const mode = String(action.mode ?? (tool.startsWith("desktop.") ? "desktop" : "browser")).trim().toLowerCase();
+  const gate = policy ?? request.policy;
+  if (!gate || typeof gate !== "object") {
+    return { allowed: false, reason: "Computer-use capability policy is missing or disabled" };
+  }
+  if (gate.emergencyStop) {
+    return { allowed: false, reason: "Computer-use emergency stop is active" };
+  }
+  if (gate.credentialMode !== "owner_takeover_only") {
+    return { allowed: false, reason: "Credential policy must remain owner_takeover_only" };
+  }
+  if (gate.isolatedProfile !== true) {
+    return { allowed: false, reason: "Browser automation requires an isolated profile" };
+  }
+  const host = gate.host;
+  if (!host || host.status !== "paired" || !SHA256_HEX_RE.test(String(host.fingerprint ?? "")) ||
+      String(action.hostId ?? "") !== String(host.id ?? "")) {
+    return { allowed: false, reason: "Trusted host is unpaired, revoked, or mismatched" };
+  }
+  if (mode === "browser") {
+    if (!gate.browserEnabled || !host.browserAllowed) {
+      return { allowed: false, reason: "Browser automation is disabled by policy or host pairing" };
+    }
+    const profileId = String(action.profileId ?? host.profileId ?? "");
+    if (!isIsolatedProfileId(profileId) || profileId !== host.profileId) {
+      return { allowed: false, reason: "Personal or unpinned browser profiles are blocked" };
+    }
+    let parsed;
+    try {
+      parsed = new URL(String(action.destination ?? ""));
+    } catch {
+      return { allowed: false, reason: "Invalid browser destination URL" };
+    }
+    if (parsed.username || parsed.password) {
+      return { allowed: false, reason: "Embedded URL credentials are blocked" };
+    }
+    const isLoopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+      return { allowed: false, reason: "Browser destination scheme is blocked" };
+    }
+    const origins = Array.isArray(gate.allowedOrigins) ? gate.allowedOrigins : [];
+    if (!origins.includes(parsed.origin.toLowerCase())) {
+      return { allowed: false, reason: `Origin ${parsed.origin} is outside the approved site allowlist` };
+    }
+  } else if (mode === "desktop") {
+    if (!gate.desktopEnabled || !host.desktopAllowed) {
+      return { allowed: false, reason: "Desktop computer use is disabled by policy or host pairing" };
+    }
+    const appId = String(action.destination ?? "").trim().toLowerCase();
+    if (!appId || BLOCKED_APPS.has(appId)) {
+      return { allowed: false, reason: "Target application is privileged or blocked" };
+    }
+    const apps = Array.isArray(gate.allowedApps) ? gate.allowedApps.map(a => String(a).toLowerCase()) : [];
+    if (!apps.includes(appId)) {
+      return { allowed: false, reason: `Application ${appId} is outside the approved allowlist` };
+    }
+  } else {
+    return { allowed: false, reason: "Unsupported computer-use mode" };
+  }
+
+  const isWrite = String(action.actionKind ?? "").toLowerCase() === "write";
+  if (isWrite) {
+    if (!gate.allowWrites) {
+      return { allowed: false, reason: "Consequential computer-use writes are disabled" };
+    }
+    if (!SHA256_HEX_RE.test(String(action.approvalHash ?? "")) ||
+        Number(action.sealedPolicyVersion) !== Number(gate.policyVersion)) {
+      return { allowed: false, reason: "Exact approval hash and current policy version are required" };
+    }
+  }
+  if (action.uploadPath) {
+    const ext = "." + String(action.uploadPath).split(".").pop()?.toLowerCase();
+    if (!gate.allowUploads || String(action.uploadPath).includes("..") || BLOCKED_TRANSFER_EXTS.has(ext)) {
+      return { allowed: false, reason: "Upload is disabled or violates transfer rules" };
+    }
+  }
+  if (action.downloadName) {
+    const ext = "." + String(action.downloadName).split(".").pop()?.toLowerCase();
+    if (!gate.allowDownloads || String(action.downloadName).includes("/") || String(action.downloadName).includes("..") || BLOCKED_TRANSFER_EXTS.has(ext)) {
+      return { allowed: false, reason: "Download is disabled or unsafe file type" };
+    }
+  }
+  return { allowed: true, runtimeEnabled: false, reason: "Computer-use runtime adapters (P1-22/P2-13) are not enabled on this host" };
+}
