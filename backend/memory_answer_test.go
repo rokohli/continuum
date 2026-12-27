@@ -16,12 +16,12 @@ func TestAnswerPlanVerifiesClaimsAndRendersSources(t *testing.T) {
 	at := time.Date(2025, 4, 4, 0, 0, 0, 0, time.UTC)
 	earlier := at.AddDate(0, 0, -2)
 	assessment := searchEvidence{Status: "supported", Citations: []searchResult{
-		{ID: "latest", Kind: "ai_conversation", Provider: "chatgpt", role: "user", At: &at, Evidence: []evidenceSpan{
-			{Text: "We decided to use SQLite only for offline deployments.", Category: "direct", state: "current"},
+		{ID: "latest", Kind: "ai_conversation", Provider: "chatgpt", Role: "user", At: &at, Evidence: []evidenceSpan{
+			{Text: "We decided to use SQLite only for offline deployments.", Category: "direct", State: "current"},
 			{Text: "We rejected Redis because it did not work offline.", Category: "rejected"},
 		}},
 		{ID: "earlier", Kind: "ai_summary", Provider: "claude", At: &earlier, Evidence: []evidenceSpan{
-			{Text: "Previously, PostgreSQL was the default.", Category: "historical", state: "superseded"},
+			{Text: "Previously, PostgreSQL was the default.", Category: "historical", State: "superseded"},
 		}},
 	}}
 	question := "How did the decision change?"

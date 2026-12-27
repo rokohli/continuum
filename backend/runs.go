@@ -54,14 +54,10 @@ func validArtifactPath(item string) bool   { return core.ValidArtifactPath(item)
 func validAgentRef(item string) bool       { return core.ValidAgentRef(item) }
 
 func (a *app) auditSecurityFailure(ctx context.Context, owner, event string) {
-	if a == nil || a.db == nil || !uuidRE.MatchString(owner) {
+	if a == nil {
 		return
 	}
-	clean := truncate(strings.TrimSpace(sanitizeUntrustedText(event, false)), 240)
-	if clean == "" {
-		return
-	}
-	_, _ = a.db.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, clean)
+	core.AuditSecurityFailure(ctx, a.db, owner, event)
 }
 
 func safeMailbox(addr string) bool             { return tools.SafeMailbox(addr) }

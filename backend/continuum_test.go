@@ -26,7 +26,7 @@ func TestDiscovery(t *testing.T) {
 	at := time.Date(2026, 11, 17, 21, 30, 0, 0, time.UTC)
 	s := source{ID: "email", Kind: "mail", At: at, Body: "I'll send the final proposal by Thursday.", Meta: metadata{Outbound: true, Thread: "proposal"}}
 	c := discover(s, "America/Los_Angeles")
-	if c == nil || c.status != "suggested" || c.kind != "communication" || c.due == nil || c.due.Weekday() != time.Thursday {
+	if c == nil || c.Status != "suggested" || c.Kind != "communication" || c.Due == nil || c.Due.Weekday() != time.Thursday {
 		t.Fatalf("unexpected promise: %#v", c)
 	}
 	s.Body = "We should maybe send a proposal next week."
@@ -35,7 +35,7 @@ func TestDiscovery(t *testing.T) {
 	}
 	s.Body = "Could you follow up about org/repo#42?"
 	s.Meta.Outbound = false
-	if c = discover(s, "America/Los_Angeles"); c == nil || c.key != "github:org/repo#42" {
+	if c = discover(s, "America/Los_Angeles"); c == nil || c.Key != "github:org/repo#42" {
 		t.Fatalf("no cross-reference: %#v", c)
 	}
 }
@@ -95,7 +95,7 @@ func TestGmailReplyDiscovery(t *testing.T) {
 			}
 			s.Meta.Answered = tt.answered
 			c := discover(s, "UTC")
-			if tt.kind == "" && c != nil || tt.kind != "" && (c == nil || c.kind != tt.kind) {
+			if tt.kind == "" && c != nil || tt.kind != "" && (c == nil || c.Kind != tt.kind) {
 				t.Fatalf("wanted task kind %q, got %+v", tt.kind, c)
 			}
 		})

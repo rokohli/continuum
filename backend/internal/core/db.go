@@ -2,12 +2,20 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var (
+	ErrRemoteModelBlocked    = errors.New("Remote or cloud-proxied model blocked for private local inference")
+	ErrModelMissing          = errors.New("Local Ollama model is not installed")
+	ErrOllamaEndpointBlocked = errors.New("Configure Ollama at a local endpoint")
 )
 
 // UUIDRE matches canonical 36-character UUID strings.
@@ -20,6 +28,27 @@ var RepoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 const ActiveRelationship = `x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(
  SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
  AND excluded.relationship='excluded'))`
+
+// UnqualifiedMailSuggestion identifies passive non-actionable Gmail suggestions excluded from open loops.
+const UnqualifiedMailSuggestion = `(origin='gmail' AND status='suggested' AND NOT mail_actionable)`
+
+// FilesOwner reports whether owner matches the configured local-files mount owner UUID.
+func FilesOwner(owner string) bool {
+	allowed := os.Getenv("CONTINUUM_FILES_OWNER")
+	return UUIDRE.MatchString(allowed) && strings.EqualFold(owner, allowed)
+}
+
+// AuditSecurityFailure writes a sanitized security audit entry if db and owner are valid.
+func AuditSecurityFailure(ctx context.Context, db *pgxpool.Pool, owner, event string) {
+	if db == nil || !UUIDRE.MatchString(owner) {
+		return
+	}
+	clean := Truncate(strings.TrimSpace(SanitizeUntrustedText(event, false)), 240)
+	if clean == "" {
+		return
+	}
+	_, _ = db.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, clean)
+}
 
 // Env returns the named environment variable if non-empty, otherwise fallback.
 func Env(key, fallback string) string {
@@ -85,6 +114,15 @@ func IsComputerUseTool(tool string) bool {
 type WeekdayHours struct {
 	Start string `json:"start"`
 	End   string `json:"end"`
+}
+
+// MemoryDisclosure carries an approval-gated hosted inference payload and sealed consent token.
+type MemoryDisclosure struct {
+	Endpoint string `json:"endpoint"`
+	Payload  string `json:"payload"`
+	Token    string `json:"token"`
+	Expires  int64  `json:"-"`
+	Purpose  string `json:"-"`
 }
 
 // Clocks parses and validates the Start and End HH:MM bounds.

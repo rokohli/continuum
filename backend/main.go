@@ -6,10 +6,8 @@ import (
 	"crypto/cipher"
 	"embed"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,8 +18,8 @@ import (
 	"time"
 
 	"continuum/internal/core"
+	"continuum/internal/memory"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -68,6 +66,60 @@ type app struct {
 	origin, apiOrigin string
 	client            *http.Client
 	homeFlights       *homeFlightGate
+	memSvc            *memory.Service
+}
+
+func (a *app) mem() *memory.Service {
+	if a.memSvc != nil {
+		return a.memSvc
+	}
+	return memory.New(memory.Deps{
+		DB: a.db,
+		LoadSettings: func(ctx context.Context, owner string) (memory.SettingsView, error) {
+			p, err := a.loadSettings(ctx, owner)
+			if err != nil {
+				return memory.SettingsView{}, err
+			}
+			return memory.SettingsView{
+				Timezone:       p.Timezone,
+				Inference:      p.Inference,
+				Model:          p.Model,
+				EmbeddingModel: p.EmbeddingModel,
+				DailyCents:     p.DailyCents,
+			}, nil
+		},
+		LoadConnection: func(ctx context.Context, owner, id string) (memory.ConnectionView, error) {
+			c, err := a.loadConnection(ctx, owner, id)
+			if err != nil {
+				return memory.ConnectionView{}, err
+			}
+			return memory.ConnectionView{
+				Provider: c.Provider,
+				Status:   c.Status,
+				HostSync: c.Config.HostSync,
+			}, nil
+		},
+		LocalModelIdentity:        a.localModelIdentity,
+		LocalModelIdentityWithDim: a.localModelIdentityWithDim,
+		Embedding:                 a.embedding,
+		Answer: func(ctx context.Context, owner string, cfg memory.SettingsView, question, status string, registry []memory.AnswerEvidence, metrics *memory.ModelAnswerMetrics, consent string, review **core.MemoryDisclosure) ([][]memory.AnswerEvidence, error) {
+			return a.answer(ctx, owner, settings{
+				Timezone:       cfg.Timezone,
+				Inference:      cfg.Inference,
+				Model:          cfg.Model,
+				EmbeddingModel: cfg.EmbeddingModel,
+				DailyCents:     cfg.DailyCents,
+			}, question, status, registry, metrics, consent, review)
+		},
+		QuickAssistant: func(ctx context.Context, owner, question, timezone string, started time.Time) (any, bool, error) {
+			reply, handled, err := a.assistantContext(ctx, owner, question, timezone, started)
+			if err != nil || !handled {
+				return nil, handled, err
+			}
+			return &reply, true, nil
+		},
+		IngestFiles: ingestFileFacts,
+	})
 }
 
 func env(key, fallback string) string { return core.Env(key, fallback) }
@@ -166,97 +218,31 @@ func (a *app) seal(value []byte, binding string) []byte {
 func (a *app) unseal(value []byte, binding string) ([]byte, error) {
 	return core.Unseal(a.key, value, binding)
 }
-func encode(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		slog.Debug("response interrupted", "error", err)
-	}
-}
+func encode(w http.ResponseWriter, status int, v any) { core.Encode(w, status, v) }
 func fail(w http.ResponseWriter, status int, message string) {
-	encode(w, status, map[string]string{"error": message})
+	core.Fail(w, status, message)
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil || d.Decode(new(any)) != io.EOF {
-		fail(w, 400, "Invalid request body")
-		return false
-	}
-	return true
+	return core.Decode(w, r, v)
 }
 func (a *app) query(w http.ResponseWriter, r *http.Request, query string, args ...any) {
-	var response json.RawMessage
-	err := a.db.QueryRow(r.Context(), query, args...).Scan(&response)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(response) == 0) {
-		fail(w, 404, "Record not found")
-		return
-	}
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	encode(w, 200, response)
+	core.QueryJSON(r.Context(), a.db, w, query, args...)
 }
-func internal(w http.ResponseWriter, err error) {
-	var dbErr interface{ SQLState() string }
-	if errors.As(err, &dbErr) {
-		slog.Error("database request failed", "sqlstate", dbErr.SQLState())
-	} else {
-		slog.Error("request failed", "type", fmt.Sprintf("%T", err))
-	}
-	fail(w, 500, "Operation failed")
-}
-func uid(r *http.Request) string   { return r.Context().Value(ownerContext{}).(string) }
-func sqlID(r *http.Request) string { return strings.ToLower(r.PathValue("id")) }
+func internal(w http.ResponseWriter, err error) { core.Internal(w, err) }
+func uid(r *http.Request) string               { return r.Context().Value(ownerContext{}).(string) }
+func sqlID(r *http.Request) string             { return strings.ToLower(r.PathValue("id")) }
 
 type ownerContext struct{}
 
-type checklistPromptInfo struct {
-	Project string
-	Paths   []string
-}
+type checklistPromptInfo = core.ChecklistPromptInfo
+type preparedRecordResult = core.PreparedRecordResult
+type serviceError = core.ServiceError
 
-type preparedRecordResult struct {
-	ID             string `json:"id"`
-	Hash           string `json:"hash"`
-	Version        int    `json:"version,omitempty"`
-	State          string `json:"state"`
-	AutoApproved   bool   `json:"autoApproved"`
-	ApprovalPolicy string `json:"approvalPolicy"`
-}
-
-type serviceError struct {
-	Status    int
-	Message   string
-	Code      string
-	Err       error
-	Checklist *checklistPromptInfo
-}
-
-func svcFail(status int, message string) *serviceError {
-	return &serviceError{Status: status, Message: message}
-}
-
+func svcFail(status int, message string) *serviceError { return core.SvcFail(status, message) }
 func svcCode(status int, message, code string) *serviceError {
-	return &serviceError{Status: status, Message: message, Code: code}
+	return core.SvcCode(status, message, code)
 }
-
-func svcInternal(err error) *serviceError {
-	return &serviceError{Status: 500, Err: err}
-}
-
+func svcInternal(err error) *serviceError                     { return core.SvcInternal(err) }
 func writeServiceError(w http.ResponseWriter, err *serviceError) {
-	if err == nil {
-		return
-	}
-	if err.Status >= 500 {
-		internal(w, err.Err)
-		return
-	}
-	if err.Code != "" {
-		encode(w, err.Status, map[string]string{"error": err.Message, "code": err.Code})
-		return
-	}
-	fail(w, err.Status, err.Message)
+	core.WriteServiceError(w, err)
 }

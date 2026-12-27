@@ -301,7 +301,7 @@ func (a *app) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	encode(w, 200, true)
 }
 
-const unqualifiedMailSuggestion = `(origin='gmail' AND status='suggested' AND NOT mail_actionable)`
+const unqualifiedMailSuggestion = core.UnqualifiedMailSuggestion
 
 func (a *app) overview(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT jsonb_build_object(

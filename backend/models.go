@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"continuum/internal/core"
+	"continuum/internal/memory"
 	"continuum/internal/tools"
 
 	"github.com/jackc/pgx/v5"
@@ -302,9 +303,9 @@ func (a *app) applySettingsAction(ctx context.Context, owner string, upd setting
 }
 
 var (
-	errRemoteModelBlocked    = errors.New("Remote or cloud-proxied model blocked for private local inference")
-	errModelMissing          = errors.New("Local Ollama model is not installed")
-	errOllamaEndpointBlocked = errors.New("Configure Ollama at a local endpoint")
+	errRemoteModelBlocked    = core.ErrRemoteModelBlocked
+	errModelMissing          = core.ErrModelMissing
+	errOllamaEndpointBlocked = core.ErrOllamaEndpointBlocked
 )
 
 type ollamaModelInfo struct {
@@ -658,13 +659,7 @@ func requestModelJSON(ctx context.Context, client *http.Client, url, key string,
 	return requestJSON(client, req, out)
 }
 
-type memoryDisclosure struct {
-	Endpoint string `json:"endpoint"`
-	Payload  string `json:"payload"`
-	Token    string `json:"token"`
-	expires  int64
-	purpose  string
-}
+type memoryDisclosure = core.MemoryDisclosure
 
 func (a *app) reviewMemoryDisclosure(owner, model, token string, messages []map[string]string) (*memoryDisclosure, bool) {
 	return a.reviewModelDisclosure(owner, model, token, "memory synthesis", "", messages, 600)
@@ -689,11 +684,11 @@ func (a *app) reviewModelDisclosure(owner, model, token, purpose, checkpoint str
 	plain, err := a.unseal(sealed, binding)
 	expiry, parseErr := strconv.ParseInt(string(plain), 10, 64)
 	if err == nil && parseErr == nil && time.Now().Unix() < expiry && token == base64.RawURLEncoding.EncodeToString(sealed) {
-		return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw), Token: token, expires: expiry, purpose: purpose}, true
+		return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw), Token: token, Expires: expiry, Purpose: purpose}, true
 	}
 	expires := strconv.FormatInt(time.Now().Add(5*time.Minute).Unix(), 10)
 	return &memoryDisclosure{Endpoint: endpoint, Payload: string(raw),
-		Token: base64.RawURLEncoding.EncodeToString(a.seal([]byte(expires), binding)), purpose: purpose}, false
+		Token: base64.RawURLEncoding.EncodeToString(a.seal([]byte(expires), binding)), Purpose: purpose}, false
 }
 
 func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, disclosure *memoryDisclosure) (int64, error) {
@@ -718,7 +713,7 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 		if err := checkDisclosureSettings(ctx, tx, owner, &p, disclosure); err != nil {
 			return 0, err
 		}
-		auditEvent := "Approved cloud " + disclosure.purpose + ": " + digest([]byte(disclosure.Token)) + " payload " + digest([]byte(disclosure.Payload))
+		auditEvent := "Approved cloud " + disclosure.Purpose + ": " + digest([]byte(disclosure.Token)) + " payload " + digest([]byte(disclosure.Payload))
 		tag, auditErr := tx.Exec(ctx, `INSERT INTO audit(owner,event)
  SELECT $1,$2 WHERE NOT EXISTS(SELECT 1 FROM audit WHERE owner=$1 AND event=$2 AND created_at>now()-interval '5 minutes')`,
 			owner, auditEvent)
@@ -748,7 +743,7 @@ func checkDisclosureSettings(ctx context.Context, tx pgx.Tx, owner string, p *se
  coalesce((settings->>'dailyCents')::int,$2) FROM users WHERE id=$1`, owner, p.DailyCents).Scan(&inference, &model, &p.DailyCents); err != nil {
 		return err
 	}
-	if inference != "cloud" || model != p.Model || time.Now().Unix() >= disclosure.expires {
+	if inference != "cloud" || model != p.Model || time.Now().Unix() >= disclosure.Expires {
 		return answerFailure("disclosure_settings_changed")
 	}
 	return nil
@@ -796,7 +791,7 @@ func (a *app) sendModelDisclosure(ctx context.Context, owner string, p settings,
  WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')`, owner, p.DailyCents).Scan(&withinBudget); err != nil {
 		return false, err
 	}
-	if !withinBudget || time.Now().Unix() >= disclosure.expires {
+	if !withinBudget || time.Now().Unix() >= disclosure.Expires {
 		return false, answerFailure("disclosure_settings_changed")
 	}
 	return true, requestModelJSON(ctx, a.client, disclosure.Endpoint, os.Getenv("CLOUD_MODEL_KEY"), []byte(disclosure.Payload), out)
@@ -866,7 +861,7 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		}
 		versions := map[string]string{}
 		for _, evidence := range registry {
-			versions[evidence.SourceID] = evidence.version
+			versions[evidence.SourceID] = evidence.Version
 		}
 		attempted, err = a.sendModelDisclosure(ctx, owner, p, disclosure, versions, &response)
 		if len(response.Choices) > 0 {
@@ -905,146 +900,34 @@ func (a *app) recordModelCall(ctx context.Context, owner string, id int64, token
 	return err
 }
 
-var continueEmbedding = errors.New("More local embeddings are pending")
+var continueEmbedding = memory.ContinueEmbedding
 
-func canEmbedConnection(owner string, c connection) bool {
-	switch c.Provider {
-	case "files":
-		return c.Status == "connected" && (c.Config.HostSync || filesOwner(owner))
-	case "chatgpt", "claude":
-		return c.Status == "connected" || c.Status == "import"
-	case "continuum", "codex", "claude-code", "cursor", "grok", "antigravity":
-		return c.Status == "connected" || c.Status == "paused"
-	default:
-		return c.Status == "connected"
-	}
-}
-
-// embeddableConnectionPredicate returns the SQL predicate for embeddable connections,
-// matching canEmbedConnection.
 func embeddableConnectionPredicate(filesOwnerParam string) string {
-	return fmt.Sprintf(`(
-   (c.provider='files' AND c.status='connected' AND (coalesce((c.config->>'hostSync')::boolean,false) OR %s::boolean))
-   OR (c.provider IN ('chatgpt','claude') AND c.status IN ('connected','import'))
-   OR (c.provider IN ('continuum','codex','claude-code','cursor','grok','antigravity') AND c.status IN ('connected','paused'))
-   OR (c.provider NOT IN ('files','chatgpt','claude','continuum','codex','claude-code','cursor','grok','antigravity') AND c.status='connected')
- )`, filesOwnerParam)
+	return memory.EmbeddableConnectionPredicate(filesOwnerParam)
 }
 
-// embeddableSourceContentPredicate returns the SQL predicate for non-suppressed,
-// non-empty sources that are eligible for embedding.
 func embeddableSourceContentPredicate() string {
-	return `NOT s.suppressed
- AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
- AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))`
+	return memory.EmbeddableSourceContentPredicate()
 }
 
-// embeddableSourcePredicate returns the SQL predicate for non-suppressed,
-// non-empty sources on embeddable connections, matching canEmbedConnection.
 func embeddableSourcePredicate(filesOwnerParam string) string {
-	return embeddableSourceContentPredicate() + `
- AND ` + embeddableConnectionPredicate(filesOwnerParam)
+	return memory.EmbeddableSourcePredicate(filesOwnerParam)
 }
 
 func enqueueConnectionEmbedJobTx(ctx context.Context, tx pgx.Tx, owner, connID string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'embed',$2)
- ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
- SET available_at=now(), attempts=0, error='', generation=jobs.generation+1`, owner, connID)
-	return err
+	return memory.EnqueueConnectionEmbedJobTx(ctx, tx, owner, connID)
 }
 
 func enqueueEmbedJobsTx(ctx context.Context, tx pgx.Tx, owner string) error {
-	query := `INSERT INTO jobs(owner,kind,target)
- SELECT DISTINCT s.owner,'embed',s.connection
- FROM sources s
- JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
- WHERE s.owner=$1 AND ` + embeddableSourcePredicate("$2") + `
- ON CONFLICT(owner,kind,target) WHERE active DO UPDATE
- SET available_at=now(), attempts=0, error='', generation=jobs.generation+1`
-	_, err := tx.Exec(ctx, query, owner, filesOwner(owner))
-	return err
+	return memory.EnqueueEmbedJobsTx(ctx, tx, owner)
 }
 
 func (a *app) embedConnection(ctx context.Context, j job) error {
-	c, err := a.loadConnection(ctx, j.owner, j.target)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !canEmbedConnection(j.owner, c) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	config, err := a.loadSettings(ctx, j.owner)
-	if err != nil || config.EmbeddingModel == "" {
-		return err
-	}
-	return a.rebuildEmbeddings(ctx, j.owner, j.target, config.EmbeddingModel)
+	return a.mem().EmbedConnection(ctx, j.owner, j.target)
 }
 
 func (a *app) rebuildEmbeddings(ctx context.Context, owner, conn, model string) error {
-	modelID, expectedDim, err := a.localModelIdentityWithDim(ctx, model)
-	if err != nil {
-		return fmt.Errorf("local embedding: %w", err)
-	}
-	if expectedDim == 0 {
-		var hasStored bool
-		if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM embeddings WHERE owner=$1 AND model=$2)`, owner, modelID).Scan(&hasStored); err != nil {
-			return err
-		}
-		if hasStored {
-			probeVec, probeErr := a.embedding(ctx, model, "dimension probe")
-			if probeErr != nil {
-				return fmt.Errorf("local embedding: %w", probeErr)
-			}
-			expectedDim = len(probeVec)
-		}
-	}
-	rows, err := a.db.Query(ctx, `SELECT s.id::text,s.content_hash,s.title||' '||s.body FROM sources s
- WHERE s.owner=$1 AND s.connection=$2 AND NOT s.suppressed
- AND btrim(s.title||' '||s.body, E' \t\r\n\f\v')<>''
- AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id))
- AND NOT EXISTS(SELECT 1 FROM embeddings e WHERE (e.owner,e.source,e.model,e.content_hash)=(s.owner,s.id,$3,s.content_hash) AND ($4::int=0 OR e.dimensions=$4))
- ORDER BY s.occurred_at DESC,s.id LIMIT 24`, owner, conn, modelID, expectedDim)
-	if err != nil {
-		return err
-	}
-	type entry struct{ id, hash, text string }
-	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (entry, error) {
-		var e entry
-		err := row.Scan(&e.id, &e.hash, &e.text)
-		return e, err
-	})
-	if err != nil {
-		return err
-	}
-	stored := 0
-	for _, e := range entries {
-		vector, err := a.embedding(ctx, model, e.text)
-		if err != nil {
-			return fmt.Errorf("local embedding: %w", err)
-		}
-		if expectedDim == 0 {
-			expectedDim = len(vector)
-		} else if len(vector) != expectedDim {
-			return fmt.Errorf("local embedding: inconsistent vector dimensions %d (expected %d)", len(vector), expectedDim)
-		}
-		tx, err := a.db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		err = storeVector(ctx, tx, owner, e.id, e.hash, modelID, vector)
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-		_ = tx.Rollback(ctx)
-		if err != nil {
-			return err
-		}
-		stored++
-	}
-	if len(entries) == 24 && stored > 0 {
-		return continueEmbedding
-	}
-	return nil
+	return a.mem().RebuildEmbeddings(ctx, owner, conn, model)
 }
 
 type discoveredModel struct {

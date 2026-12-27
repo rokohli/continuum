@@ -868,8 +868,8 @@ func (a *app) homeModelHistory(ctx context.Context, owner string, thread assista
 			}
 			// Short follow-ups can inherit a verified prior context. An explicit switch cannot.
 			if item.scope == homeHistoryScope(state, prior) &&
-				(len(current.Projects) == 0 || slices.Equal(current.ids(), prior.ids())) {
-				active, activeErr := a.homeCitationsActive(ctx, owner, item.sourceIDs, prior.ids(), item.citationVersions)
+				(len(current.Projects) == 0 || slices.Equal(current.IDs(), prior.IDs())) {
+				active, activeErr := a.homeCitationsActive(ctx, owner, item.sourceIDs, prior.IDs(), item.citationVersions)
 				if activeErr != nil {
 					return nil, false, activeErr
 				}
@@ -1300,8 +1300,8 @@ func (a *app) homeUse(ctx context.Context, owner string, cfg settings, in homeIn
 				priorProjectOnlyRanks = scope.Method == "recent_context"
 			}
 		}
-		searchRes, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{noSynthesis: true}, memorySearchInput{
-			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: provider, priorProject: priorProject, priorProjectOnlyRanks: priorProjectOnlyRanks, disclosureVersions: in.disclosureVersions})
+		searchRes, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{NoSynthesis: true}, memorySearchInput{
+			Question: c.Query, Entity: entity, RecentEntity: in.RecentEntity, Provider: provider, PriorProject: priorProject, PriorProjectOnlyRanks: priorProjectOnlyRanks, DisclosureVersions: in.disclosureVersions})
 		if svcErr != nil {
 			return nil, nil, homeServiceProblem(svcErr)
 		}
@@ -2275,7 +2275,7 @@ func (a *app) homeUnavailableFallback(ctx context.Context, owner string, cfg set
 			return homeReply{assistantReply: reply}
 		}
 		if question := strings.TrimSpace(in.Message); question != "" && len(question) <= 1000 {
-			res, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{noSynthesis: true}, memorySearchInput{
+			res, _, svcErr := a.SearchMemory(ctx, owner, retrievalMode{NoSynthesis: true}, memorySearchInput{
 				Question: question, Entity: thread.Project,
 			})
 			if svcErr == nil && (res.Status == "supported" || res.Status == "partial" || res.Status == "conflicting" || res.Status == "attributed" || len(res.Citations) > 0 || len(res.Results) > 0) {

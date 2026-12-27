@@ -375,8 +375,8 @@ func (a *app) prepareProjectReview(ctx context.Context, owner string, req workfl
 	if err != nil {
 		return nil, svcInternal(err)
 	}
-	if name == "" && (strings.Contains(strings.ToLower(query), "my project") || strings.Contains(strings.ToLower(query), "this project")) && len(scope.Projects) == 0 && len(scope.catalog) == 1 {
-		for _, project := range scope.catalog {
+	if name == "" && (strings.Contains(strings.ToLower(query), "my project") || strings.Contains(strings.ToLower(query), "this project")) && len(scope.Projects) == 0 && len(scope.Catalog()) == 1 {
+		for _, project := range scope.Catalog() {
 			scope.Projects = append(scope.Projects, project)
 		}
 	}
