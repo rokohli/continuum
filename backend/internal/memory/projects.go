@@ -212,7 +212,7 @@ func (s *Service) EntityRelated(w http.ResponseWriter, r *http.Request, owner, i
 		owner, id, kind, relationship, name, core.QueryOffset(r))
 }
 
-const timelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN c.provider END AS agent,
+const TimelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN c.provider END AS agent,
  CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->'Handoff' END AS handoff,
  CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'Session' END AS agent_session,
  CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata->>'State' END AS agent_state,
@@ -221,7 +221,7 @@ const timelineFields = ` SELECT s.id AS source,s.title,s.body,s.url,s.kind,CASE 
  ELSE s.occurred_at END) AS occurred_at,
  m.id AS memory,m.statement,m.fact_type,m.decision_state,m.provenance,d.resolution,d.replacement,d.owner_confirmed,m.invalidated_at
 `
-const timelineJoins = ` LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
+const TimelineJoins = ` LEFT JOIN memories m ON (m.owner,m.source)=(s.owner,s.id) AND (m.invalidated_at IS NULL OR m.fact_type='decision')
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)`
 const timelineResponseFields = `source,title,left(body,1600) body,url,kind,agent,handoff,agent_session,agent_state,occurred_at,memory,statement,fact_type,decision_state,resolution,replacement,owner_confirmed`
 const pendingAgentContribution = `(kind,agent_state) IN(('agent_handoff','agent_reported'),('agent_decision','proposed'))`
@@ -252,7 +252,7 @@ func (s *Service) ProjectTimeline(w http.ResponseWriter, r *http.Request, owner,
 	if !ok {
 		return
 	}
-	core.QueryJSON(r.Context(), s.deps.DB, w, `WITH linked AS (`+RelatedSourcesSQL+`),
+	core.QueryJSON(r.Context(), s.deps.DB, w, `WITH linked AS MATERIALIZED (`+RelatedSourcesSQL+`),
  filters AS (SELECT $5::text kind,$6::text relationship,$7::text name
  ), linked_decisions AS MATERIALIZED (
  SELECT d.id,d.owner,d.resolution,d.replacement,d.owner_confirmed FROM memory_decisions d
@@ -260,13 +260,13 @@ func (s *Service) ProjectTimeline(w http.ResponseWriter, r *http.Request, owner,
   SELECT m.id FROM memories m JOIN linked s ON (s.owner,s.id)=(m.owner,m.source)
   WHERE m.owner=$1 AND m.fact_type='decision' AND m.invalidated_at IS NULL
  )
- ), timeline AS(
- `+timelineFields+`,s.connection,
+ ), timeline AS MATERIALIZED (
+ `+TimelineFields+`,s.connection,
  coalesce(m.fact_at,CASE WHEN s.kind IN('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL THEN NULL ELSE s.occurred_at END) AS recorded_at,
  CASE WHEN s.kind='local_file' THEN nullif(s.metadata->>'FilePath','') END AS file_path,
  CASE WHEN s.metadata->>'FileSection' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FileSection')::int END AS file_section,
  CASE WHEN s.metadata->>'FilePage' ~ '^[0-9]{1,8}$' THEN (s.metadata->>'FilePage')::int END AS file_page
- FROM linked s `+timelineJoins+`
+ FROM linked s `+TimelineJoins+`
  LEFT JOIN linked_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  ), matches AS (
  SELECT * FROM timeline WHERE $9='' OR strpos(lower(title),lower($9))>0
@@ -456,8 +456,8 @@ func (s *Service) AgentContributions(w http.ResponseWriter, r *http.Request, own
 		return
 	}
 	core.QueryJSON(r.Context(), s.deps.DB, w, `WITH timeline AS (
- `+timelineFields+`,project.item AS project
- FROM sources s `+timelineJoins+`
+ `+TimelineFields+`,project.item AS project
+ FROM sources s `+TimelineJoins+`
  LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
  JOIN LATERAL (
   SELECT e.id,jsonb_build_object('id',e.id,'name',e.name) AS item

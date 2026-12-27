@@ -60,12 +60,24 @@ type homeFlightGate struct {
 	flights map[string]*homeRequestFlight
 }
 
+var embedStatusInitMu sync.Mutex
+
+func (a *app) embedStatusStore() *memory.EmbedStatusCache {
+	embedStatusInitMu.Lock()
+	defer embedStatusInitMu.Unlock()
+	if a.embedStatus == nil {
+		a.embedStatus = &memory.EmbedStatusCache{Entries: map[memory.EmbedStatusKey]memory.EmbedStatusEntry{}}
+	}
+	return a.embedStatus
+}
+
 type app struct {
 	db                *pgxpool.Pool
 	key               cipher.AEAD
 	origin, apiOrigin string
 	client            *http.Client
 	homeFlights       *homeFlightGate
+	embedStatus       *memory.EmbedStatusCache
 	memSvc            *memory.Service
 }
 
@@ -102,6 +114,8 @@ func (a *app) mem() *memory.Service {
 		LocalModelIdentity:        a.localModelIdentity,
 		LocalModelIdentityWithDim: a.localModelIdentityWithDim,
 		Embedding:                 a.embedding,
+		Embeddings:                a.embeddings,
+		EmbedStatus:               a.embedStatusStore(),
 		Answer: func(ctx context.Context, owner string, cfg memory.SettingsView, question, status string, registry []memory.AnswerEvidence, metrics *memory.ModelAnswerMetrics, consent string, review **core.MemoryDisclosure) ([][]memory.AnswerEvidence, error) {
 			return a.answer(ctx, owner, settings{
 				Timezone:       cfg.Timezone,

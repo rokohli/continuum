@@ -24,17 +24,25 @@ func (s *Service) ResolveSearchContext(ctx context.Context, owner, question, sel
 func ResolveSearchContext(ctx context.Context, db interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, owner, question, selected, recent string) (SearchContext, error) {
-	rows, err := db.Query(ctx, `SELECT e.id::text,e.name,e.identifier,e.kind,aliases.body,aliases.source
- FROM entities e
- LEFT JOIN LATERAL (
- SELECT s.body,s.id::text AS source FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (x.owner,x.entity)=(e.owner,e.id) AND NOT s.suppressed AND `+core.ActiveRelationship+`
- AND (x.relationship='confirmed' OR s.metadata->>'Role'='user') AND s.body ~* '(^|\n)[[:blank:]]*(alias|formerly):'
- ORDER BY s.id LIMIT 20) aliases ON true
+	rows, err := db.Query(ctx, `WITH scoped_entities AS MATERIALIZED (
+ SELECT e.id,e.name,e.identifier,e.kind FROM entities e
  WHERE e.owner=$1 AND (e.id::text=$2 OR e.kind IN ('project','repository') AND EXISTS(
- SELECT 1 FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
- WHERE (x.owner,x.entity)=(e.owner,e.id) AND NOT s.suppressed AND `+core.ActiveRelationship+`))
- ORDER BY e.id,aliases.source`, owner, selected)
+  SELECT 1 FROM source_entities x JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+  WHERE (x.owner,x.entity)=(e.owner,e.id) AND NOT s.suppressed AND `+core.ActiveRelationship+`))
+), entity_aliases AS (
+ SELECT x.entity,s.body,s.id::text AS source,
+  row_number() OVER (PARTITION BY x.entity ORDER BY s.id) AS rn
+ FROM scoped_entities e
+ JOIN source_entities x ON (x.owner,x.entity)=($1,e.id)
+ JOIN sources s ON (s.owner,s.id)=(x.owner,x.source)
+ WHERE s.owner=$1 AND NOT s.suppressed AND `+core.ActiveRelationship+`
+  AND (x.relationship='confirmed' OR s.metadata->>'Role'='user')
+  AND s.body ~* '(^|\n)[[:blank:]]*(alias|formerly):'
+)
+SELECT e.id::text,e.name,e.identifier,e.kind,a.body,a.source
+FROM scoped_entities e
+LEFT JOIN entity_aliases a ON a.entity=e.id AND a.rn<=20
+ORDER BY e.id,a.source`, owner, selected)
 	if err != nil {
 		return SearchContext{}, err
 	}

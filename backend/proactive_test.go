@@ -607,6 +607,7 @@ func TestProactivePrepareMultiCalendarUsesPrimaryAndChecksAllSelected(t *testing
 	f.check(f.a.db.QueryRow(ctx, `UPDATE connections SET config=$2 WHERE owner=$1 AND provider='calendar' RETURNING id`, c.owner, cfgBytes).Scan(new(string)))
 
 	var seenItems []string
+	var busyStart, busyEnd time.Time
 	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(req.URL.Path, "/freeBusy") {
 			return f.provider(req)
@@ -621,18 +622,14 @@ func TestProactivePrepareMultiCalendarUsesPrimaryAndChecksAllSelected(t *testing
 		}
 		start, err := time.Parse(time.RFC3339, body.TimeMin)
 		f.check(err)
-		dayStart := time.Date(start.Year(), start.Month(), start.Day(), 9, 0, 0, 0, time.UTC)
-		if dayStart.Before(start) {
-			dayStart = dayStart.AddDate(0, 0, 1)
+		if busyStart.IsZero() {
+			busyStart = start.Add(time.Minute)
+			busyEnd = busyStart.Add(2 * time.Hour)
 		}
-		for dayStart.Weekday() == time.Saturday || dayStart.Weekday() == time.Sunday {
-			dayStart = dayStart.AddDate(0, 0, 1)
-		}
-		busyEnd := dayStart.Add(2 * time.Hour)
 		return respond(200, fmt.Sprintf(`{"calendars":{
 			"owner@example.test":{"busy":[]},
 			"test-1@group.calendar.google.com":{"busy":[{"start":%q,"end":%q}]}
-		}}`, dayStart.Format(time.RFC3339), busyEnd.Format(time.RFC3339))), nil
+		}}`, busyStart.Format(time.RFC3339), busyEnd.Format(time.RFC3339))), nil
 	})
 	p := defaultProactive()
 	p.Enabled, p.Mode = true, "prepare"
@@ -655,7 +652,9 @@ func TestProactivePrepareMultiCalendarUsesPrimaryAndChecksAllSelected(t *testing
 	}
 	startAt, err := time.Parse(time.RFC3339, wf.Steps[0].Payload.Start)
 	f.check(err)
-	if startAt.UTC().Hour() < 11 {
-		t.Fatalf("proposed slot %s overlapped busy interval on secondary selected calendar", startAt)
+	endAt, err := time.Parse(time.RFC3339, wf.Steps[0].Payload.End)
+	f.check(err)
+	if endAt.After(busyStart) && startAt.Before(busyEnd) {
+		t.Fatalf("proposed slot %s..%s overlapped busy interval %s..%s on secondary selected calendar", startAt, endAt, busyStart, busyEnd)
 	}
 }

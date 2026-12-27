@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"continuum/internal/core"
@@ -31,17 +32,41 @@ type ConnectionView struct {
 	HostSync bool
 }
 
+// EmbedStatusKey identifies an owner-scoped embedding status cache entry.
+type EmbedStatusKey struct {
+	Owner, Model string
+	Dim          int
+}
+
+// EmbedStatusEntry stores cached embeddability counts validated by users.retrieval_revision.
+type EmbedStatusEntry struct {
+	Revision            int64
+	TotalEmbeddable     int
+	Matched             int
+	MismatchedSameModel int
+	OtherModelMismatch  bool
+	Rebuilding          bool
+}
+
+// EmbedStatusCache holds per-owner retrieval embedding status snapshots in memory.
+type EmbedStatusCache struct {
+	Mu      sync.RWMutex
+	Entries map[EmbedStatusKey]EmbedStatusEntry
+}
+
 // Deps wires external database, embedding, and model-synthesis collaborators into the memory service.
 type Deps struct {
-	DB                       *pgxpool.Pool
-	LoadSettings             func(ctx context.Context, owner string) (SettingsView, error)
-	LoadConnection           func(ctx context.Context, owner, id string) (ConnectionView, error)
-	LocalModelIdentity       func(ctx context.Context, model string) (string, error)
+	DB                        *pgxpool.Pool
+	LoadSettings              func(ctx context.Context, owner string) (SettingsView, error)
+	LoadConnection            func(ctx context.Context, owner, id string) (ConnectionView, error)
+	LocalModelIdentity        func(ctx context.Context, model string) (string, error)
 	LocalModelIdentityWithDim func(ctx context.Context, model string) (string, int, error)
-	Embedding                func(ctx context.Context, model, text string) ([]float32, error)
-	Answer                   func(ctx context.Context, owner string, cfg SettingsView, question, status string, registry []AnswerEvidence, metrics *ModelAnswerMetrics, consent string, review **core.MemoryDisclosure) ([][]AnswerEvidence, error)
-	QuickAssistant           func(ctx context.Context, owner, question, timezone string, started time.Time) (any, bool, error)
-	IngestFiles              func(ctx context.Context, tx pgx.Tx, owner, id string, s Source) error
+	Embedding                 func(ctx context.Context, model, text string) ([]float32, error)
+	Embeddings                func(ctx context.Context, model string, texts []string) ([][]float32, error)
+	EmbedStatus               *EmbedStatusCache
+	Answer                    func(ctx context.Context, owner string, cfg SettingsView, question, status string, registry []AnswerEvidence, metrics *ModelAnswerMetrics, consent string, review **core.MemoryDisclosure) ([][]AnswerEvidence, error)
+	QuickAssistant            func(ctx context.Context, owner, question, timezone string, started time.Time) (any, bool, error)
+	IngestFiles               func(ctx context.Context, tx pgx.Tx, owner, id string, s Source) error
 }
 
 // Service owns memory ingestion, retrieval, provenance, decision resolution, projects, and agent memory.

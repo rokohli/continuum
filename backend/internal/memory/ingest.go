@@ -593,32 +593,53 @@ func (s *Service) RebuildEmbeddings(ctx context.Context, owner, conn, model stri
 	if err != nil {
 		return err
 	}
-	stored := 0
-	for _, e := range entries {
-		vector, err := s.deps.Embedding(ctx, model, e.text)
+	if len(entries) == 0 {
+		return nil
+	}
+	texts := make([]string, len(entries))
+	for i, e := range entries {
+		texts[i] = e.text
+	}
+	var vectors [][]float32
+	if s.deps.Embeddings != nil {
+		vectors, err = s.deps.Embeddings(ctx, model, texts)
 		if err != nil {
 			return fmt.Errorf("local embedding: %w", err)
 		}
+	} else {
+		vectors = make([][]float32, len(entries))
+		for i, text := range texts {
+			vec, singleErr := s.deps.Embedding(ctx, model, text)
+			if singleErr != nil {
+				return fmt.Errorf("local embedding: %w", singleErr)
+			}
+			vectors[i] = vec
+		}
+	}
+	for _, vector := range vectors {
 		if expectedDim == 0 {
 			expectedDim = len(vector)
 		} else if len(vector) != expectedDim {
 			return fmt.Errorf("local embedding: inconsistent vector dimensions %d (expected %d)", len(vector), expectedDim)
 		}
-		tx, err := s.deps.DB.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		err = StoreVector(ctx, tx, owner, e.id, e.hash, modelID, vector)
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-		_ = tx.Rollback(ctx)
-		if err != nil {
-			return err
-		}
-		stored++
 	}
-	if len(entries) == 24 && stored > 0 {
+	tx, err := s.deps.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if err = core.LockOwner(ctx, tx, owner); err != nil {
+		return err
+	}
+	for i, e := range entries {
+		if err = StoreVector(ctx, tx, owner, e.id, e.hash, modelID, vectors[i]); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(entries) == 24 {
 		return ContinueEmbedding
 	}
 	return nil

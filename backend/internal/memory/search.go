@@ -113,7 +113,29 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
 			retrievalStatus = "hybrid"
 			var totalEmbeddable, matched, mismatchedSameModel int
 			var otherModelMismatch, rebuilding bool
-			statusQuery := `SELECT
+			var rev int64
+			var revErr error
+			store := s.deps.EmbedStatus
+			cacheHit := false
+			key := EmbedStatusKey{Owner: owner, Model: model, Dim: len(vector)}
+			if store != nil {
+				revErr = s.deps.DB.QueryRow(ctx, `SELECT retrieval_revision FROM users WHERE id=$1`, owner).Scan(&rev)
+				if revErr == nil {
+					store.Mu.RLock()
+					if cached, ok := store.Entries[key]; ok && cached.Revision == rev {
+						totalEmbeddable = cached.TotalEmbeddable
+						matched = cached.Matched
+						mismatchedSameModel = cached.MismatchedSameModel
+						otherModelMismatch = cached.OtherModelMismatch
+						rebuilding = cached.Rebuilding
+						cacheHit = true
+					}
+					store.Mu.RUnlock()
+				}
+			}
+			var statusErr error
+			if !cacheHit {
+				statusQuery := `SELECT
  count(*),
  count(e.source) FILTER(WHERE e.dimensions=$3),
  count(e.source) FILTER(WHERE e.dimensions<>$3),
@@ -126,8 +148,22 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$2)
  WHERE s.owner=$1 AND ` + EmbeddableSourcePredicate("$4")
-			if statusErr := s.deps.DB.QueryRow(ctx, statusQuery, owner, model, len(vector), core.FilesOwner(owner)).
-				Scan(&totalEmbeddable, &matched, &mismatchedSameModel, &otherModelMismatch, &rebuilding); statusErr == nil {
+				statusErr = s.deps.DB.QueryRow(ctx, statusQuery, owner, model, len(vector), core.FilesOwner(owner)).
+					Scan(&totalEmbeddable, &matched, &mismatchedSameModel, &otherModelMismatch, &rebuilding)
+				if store != nil && statusErr == nil && revErr == nil {
+					store.Mu.Lock()
+					store.Entries[key] = EmbedStatusEntry{
+						Revision:            rev,
+						TotalEmbeddable:     totalEmbeddable,
+						Matched:             matched,
+						MismatchedSameModel: mismatchedSameModel,
+						OtherModelMismatch:  otherModelMismatch,
+						Rebuilding:          rebuilding,
+					}
+					store.Mu.Unlock()
+				}
+			}
+			if statusErr == nil {
 				switch {
 				case mismatchedSameModel > 0:
 					retrievalStatus = "degraded_dimension_mismatch"
@@ -226,55 +262,142 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
 	}
 	stage = time.Now()
 	rows, err := s.deps.DB.Query(ctx, `WITH q AS(SELECT to_tsquery('english',array_to_string($2::text[],' | ')) terms),
- ranked AS(SELECT s.id,s.title,
- CASE WHEN correction.statement IS NULL THEN '' ELSE 'User correction: '||correction.statement||E'\n\n' END ||
- CASE WHEN imported.statement IS NULL THEN '' ELSE 'Structured evidence: '||imported.statement||E'\n\n' END || s.body body,
- s.url,s.kind,c.provider,CASE WHEN s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL THEN imported.fact_at ELSE s.occurred_at END AS occurred_at,
- (CASE WHEN $14 THEN 0 ELSE ts_rank_cd(s.search,q.terms)*2+CASE WHEN s.search@@q.terms THEN .12 ELSE 0 END+
- CASE WHEN $11::boolean AND imported.statement IS NOT NULL AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>'') THEN .18 ELSE 0 END+
- coalesce(ts_rank_cd(to_tsvector('english',correction.statement),q.terms)*3,0) END)+
- CASE WHEN $16 AND s.kind='issue' AND c.provider='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
- CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END score,
- CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END time_match,
- coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) role,
- coalesce(s.metadata->>'State','') state, linked.ids projects, linked.project_ids, s.body raw_body,
- coalesce(correction.statement,'') correction, coalesce(imported.decisions,'{}'::jsonb) decisions, s.remote_id, s.xmin::text version
- FROM sources s JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection) CROSS JOIN q LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
+ user_correction_hits AS MATERIALIZED (
+  SELECT src_id AS source, ts_rank_cd(to_tsvector('english',statement),q.terms)*3 AS rank
+  FROM (
+   SELECT DISTINCT ON (m.source) m.source AS src_id, m.statement
+   FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+   WHERE NOT $14 AND cardinality($2::text[])>0 AND m.owner=$1 AND m.invalidated_at IS NULL AND m.provenance='user' AND NOT s.suppressed
+    AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+   ORDER BY m.source,m.created_at DESC,m.id
+  ) latest CROSS JOIN q
+  WHERE to_tsvector('english',statement) @@ q.terms
+ ),
+ candidate_sources AS (
+  SELECT s.id,s.title,s.body,s.url,s.kind,c.provider,
+   CASE WHEN ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL) AND s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL
+    THEN imported_meta.fact_at ELSE s.occurred_at END AS base_occurred_at,
+   s.metadata,
+   (CASE WHEN $14 THEN 0 ELSE
+    (CASE WHEN s.search @@ q.terms THEN ts_rank_cd(s.search,q.terms)*2+.12 ELSE 0 END)+
+    CASE WHEN $11::boolean AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>'') AND imported_meta.has_imported THEN .18 ELSE 0 END+
+    coalesce(uc.rank,0) END)+
+   CASE WHEN $16 AND s.kind='issue' AND c.provider='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
+   CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END AS score,
+   CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END AS time_match,
+   coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) AS role,
+   coalesce(s.metadata->>'State','') AS state,
+   s.body AS raw_body,
+   s.remote_id,
+   s.xmin::text AS version,
+   false AS is_preference
+  FROM sources s
+  JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+  CROSS JOIN q
+  LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
+  LEFT JOIN user_correction_hits uc ON uc.source=s.id
+  LEFT JOIN LATERAL (
+   SELECT
+    count(*)>0 AS has_imported,
+    max(m.fact_at) AS fact_at
+   FROM memories m
+   WHERE (($11::boolean AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>''))
+     OR $7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL)
+    AND (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL
+    AND (m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR (m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+     OR (m.fact_type='decision' AND m.owner_superseded_by IS NULL AND m.decision_state IN ('approved','replacement')
+      AND EXISTS(SELECT 1 FROM memories rej JOIN sources rs ON (rs.owner,rs.id)=(rej.owner,rej.source)
+       WHERE rej.owner=m.owner AND rej.owner_superseded_by=m.id AND rej.invalidated_at IS NULL AND rej.fact_type='decision'
+        AND (rej.fact_project,rej.fact_topic)=(m.fact_project,m.fact_topic) AND NOT rs.suppressed)))
+    AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)
+  ) imported_meta ON true
+  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
+   AND ($10='' OR EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$10::uuid) AND `+core.ActiveRelationship+`))
+   AND ($20='' OR EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$20::uuid) AND `+core.ActiveRelationship+`)
+    OR (NOT EXISTS(SELECT 1 FROM source_entities x JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity)
+     WHERE (x.owner,x.source)=(s.owner,s.id) AND ent.kind IN('project','repository') AND `+core.ActiveRelationship+`)
+     AND NOT EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id) AND se.entity::text=$20 AND se.relationship='excluded')))
+   AND (NOT $18 OR (s.kind IN ('ai_conversation','ai_summary') AND EXISTS(
+    SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.entity::text=ANY($15::text[]) AND `+core.ActiveRelationship+`)))
+   AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
+    WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
+   AND (s.kind NOT IN ('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN ('structure','system','tool','developer'))
+   AND (imported_meta.fact_at IS NOT NULL
+    OR (
+     ($7::timestamptz IS NULL AND $8::timestamptz IS NULL OR s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
+     AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
+ ),
+ matched_sources AS MATERIALIZED (
+  SELECT id,title,url,kind,provider,
+   CASE WHEN $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND kind IN ('ai_conversation','ai_summary') AND metadata->>'Created' IS NULL THEN (
+    SELECT max(m.fact_at) FROM memories m
+    WHERE (m.owner,m.source)=($1,candidate_sources.id) AND m.invalidated_at IS NULL
+     AND (m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[])
+      OR (m.fact_type='decision' AND m.owner_superseded_by IS NULL AND m.decision_state IN ('approved','replacement')
+       AND EXISTS(SELECT 1 FROM memories rej JOIN sources rs ON (rs.owner,rs.id)=(rej.owner,rej.source)
+        WHERE rej.owner=m.owner AND rej.owner_superseded_by=m.id AND rej.invalidated_at IS NULL AND rej.fact_type='decision'
+         AND (rej.fact_project,rej.fact_topic)=(m.fact_project,m.fact_topic) AND NOT rs.suppressed)))
+   ) ELSE base_occurred_at END AS occurred_at,
+   score,time_match,role,state,raw_body,remote_id,version,is_preference
+  FROM candidate_sources WHERE score>.11 OR time_match>.0
+ ),
+ ranked AS (
+  SELECT id,title,url,kind,provider,occurred_at,score,time_match,
+   score + CASE WHEN cardinality($15::text[])>0 AND EXISTS(
+    SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=($1,matched_sources.id) AND x.entity::text=ANY($15::text[]) AND `+core.ActiveRelationship+`
+   ) THEN 2
+   WHEN $21<>'' AND EXISTS(
+    SELECT 1 FROM source_entities x WHERE (x.owner,x.source)=($1,matched_sources.id) AND x.entity::text=$21 AND `+core.ActiveRelationship+`
+   ) THEN .02 ELSE 0 END AS relevance,
+   role,state,raw_body,remote_id,version,is_preference
+  FROM matched_sources
+  UNION ALL
+  SELECT m.id,'Saved preference','','preference','manual',m.created_at,
+   CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END AS score,
+   0 AS time_match,
+   CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END AS relevance,
+   'user','',''||m.statement,m.id::text,m.xmin::text,true
+  FROM memories m CROSS JOIN q
+  WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18
+   AND (CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END)>.11
+ ),
+ ordered AS (SELECT * FROM ranked ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
+ spread AS (SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered),
+ top_results AS MATERIALIZED (
+  SELECT * FROM spread
+  ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 24
+ ),
+ top_decisions AS MATERIALIZED (
+  SELECT d.id,d.resolution,d.owner_confirmed
+  FROM memory_decisions d
+  WHERE d.owner=$1 AND d.id IN (
+   SELECT m.id FROM memories m JOIN top_results t ON (m.owner,m.source)=($1,t.id)
+   WHERE NOT t.is_preference AND m.fact_type='decision' AND m.invalidated_at IS NULL
+  )
+ )
+ SELECT t.id,t.title,
+  CASE WHEN t.is_preference THEN t.raw_body ELSE
+   CASE WHEN correction.statement IS NULL THEN '' ELSE 'User correction: '||correction.statement||E'\n\n' END ||
+   CASE WHEN imported.statement IS NULL THEN '' ELSE 'Structured evidence: '||imported.statement||E'\n\n' END || t.raw_body END AS body,
+  t.url,t.kind,t.provider,t.occurred_at,t.role,t.state,
+  coalesce(linked.ids,'{}'::text[]),coalesce(linked.project_ids,'{}'::text[]),t.raw_body,
+  coalesce(correction.statement,''),coalesce(imported.decisions,'{}'::jsonb),
+  t.version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+MemoryProjectionVersion+` ELSE '' END
+ FROM top_results t
+ LEFT JOIN sources s ON (s.owner,s.id)=($1,t.id) AND NOT t.is_preference
  LEFT JOIN LATERAL(SELECT coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text),'{}') ids,
- coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text) FILTER (WHERE e.kind IN('project','repository')),'{}') project_ids
- FROM source_entities x LEFT JOIN entities e ON (e.owner,e.id)=(x.owner,x.entity) WHERE (x.owner,x.source)=(s.owner,s.id) AND `+core.ActiveRelationship+`) linked ON true
- LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE (m.owner,m.source)=(s.owner,s.id) AND m.invalidated_at IS NULL AND provenance='user'
-  AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+  coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text) FILTER (WHERE ent.kind IN('project','repository')),'{}') project_ids
+  FROM source_entities x LEFT JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity) WHERE NOT t.is_preference AND (x.owner,x.source)=($1,t.id) AND `+core.ActiveRelationship+`) linked ON true
+ LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id) AND m.invalidated_at IS NULL AND provenance='user'
+  AND (t.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
   ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
- LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,max(m.fact_at) fact_at,
- jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
- FILTER(WHERE d.resolution IS NOT NULL) decisions
- FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id) WHERE (m.owner,m.source)=(s.owner,s.id)
- AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
- AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
- WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
- AND ($10='' OR $10=ANY(linked.ids))
- AND ($20='' OR $20=ANY(linked.ids) OR (
-    NOT EXISTS(SELECT 1 FROM entities e WHERE e.owner=s.owner AND e.id::text=ANY(linked.ids) AND e.kind IN('project','repository'))
-    AND NOT EXISTS(SELECT 1 FROM source_entities se WHERE (se.owner,se.source)=(s.owner,s.id)
-    AND se.entity::text=$20 AND se.relationship='excluded')))
- AND (NOT $18 OR (s.kind IN ('ai_conversation','ai_summary') AND linked.ids && $15::text[]))
- AND (cardinality($17::text[])=0 OR EXISTS(SELECT 1 FROM import_evidence ie
- WHERE (ie.owner,ie.source)=(s.owner,s.id) AND ie.conversation=ANY(($17::text[])::uuid[])))
- AND (s.kind NOT IN ('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN ('structure','system','tool','developer'))
- AND (imported.fact_at IS NOT NULL OR (
- ($7::timestamptz IS NULL AND $8::timestamptz IS NULL OR s.kind NOT IN ('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL)
- AND ($7::timestamptz IS NULL OR s.occurred_at>=$7) AND ($8::timestamptz IS NULL OR s.occurred_at<$8)))
- UNION ALL SELECT m.id,'Saved preference',m.statement,'','preference','manual',m.created_at,
- CASE WHEN $14 THEN 0 ELSE ts_rank_cd(setweight(to_tsvector('english',m.statement),'A'),q.terms)*3 END,0,'user','','{}'::text[],'{}'::text[],m.statement,'','{}'::jsonb,m.id::text,m.xmin::text FROM memories m CROSS JOIN q
- WHERE m.owner=$1 AND m.source IS NULL AND m.category='preference' AND m.invalidated_at IS NULL AND $7::timestamptz IS NULL AND $8::timestamptz IS NULL AND $9='' AND $10='' AND $6 IN('','preference') AND cardinality($17::text[])=0 AND NOT $18),
- ordered AS(SELECT *, score+CASE WHEN projects && $15::text[] THEN 2 WHEN $21=ANY(projects) THEN .02 ELSE 0 END relevance
- FROM ranked WHERE score>.11 OR time_match>.0 ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 80),
- spread AS(SELECT *,row_number() OVER(PARTITION BY provider ORDER BY relevance DESC,occurred_at DESC NULLS LAST,provider,remote_id,id) position FROM ordered)
- SELECT spread.id,spread.title,left(spread.body,12000),spread.url,spread.kind,provider,spread.occurred_at,role,state,projects,project_ids,raw_body,correction,decisions,
- version || CASE WHEN $19 AND s.id IS NOT NULL THEN ':' || `+MemoryProjectionVersion+` ELSE '' END
- FROM spread LEFT JOIN sources s ON $19 AND (s.owner,s.id)=($1,spread.id)
- ORDER BY relevance-CASE WHEN $13::boolean THEN .08*(position-1) ELSE 0 END DESC,spread.occurred_at DESC NULLS LAST,provider,spread.remote_id,spread.id LIMIT 24`,
+ LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,
+  jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
+  FILTER(WHERE d.resolution IS NOT NULL) decisions
+  FROM memories m LEFT JOIN top_decisions d ON d.id=m.id WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id)
+  AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+  AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
+ ORDER BY t.relevance-CASE WHEN $13::boolean THEN .08*(t.position-1) ELSE 0 END DESC,t.occurred_at DESC NULLS LAST,t.provider,t.remote_id,t.id`,
 		owner, useful, model, VectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, RequestedFactTypes(question), p.Provider == "" && (sixMonths || SourceComparisonRE.MatchString(question)), mode.NoLexical, scope.IDs(), !mode.NoLexical && OpenIssueQuestion(p.Question), p.Conversations, discussion.Date != "", p.DisclosureVersions != nil || !mode.NoSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.PriorProject, preferredProject)
 	if err != nil {
 		return SearchResponse{}, nil, core.SvcInternal(err)
@@ -408,19 +531,34 @@ func RequestedFactTypes(question string) []string {
 }
 
 func (s *Service) MemoryList(w http.ResponseWriter, r *http.Request, owner string) {
-	core.QueryJSON(r.Context(), s.deps.DB, w, `WITH visible AS (
- SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,d.resolution,d.owner_confirmed,coalesce(d.replacement,m.superseded_by) AS replacement
- FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
- WHERE m.owner=$1 AND (s.id IS NULL OR NOT s.suppressed) AND (m.invalidated_at IS NULL OR $3::boolean) AND ($2='' OR m.category=$2)
- AND (NOT $4::boolean OR (d.resolution='needs_review' AND m.fact_project<>'' AND m.fact_topic<>''))
- AND (NOT $5::boolean OR m.fact_type='decision')
- ), items AS (
- SELECT * FROM visible WHERE NOT $4::boolean UNION ALL
- SELECT * FROM (SELECT DISTINCT ON (fact_project,fact_topic) * FROM visible WHERE $4::boolean
- ORDER BY fact_project,fact_topic,occurred_at DESC,id) conflicts
- )
- SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (
- SELECT * FROM items ORDER BY occurred_at DESC,created_at DESC,id LIMIT 100 OFFSET $6)x`, owner,
+	core.QueryJSON(r.Context(), s.deps.DB, w, `WITH paged_direct AS (
+ SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at
+ FROM memories m LEFT JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+ WHERE NOT $4::boolean AND m.owner=$1 AND (s.id IS NULL OR NOT s.suppressed)
+  AND (m.invalidated_at IS NULL OR $3::boolean) AND ($2='' OR m.category=$2)
+  AND (NOT $5::boolean OR m.fact_type='decision')
+ ORDER BY coalesce(m.fact_at,s.occurred_at,m.created_at) DESC,m.created_at DESC,m.id LIMIT 100 OFFSET $6
+), direct_items AS (
+ SELECT p.*,d.resolution,d.owner_confirmed,coalesce(d.replacement,p.superseded_by) AS replacement
+ FROM paged_direct p LEFT JOIN memory_decisions d ON (d.owner,d.id)=(p.owner,p.id) AND p.fact_type='decision' AND p.invalidated_at IS NULL
+), review_visible AS (
+ SELECT m.*,s.title AS source_title,s.url,coalesce(m.fact_at,s.occurred_at,m.created_at) AS occurred_at,
+  d.resolution,d.owner_confirmed,coalesce(d.replacement,m.superseded_by) AS replacement
+ FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
+  JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ WHERE $4::boolean AND m.owner=$1 AND NOT s.suppressed AND m.invalidated_at IS NULL
+  AND m.fact_type='decision' AND m.fact_project<>'' AND m.fact_topic<>'' AND d.resolution='needs_review'
+  AND ($2='' OR m.category=$2)
+), review_items AS (
+ SELECT DISTINCT ON (fact_project,fact_topic) * FROM review_visible
+ ORDER BY fact_project,fact_topic,occurred_at DESC,id
+), items AS (
+ SELECT * FROM direct_items
+ UNION ALL
+ SELECT * FROM (SELECT * FROM review_items ORDER BY occurred_at DESC,created_at DESC,id LIMIT 100 OFFSET $6) r
+)
+SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'),'[]') FROM (
+ SELECT * FROM items ORDER BY occurred_at DESC,created_at DESC,id LIMIT 100)x`, owner,
 		r.URL.Query().Get("category"), r.URL.Query().Get("history") == "true",
 		r.URL.Query().Get("view") == "review", r.URL.Query().Get("view") == "decisions", core.QueryOffset(r))
 }

@@ -28,6 +28,10 @@ func (a *app) demo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
+	if err = lockOwner(ctx, tx, owner); err != nil {
+		internal(w, err)
+		return
+	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,scopes,last_sync) VALUES($1,'demo','Synthetic workspace','local fixtures',now())
  ON CONFLICT(owner,provider) DO UPDATE SET last_sync=now(),status='connected' RETURNING id`, owner).Scan(&id)
