@@ -805,3 +805,59 @@ test("scoped React Query invalidation avoids unrelated refetches when saving mem
   expect(requestedPaths).not.toContain("GET /api/connections");
   expect(requestedPaths).not.toContain("GET /api/assistant/threads");
 });
+
+test("correcting a source project refreshes the mounted related-entities graph",async ({page})=>{
+  const projectId="11111111-2222-4444-8888-aaaaaaaaaaaa";
+  const sourceId="22222222-3333-4444-8888-bbbbbbbbbbbb";
+  let sourceProjects=["Alpha"];
+  let related=[{id:"ent-maya",name:"Maya Lin",kind:"person",relationship:"confirmed",source:sourceId,source_title:"Design Sync"}];
+
+  await page.route("**/api/**",async route=>{
+    const url=new URL(route.request().url());
+    const method=route.request().method();
+    if(url.pathname==="/api/me")return route.fulfill({json:{id:"owner-graph",email:"owner@example.test"}});
+    if(url.pathname==="/api/overview")return route.fulfill({json:{hasSources:true,counts:{sources:1,memories:1,open_tasks:0}}});
+    if(url.pathname==="/api/projects")return route.fulfill({json:[{id:projectId,name:"Alpha"}]});
+    if(url.pathname===`/api/projects/${projectId}`){
+      return route.fulfill({json:{
+        id:projectId,name:"Alpha",tasks:[],open_task_count:0,decisions:[],blockers:[],blocked_tasks:[],
+        next_tasks:[],backlog_items:[],objectives:[],open_pulls:[],reported_follow_ups:[],
+        events:sourceProjects.includes("Alpha")?[{
+          id:"ev-1",source:sourceId,title:"Design Sync",statement:"Agreed to update the schema",
+          occurred_at:"2026-12-26T00:00:00Z",kind:"user_note",
+        }]:[],
+        related:[],
+      }});
+    }
+    if(url.pathname===`/api/entities/${projectId}/related`)return route.fulfill({json:{related,has_more:false}});
+    if(url.pathname===`/api/sources/${sourceId}`){
+      return route.fulfill({json:{
+        id:sourceId,title:"Design Sync",kind:"user_note",body:"Notes from sync.",
+        occurred_at:"2026-12-26T00:00:00Z",projects:sourceProjects,metadata:{},
+      }});
+    }
+    if(url.pathname===`/api/sources/${sourceId}/project`&&method==="PATCH"){
+      sourceProjects=["Beta"];
+      related=[];
+      return route.fulfill({json:{ok:true}});
+    }
+    if(url.pathname==="/api/proactive/briefing")return route.fulfill({json:{enabled:false,suggestions:[]}});
+    return route.fulfill({json:[]});
+  });
+
+  await page.goto(`/?view=memory&project=${projectId}`);
+  const timeline=page.getByRole("region",{name:"Project memory"});
+  await timeline.getByText("Explore project graph",{exact:true}).click();
+  const graph=timeline.getByRole("group",{name:"Project entities that share evidence"});
+  await expect(graph.getByRole("button",{name:"Explore Maya Lin",exact:true})).toBeVisible();
+
+  await timeline.getByRole("button",{name:/Agreed to update the schema/}).click();
+  await timeline.getByRole("link",{name:"View evidence",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Source evidence"});
+  await dialog.getByLabel("Related project",{exact:true}).fill("Beta");
+  await dialog.getByRole("button",{name:"Save project",exact:true}).click();
+  await dialog.getByRole("button",{name:"Close",exact:true}).click();
+
+  await expect(graph.getByRole("button",{name:"Explore Maya Lin",exact:true})).toHaveCount(0);
+  await expect(graph.getByText("No related entities match these filters.")).toBeVisible();
+});

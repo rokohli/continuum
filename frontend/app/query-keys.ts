@@ -26,9 +26,11 @@ export const qk = {
   coding: ["coding"] as const,
   memory: ["memory"] as const,
   entities: ["entities"] as const,
+  relatedEntities: ["related-entities"] as const,
   projects: ["projects"] as const,
   project: ["project"] as const,
   projectFilter: ["project-filter"] as const,
+  projectAgentSessions: ["project-agent-sessions"] as const,
   fileNote: ["file-note"] as const,
   decisionResolution: ["decision-resolution"] as const,
   imports: ["imports"] as const,
@@ -63,6 +65,8 @@ export function invalidateDemo(client: QueryClient) {
     qk.project,
     qk.projectFilter,
     qk.entities,
+    qk.relatedEntities,
+    qk.projectAgentSessions,
     qk.diagnostics,
   ]);
 }
@@ -94,7 +98,18 @@ export function invalidateConnections(client: QueryClient, includeIndexedData = 
     qk.runs,
   ];
   if (includeIndexedData) {
-    keys.push(qk.memory, qk.projects, qk.project, qk.projectFilter, qk.entities, qk.tasks, qk.imports, qk.importBatch);
+    keys.push(
+      qk.memory,
+      qk.projects,
+      qk.project,
+      qk.projectFilter,
+      qk.entities,
+      qk.relatedEntities,
+      qk.projectAgentSessions,
+      qk.tasks,
+      qk.imports,
+      qk.importBatch,
+    );
   }
   return invalidatePrefixes(client, keys);
 }
@@ -150,6 +165,8 @@ export function invalidateMemory(client: QueryClient) {
     qk.projects,
     qk.projectFilter,
     qk.entities,
+    qk.relatedEntities,
+    qk.projectAgentSessions,
     qk.overview,
     qk.briefing,
     qk.imports,
@@ -173,6 +190,8 @@ export function invalidateImports(client: QueryClient) {
     qk.project,
     qk.projectFilter,
     qk.entities,
+    qk.relatedEntities,
+    qk.projectAgentSessions,
     qk.tasks,
     qk.overview,
     qk.briefing,
