@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"continuum/internal/memory"
 )
 
 func percentileDuration(samples []time.Duration, p float64) time.Duration {
@@ -591,8 +593,8 @@ func TestScaleProfileAndRegression(t *testing.T) {
  SELECT id,title,score FROM ranked WHERE score>.11 ORDER BY score DESC,occurred_at DESC NULLS LAST,provider,remote_id,id LIMIT 24`,
 			fx.user.owner, []string{"zirconiummarker00", "compaction"}, "ollama:"+embedModelName+"@"+embedDigest, qVec, 384, []string{"decision"}))
 		t.Log("EXPLAIN projectTimeline relatedSources:\n" + explainQuery(t, a, "projectTimeline",
-			`WITH linked AS (`+relatedSources+`),
- timeline AS (`+timelineFields+` FROM linked s `+timelineJoins+` LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id))
+			`WITH linked AS (`+memory.RelatedSourcesSQL+`),
+ timeline AS (`+memory.TimelineFields+` FROM linked s `+memory.TimelineJoins+` LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id))
  SELECT count(*) FROM timeline`, fx.user.owner, fx.largeProjectID))
 		t.Log("EXPLAIN memoryList:\n" + explainQuery(t, a, "memoryList",
 			`WITH visible AS (

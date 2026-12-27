@@ -4,15 +4,10 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
 	"embed"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -22,7 +17,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	"continuum/internal/core"
+	"continuum/internal/memory"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -63,32 +60,13 @@ type homeFlightGate struct {
 	flights map[string]*homeRequestFlight
 }
 
-type embedStatusKey struct {
-	owner, model string
-	dim          int
-}
-
-type embedStatusEntry struct {
-	revision            int64
-	totalEmbeddable     int
-	matched             int
-	mismatchedSameModel int
-	otherModelMismatch  bool
-	rebuilding          bool
-}
-
-type embedStatusCache struct {
-	mu      sync.RWMutex
-	entries map[embedStatusKey]embedStatusEntry
-}
-
 var embedStatusInitMu sync.Mutex
 
-func (a *app) embedStatusStore() *embedStatusCache {
+func (a *app) embedStatusStore() *memory.EmbedStatusCache {
 	embedStatusInitMu.Lock()
 	defer embedStatusInitMu.Unlock()
 	if a.embedStatus == nil {
-		a.embedStatus = &embedStatusCache{entries: map[embedStatusKey]embedStatusEntry{}}
+		a.embedStatus = &memory.EmbedStatusCache{Entries: map[memory.EmbedStatusKey]memory.EmbedStatusEntry{}}
 	}
 	return a.embedStatus
 }
@@ -99,15 +77,66 @@ type app struct {
 	origin, apiOrigin string
 	client            *http.Client
 	homeFlights       *homeFlightGate
-	embedStatus       *embedStatusCache
+	embedStatus       *memory.EmbedStatusCache
+	memSvc            *memory.Service
 }
 
-func env(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+func (a *app) mem() *memory.Service {
+	if a.memSvc != nil {
+		return a.memSvc
 	}
-	return fallback
+	return memory.New(memory.Deps{
+		DB: a.db,
+		LoadSettings: func(ctx context.Context, owner string) (memory.SettingsView, error) {
+			p, err := a.loadSettings(ctx, owner)
+			if err != nil {
+				return memory.SettingsView{}, err
+			}
+			return memory.SettingsView{
+				Timezone:       p.Timezone,
+				Inference:      p.Inference,
+				Model:          p.Model,
+				EmbeddingModel: p.EmbeddingModel,
+				DailyCents:     p.DailyCents,
+			}, nil
+		},
+		LoadConnection: func(ctx context.Context, owner, id string) (memory.ConnectionView, error) {
+			c, err := a.loadConnection(ctx, owner, id)
+			if err != nil {
+				return memory.ConnectionView{}, err
+			}
+			return memory.ConnectionView{
+				Provider: c.Provider,
+				Status:   c.Status,
+				HostSync: c.Config.HostSync,
+			}, nil
+		},
+		LocalModelIdentity:        a.localModelIdentity,
+		LocalModelIdentityWithDim: a.localModelIdentityWithDim,
+		Embedding:                 a.embedding,
+		Embeddings:                a.embeddings,
+		EmbedStatus:               a.embedStatusStore(),
+		Answer: func(ctx context.Context, owner string, cfg memory.SettingsView, question, status string, registry []memory.AnswerEvidence, metrics *memory.ModelAnswerMetrics, consent string, review **core.MemoryDisclosure) ([][]memory.AnswerEvidence, error) {
+			return a.answer(ctx, owner, settings{
+				Timezone:       cfg.Timezone,
+				Inference:      cfg.Inference,
+				Model:          cfg.Model,
+				EmbeddingModel: cfg.EmbeddingModel,
+				DailyCents:     cfg.DailyCents,
+			}, question, status, registry, metrics, consent, review)
+		},
+		QuickAssistant: func(ctx context.Context, owner, question, timezone string, started time.Time) (any, bool, error) {
+			reply, handled, err := a.assistantContext(ctx, owner, question, timezone, started)
+			if err != nil || !handled {
+				return nil, handled, err
+			}
+			return &reply, true, nil
+		},
+		IngestFiles: ingestFileFacts,
+	})
 }
+
+func env(key, fallback string) string { return core.Env(key, fallback) }
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -194,68 +223,40 @@ func migrate(ctx context.Context, db *pgxpool.Pool) error {
 	return tx.Commit(ctx)
 }
 
-func randomToken() string { return base64.RawURLEncoding.EncodeToString(randBytes(32)) }
-func randBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return b
-}
-func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+func randomToken() string { return core.RandomToken() }
+func randBytes(n int) []byte { return core.RandBytes(n) }
+func digest(b []byte) string { return core.Digest(b) }
 func (a *app) seal(value []byte, binding string) []byte {
-	nonce := randBytes(a.key.NonceSize())
-	return a.key.Seal(nonce, nonce, value, []byte(binding))
+	return core.Seal(a.key, value, binding)
 }
 func (a *app) unseal(value []byte, binding string) ([]byte, error) {
-	n := a.key.NonceSize()
-	if len(value) < n {
-		return nil, errors.New("missing credential")
-	}
-	return a.key.Open(nil, value[:n], value[n:], []byte(binding))
+	return core.Unseal(a.key, value, binding)
 }
-func encode(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		slog.Debug("response interrupted", "error", err)
-	}
-}
+func encode(w http.ResponseWriter, status int, v any) { core.Encode(w, status, v) }
 func fail(w http.ResponseWriter, status int, message string) {
-	encode(w, status, map[string]string{"error": message})
+	core.Fail(w, status, message)
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil || d.Decode(new(any)) != io.EOF {
-		fail(w, 400, "Invalid request body")
-		return false
-	}
-	return true
+	return core.Decode(w, r, v)
 }
 func (a *app) query(w http.ResponseWriter, r *http.Request, query string, args ...any) {
-	var response json.RawMessage
-	err := a.db.QueryRow(r.Context(), query, args...).Scan(&response)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(response) == 0) {
-		fail(w, 404, "Record not found")
-		return
-	}
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	encode(w, 200, response)
+	core.QueryJSON(r.Context(), a.db, w, query, args...)
 }
-func internal(w http.ResponseWriter, err error) {
-	var dbErr interface{ SQLState() string }
-	if errors.As(err, &dbErr) {
-		slog.Error("database request failed", "sqlstate", dbErr.SQLState())
-	} else {
-		slog.Error("request failed", "type", fmt.Sprintf("%T", err))
-	}
-	fail(w, 500, "Operation failed")
-}
-func uid(r *http.Request) string   { return r.Context().Value(ownerContext{}).(string) }
-func sqlID(r *http.Request) string { return strings.ToLower(r.PathValue("id")) }
+func internal(w http.ResponseWriter, err error) { core.Internal(w, err) }
+func uid(r *http.Request) string               { return r.Context().Value(ownerContext{}).(string) }
+func sqlID(r *http.Request) string             { return strings.ToLower(r.PathValue("id")) }
 
 type ownerContext struct{}
+
+type checklistPromptInfo = core.ChecklistPromptInfo
+type preparedRecordResult = core.PreparedRecordResult
+type serviceError = core.ServiceError
+
+func svcFail(status int, message string) *serviceError { return core.SvcFail(status, message) }
+func svcCode(status int, message, code string) *serviceError {
+	return core.SvcCode(status, message, code)
+}
+func svcInternal(err error) *serviceError                     { return core.SvcInternal(err) }
+func writeServiceError(w http.ResponseWriter, err *serviceError) {
+	core.WriteServiceError(w, err)
+}

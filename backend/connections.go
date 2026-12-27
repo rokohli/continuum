@@ -11,18 +11,20 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
+
+	"continuum/internal/core"
+	"continuum/internal/tools"
 
 	"github.com/jackc/pgx/v5"
 )
 
 const gmailRead = "https://www.googleapis.com/auth/gmail.readonly"
-const gmailCompose = "https://www.googleapis.com/auth/gmail.compose"
-const gmailSend = "https://www.googleapis.com/auth/gmail.send"
+const gmailCompose = tools.GmailComposeScope
+const gmailSend = tools.GmailSendScope
 const calendarRead = "https://www.googleapis.com/auth/calendar.readonly"
-const calendarWrite = "https://www.googleapis.com/auth/calendar.events"
+const calendarWrite = tools.CalendarWriteScope
 
 var errProviderReconnect = errors.New("reconnect required")
 
@@ -227,8 +229,7 @@ func (a *app) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, a.origin+"/?view=connections&oauth=connected", 303)
 }
 func lockOwner(ctx context.Context, tx pgx.Tx, owner string) error {
-	var id string
-	return tx.QueryRow(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", owner).Scan(&id)
+	return core.LockOwner(ctx, tx, owner)
 }
 func (a *app) exchange(ctx context.Context, cfg oauthSpec, form url.Values) (token, error) {
 	form.Set("client_id", cfg.id)
@@ -481,19 +482,7 @@ func (a *app) connections(w http.ResponseWriter, r *http.Request) {
  WHERE c.owner=$1 AND c.provider NOT IN('chatgpt','claude','codex','claude-code','cursor','grok','antigravity','continuum')`, uid(r))
 }
 
-var repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-
-func validRepo(name string) bool {
-	if len(name) > 220 || !repoRE.MatchString(name) {
-		return false
-	}
-	for _, p := range strings.Split(name, "/") {
-		if p == "." || p == ".." {
-			return false
-		}
-	}
-	return true
-}
+func validRepo(name string) bool { return core.ValidRepo(name) }
 func (a *app) configureConnection(w http.ResponseWriter, r *http.Request) {
 	var p connectionConfig
 	if !decode(w, r, &p) {

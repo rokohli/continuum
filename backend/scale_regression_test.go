@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"continuum/internal/memory"
 )
 
 func TestFileSyncFastStatAndReset(t *testing.T) {
@@ -330,15 +334,15 @@ func TestEmbedStatusCacheInvalidation(t *testing.T) {
 	if got := searchStatus(userA, "Alpha project architecture"); got != "hybrid" {
 		t.Fatalf("expected initial search status hybrid, got %q", got)
 	}
-	keyA := embedStatusKey{owner: userA.owner, model: fullModel, dim: 384}
+	keyA := memory.EmbedStatusKey{Owner: userA.owner, Model: fullModel, Dim: 384}
 	revA1 := readRev(userA.owner)
 
 	store := a.embedStatusStore()
-	store.mu.RLock()
-	entry1, ok := store.entries[keyA]
-	_, bCached := store.entries[embedStatusKey{owner: userB.owner, model: fullModel, dim: 384}]
-	store.mu.RUnlock()
-	if !ok || entry1.revision != revA1 || entry1.totalEmbeddable != 1 || entry1.matched != 1 {
+	store.Mu.RLock()
+	entry1, ok := store.Entries[keyA]
+	_, bCached := store.Entries[memory.EmbedStatusKey{Owner: userB.owner, Model: fullModel, Dim: 384}]
+	store.Mu.RUnlock()
+	if !ok || entry1.Revision != revA1 || entry1.TotalEmbeddable != 1 || entry1.Matched != 1 {
 		t.Fatalf("expected cached status entry at rev=%d (1/1), got ok=%v entry=%+v", revA1, ok, entry1)
 	}
 	if bCached {
@@ -423,5 +427,203 @@ func TestEmbedStatusCacheInvalidation(t *testing.T) {
 	}
 	if embedCalls.Load() == 0 {
 		t.Fatal("expected query embeddings to be requested during hybrid search checks")
+	}
+}
+
+func TestSearchPreservesFactDateWindowForDatedAndLocalSources(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+
+	var filesConn, chatConn string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,status,config) VALUES($1,'files','local','connected','{"hostSync":true}') RETURNING id`, user.owner).Scan(&filesConn); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,'chatgpt','import','import') RETURNING id`, user.owner).Scan(&chatConn); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	factDay := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	outsideDay := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	var localNoteID, datedChatID, outsideLocalID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'local-dec-19','local_file','Decision Log','2026-12-19: We decided to use MySQL for billing ledger.', '/?view=memory', $3, '{"FilePath":"decisions.md"}'::jsonb, 'h-local-19') RETURNING id`,
+		user.owner, filesConn, now).Scan(&localNoteID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'chat-dec-19','ai_conversation','Dated Chat Summary','2026-12-19: We decided to use MySQL for billing ledger.', '/?view=memory', $3, '{"Role":"user","Created":"2026-12-27T12:00:00Z"}'::jsonb, 'h-chat-19') RETURNING id`,
+		user.owner, chatConn, now).Scan(&datedChatID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'local-outside','local_file','Older Note','2026-12-10: We used MySQL in staging.', '/?view=memory', $3, '{"FilePath":"old.md"}'::jsonb, 'h-local-10') RETURNING id`,
+		user.owner, filesConn, now).Scan(&outsideLocalID); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := storeImportFact(ctx, tx, user.owner, localNoteID, "rules/import-1", importFact{
+		Type: "decision", Quote: "2026-12-19: We decided to use MySQL for billing ledger.", Project: "billing", Topic: "database", State: "approved",
+	}, "files"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeImportFact(ctx, tx, user.owner, datedChatID, "rules/import-1", importFact{
+		Type: "decision", Quote: "2026-12-19: We decided to use MySQL for billing ledger.", Project: "billing", Topic: "database", State: "approved",
+	}, "import"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeImportFact(ctx, tx, user.owner, outsideLocalID, "rules/import-1", importFact{
+		Type: "decision", Quote: "2026-12-10: We used MySQL in staging.", Project: "billing", Topic: "database", State: "approved",
+	}, "files"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify stored fact_at matches the extracted dates even though source.occurred_at is today.
+	var storedLocalFactAt time.Time
+	if err := a.db.QueryRow(ctx, `SELECT fact_at FROM memories WHERE owner=$1 AND source=$2`, user.owner, localNoteID).Scan(&storedLocalFactAt); err != nil {
+		t.Fatal(err)
+	}
+	if !storedLocalFactAt.Equal(factDay) {
+		t.Fatalf("expected local note fact_at=%s, got %s", factDay, storedLocalFactAt)
+	}
+	_ = outsideDay
+
+	windowEnd := factDay.AddDate(0, 0, 1)
+	for _, question := range []string{"MySQL", "What did we decide about MySQL?"} {
+		var res struct {
+			Results []searchResult `json:"results"`
+		}
+		user.call("POST", "memory/search", map[string]any{
+			"question": question,
+			"from":     factDay.Format(time.RFC3339),
+			"to":       windowEnd.Format(time.RFC3339),
+		}, 200, &res)
+		gotIDs := map[string]bool{}
+		for _, r := range res.Results {
+			gotIDs[r.ID] = true
+		}
+		if !gotIDs[localNoteID] || !gotIDs[datedChatID] {
+			t.Fatalf("query %q missed dated/local fact-date matches in window: gotIDs=%v results=%+v", question, gotIDs, res.Results)
+		}
+		if gotIDs[outsideLocalID] {
+			t.Fatalf("query %q unexpectedly included out-of-window source %s", question, outsideLocalID)
+		}
+	}
+}
+
+func TestEmbedFinishJobAndSettingsLockOrdering(t *testing.T) {
+	a := fixtureApp(t)
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[
+				{"name":"embed-a:latest","digest":"1111111111111111111111111111111111111111","capabilities":["embedding"],"details":{"embedding_length":4}},
+				{"name":"embed-b:latest","digest":"2222222222222222222222222222222222222222","capabilities":["embedding"],"details":{"embedding_length":4}}
+			]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		default:
+			return respond(404, `{}`), nil
+		}
+	})
+	user := register(t, a)
+	ctx := t.Context()
+
+	var connID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,status) VALUES($1,'gmail','lock@example.test','connected') RETURNING id`, user.owner).Scan(&connID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'lock-1','mail','Lock Check','Concurrent embed finish and settings update','/?view=memory',now(),'{}'::jsonb,'h-lock-1')`,
+		user.owner, connID); err != nil {
+		t.Fatal(err)
+	}
+
+	const iterations = 25
+	for i := range iterations {
+		// Ensure an active leased embed job exists for finishJob to complete or retry.
+		tx, err := a.db.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enqueueConnectionEmbedJobTx(ctx, tx, user.owner, connID); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var j job
+		if err := a.db.QueryRow(ctx, `UPDATE jobs SET lease_token=gen_random_uuid(), lease_until=now()+interval '30 seconds', attempts=attempts+1
+ WHERE owner=$1 AND kind='embed' AND target=$2 AND active
+ RETURNING id,owner,kind,target,lease_token,attempts,generation`,
+			user.owner, connID).Scan(&j.id, &j.owner, &j.kind, &j.target, &j.lease, &j.attempt, &j.generation); err != nil {
+			t.Fatal(err)
+		}
+
+		model := "embed-a"
+		if i%2 == 1 {
+			model = "embed-b"
+		}
+		if i%5 == 4 {
+			model = ""
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		startGate := make(chan struct{})
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			if err := a.finishJob(ctx, j, nil); err != nil {
+				errCh <- fmt.Errorf("finishJob iter %d: %w", i, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			cfg := defaults()
+			cfg.Inference = "off"
+			cfg.EmbeddingModel = model
+			body, _ := json.Marshal(map[string]any{
+				"timezone":       cfg.Timezone,
+				"inference":      cfg.Inference,
+				"embeddingModel": cfg.EmbeddingModel,
+				"retentionDays":  cfg.RetentionDays,
+				"syncMinutes":    cfg.SyncMinutes,
+				"dailyCents":     cfg.DailyCents,
+				"codingProvider": cfg.CodingProvider,
+				"codingMinutes":  cfg.CodingMinutes,
+				"approvalPolicy": cfg.ApprovalPolicy,
+				"reindex":        model != "",
+			})
+			req, _ := http.NewRequest("PATCH", "/api/settings", strings.NewReader(string(body)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://localhost:3000")
+			req.AddCookie(&http.Cookie{Name: "continuum_session", Value: user.cookie})
+			rec := httptest.NewRecorder()
+			user.handler.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				errCh <- fmt.Errorf("PATCH settings iter %d: status=%d body=%s", i, rec.Code, rec.Body.String())
+			}
+		}()
+		close(startGate)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
 	}
 }

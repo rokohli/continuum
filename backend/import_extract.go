@@ -13,15 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type importFact struct {
-	Type, Quote, Project, Topic, State string
-}
-
-var importProject = regexp.MustCompile(`(?im)^\s*(?:[-*]\s*)?(?:project|repository|repo)\s*:\s*([^\n.;:]+(?:\.[^\s\n.;:][^\n.;:]*)*)`)
-var projectName = regexp.MustCompile(`^[\pL\pN][\pL\pN _./-]{0,119}$`)
 var summaryDate = regexp.MustCompile(`^\[?([0-9]{4}-[0-9]{2}-[0-9]{2})\]?\s*[-–:]\s*`)
-var preferenceLine = regexp.MustCompile(`(?i)^(?:i prefer|my preference is|preference:|i like|i usually|the user prefers|user prefers|prefers|prefer)\b|(?i)^preference:`)
-var committedDecision = regexp.MustCompile(`(?i)\b(?:we|i) (?:decided|agreed|approved|chose|migrated)\b|(?i)^decision:`)
 var proposedDecision = regexp.MustCompile(`(?i)\b(?:proposed|we should|could use|consider using|thinking about|will use)\b`)
 var completedWork = regexp.MustCompile(`(?i)\b(?:shipped|released|completed|finished|launched|abandoned|cancelled)\b|(?i)^milestone:`)
 var relationshipIdentity = regexp.MustCompile(`(?i)^(?:collaborator|owner):[^\n]*?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b`)
@@ -29,7 +21,6 @@ var explicitOrganization = regexp.MustCompile(`(?i)^organization:\s*([^\n;]{2,10
 var relationshipLine = regexp.MustCompile(`(?i)^(?:collaborator|team|relationship|owner|organization):|\b(?:works with|is responsible for|is our)\b`)
 var technicalLine = regexp.MustCompile(`(?i)^(?:architecture|stack|requirement|priority|status|blocker|objective|goal|project):|\b(?:runs on|is built with|uses)\b`)
 var plannedLine = regexp.MustCompile(`(?i)^(?:todo|next step|planned work|open question):|\b(?:i planned to|we planned to|still need to)\b`)
-var databaseTopic = regexp.MustCompile(`(?i)\b(?:database|postgres(?:ql)?|mysql|sqlite|mariadb|mongodb|cockroachdb)\b`)
 var moveDecision = regexp.MustCompile(`(?i)\b(?:migrat(?:e|ed|ing)|switch(?:ed|ing)?|replac(?:e|ed|ing)|supersed(?:e|ed|ing))\b`)
 var nonDecision = regexp.MustCompile(`(?i)\b(?:never|not|might|maybe|if|hypothetical|example|draft|tentative|proposed|consider|should|could|would)\b|` + "\x60")
 

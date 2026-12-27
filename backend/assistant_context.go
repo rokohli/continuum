@@ -125,7 +125,7 @@ func (a *app) projectRecap(ctx context.Context, owner, name string) (assistantRe
 		}
 		item.Title = title
 		if title == "" {
-			item.Title = toolRegistry[tool].description
+			item.Title = toolRegistry[tool].Description
 		}
 		if tool == "file.edit" && title != "" {
 			item.Title = "Updated " + title
@@ -449,7 +449,7 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
 	reply := assistantReply{Context: &scope}
 	guess := ""
 	if len(scope.Projects) == 0 {
-		for _, project := range scope.catalog {
+		for _, project := range scope.Catalog() {
 			org, _, _ := strings.Cut(project.Name, "/")
 			first, _, shortened := strings.Cut(org, "-")
 			if validRepo(project.Name) && (strings.EqualFold(name, org) || shortened && strings.EqualFold(name, first)) {
@@ -511,7 +511,7 @@ func (a *app) findWork(ctx context.Context, owner, name, query string, next bool
  WHERE (te.owner,te.task)=(t.owner,t.id) AND NOT s.suppressed AND `+activeRelationship+` AND x.entity::text=ANY($3::text[])))
  ORDER BY (t.origin IN ('github','demo') AND $5),has_blocker,
  CASE t.status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'awaiting_review' THEN 2 WHEN 'suggested' THEN 3 WHEN 'blocked' THEN 4 WHEN 'waiting' THEN 5 ELSE 6 END,
- t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.ids(), query, next)
+ t.priority,t.due_at NULLS LAST,t.updated_at DESC,t.id LIMIT 3`, owner, labels, scope.IDs(), query, next)
 	if err != nil {
 		return reply, err
 	}

@@ -5,7 +5,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from continuum_mcp import ContinuumClient, handle_message, resolve_client_config, serve
+from continuum_mcp import (
+    ContinuumClient,
+    _sanitize_display_url,
+    _strip_unsafe_control,
+    _valid_agent_ref,
+    _valid_artifact_path,
+    handle_message,
+    resolve_client_config,
+    serve,
+)
 
 
 class ContinuumMCPTest(unittest.TestCase):
@@ -310,6 +319,26 @@ class ContinuumMCPTest(unittest.TestCase):
         self.assertEqual(matches[0]["url"], "")
         self.assertEqual(matches[0]["excerpt"], "Text[0m")
         self.assertEqual(matches[1]["url"], "https://github.com/org/atlas/issues/9")
+
+    def test_shared_security_vectors(self):
+        vectors_path = os.path.join(os.path.dirname(__file__), "security_vectors.json")
+        with open(vectors_path, encoding="utf-8") as handle:
+            vectors = json.load(handle)
+        for case in vectors["valid_artifact_path"]:
+            with self.subTest(kind="valid_artifact_path", input=case["input"]):
+                self.assertEqual(_valid_artifact_path(case["input"]), case["expected"])
+        for case in vectors["valid_agent_ref"]:
+            with self.subTest(kind="valid_agent_ref", input=case["input"]):
+                self.assertEqual(_valid_agent_ref(case["input"]), case["expected"])
+        for case in vectors["sanitize_display_url"]:
+            with self.subTest(kind="sanitize_display_url", input=case["input"]):
+                self.assertEqual(_sanitize_display_url(case["input"]), case["expected"])
+        for case in vectors["sanitize_untrusted_text"]:
+            with self.subTest(kind="sanitize_untrusted_text", input=case["input"]):
+                self.assertEqual(
+                    _strip_unsafe_control(case["input"], allow_multiline=case["allow_multiline"]),
+                    case["expected"],
+                )
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/tools"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -68,14 +70,7 @@ type workflowHomeReplay struct {
 	Scope, Question, RecentEntity, Project string
 }
 
-func workflowAllowed(tool string) bool {
-	switch tool {
-	case "file.create", "file.edit", "file.replace", "file.move", "file.rename", "file.mkdir", "file.restore",
-		"email.draft", "calendar.create", "calendar.update", "calendar.delete", "github.issue", "github.issue.update", "coding.run":
-		return true
-	}
-	return false
-}
+func workflowAllowed(tool string) bool { return tools.WorkflowAllowed(tool) }
 
 func (a *app) workflowConnection(ctx context.Context, owner, provider string) (connection, error) {
 	var id string
@@ -131,7 +126,12 @@ func (a *app) prepareWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	a.prepareWorkflowInput(w, r, req, workflowPreparation{started: time.Now()})
+	res, svcErr := a.PrepareWorkflow(r.Context(), uid(r), req, workflowPreparation{started: time.Now()})
+	if svcErr != nil {
+		writeServiceError(w, svcErr)
+		return
+	}
+	encode(w, 201, res)
 }
 
 type workflowPreparation struct {
@@ -145,7 +145,7 @@ type workflowPreparation struct {
 	homeReplay     *workflowHomeReplay
 }
 
-func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req workflowInput, origin workflowPreparation) {
+func (a *app) PrepareWorkflow(ctx context.Context, owner string, req workflowInput, origin workflowPreparation) (preparedRecordResult, *serviceError) {
 	calls, tokens := origin.calls, origin.tokens
 	req.Goal = strings.TrimSpace(req.Goal)
 	req.CalendarTiming = strings.TrimSpace(req.CalendarTiming)
@@ -153,34 +153,27 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		len(req.Steps) > 6 || req.Task != "" && !uuidRE.MatchString(req.Task) ||
 		req.Source != "" && !uuidRE.MatchString(req.Source) || req.Suggestion != "" && !uuidRE.MatchString(req.Suggestion) || req.Replaces != "" && !uuidRE.MatchString(req.Replaces) ||
 		req.Restore != "" && (!uuidRE.MatchString(req.Restore) || len(req.Steps) > 0 || req.Task != "" || req.Source != "" || req.Replaces != "" || req.Suggestion != "") {
-		fail(w, 400, "Choose a valid goal, evidence, and up to six ordered steps")
-		return
+		return preparedRecordResult{}, svcFail(400, "Choose a valid goal, evidence, and up to six ordered steps")
 	}
-	ctx, owner := r.Context(), uid(r)
 	if req.ProjectReview && (req.Task != "" || req.Source != "" || req.Restore != "" || req.Replaces != "" || req.Suggestion != "" || len(req.Steps) != 0 || len(req.Project) > 160 || len(req.Checklist) > 512) ||
 		req.CalendarTiming != "" && (!req.ProjectReview || len(req.CalendarTiming) > 512) {
-		fail(w, 400, "Use a project name and a goal for a project review")
-		return
+		return preparedRecordResult{}, svcFail(400, "Use a project name and a goal for a project review")
 	}
 	coding := slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool == "coding.run" })
 	if coding && (len(req.Steps) < 1 || req.Task != "" || req.Source != "" || req.Suggestion != "" ||
 		slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.Tool != "coding.run" })) {
-		fail(w, 400, "A coding workflow needs one to six explicit coding steps")
-		return
+		return preparedRecordResult{}, svcFail(400, "A coding workflow needs one to six explicit coding steps")
 	}
 	if !coding && slices.ContainsFunc(req.Steps, func(step workflowStepInput) bool { return step.DependsOn != nil }) {
-		fail(w, 400, "Dependencies are only supported for coding workflows")
-		return
+		return preparedRecordResult{}, svcFail(400, "Dependencies are only supported for coding workflows")
 	}
 	codingDAG, depStatus, depErr := validateCodingWorkflowDAG(req.Steps)
 	if depErr != nil {
-		fail(w, depStatus, depErr.Error())
-		return
+		return preparedRecordResult{}, svcFail(depStatus, depErr.Error())
 	}
 	evidence, err := a.workflowEvidence(ctx, owner, req)
 	if err != nil {
-		fail(w, 409, err.Error())
-		return
+		return preparedRecordResult{}, svcFail(409, err.Error())
 	}
 	evidence.homeReplay = origin.homeReplay
 	if req.Goal == "" {
@@ -191,22 +184,21 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		req.Steps = []workflowStepInput{{Tool: "file.restore"}}
 	}
 	if req.Goal == "" {
-		fail(w, 400, "Describe the workflow goal")
-		return
+		return preparedRecordResult{}, svcFail(400, "Describe the workflow goal")
 	}
 	if req.ProjectReview {
-		if !a.prepareProjectReview(w, r, req, &evidence) {
-			return
+		checklistInfo, reviewErr := a.prepareProjectReview(ctx, owner, req, &evidence)
+		if reviewErr != nil {
+			reviewErr.Checklist = checklistInfo
+			return preparedRecordResult{}, reviewErr
 		}
 	}
 	cfg, err := a.loadSettings(ctx, owner)
 	if err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
 	if coding && cfg.CodingMinutes*len(req.Steps) > 30 {
-		fail(w, 409, "Use fewer runs or lower the per-run time limit in Settings. A coding workflow has a 30-minute total limit.")
-		return
+		return preparedRecordResult{}, svcFail(409, "Use fewer runs or lower the per-run time limit in Settings. A coding workflow has a 30-minute total limit.")
 	}
 	evidence.readVersions = origin.readVersions
 	if evidence.task.Project == "" {
@@ -216,8 +208,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	if len(req.Steps) == 0 {
 		req.Steps, calls, tokens, err = a.suggestWorkflow(ctx, owner, cfg, req.Goal, evidence)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return preparedRecordResult{}, svcFail(409, err.Error())
 		}
 		if !req.ProjectReview && evidence.task.Title == "" {
 			for _, step := range req.Steps {
@@ -226,15 +217,13 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				}
 				if problem := homeValidateStepAction(req.Goal, step.Tool, step.Payload, false, homeProposalContext{}); problem != "" {
 					a.auditSecurityFailure(ctx, owner, "Blocked workflow suggestion ("+step.Tool+"): "+problem)
-					fail(w, 409, problem)
-					return
+					return preparedRecordResult{}, svcFail(409, problem)
 				}
 			}
 		}
 		if req.ProjectReview && (len(req.Steps) != 2 || req.Steps[0].Tool != "file.edit" || req.Steps[0].Payload.File == nil ||
 			req.Steps[0].Payload.File.Path != evidence.evidence.Meta.FilePath || req.Steps[1].Tool != "calendar.create" || len(req.Steps[1].Payload.Attendees) != 0) {
-			fail(w, 409, "The local planner could not prepare both the checklist edit and a private work session. Try restating the request.")
-			return
+			return preparedRecordResult{}, svcFail(409, "The local planner could not prepare both the checklist edit and a private work session. Try restating the request.")
 		}
 		if req.ProjectReview {
 			evidence.projectSources = slices.DeleteFunc(evidence.projectSources, func(s reviewSource) bool { return !evidence.projectReview.Used[s.ID] })
@@ -243,8 +232,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				p.Calendar = ""
 			}
 			if err := projectCalendarTiming(req.Goal, req.CalendarTiming, cfg.Timezone, p); err != nil {
-				encode(w, 422, map[string]string{"error": err.Error(), "code": "project_calendar_time"})
-				return
+				return preparedRecordResult{}, svcCode(422, err.Error(), "project_calendar_time")
 			}
 		}
 		if evidence.task.Kind == "scheduling" && evidence.evidence.ID == "" &&
@@ -253,8 +241,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		}
 	}
 	if len(req.Steps) == 0 || len(req.Steps) > 6 {
-		fail(w, 400, "Review a plan with one to six supported steps")
-		return
+		return preparedRecordResult{}, svcFail(400, "Review a plan with one to six supported steps")
 	}
 	if calls == 0 {
 		zero := 0
@@ -272,13 +259,11 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 	for _, step := range req.Steps {
 		if isComputerUseTool(step.Tool) {
 			a.auditSecurityFailure(ctx, owner, "Blocked un-gated computer-use workflow step: "+redactComputerUseText(step.Tool))
-			fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
-			return
+			return preparedRecordResult{}, svcFail(403, "Browser and desktop automation tools are disabled by the computer-use security gate")
 		}
 		if step.Tool == "coding.run" {
 			if !coding {
-				fail(w, 400, "Coding steps must be explicitly requested")
-				return
+				return preparedRecordResult{}, svcFail(400, "Coding steps must be explicitly requested")
 			}
 			input := step.Payload
 			p := action{Repository: strings.ToLower(strings.TrimSpace(input.Repository)), Prompt: strings.TrimSpace(input.Prompt),
@@ -287,19 +272,19 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				p.Agent = cfg.CodingProvider
 			}
 			if !validateAction(step.Tool, p) {
-				fail(w, 400, "Review each coding step’s repository, intent, provider, and prompt")
-				return
+				return preparedRecordResult{}, svcFail(400, "Review each coding step’s repository, intent, provider, and prompt")
 			}
 			if status, err := a.sealCodingAction(ctx, owner, &p, false); err != nil {
-				codingPlanError(w, status, err)
-				return
+				if status == 500 {
+					return preparedRecordResult{}, svcInternal(err)
+				}
+				return preparedRecordResult{}, svcFail(status, err.Error())
 			}
 			if slices.ContainsFunc(steps, func(previous preparedWorkflowStep) bool {
 				prior := previous.spec.Payload
 				return prior.Repository == p.Repository && prior.Intent == p.Intent && prior.Prompt == p.Prompt && prior.Agent == p.Agent
 			}) {
-				fail(w, 409, "Remove the duplicate coding step")
-				return
+				return preparedRecordResult{}, svcFail(409, "Remove the duplicate coding step")
 			}
 			step.Payload = p
 			steps = append(steps, preparedWorkflowStep{spec: step})
@@ -308,52 +293,43 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		if step.DurationMinutes < 0 || step.DurationMinutes > 480 || step.DurationMinutes > 0 &&
 			(step.Tool != "calendar.create" && step.Tool != "calendar.update" || step.Payload.Start != "" || step.Payload.End != "") ||
 			!workflowAllowed(step.Tool) || (step.Tool == "file.restore") != (req.Restore != "") {
-			fail(w, 400, "Choose supported Personal Actions tools")
-			return
+			return preparedRecordResult{}, svcFail(400, "Choose supported Personal Actions tools")
 		}
 		spec := toolRegistry[step.Tool]
-		c, err := a.workflowConnection(ctx, owner, spec.provider)
+		c, err := a.workflowConnection(ctx, owner, spec.Provider)
 		if err != nil {
-			fail(w, 409, "Connect "+spec.provider+" before planning this step")
-			return
+			return preparedRecordResult{}, svcFail(409, "Connect "+spec.Provider+" before planning this step")
 		}
-		if spec.scope != "" && !hasScope(c.Scopes, spec.scope) {
-			fail(w, 409, "Authorize the required provider permission before planning")
-			return
+		if spec.Scope != "" && !hasScope(c.Scopes, spec.Scope) {
+			return preparedRecordResult{}, svcFail(409, "Authorize the required provider permission before planning")
 		}
 		if hours := cfg.WeekdayHours; req.ProjectReview && hours != nil && step.Tool == "calendar.create" && !calendarTimesUsable(step.Payload) {
 			evidence.reason += " The work session uses your weekday hours (" + hours.Start + "–" + hours.End + " in " + cfg.Timezone + ")."
 		}
 		step.Payload, err = a.prepareWorkflowStep(ctx, c, cfg, step, req.Goal, evidence, req.Restore)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return preparedRecordResult{}, svcFail(409, err.Error())
 		}
 		if req.ProjectReview && step.Tool == "file.edit" && step.Payload.File.Expected != evidence.checklistVersion {
-			fail(w, 409, "The checklist changed during planning. Try again with the current version.")
-			return
+			return preparedRecordResult{}, svcFail(409, "The checklist changed during planning. Try again with the current version.")
 		}
 		if dup := duplicateWorkflowStep(steps, step); dup != "" {
-			fail(w, 409, dup)
-			return
+			return preparedRecordResult{}, svcFail(409, dup)
 		}
 		steps = append(steps, preparedWorkflowStep{step, c.ID, c.Account})
 	}
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
 	defer tx.Rollback(ctx)
 	if err = lockOwner(ctx, tx, owner); err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
 	requestedPolicy := cfg.ApprovalPolicy
 	cfg.ApprovalPolicy, err = currentApprovalPolicy(ctx, tx, owner)
 	if err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
 	plan := workflowPlan{Goal: req.Goal, Task: req.Task, TaskVersion: evidence.taskVersion, Source: evidence.evidence.ID, SourceHash: evidence.sourceHash, Version: 1, Completion: completion, Replaces: req.Replaces, DAG: codingDAG}
 	if req.ProjectReview {
@@ -374,25 +350,21 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		err = tx.QueryRow(ctx, `UPDATE workflows SET cancelled_at=now() WHERE owner=$1 AND id=$2 AND approved_at IS NULL AND cancelled_at IS NULL
  AND (completion='coding_reports')=$3 RETURNING version+1`, owner, req.Replaces, coding).Scan(&plan.Version)
 		if errors.Is(err, pgx.ErrNoRows) {
-			fail(w, 409, "Only an unapproved workflow can be revised")
-			return
+			return preparedRecordResult{}, svcFail(409, "Only an unapproved workflow can be revised")
 		}
 		if err == nil {
 			_, err = tx.Exec(ctx, `UPDATE runs SET state='cancelled' WHERE owner=$1 AND workflow=$2 AND state='approval'`, owner, req.Replaces)
 		}
 		if err != nil {
-			internal(w, err)
-			return
+			return preparedRecordResult{}, svcInternal(err)
 		}
 	}
 	current, err := workflowEvidenceCurrent(ctx, tx, owner, plan)
 	if err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
 	if !current {
-		fail(w, 409, "The source or Open Loop changed. Prepare a new plan.")
-		return
+		return preparedRecordResult{}, svcFail(409, "The source or Open Loop changed. Prepare a new plan.")
 	}
 	hash, err := storeWorkflow(ctx, tx, owner, &plan, evidence, steps, time.Since(origin.started), calls, tokens)
 	if err == nil && (req.Suggestion != "" || req.Replaces != "") {
@@ -414,8 +386,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
  RETURNING w.id)
  UPDATE runs SET state='cancelled' WHERE owner=$1 AND workflow IN(SELECT id FROM obsolete) AND state='approval'`, owner, req.Suggestion)
 			if err != nil {
-				internal(w, err)
-				return
+				return preparedRecordResult{}, svcInternal(err)
 			}
 			tag, linkErr := tx.Exec(ctx, `UPDATE proactive_suggestions p SET workflow=$3 WHERE p.owner=$1 AND p.id=$2 AND NOT p.observation_trial
  AND (p.workflow IS NULL OR p.workflow=nullif($4,'')::uuid OR EXISTS(SELECT 1 FROM workflows w
@@ -426,8 +397,7 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 				owner, req.Suggestion, plan.ID, req.Replaces, plan.Source, plan.SourceHash, plan.Task)
 			err = linkErr
 			if err == nil && tag.RowsAffected() != 1 {
-				fail(w, 409, "Suggestion changed or already has a workflow for review")
-				return
+				return preparedRecordResult{}, svcFail(409, "Suggestion changed or already has a workflow for review")
 			}
 		}
 	}
@@ -482,17 +452,16 @@ func (a *app) prepareWorkflowInput(w http.ResponseWriter, r *http.Request, req w
 		err = tx.Commit(ctx)
 	}
 	if err != nil {
-		internal(w, err)
-		return
+		return preparedRecordResult{}, svcInternal(err)
 	}
-	encode(w, 201, map[string]any{
-		"id":             plan.ID,
-		"hash":           hash,
-		"version":        plan.Version,
-		"state":          state,
-		"autoApproved":   autoApproved,
-		"approvalPolicy": cfg.ApprovalPolicy,
-	})
+	return preparedRecordResult{
+		ID:             plan.ID,
+		Hash:           hash,
+		Version:        plan.Version,
+		State:          state,
+		AutoApproved:   autoApproved,
+		ApprovalPolicy: cfg.ApprovalPolicy,
+	}, nil
 }
 
 // storeWorkflow persists a private approval record. Only the approval handler can queue its steps.
@@ -845,16 +814,7 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 	return p, nil
 }
 
-func actionHash(raw []byte, p action) (string, error) {
-	canonical, _ := json.Marshal(p)
-	// Decode a second time to reject fields outside the approved action contract.
-	d := json.NewDecoder(strings.NewReader(string(raw)))
-	d.DisallowUnknownFields()
-	if err := d.Decode(new(action)); err != nil {
-		return "", err
-	}
-	return digest(canonical), nil
-}
+func actionHash(raw []byte, p action) (string, error) { return tools.ActionHash(raw, p) }
 
 func workflowSourceCurrentSQL(ownerParam, workflowParam, hashExpr, alias string) string {
 	return `(` + alias + `.content_hash=` + hashExpr + ` OR (` + workflowParam + `<>'' AND EXISTS(
@@ -871,8 +831,7 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
  AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Sources') evidence(id,hash)
  WHERE NOT EXISTS(SELECT 1 FROM sources s WHERE s.owner=$1 AND s.id=evidence.id::uuid AND NOT s.suppressed AND `+workflowSourceCurrentSQL("$1", "$6", "evidence.hash", "s")+`
  AND EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,(($7::jsonb)->>'Project')::uuid)
- AND x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))))
+ AND `+activeRelationship+`)))
  AND NOT EXISTS(SELECT 1 FROM jsonb_each_text(($7::jsonb)->'Tasks') evidence(id,hash)
  WHERE NOT EXISTS(SELECT 1 FROM tasks t JOIN entities e ON e.owner=t.owner
  WHERE e.owner=$1 AND e.id=(($7::jsonb)->>'Project')::uuid AND t.id=evidence.id::uuid
@@ -922,55 +881,7 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
 }
 
 func workflowModelSchema(reviewIDs []string) map[string]any {
-	text := map[string]any{"type": "string"}
-	object := func(properties map[string]any, required ...string) map[string]any {
-		value := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
-		if len(required) > 0 {
-			value["required"] = required
-		}
-		return value
-	}
-	calendar := map[string]any{"title": text, "calendar": text, "start": text, "end": text, "timezone": text}
-	if len(reviewIDs) > 0 {
-		return object(map[string]any{
-			"evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": min(8, len(reviewIDs)),
-				"items": map[string]any{"type": "string", "enum": reviewIDs}},
-			"calendar": object(calendar, "title"),
-		}, "evidence", "calendar")
-	}
-	variants := []map[string]any{}
-	add := func(tools []string, payload map[string]any) {
-		// Put the action before its fields so constrained decoding chooses the action first.
-		step := object(map[string]any{
-			"action":  map[string]any{"type": "string", "enum": tools},
-			"payload": payload,
-		}, "action", "payload")
-		variants = append(variants, step)
-	}
-	document := object(map[string]any{"path": text}, "path")
-	move := object(map[string]any{"path": text, "destination": text}, "path", "destination")
-	add([]string{"file.create", "file.edit", "file.replace"}, object(map[string]any{"file": document, "body": text}, "file", "body"))
-	add([]string{"file.rename", "file.move"}, object(map[string]any{"file": move}, "file"))
-	add([]string{"file.mkdir"}, object(map[string]any{"file": document}, "file"))
-	add([]string{"email.draft"}, object(map[string]any{"to": text, "subject": text, "body": text}))
-	add([]string{"github.issue"}, object(map[string]any{"repository": text, "title": text, "body": text}))
-	add([]string{"github.issue.update"}, object(map[string]any{
-		"repository": text, "number": text,
-		"status": map[string]any{"type": "string", "enum": []string{"open", "closed"}},
-		"title":  text, "body": text,
-	}, "repository", "number"))
-	calendar["body"] = text
-	calendar["attendees"] = map[string]any{"type": "array", "items": text, "maxItems": 20}
-	add([]string{"calendar.create"}, object(calendar))
-	calendarUpdate := map[string]any{"eventId": text}
-	for k, v := range calendar {
-		calendarUpdate[k] = v
-	}
-	add([]string{"calendar.update"}, object(calendarUpdate))
-	add([]string{"calendar.delete"}, object(map[string]any{"title": text, "start": text, "calendar": text, "eventId": text}, "title"))
-	return object(map[string]any{"steps": map[string]any{
-		"type": "array", "items": map[string]any{"oneOf": variants}, "minItems": 1, "maxItems": 6,
-	}}, "steps")
+	return tools.WorkflowModelSchema(reviewIDs)
 }
 
 func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.RawMessage, error) {

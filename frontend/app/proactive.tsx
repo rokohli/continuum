@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input } from "../components/ui";
 import { api, date, type Action } from "./api";
+import { invalidateProactive } from "./query-keys";
 
 const providers = {
   gmail: "Gmail", github: "GitHub", calendar: "Google Calendar", files: "Local files", tasks: "Confirmed commitments",
@@ -94,7 +95,7 @@ export function BriefingGroups({data,error,openTask,prepare,reviewWorkflow,cover
     setFeedbackError("");
     try {
       await api("proactive/suggestions/" + id, "POST", { decision, revision: revision ?? undefined });
-      await client.invalidateQueries();
+      await invalidateProactive(client);
     } catch (e) {
       setFeedbackError(errorMessage(e));
       if (revision) void client.invalidateQueries({queryKey:["briefing"]});
@@ -266,7 +267,7 @@ export function useMonitoringSettings() {
     setError("");
     try {
       await api("proactive/settings", "PUT", next);
-      await client.invalidateQueries();
+      await invalidateProactive(client, true);
       setSaved(true);
     } catch (e) {
       setError(errorMessage(e));

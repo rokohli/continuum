@@ -2544,3 +2544,45 @@ func TestHomeSupportsCalendarUpdateAndIssueUpdateAndRejectsUnsupported(t *testin
 		t.Fatalf("expected Home to refuse unsupported action cleanly, got %+v", unsupported)
 	}
 }
+
+func TestFindForgetCandidatesHonorsExcludedProjectLink(t *testing.T) {
+	f := newPersonalFixture(t)
+	ctx := t.Context()
+
+	var projectID, srcExcluded, srcConfirmed string
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id`, f.user.owner).Scan(&projectID))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'note-excluded','user_note','Atlas chart preference','Prefer monochrome charts','',now(),'{"Role":"user"}','h1') RETURNING id`, f.user.owner, f.files).Scan(&srcExcluded))
+	f.check(f.a.db.QueryRow(ctx, `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,$2,'note-confirmed','user_note','Atlas font preference','Prefer serif typography','',now(),'{"Role":"user"}','h2') RETURNING id`, f.user.owner, f.files).Scan(&srcConfirmed))
+	for _, src := range []struct {
+		id, stmt, hash string
+	}{
+		{srcExcluded, "Prefer monochrome charts", "h1"},
+		{srcConfirmed, "Prefer serif typography", "h2"},
+	} {
+		_, err := f.a.db.Exec(ctx, `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,content_hash,fact_key)
+ VALUES($1,$2,'preference',$3,'user',1,'test',$4,$4)`, f.user.owner, src.id, src.stmt, src.hash)
+		f.check(err)
+	}
+	for _, link := range []struct{ src, rel string }{
+		{srcExcluded, "references"},
+		{srcExcluded, "excluded"},
+		{srcConfirmed, "confirmed"},
+		{srcConfirmed, "excluded"},
+	} {
+		_, err := f.a.db.Exec(ctx, `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2,$3,$4)`, f.user.owner, link.src, projectID, link.rel)
+		f.check(err)
+	}
+
+	excludedHits, err := f.a.findForgetCandidates(ctx, f.user.owner, "monochrome charts", projectID)
+	f.check(err)
+	if len(excludedHits) != 0 {
+		t.Fatalf("expected references+excluded source to stay hidden for project, got %+v", excludedHits)
+	}
+	confirmedHits, err := f.a.findForgetCandidates(ctx, f.user.owner, "serif typography", projectID)
+	f.check(err)
+	if len(confirmedHits) != 1 || confirmedHits[0].Statement != "Prefer serif typography" {
+		t.Fatalf("expected confirmed link to override excluded row, got %+v", confirmedHits)
+	}
+}

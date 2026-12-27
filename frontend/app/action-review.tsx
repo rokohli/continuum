@@ -5,12 +5,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Disclosure } from "../components/choices";
 import { Button } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, tools, type Run } from "./api";
+import { invalidateRuns } from "./query-keys";
+import { generatedFileActionLabels } from "./tool-specs.generated";
 
-export const actionLabel = (tool:string) => ({
-  "file.create":"Create document", "file.edit":"Edit document", "file.replace":"Replace document",
-  "file.rename":"Rename document", "file.move":"Move document", "file.mkdir":"Create folder",
-  "file.restore":"Restore document",
-} as Record<string,string>)[tool] ?? tools[tool] ?? tool;
+export const actionLabel = (tool:string) => generatedFileActionLabels[tool] ?? tools[tool] ?? tool;
 
 type ReviewedStep = Run & {workflow_step?:number; started_at?:string; finished_at?:string};
 const fieldLabels:Record<string,string> = {
@@ -261,7 +259,7 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
   const state=run?runState(run):"";
   async function decide(decision:string) {
     setBusy(true);setError("");
-    try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await client.invalidateQueries();}
+    try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await invalidateRuns(client, id);}
     catch(e){setError(e instanceof Error?e.message:"Could not update the action");}
     finally{setBusy(false);}
   }

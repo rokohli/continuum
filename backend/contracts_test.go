@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"continuum/internal/tools"
 	"gopkg.in/yaml.v3"
 )
 
@@ -100,6 +101,40 @@ func TestDocsContractsAndDependencyPins(t *testing.T) {
 			if strings.EqualFold(strings.TrimSpace(version), "latest") {
 				t.Errorf("%s devDependency %q uses floating 'latest' tag", pkgRel, name)
 			}
+		}
+	}
+}
+
+func TestToolSpecsFrontendAndSchemaParity(t *testing.T) {
+	root := filepath.Clean("..")
+	genPath := filepath.Join(root, "frontend", "app", "tool-specs.generated.ts")
+	rawGen, err := os.ReadFile(genPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("frontend/app/tool-specs.generated.ts not present")
+		}
+		t.Fatalf("read %s: %v", genPath, err)
+	}
+	if want := tools.RenderTypeScriptSpec(); string(rawGen) != want {
+		t.Fatalf("tool-specs.generated.ts drifted from internal/tools; regenerate with go run ./cmd/gentools")
+	}
+
+	checks := []struct {
+		rel      string
+		mustHave string
+	}{
+		{"frontend/app/api.ts", `generatedTools`},
+		{"frontend/app/action-review.tsx", `generatedFileActionLabels`},
+		{"frontend/app/personal-actions.tsx", `generatedWorkflowTools`},
+		{"frontend/app/workspace.tsx", `generatedActionFields`},
+	}
+	for _, check := range checks {
+		raw, err := os.ReadFile(filepath.Join(root, check.rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", check.rel, err)
+		}
+		if !strings.Contains(string(raw), check.mustHave) {
+			t.Errorf("%s must consume %s from ./tool-specs.generated", check.rel, check.mustHave)
 		}
 	}
 }

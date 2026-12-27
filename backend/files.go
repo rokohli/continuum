@@ -20,13 +20,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
-func filesOwner(owner string) bool {
-	allowed := os.Getenv("CONTINUUM_FILES_OWNER")
-	return uuidRE.MatchString(allowed) && strings.EqualFold(owner, allowed)
-}
+func filesOwner(owner string) bool { return core.FilesOwner(owner) }
 
 func mountFolders(root string) ([]string, error) {
 	entries, err := os.ReadDir(root)

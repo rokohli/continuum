@@ -1058,3 +1058,52 @@ func TestPromptSecurityHomeMatchesThreadProjectAmbiguousAlias(t *testing.T) {
 		t.Fatalf("expected findWork with whitespace-padded UUID to return Atlas task, got %+v", reply)
 	}
 }
+
+func TestSharedSecuritySanitizerVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "scripts", "security_vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared security vectors: %v", err)
+	}
+	var vectors struct {
+		ValidArtifactPath []struct {
+			Input    string `json:"input"`
+			Expected bool   `json:"expected"`
+		} `json:"valid_artifact_path"`
+		ValidAgentRef []struct {
+			Input    string `json:"input"`
+			Expected bool   `json:"expected"`
+		} `json:"valid_agent_ref"`
+		SanitizeDisplayURL []struct {
+			Input    string `json:"input"`
+			Expected string `json:"expected"`
+		} `json:"sanitize_display_url"`
+		SanitizeUntrustedText []struct {
+			Input          string `json:"input"`
+			AllowMultiline bool   `json:"allow_multiline"`
+			Expected       string `json:"expected"`
+		} `json:"sanitize_untrusted_text"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatalf("decode shared security vectors: %v", err)
+	}
+	for _, tc := range vectors.ValidArtifactPath {
+		if got := validArtifactPath(tc.Input); got != tc.Expected {
+			t.Errorf("validArtifactPath(%q) = %v, want %v", tc.Input, got, tc.Expected)
+		}
+	}
+	for _, tc := range vectors.ValidAgentRef {
+		if got := validAgentRef(tc.Input); got != tc.Expected {
+			t.Errorf("validAgentRef(%q) = %v, want %v", tc.Input, got, tc.Expected)
+		}
+	}
+	for _, tc := range vectors.SanitizeDisplayURL {
+		if got := sanitizeDisplayURL(tc.Input); got != tc.Expected {
+			t.Errorf("sanitizeDisplayURL(%q) = %q, want %q", tc.Input, got, tc.Expected)
+		}
+	}
+	for _, tc := range vectors.SanitizeUntrustedText {
+		if got := sanitizeUntrustedText(tc.Input, tc.AllowMultiline); got != tc.Expected {
+			t.Errorf("sanitizeUntrustedText(%q, %v) = %q, want %q", tc.Input, tc.AllowMultiline, got, tc.Expected)
+		}
+	}
+}

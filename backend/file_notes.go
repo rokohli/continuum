@@ -12,12 +12,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type fileNote struct {
-	Properties  map[string][]string `json:"properties,omitempty"`
-	Links       []string            `json:"links,omitempty"`
-	Attachments []string            `json:"attachments,omitempty"`
-}
-
 var wikilink = regexp.MustCompile(`(!)?\[\[([^\]\r\n]{1,240})\]\]`)
 var noteComment = regexp.MustCompile(`(?s)<!--.*?-->|%%.*?%%`)
 var noteCodeSpan = regexp.MustCompile("`+[^`]*`+")

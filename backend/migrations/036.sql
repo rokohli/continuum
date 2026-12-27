@@ -92,10 +92,15 @@ $$;
 CREATE OR REPLACE FUNCTION bump_retrieval_revision_job() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP = 'INSERT' THEN
-  UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = NEW.owner;
+  IF NEW.kind = 'embed' THEN
+   UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = NEW.owner;
+  END IF;
  ELSIF TG_OP = 'DELETE' THEN
-  UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = OLD.owner;
- ELSIF OLD.active IS DISTINCT FROM NEW.active OR OLD.kind IS DISTINCT FROM NEW.kind OR OLD.generation IS DISTINCT FROM NEW.generation THEN
+  IF OLD.kind = 'embed' THEN
+   UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = OLD.owner;
+  END IF;
+ ELSIF (OLD.kind = 'embed' OR NEW.kind = 'embed')
+   AND (OLD.active IS DISTINCT FROM NEW.active OR OLD.kind IS DISTINCT FROM NEW.kind OR OLD.generation IS DISTINCT FROM NEW.generation) THEN
   UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = NEW.owner;
  END IF;
  RETURN NULL;

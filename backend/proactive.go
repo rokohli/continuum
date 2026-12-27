@@ -316,15 +316,15 @@ func baseProactiveSignals(ctx context.Context, tx pgx.Tx, owner string, s proact
 			return nil, nil
 		}
 		c := discover(s.source, now.Location().String())
-		if c == nil || c.status == "completed" {
+		if c == nil || c.Status == "completed" {
 			return nil, nil
 		}
-		p.confidence = int(c.confidence*100 + .5)
-		key := c.key
+		p.confidence = int(c.Confidence*100 + .5)
+		key := c.Key
 		if s.provider == "gmail" {
-			p.due = c.due
+			p.due = c.Due
 			switch {
-			case c.status == "waiting":
+			case c.Status == "waiting":
 				p.reason = "mail_followup"
 				p.confidence = 78
 			case s.Meta.Outbound:

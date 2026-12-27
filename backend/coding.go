@@ -582,14 +582,6 @@ func (a *app) sealCodingApplyAction(ctx context.Context, owner string, p *action
 	return 0, nil
 }
 
-func codingPlanError(w http.ResponseWriter, status int, err error) {
-	if status == 500 {
-		internal(w, err)
-	} else {
-		fail(w, status, err.Error())
-	}
-}
-
 // The caller holds the owner lock so simultaneous standalone and workflow approvals cannot overlap.
 func codingApprovalOverlaps(ctx context.Context, tx pgx.Tx, owner, id string, workflow bool) (bool, error) {
 	var overlaps bool
