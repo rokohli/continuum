@@ -90,6 +90,8 @@ export function invalidateConnections(client: QueryClient, includeIndexedData = 
     qk.overview,
     qk.audit,
     qk.briefing,
+    qk.proactiveSettings,
+    qk.runs,
   ];
   if (includeIndexedData) {
     keys.push(qk.memory, qk.projects, qk.project, qk.projectFilter, qk.entities, qk.tasks, qk.imports, qk.importBatch);

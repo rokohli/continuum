@@ -1109,7 +1109,7 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();const form=new FormData(e.currentTarget);setBusy(true);
     try{await api("connections/"+c.id,"PATCH",{selected,exclude:String(form.get("exclude")).split("\n").map(s=>s.trim()).filter(Boolean),historyDays:Number(form.get("days"))});
-      await invalidateConnections(client);notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
+      await invalidateConnections(client, true);notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   const github=c.provider==="github";
   return <Modal title={github?"Repositories":c.provider==="gmail"?"Gmail sources":"Calendars"} close={close}><form onSubmit={submit} className="stack">
