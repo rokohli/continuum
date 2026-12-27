@@ -561,7 +561,16 @@ func (a *app) embedImportBatch(ctx context.Context, j job, units []importUnit, t
 	for k, idx := range targetIndices {
 		targetIDs[k] = units[idx].id
 	}
-	rows, err := a.db.Query(ctx, `INSERT INTO embeddings(owner,source,content_hash,model,dimensions,value)
+	copyTx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer copyTx.Rollback(context.WithoutCancel(ctx))
+	copyValid, err := activeImport(ctx, copyTx, j)
+	if err != nil || !copyValid {
+		return err
+	}
+	rows, err := copyTx.Query(ctx, `INSERT INTO embeddings(owner,source,content_hash,model,dimensions,value)
  SELECT s.owner,s.id,s.content_hash,e.model,e.dimensions,e.value FROM sources s
  JOIN LATERAL (SELECT model,dimensions,value FROM embeddings WHERE owner=$1 AND content_hash=s.content_hash AND model=$3 LIMIT 1) e ON true
  WHERE s.owner=$1 AND s.id=ANY($2::uuid[]) AND NOT s.suppressed
@@ -581,6 +590,9 @@ func (a *app) embedImportBatch(ctx context.Context, j job, units []importUnit, t
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := copyTx.Commit(ctx); err != nil {
 		return err
 	}
 

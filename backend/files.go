@@ -74,13 +74,27 @@ func (a *app) connectFiles(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "Enable a read-only folder for this local account in Compose first")
 			return
 		}
+		tx, err := a.db.Begin(ctx)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		defer tx.Rollback(ctx)
+		if err = lockOwner(ctx, tx, owner); err != nil {
+			internal(w, err)
+			return
+		}
 		var hostSync bool
-		err := a.db.QueryRow(ctx, `SELECT coalesce((config->>'hostSync')::boolean,false) FROM connections WHERE owner=$1 AND provider='files'`, owner).Scan(&hostSync)
+		err = tx.QueryRow(ctx, `SELECT coalesce((config->>'hostSync')::boolean,false) FROM connections WHERE owner=$1 AND provider='files' FOR UPDATE`, owner).Scan(&hostSync)
 		if err != nil || !hostSync {
 			fail(w, 403, "Enable a read-only folder for this local account in Compose first")
 			return
 		}
-		if _, err := a.db.Exec(ctx, `UPDATE connections SET status='connected',error='',sync_warning='' WHERE owner=$1 AND provider='files'`, owner); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE connections SET status='connected',error='',sync_warning='' WHERE owner=$1 AND provider='files'`, owner); err != nil {
+			internal(w, err)
+			return
+		}
+		if err := tx.Commit(ctx); err != nil {
 			internal(w, err)
 			return
 		}

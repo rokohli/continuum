@@ -414,6 +414,14 @@ func TestEmbedStatusCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected memory_suppressions trigger to bump revision (%d -> %d)", revA4, revA5)
 	}
 
+	// Credential, next_sync, and error updates do not alter embeddability and must not bump revision.
+	if _, err := a.db.Exec(ctx, `UPDATE connections SET credential=$2,next_sync=now(),error='transient' WHERE id=$1`, connA, []byte("sealed-token")); err != nil {
+		t.Fatal(err)
+	}
+	if revAfterCred := readRev(userA.owner); revAfterCred != revA5 {
+		t.Fatalf("credential/sync metadata update unexpectedly bumped revision (%d -> %d)", revA5, revAfterCred)
+	}
+
 	// Pausing connection bumps revision too -> 0 embeddable connected sources.
 	if _, err := a.db.Exec(ctx, `UPDATE connections SET status='paused' WHERE id=$1`, connA); err != nil {
 		t.Fatal(err)
@@ -623,6 +631,151 @@ func TestEmbedFinishJobAndSettingsLockOrdering(t *testing.T) {
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOAuthTokenRefreshAndSettingsLockOrdering(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	ctx := t.Context()
+
+	const account = "oauth-lock@example.test"
+	expiredPayload, _ := json.Marshal(token{
+		Access:  "expired-access",
+		Refresh: "refresh-token-1",
+		Scopes:  gmailRead,
+		Expiry:  time.Now().Add(-5 * time.Minute),
+	})
+	sealedExpired := a.seal(expiredPayload, user.owner+":gmail")
+
+	var connID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO connections(owner,provider,account,credential,scopes,status)
+ VALUES($1,'gmail',$2,$3,$4,'connected') RETURNING id`,
+		user.owner, account, sealedExpired, gmailRead).Scan(&connID); err != nil {
+		t.Fatal(err)
+	}
+
+	var tokenCalls atomic.Int64
+	var overlapArmed atomic.Bool
+	refreshHoldingConn := make(chan struct{})
+	var closeHolding sync.Once
+
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() == "oauth2.googleapis.com" && r.URL.Path == "/token" {
+			n := tokenCalls.Add(1)
+			if overlapArmed.Load() {
+				closeHolding.Do(func() { close(refreshHoldingConn) })
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					var waiting bool
+					if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted)`).Scan(&waiting); err == nil && waiting {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			out, _ := json.Marshal(map[string]any{
+				"access_token": fmt.Sprintf("fresh-access-%d", n),
+				"expires_in":   3600,
+				"scope":        gmailRead,
+			})
+			return respond(200, string(out)), nil
+		}
+		return respond(404, `{}`), nil
+	})
+
+	runSettingsPatch := func(syncMinutes int) error {
+		cfg := defaults()
+		cfg.Inference = "off"
+		cfg.SyncMinutes = syncMinutes
+		body, _ := json.Marshal(cfg)
+		req, _ := http.NewRequest("PATCH", "/api/settings", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.AddCookie(&http.Cookie{Name: "continuum_session", Value: user.cookie})
+		rec := httptest.NewRecorder()
+		user.handler.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			return fmt.Errorf("PATCH settings status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return nil
+	}
+
+	// Deterministic overlap: access holds connections FOR UPDATE across token exchange while settings holds lockOwner and waits on connections.
+	overlapArmed.Store(true)
+	c := connection{
+		ID:         connID,
+		Owner:      user.owner,
+		Provider:   "gmail",
+		Account:    account,
+		Status:     "connected",
+		Scopes:     gmailRead,
+		Credential: sealedExpired,
+	}
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tok, err := a.access(ctx, c)
+		if err != nil {
+			errCh <- fmt.Errorf("deterministic access: %w", err)
+			return
+		}
+		if !strings.HasPrefix(tok, "fresh-access-") {
+			errCh <- fmt.Errorf("unexpected refreshed access token: %q", tok)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-refreshHoldingConn
+		if err := runSettingsPatch(15); err != nil {
+			errCh <- fmt.Errorf("deterministic settings: %w", err)
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	overlapArmed.Store(false)
+
+	// Repeated concurrent stress iterations between OAuth token refresh and settings updates.
+	const iterations = 25
+	for i := range iterations {
+		if _, err := a.db.Exec(ctx, `UPDATE connections SET credential=$3 WHERE owner=$1 AND id=$2`, user.owner, connID, sealedExpired); err != nil {
+			t.Fatal(err)
+		}
+		c.Credential = sealedExpired
+		wg = sync.WaitGroup{}
+		iterErr := make(chan error, 2)
+		startGate := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			tok, err := a.access(ctx, c)
+			if err != nil {
+				iterErr <- fmt.Errorf("access iter %d: %w", i, err)
+				return
+			}
+			if !strings.HasPrefix(tok, "fresh-access-") {
+				iterErr <- fmt.Errorf("access iter %d unexpected token %q", i, tok)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			if err := runSettingsPatch(10 + (i % 10)); err != nil {
+				iterErr <- fmt.Errorf("settings iter %d: %w", i, err)
+			}
+		}()
+		close(startGate)
+		wg.Wait()
+		close(iterErr)
+		for err := range iterErr {
 			t.Fatal(err)
 		}
 	}

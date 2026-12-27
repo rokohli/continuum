@@ -89,6 +89,16 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION bump_retrieval_revision_conn_upd() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = NEW.owner;
+ IF OLD.owner IS DISTINCT FROM NEW.owner THEN
+  UPDATE users SET retrieval_revision = retrieval_revision + 1 WHERE id = OLD.owner;
+ END IF;
+ RETURN NULL;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION bump_retrieval_revision_job() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP = 'INSERT' THEN
@@ -124,7 +134,14 @@ CREATE TRIGGER embeddings_rev_del AFTER DELETE ON embeddings REFERENCING OLD TAB
 DROP TRIGGER IF EXISTS connections_rev_ins ON connections;
 CREATE TRIGGER connections_rev_ins AFTER INSERT ON connections REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION bump_retrieval_revision_ins();
 DROP TRIGGER IF EXISTS connections_rev_upd ON connections;
-CREATE TRIGGER connections_rev_upd AFTER UPDATE ON connections REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION bump_retrieval_revision_ins();
+CREATE TRIGGER connections_rev_upd AFTER UPDATE ON connections FOR EACH ROW
+WHEN (
+ OLD.owner IS DISTINCT FROM NEW.owner
+ OR OLD.provider IS DISTINCT FROM NEW.provider
+ OR OLD.status IS DISTINCT FROM NEW.status
+ OR coalesce(OLD.config->'hostSync', 'false'::jsonb) IS DISTINCT FROM coalesce(NEW.config->'hostSync', 'false'::jsonb)
+)
+EXECUTE FUNCTION bump_retrieval_revision_conn_upd();
 DROP TRIGGER IF EXISTS connections_rev_del ON connections;
 CREATE TRIGGER connections_rev_del AFTER DELETE ON connections REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION bump_retrieval_revision_del();
 

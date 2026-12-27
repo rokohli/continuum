@@ -628,6 +628,9 @@ func (s *Service) RebuildEmbeddings(ctx context.Context, owner, conn, model stri
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = core.LockOwner(ctx, tx, owner); err != nil {
+		return err
+	}
 	for i, e := range entries {
 		if err = StoreVector(ctx, tx, owner, e.id, e.hash, modelID, vectors[i]); err != nil {
 			return err
