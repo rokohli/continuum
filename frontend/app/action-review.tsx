@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Disclosure } from "../components/choices";
 import { Button } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, tools, type Run } from "./api";
+import { invalidateRuns } from "./query-keys";
 
 export const actionLabel = (tool:string) => ({
   "file.create":"Create document", "file.edit":"Edit document", "file.replace":"Replace document",
@@ -261,7 +262,7 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
   const state=run?runState(run):"";
   async function decide(decision:string) {
     setBusy(true);setError("");
-    try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await client.invalidateQueries();}
+    try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await invalidateRuns(client, id);}
     catch(e){setError(e instanceof Error?e.message:"Could not update the action");}
     finally{setBusy(false);}
   }

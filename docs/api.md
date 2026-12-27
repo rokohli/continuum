@@ -11,7 +11,6 @@ Browser writes require the configured Origin and use an HTTP-only session cookie
 | GET/POST /api/tasks, GET/PATCH /api/tasks/{id} | Filtered 50-item pages, task creation, detail and status changes |
 | PUT /api/tasks/{id}/dependencies | Replace prerequisites with owner-scoped, cycle-checked IDs |
 | POST /api/memory/search | Supply a question and optional kind, provider, entity ID, and RFC3339 boundaries. Cloud synthesis returns an exact `cloudDisclosure` preview. Resubmit the same search with its one-use token in `cloudApproval` within five minutes. |
-| POST /api/assistant/route | Read-only local Ollama intent router returning `{ action, note }` (`memory`, `workflow`, `project_review`, `coding`, `clarify`, or `fallback`). |
 | POST /api/assistant/turn | Home uses local reasoning by default. With configured cloud inference and `hosted:true`, a response can return `cloudDisclosure` and an opaque `continuation`. Resubmit the same message, thread selection, project, and title with that `continuation` and the preview token in `cloudApproval`. A new preview requires another approval. The continuation expires 15 minutes after the turn starts. |
 | GET/POST /api/assistant/threads | List 50 owner-scoped threads in recent order with count and project metadata, or create a thread with optional `title` and `project`. The list accepts `offset`, `project`, and `id`. |
 | PATCH/DELETE /api/assistant/threads/{id} | Rename with `{ "title": "..." }` or delete the selected thread and its turns. |

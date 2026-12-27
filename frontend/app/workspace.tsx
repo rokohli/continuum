@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, CalendarDays, Check, ChevronRight, Code2, Database, ExternalLink, GitPullRequest, Home, Inbox, ListTodo, Mail, Menu, MessageSquareText, Plus, Search, Settings2, Share2, Sparkles, X } from "lucide-react";
-import { z } from "zod";
 import { Choices, Disclosure } from "../components/choices";
 import { Modal } from "../components/modal";
 import { Button, Input, Textarea } from "../components/ui";
 import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type AssistantThread, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
+import { invalidateConnections, invalidateDemo, invalidateSettings, invalidateTasks } from "./query-keys";
 
 import { AdvancedMonitoring, BriefingGroups, MonitoringSummary, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
@@ -246,11 +246,8 @@ function Shell(){
     window.scrollTo(0,0);
   }
   function prepare(plan?:BriefingPlan, taskID=""){setTask("");setWorkflowTask(taskID);setBriefingPlan(plan);setPlanner(true);}
-  async function mutate<T>(path:string,method:string,body?:unknown){
-    const out=await api<T>(path,method,body);await client.invalidateQueries();return out;
-  }
   async function demo(){
-    try{await mutate("demo","POST",{});setNotice("Demo workspace loaded");}catch(e){setNotice(errorText(e));}
+    try{await api("demo","POST",{});await invalidateDemo(client);setNotice("Demo workspace loaded");}catch(e){setNotice(errorText(e));}
   }
   async function logout(){
     try{await api("me/logout","POST",{});client.clear();window.location.assign("/");}catch(e){setNotice(errorText(e));}
@@ -472,10 +469,11 @@ function Auth({done}:{done:()=>void}){
   const [mode,setMode]=useState("register"), [error,setError]=useState(""), [busy,setBusy]=useState(false);
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();setError("");const form=new FormData(e.currentTarget);
-    const schema=z.object({email:z.email(),password:z.string().min(12,"Use at least 12 characters")});
-    const p=schema.safeParse({email:form.get("email"),password:form.get("password")});
-    if(!p.success){setError(p.error.issues[0].message);return;}
-    setBusy(true);try{await api("auth/"+mode,"POST",p.data);done();}catch(e){setError(errorText(e));}finally{setBusy(false);}
+    const email=String(form.get("email")??"").trim();
+    const password=String(form.get("password")??"");
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){setError("Invalid email address");return;}
+    if(password.length<12){setError("Use at least 12 characters");return;}
+    setBusy(true);try{await api("auth/"+mode,"POST",{email,password});done();}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   return <main className="auth"><div className="auth-pane"><Brand/><div className="auth-copy"><div className="auth-symbol"><Activity size={70}/></div><h1>Keep track of what’s still open.</h1><p>Find decisions in your connected sources, review commitments, and approve next steps from one local workspace.</p></div><small>Personal memory and task management</small></div>
     <div className="auth-form"><div><h1>{mode==="register"?"Create your local account":"Sign in"}</h1><p>{mode==="register"?"Connect your accounts or try sample data.":"Open your Continuum workspace."}</p>
@@ -530,7 +528,7 @@ function TaskEditor({task,initialTitle,close,notify}:{task?:Task;initialTitle?:s
     e.preventDefault();const form=new FormData(e.currentTarget);const due=String(form.get("due")||"");
     setError("");setBusy(true);try{
       await api(task?"tasks/"+task.id:"tasks",task?"PATCH":"POST",{title:form.get("title"),description:form.get("description"),project:form.get("project"),kind:form.get("kind"),priority:Number(form.get("priority")),dueAt:due?new Date(due).toISOString():null});
-      await client.invalidateQueries();notify(task?"Task updated":"Task created");close();
+      await invalidateTasks(client, task?.id);notify(task?"Task updated":"Task created");close();
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   return <Modal title={task?"Edit task":"New task"} close={close}><form className="stack" onSubmit={submit}>
@@ -547,7 +545,7 @@ function TaskSheet({id,close,plan,workflow,openWorkflow,notify}:{id:string;close
   const q=useQuery({queryKey:["task",id],queryFn:()=>api<TaskDetail>("tasks/"+id)});
   const t=q.data;
   async function change(status:string){
-    setBusy(true);try{await api("tasks/"+id,"PATCH",{status});await client.invalidateQueries();notify("Task moved to "+pretty(status).toLowerCase());}catch(e){setError(errorText(e));}finally{setBusy(false);}
+    setBusy(true);try{await api("tasks/"+id,"PATCH",{status});await invalidateTasks(client, id);notify("Task moved to "+pretty(status).toLowerCase());}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   if(edit&&t)return <TaskEditor task={t} close={()=>setEdit(false)} notify={notify}/>;
   if(dependencyEdit&&t)return <DependencyEditor task={t} close={()=>setDependencyEdit(false)} notify={notify}/>;
@@ -582,7 +580,7 @@ function DependencyEditor({task,close,notify}:{task:TaskDetail;close:()=>void;no
   const candidates=Array.from(new Map([...task.dependencies,...(q.data??[])].filter(d=>d.id!==task.id).map(d=>[d.id,d])).values());
   return <Modal title="Edit prerequisites" close={close}><form className="stack" onSubmit={async e=>{
     e.preventDefault();setBusy(true);
-    try{await api("tasks/"+task.id+"/dependencies","PUT",{dependencies:selected});await client.invalidateQueries();notify("Prerequisites saved");close();}
+    try{await api("tasks/"+task.id+"/dependencies","PUT",{dependencies:selected});await invalidateTasks(client, task.id);notify("Prerequisites saved");close();}
     catch(error){setError(errorText(error));}finally{setBusy(false);}
   }}>
     <ErrorLine error={error||q.error}/>
@@ -838,7 +836,7 @@ function Connections({demo,notify,filesOnly=false}:{demo:()=>void;notify:Notify;
     catch(e){notify(errorText(e));setBusy(false);}
   }
   async function refresh(id:string, cancel=false){
-    try{await api("connections/"+id+(cancel?"/cancel-sync":"/sync"),"POST",{});await client.invalidateQueries();notify(cancel?"Sync cancelled. The next poll is in 20 minutes.":"Synchronization scheduled");}
+    try{await api("connections/"+id+(cancel?"/cancel-sync":"/sync"),"POST",{});await invalidateConnections(client, !cancel);notify(cancel?"Sync cancelled. The next poll is in 20 minutes.":"Synchronization scheduled");}
     catch(e){notify(errorText(e));}
   }
   async function controlFiles(action:"pause"|"connect"|"reindex"){
@@ -850,13 +848,13 @@ function Connections({demo,notify,filesOnly=false}:{demo:()=>void;notify:Notify;
         if(state.folders.length){
           const scan=await macLauncher<{folders:string[];files:unknown[];keepPaths:string[]}>("scan-folders",{folders:state.folders,cursor:state.cursor},60000);
           await api("connections/files/host-sync","POST",{folders:scan.folders,prune:true,keepPaths:scan.keepPaths,files:scan.files});
-          await client.invalidateQueries();
+          await invalidateConnections(client, true);
           notify("Mac folders synced");
           return;
         }
       }
       await api("connections/files/"+action,"POST");
-      await client.invalidateQueries();
+      await invalidateConnections(client, action==="reindex");
       notify(action==="pause"?"File indexing paused":action==="connect"?"File indexing resumed":"File reindex scheduled");
     }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
@@ -866,7 +864,7 @@ function Connections({demo,notify,filesOnly=false}:{demo:()=>void;notify:Notify;
     try{
       const res=await api<{revoked:boolean}>("connections/"+disconnect.id,"DELETE",{deleteData});
       const google=["gmail","calendar"].includes(disconnect.provider);
-      setDisconnect(undefined);setSelected("");await client.invalidateQueries();notify(disconnect.provider==="github"?"Disconnected from Continuum. Revoke the provider grant in GitHub’s Authorized GitHub Apps.":google&&!res.revoked?"Disconnected locally. Provider grant revocation was not confirmed.":"Provider disconnected");
+      setDisconnect(undefined);setSelected("");await invalidateConnections(client, deleteData);notify(disconnect.provider==="github"?"Disconnected from Continuum. Revoke the provider grant in GitHub’s Authorized GitHub Apps.":google&&!res.revoked?"Disconnected locally. Provider grant revocation was not confirmed.":"Provider disconnected");
     }catch(e){notify(errorText(e));}finally{setBusy(false);}
   }
   function permission(provider:MonitoringProvider,label:string){
@@ -990,7 +988,7 @@ function LocalFolders({connection,notify,close}:{connection?:Connection;notify:N
     try{
       if(nextFolders.length===0&&connection){
         await api("connections/"+connection.id,"DELETE",{deleteData:true});
-        await client.invalidateQueries();
+        await invalidateConnections(client, true);
         notify("Mac folder access removed");
         close();
         return;
@@ -1007,7 +1005,7 @@ function LocalFolders({connection,notify,close}:{connection?:Connection;notify:N
           if(last)break;
         }
       }
-      await client.invalidateQueries();
+      await invalidateConnections(client, true);
       notify(keepExisting?"Folder removed":"Mac folder synced and indexed");
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
@@ -1027,7 +1025,7 @@ function LocalFolders({connection,notify,close}:{connection?:Connection;notify:N
     try{
       await api("connections/files/connect","POST",{selected:picked});
       if(available.data?.writes) await api("connections/files/permissions","PUT",{folders:edit?Object.fromEntries(picked.map(folder=>[folder,true])): {}});
-      await client.invalidateQueries();
+      await invalidateConnections(client, true);
       notify(edit?"Folders saved, including edits":"Folders saved");
       close();
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
@@ -1066,7 +1064,7 @@ function FileIndexing({connection,onControl,revoke}:{connection:Connection;onCon
     setBusy(true);setError("");
     try{
       if(onControl)await onControl(action);
-      else{await api("connections/files/"+action,"POST");await client.invalidateQueries();}
+      else{await api("connections/files/"+action,"POST");await invalidateConnections(client, action==="reindex");}
     }catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   const flag=paused?"Paused":connection.sync_state==="syncing"?"Indexing":"Configured";
@@ -1111,7 +1109,7 @@ function ConnectionEditor({connection:c,notify,close}:{connection:Connection;not
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();const form=new FormData(e.currentTarget);setBusy(true);
     try{await api("connections/"+c.id,"PATCH",{selected,exclude:String(form.get("exclude")).split("\n").map(s=>s.trim()).filter(Boolean),historyDays:Number(form.get("days"))});
-      await client.invalidateQueries();notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
+      await invalidateConnections(client, true);notify("Source settings saved");close();}catch(e){setError(errorText(e));}finally{setBusy(false);}
   }
   const github=c.provider==="github";
   return <Modal title={github?"Repositories":c.provider==="gmail"?"Gmail sources":"Calendars"} close={close}><form onSubmit={submit} className="stack">
@@ -1231,7 +1229,7 @@ function SettingsView({logout,notify,models=false}:{logout:()=>void;notify:Notif
       await api("settings","PATCH",data);
       setModelDraft(undefined);
       setEmbeddingDraft(undefined);
-      await client.invalidateQueries();
+      await invalidateSettings(client);
       notify("Settings saved");
     }
     catch(e){setError(errorText(e));}finally{setBusy(false);}
@@ -1244,7 +1242,7 @@ function SettingsView({logout,notify,models=false}:{logout:()=>void;notify:Notif
       await api("settings","PATCH",{...settings,model:modelValue,embeddingModel:embeddingValue.trim(),reindex:true});
       setModelDraft(undefined);
       setEmbeddingDraft(undefined);
-      await client.invalidateQueries();
+      await invalidateSettings(client);
       notify("Embedding reindex queued");
     }catch(e){setError(errorText(e));}finally{setReindexing(false);}
   }

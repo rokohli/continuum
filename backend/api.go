@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +51,7 @@ func (a *app) routes() http.Handler {
 	router.HandleFunc("GET /api/health/ready", readyHandler)
 	var mu sync.Mutex
 	count, reset := 0, time.Now()
+	limit := authRateLimit()
 	router.HandleFunc("POST /api/auth/{mode}", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		if time.Since(reset) > time.Minute {
@@ -56,7 +59,7 @@ func (a *app) routes() http.Handler {
 			reset = time.Now()
 		}
 		count++
-		allowed := count <= 12
+		allowed := count <= limit
 		mu.Unlock()
 		if !allowed {
 			fail(w, 429, "Try again in a minute")
@@ -72,7 +75,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/overview": a.overview, "POST /api/demo": a.demo,
 		"GET /api/tasks": a.tasks, "POST /api/tasks": a.createTask, "PATCH /api/tasks/{id}": a.updateTask,
 		"GET /api/tasks/{id}": a.taskDetail, "PUT /api/tasks/{id}/dependencies": a.setDependencies,
-		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/route": a.assistantRoute, "POST /api/assistant/turn": a.homeTurn,
+		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/turn": a.homeTurn,
 		"GET /api/assistant/threads": a.assistantThreads, "POST /api/assistant/threads": a.createAssistantThread,
 		"PATCH /api/assistant/threads/{id}": a.renameAssistantThread, "DELETE /api/assistant/threads/{id}": a.deleteAssistantThread,
 		"GET /api/assistant/turns": a.homeTurns, "DELETE /api/assistant/turns": a.clearHomeTurns,
@@ -140,6 +143,25 @@ func (a *app) routes() http.Handler {
 		}
 		router.ServeHTTP(w, r)
 	})
+}
+
+func authRateLimit() int {
+	const defaultLimit = 12
+	if os.Getenv("CONTINUUM_TEST_MODE") != "1" {
+		return defaultLimit
+	}
+	raw := strings.TrimSpace(os.Getenv("CONTINUUM_AUTH_RATE_LIMIT"))
+	if raw == "" {
+		return defaultLimit
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < defaultLimit {
+		return defaultLimit
+	}
+	if n > 500 {
+		return 500
+	}
+	return n
 }
 
 func sessionHash(r *http.Request) string {

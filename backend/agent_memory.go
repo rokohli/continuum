@@ -326,8 +326,7 @@ func (a *app) agentMemory(w http.ResponseWriter, r *http.Request) {
  AND (s.kind NOT IN('ai_conversation','ai_summary') OR coalesce(s.metadata->>'Role','') NOT IN('structure','system','tool','developer'))
  AND coalesce(s.metadata->>'State','')<>'rejected'
  AND EXISTS(SELECT 1 FROM source_entities x JOIN project p ON p.id=x.entity WHERE (x.owner,x.source)=(s.owner,s.id)
- AND x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(SELECT 1 FROM source_entities excluded
- WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity) AND excluded.relationship='excluded')))
+ AND ` + activeRelationship + `)
  ) SELECT
  (SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]') FROM (
  SELECT t.id,t.title,t.status,t.due_at FROM tasks t

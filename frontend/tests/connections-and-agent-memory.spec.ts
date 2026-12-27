@@ -201,3 +201,121 @@ test("Agent handoffs and decisions can be verified or approved in Project Memory
     await agent.dispose();
   }
 });
+
+test("Source configuration and disconnect refresh projects and proactive settings", async ({ page, baseURL }) => {
+  await page.goto("/");
+  await page.getByLabel("Email address").fill("conn-inval-" + Date.now() + "@example.test");
+  await page.getByLabel("Password").fill("Synthetic connection invalidation passphrase");
+  await page.getByRole("button", { name: "Create account", exact: true }).click();
+  await expect(page.getByLabel("Ask Continuum")).toBeVisible();
+
+  const headers = { Origin: new URL(baseURL!).origin };
+  const connId = "11111111-2222-4444-8888-cccccccccccc";
+  let connected = true;
+  let selectedRepos = ["octo/alpha"];
+  let projectsList = [{ id: "p-alpha", name: "Alpha Repo" }];
+  let monitoring = {
+    enabled: true,
+    minutes: 30,
+    sources: ["github"],
+    mode: "observe",
+    quietStart: "",
+    quietEnd: "",
+    dailyLimit: 5,
+    confidence: 70,
+    proposalLimit: 3,
+    perScanLimit: 5,
+    attemptLimit: 3,
+    notifications: false,
+    personalizeHome: false,
+    prepare: false,
+    observationTrial: false,
+    observationBatch: 5,
+  };
+  const putPayloads: { sources: string[]; enabled: boolean }[] = [];
+
+  await page.route("**/api/projects**", async route => {
+    await route.fulfill({ json: projectsList });
+  });
+  await page.route("**/api/proactive/settings", async route => {
+    if (route.request().method() === "PUT") {
+      const next = route.request().postDataJSON() as typeof monitoring;
+      putPayloads.push({ sources: next.sources, enabled: next.enabled });
+      monitoring = next;
+      await route.fulfill({ json: monitoring });
+      return;
+    }
+    await route.fulfill({ json: monitoring });
+  });
+  await page.route("**/api/connections/" + connId + "/options", async route => {
+    await route.fulfill({ json: [{ id: "octo/alpha", name: "octo/alpha" }] });
+  });
+  await page.route("**/api/connections/" + connId, async route => {
+    const method = route.request().method();
+    if (method === "PATCH") {
+      selectedRepos = [];
+      projectsList = [];
+      await route.fulfill({ json: { selected: [], exclude: [], historyDays: 60 } });
+      return;
+    }
+    if (method === "DELETE") {
+      connected = false;
+      monitoring = {
+        ...monitoring,
+        sources: monitoring.sources.filter(s => s !== "github"),
+        enabled: false,
+      };
+      await route.fulfill({ json: { disconnected: true, revoked: false } });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route("**/api/connections", async route => {
+    const res = await route.fetch();
+    const list = (await res.json()) as unknown[];
+    await route.fulfill({
+      response: res,
+      json: [
+        ...list,
+        {
+          id: connId,
+          provider: "github",
+          account: "octo",
+          scopes: "",
+          status: connected ? "connected" : "disconnected",
+          error: "",
+          config: { selected: selectedRepos, historyDays: 60 },
+        },
+      ],
+    });
+  });
+
+  await page.reload();
+  const projectsNav = page.getByRole("navigation", { name: "Projects", exact: true });
+  await expect(projectsNav.getByRole("button", { name: "Alpha Repo", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
+
+  // Removing a repository via ConnectionEditor refreshes indexed data (projects sidebar).
+  await page.getByRole("button", { name: "Manage GitHub", exact: true }).click();
+  await page.getByRole("button", { name: "Change repositories", exact: true }).click();
+  const repoDialog = page.getByRole("dialog", { name: "Repositories" });
+  await repoDialog.getByRole("checkbox", { name: "octo/alpha" }).uncheck();
+  await repoDialog.getByRole("button", { name: "Save repositories", exact: true }).click();
+  await expect(projectsNav.getByRole("button", { name: "Alpha Repo", exact: true })).toHaveCount(0);
+
+  // Disconnecting GitHub refreshes proactive-settings so toggling another source does not restore github.
+  const githubDetails = page.getByRole("region", { name: "GitHub details" });
+  await expect(githubDetails.getByRole("checkbox", { name: "Allow proactive assistance for GitHub" })).toBeChecked();
+  await githubDetails.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await page.getByRole("dialog", { name: "Disconnect GitHub" }).getByRole("button", { name: "Keep imported data", exact: true }).click();
+  await expect(page.getByText("Disconnected from Continuum.", { exact: false })).toBeVisible();
+
+  await page.getByRole("checkbox", { name: "Allow proactive assistance for confirmed commitments" }).check();
+  await expect(page.getByText("Source permission updated.")).toBeVisible();
+  expect(putPayloads).toEqual([{ sources: ["tasks"], enabled: false }]);
+
+  // Ensure server-side account exists for cleanup in afterEach.
+  void headers;
+});

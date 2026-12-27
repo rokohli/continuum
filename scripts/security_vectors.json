@@ -1,0 +1,56 @@
+{
+  "valid_artifact_path": [
+    {"input": "backend/home.go", "expected": true},
+    {"input": "scripts/continuum_mcp.py", "expected": true},
+    {"input": "README.md", "expected": true},
+    {"input": "", "expected": false},
+    {"input": ".", "expected": false},
+    {"input": "../secret.txt", "expected": false},
+    {"input": "a/../../b", "expected": false},
+    {"input": "/etc/passwd", "expected": false},
+    {"input": "~/notes.md", "expected": false},
+    {"input": "a\\b.txt", "expected": false},
+    {"input": "a:b.txt", "expected": false},
+    {"input": "backend//home.go", "expected": false},
+    {"input": "backend/", "expected": false},
+    {"input": "bad\u202efile.txt", "expected": false},
+    {"input": "bad\u0000file.txt", "expected": false}
+  ],
+  "valid_agent_ref": [
+    {"input": "commit:abc1234", "expected": true},
+    {"input": "scripts/continuum_mcp.py:42", "expected": true},
+    {"input": "https://github.com/org/atlas/issues/7", "expected": true},
+    {"input": "http://localhost:3000/test", "expected": true},
+    {"input": "docs/arch.md", "expected": true},
+    {"input": "", "expected": false},
+    {"input": "/abs/path", "expected": false},
+    {"input": "~/home/file", "expected": false},
+    {"input": "win\\path", "expected": false},
+    {"input": "../escape", "expected": false},
+    {"input": "javascript:alert(1)", "expected": false},
+    {"input": "j a v a s c r i p t:alert(1)", "expected": false},
+    {"input": "data:text/html,xss", "expected": false},
+    {"input": "file:///etc/passwd", "expected": false},
+    {"input": "ftp://example.com/a", "expected": false},
+    {"input": "https://user:pass@github.com/org/repo", "expected": false},
+    {"input": "commit:../oops", "expected": false},
+    {"input": "bad\u2066ref", "expected": false}
+  ],
+  "sanitize_display_url": [
+    {"input": "https://github.com/org/atlas/issues/7", "expected": "https://github.com/org/atlas/issues/7"},
+    {"input": "https://mail.google.com/mail/u/0/#inbox/abc", "expected": "https://mail.google.com/mail/u/0/#inbox/abc"},
+    {"input": "https://calendar.google.com/calendar/event?eid=123", "expected": "https://calendar.google.com/calendar/event?eid=123"},
+    {"input": "/?view=memory&source=11111111-2222-4444-8888-999999999999", "expected": "/?view=memory&source=11111111-2222-4444-8888-999999999999"},
+    {"input": "/?view=memory&conversation=11111111-2222-4444-8888-999999999999", "expected": "/?view=memory&conversation=11111111-2222-4444-8888-999999999999"},
+    {"input": "http://github.com/org/atlas", "expected": ""},
+    {"input": "https://evil.example.com/phish", "expected": ""},
+    {"input": "https://user@github.com/org/atlas", "expected": ""},
+    {"input": "javascript:alert(1)", "expected": ""},
+    {"input": "https://github.com/org/atlas\u202e", "expected": ""},
+    {"input": "", "expected": ""}
+  ],
+  "sanitize_untrusted_text": [
+    {"input": "Clean\ntext\tline", "allow_multiline": true, "expected": "Clean\ntext\tline"},
+    {"input": "Single\u0000line\u202etest\u001b", "allow_multiline": false, "expected": "Singlelinetest"}
+  ]
+}
