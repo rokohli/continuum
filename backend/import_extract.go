@@ -237,9 +237,8 @@ type importUnit struct {
 	alphabetic, branch, suppressed, needRules, needModel, needEmbedding bool
 }
 
-func (a *app) enrichImportSource(ctx context.Context, j job, p importWork, mode, modelID, embeddingID string) (bool, string, error) {
-	var u importUnit
-	err := a.db.QueryRow(ctx, `SELECT s.id,s.body,s.content_hash,coalesce(s.metadata->>'Role',''),s.suppressed,
+func (a *app) enrichImportBatch(ctx context.Context, j job, p importWork, mode, modelID, embeddingID string) (bool, string, error) {
+	rows, err := a.db.Query(ctx, `SELECT s.id::text,s.body,s.content_hash,coalesce(s.metadata->>'Role',''),s.suppressed,
  coalesce((s.metadata->>'ExcludedBranch')::boolean,false),
  coalesce((SELECT left(prior.body,1100) FROM import_evidence pe JOIN sources prior ON (prior.owner,prior.id)=(pe.owner,pe.source)
    WHERE pe.owner=e.owner AND pe.conversation=e.conversation AND pe.part=0 AND NOT prior.suppressed
@@ -249,24 +248,71 @@ func (a *app) enrichImportSource(ctx context.Context, j job, p importWork, mode,
  NOT EXISTS(SELECT 1 FROM embeddings x WHERE (x.owner,x.source,x.model,x.content_hash)=(s.owner,s.id,$4,s.content_hash))
   AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.fact_key='')
  FROM import_evidence e JOIN sources s ON (s.owner,s.id)=(e.owner,e.source)
- WHERE e.owner=$1 AND e.batch=$2 AND NOT e.enriched ORDER BY e.source LIMIT 1`,
-		j.owner, j.target, modelID, embeddingID).Scan(&u.id, &u.body, &u.hash, &u.role, &u.suppressed, &u.branch, &u.parent, &u.needRules, &u.needModel, &u.needEmbedding)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, "", nil
-	}
+ WHERE e.owner=$1 AND e.batch=$2 AND NOT e.enriched ORDER BY e.source LIMIT 16`,
+		j.owner, j.target, modelID, embeddingID)
 	if err != nil {
 		return false, "", err
 	}
-	u.alphabetic = words.MatchString(u.body)
-	if p.extract && u.needRules && !u.branch && !u.suppressed {
-		if err = a.persistImportFacts(ctx, j, u, "rules/import-1", ruleImportFacts(u.role, u.body, u.parent)); err != nil {
-			return false, "", err
+	units, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (importUnit, error) {
+		var u importUnit
+		err := row.Scan(&u.id, &u.body, &u.hash, &u.role, &u.suppressed, &u.branch, &u.parent, &u.needRules, &u.needModel, &u.needEmbedding)
+		u.alphabetic = words.MatchString(u.body)
+		return u, err
+	})
+	if err != nil {
+		return false, "", err
+	}
+	if len(units) == 0 {
+		return false, "", nil
+	}
+
+	if p.extract {
+		type ruleItem struct {
+			id    string
+			facts []importFact
+		}
+		var ruleItems []ruleItem
+		for _, u := range units {
+			if u.needRules && !u.branch && !u.suppressed {
+				ruleItems = append(ruleItems, ruleItem{id: u.id, facts: ruleImportFacts(u.role, u.body, u.parent)})
+			}
+		}
+		if len(ruleItems) > 0 {
+			tx, err := a.db.Begin(ctx)
+			if err != nil {
+				return false, "", err
+			}
+			valid, err := activeImport(ctx, tx, j)
+			if err != nil || !valid {
+				_ = tx.Rollback(context.WithoutCancel(ctx))
+				return false, "", err
+			}
+			for _, item := range ruleItems {
+				for _, f := range item.facts {
+					if err = storeImportFact(ctx, tx, j.owner, item.id, "rules/import-1", f, "import"); err != nil {
+						_ = tx.Rollback(context.WithoutCancel(ctx))
+						return false, "", err
+					}
+				}
+				if _, err = tx.Exec(ctx, `INSERT INTO import_analysis(owner,source,model) SELECT $1,id,'rules/import-1' FROM sources s
+ WHERE s.owner=$1 AND s.id=$2 AND NOT s.suppressed ON CONFLICT DO NOTHING`, j.owner, item.id); err != nil {
+					_ = tx.Rollback(context.WithoutCancel(ctx))
+					return false, "", err
+				}
+			}
+			if err = tx.Commit(ctx); err != nil {
+				return false, "", err
+			}
 		}
 	}
-	failure := ""
-	modelEligible := p.extract && modelID != "" && u.needModel && !u.branch && !u.suppressed && u.alphabetic &&
-		(u.role == "user" || u.role == "assistant" || u.role == "summary") && len(strings.Fields(u.body)) >= 4
-	if modelEligible {
+
+	failures := make([]string, len(units))
+	for i, u := range units {
+		modelEligible := p.extract && modelID != "" && u.needModel && !u.branch && !u.suppressed && u.alphabetic &&
+			(u.role == "user" || u.role == "assistant" || u.role == "summary") && len(strings.Fields(u.body)) >= 4
+		if !modelEligible {
+			continue
+		}
 		reservation, stop, err := a.reserveImportCall(ctx, j, p, mode, len(u.body)+len(u.parent)+3000)
 		if err != nil || stop != "" {
 			return false, stop, err
@@ -286,26 +332,47 @@ func (a *app) enrichImportSource(ctx context.Context, j job, p importWork, mode,
 			if j.attempt < 3 {
 				return false, "", errors.New("Extraction request failed; the worker will retry")
 			}
-			failure = "extraction"
+			failures[i] = "extraction"
 		} else if err = a.persistImportFacts(ctx, j, u, modelID, facts); err != nil {
 			return false, "", err
 		}
 	}
-	if embeddingID != "" && u.needEmbedding && u.alphabetic && !u.suppressed {
-		if err = a.embedImportSource(ctx, j, u, p.embedding, embeddingID); err != nil {
-			if ctx.Err() != nil {
-				return false, "", ctx.Err()
+
+	if embeddingID != "" {
+		var embedTargets []int
+		for i, u := range units {
+			if u.needEmbedding && u.alphabetic && !u.suppressed {
+				embedTargets = append(embedTargets, i)
 			}
-			if _, writeErr := a.db.Exec(ctx, `UPDATE imports SET failed_attempts=failed_attempts+1 WHERE owner=$1 AND id=$2`, j.owner, j.target); writeErr != nil {
-				return false, "", writeErr
+		}
+		if len(embedTargets) > 0 {
+			if err := a.embedImportBatch(ctx, j, units, embedTargets, p.embedding, embeddingID); err != nil {
+				if ctx.Err() != nil {
+					return false, "", ctx.Err()
+				}
+				if _, writeErr := a.db.Exec(ctx, `UPDATE imports SET failed_attempts=failed_attempts+1 WHERE owner=$1 AND id=$2`, j.owner, j.target); writeErr != nil {
+					return false, "", writeErr
+				}
+				if j.attempt < 3 {
+					return false, "", errors.New("Local embedding failed; the worker will retry")
+				}
+				for _, idx := range embedTargets {
+					if failures[idx] == "" {
+						failures[idx] = "embedding"
+					}
+				}
 			}
-			if j.attempt < 3 {
-				return false, "", errors.New("Local embedding failed; the worker will retry")
-			}
-			failure = "embedding"
 		}
 	}
-	return true, "", a.markImportSource(ctx, j, u.id, failure)
+
+	sourceIDs := make([]string, len(units))
+	for i, u := range units {
+		sourceIDs[i] = u.id
+	}
+	if err := a.markImportSources(ctx, j, sourceIDs, failures); err != nil {
+		return false, "", err
+	}
+	return true, "", nil
 }
 
 func (a *app) reserveImportCall(ctx context.Context, j job, p importWork, mode string, ceiling int) (int64, string, error) {
@@ -498,16 +565,47 @@ func linkImportEntity(ctx context.Context, tx pgx.Tx, owner, sourceID, kind, nam
 	return err
 }
 
-func (a *app) embedImportSource(ctx context.Context, j job, u importUnit, model, identity string) error {
-	tag, err := a.db.Exec(ctx, `INSERT INTO embeddings(owner,source,content_hash,model,dimensions,value)
+func (a *app) embedImportBatch(ctx context.Context, j job, units []importUnit, targetIndices []int, model, identity string) error {
+	targetIDs := make([]string, len(targetIndices))
+	for k, idx := range targetIndices {
+		targetIDs[k] = units[idx].id
+	}
+	rows, err := a.db.Query(ctx, `INSERT INTO embeddings(owner,source,content_hash,model,dimensions,value)
  SELECT s.owner,s.id,s.content_hash,e.model,e.dimensions,e.value FROM sources s
- JOIN LATERAL (SELECT model,dimensions,value FROM embeddings WHERE owner=$1 AND content_hash=$3 AND model=$4 LIMIT 1)e ON true
- WHERE s.owner=$1 AND s.id=$2 AND NOT s.suppressed AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.fact_key='')
- ON CONFLICT DO NOTHING`, j.owner, u.id, u.hash, identity)
-	if err != nil || tag.RowsAffected() > 0 {
+ JOIN LATERAL (SELECT model,dimensions,value FROM embeddings WHERE owner=$1 AND content_hash=s.content_hash AND model=$3 LIMIT 1) e ON true
+ WHERE s.owner=$1 AND s.id=ANY($2::uuid[]) AND NOT s.suppressed
+  AND NOT EXISTS(SELECT 1 FROM memory_suppressions x WHERE (x.owner,x.source)=(s.owner,s.id) AND x.fact_key='')
+ ON CONFLICT DO NOTHING RETURNING source::text`, j.owner, targetIDs, identity)
+	if err != nil {
 		return err
 	}
-	vector, err := a.embedding(ctx, model, u.body)
+	copied := map[string]bool{}
+	for rows.Next() {
+		var sid string
+		if scanErr := rows.Scan(&sid); scanErr != nil {
+			rows.Close()
+			return scanErr
+		}
+		copied[sid] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	var remaining []importUnit
+	var texts []string
+	for _, idx := range targetIndices {
+		u := units[idx]
+		if !copied[u.id] {
+			remaining = append(remaining, u)
+			texts = append(texts, u.body)
+		}
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+	vectors, err := a.embeddings(ctx, model, texts)
 	if err != nil {
 		return err
 	}
@@ -520,17 +618,22 @@ func (a *app) embedImportSource(ctx context.Context, j job, u importUnit, model,
 	if err != nil || !valid {
 		return err
 	}
-	if err = storeVector(ctx, tx, j.owner, u.id, u.hash, identity, vector); err != nil {
-		return err
+	for i, u := range remaining {
+		if err = storeVector(ctx, tx, j.owner, u.id, u.hash, identity, vectors[i]); err != nil {
+			return err
+		}
 	}
-	if _, err = tx.Exec(ctx, `UPDATE imports SET embedding_operations=embedding_operations+1 WHERE owner=$1 AND id=$2`, j.owner, j.target); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE imports SET embedding_operations=embedding_operations+$3 WHERE owner=$1 AND id=$2`, j.owner, j.target, len(remaining)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func (a *app) markImportSource(ctx context.Context, j job, sourceID, failure string) error {
-	_, err := a.db.Exec(ctx, `UPDATE import_evidence SET enriched=true,failure=$6 WHERE owner=$1 AND batch=$2 AND source=$3
- AND EXISTS(SELECT 1 FROM jobs WHERE id=$4 AND lease_token=$5 AND active AND lease_until>now())`, j.owner, j.target, sourceID, j.id, j.lease, failure)
+func (a *app) markImportSources(ctx context.Context, j job, sourceIDs, failures []string) error {
+	_, err := a.db.Exec(ctx, `UPDATE import_evidence SET enriched=true,failure=v.failure
+ FROM (SELECT unnest($3::uuid[]) AS source, unnest($4::text[]) AS failure) v
+ WHERE import_evidence.owner=$1 AND import_evidence.batch=$2 AND import_evidence.source=v.source
+  AND EXISTS(SELECT 1 FROM jobs WHERE id=$5 AND lease_token=$6 AND active AND lease_until>now())`,
+		j.owner, j.target, sourceIDs, failures, j.id, j.lease)
 	return err
 }

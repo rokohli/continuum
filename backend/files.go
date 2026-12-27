@@ -304,6 +304,31 @@ func fileCheckpoint(checkpoint string) (string, int) {
 	return checkpoint[:i], n
 }
 
+func fileCheckpointStats(checkpoint string) (hashPrefix string, mtimeNano, size int64, hasSize bool, count int) {
+	prefix, count := fileCheckpoint(checkpoint)
+	if !strings.HasPrefix(prefix, "v2-") {
+		return prefix, 0, 0, false, count
+	}
+	parts := strings.Split(prefix, ":")
+	switch len(parts) {
+	case 2:
+		mtimeNano, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return prefix, 0, 0, false, count
+		}
+		return parts[0], mtimeNano, 0, false, count
+	case 3:
+		mtimeNano, err1 := strconv.ParseInt(parts[1], 10, 64)
+		size, err2 := strconv.ParseInt(parts[2], 10, 64)
+		if err1 != nil || err2 != nil || size < 0 {
+			return prefix, 0, 0, false, count
+		}
+		return parts[0], mtimeNano, size, true, count
+	default:
+		return prefix, 0, 0, false, count
+	}
+}
+
 func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBatch, error) {
 	if c.Config.HostSync && os.Getenv("CONTINUUM_FILES_PATH") == "" {
 		return syncBatch{Cursor: c.Cursor}, nil
@@ -357,6 +382,28 @@ func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBat
 				skipped++
 				return nil
 			}
+			// Fast stat path: skip reading and SHA-256 hashing when size and nanosecond mtime match the saved cursor.
+			if prevCursor := c.Cursor[name]; prevCursor != "" {
+				if info, statErr := approved.Lstat(relative); statErr == nil && info.Mode().IsRegular() {
+					if info.Size() > maxFileBytes {
+						skipped++
+						return nil
+					}
+					_, prevMtime, prevSize, hasSize, oldCount := fileCheckpointStats(prevCursor)
+					if hasSize && oldCount != 0 && info.Size() == prevSize && info.ModTime().UnixNano() == prevMtime {
+						scanned += int(info.Size())
+						if scanned > maxFileScanBytes {
+							return errors.New("Supported files exceed 128 MiB. Select a narrower folder.")
+						}
+						b.Cursor[name] = prevCursor
+						sections += max(0, oldCount)
+						if oldCount < 0 {
+							skipped++
+						}
+						return nil
+					}
+				}
+			}
 			raw, at, err := readLocalFile(approved, relative)
 			if err != nil {
 				return err
@@ -370,15 +417,20 @@ func (filesConnector) sync(ctx context.Context, c connection, _ string) (syncBat
 				return errors.New("Supported files exceed 128 MiB. Select a narrower folder.")
 			}
 			hash := digest(raw)
-			prior, oldCount := fileCheckpoint(c.Cursor[name])
-			checkpoint := "v2-" + hash + ":" + strconv.FormatInt(at.UnixNano(), 10)
-			if checkpoint == prior {
-				b.Cursor[name] = c.Cursor[name]
-				sections += max(0, oldCount)
-				if oldCount < 0 {
-					skipped++
+			prior, _, _, _, oldCount := fileCheckpointStats(c.Cursor[name])
+			// Keep the "v2-<hash>:<mtime>:<size>" prefix compatible with workflow_execution.go LIKE 'v2-<hash>:%'.
+			checkpoint := "v2-" + hash + ":" + strconv.FormatInt(at.UnixNano(), 10) + ":" + strconv.FormatInt(int64(len(raw)), 10)
+			if "v2-"+hash == prior {
+				// Upgrade legacy cursor without size if content hash and mtime match, or check exact mtime too.
+				_, prevMtime, _, _, _ := fileCheckpointStats(c.Cursor[name])
+				if prevMtime == at.UnixNano() {
+					b.Cursor[name] = checkpoint + ":" + strconv.Itoa(oldCount)
+					sections += max(0, oldCount)
+					if oldCount < 0 {
+						skipped++
+					}
+					return nil
 				}
-				return nil
 			}
 			items, cursorValue, fileSkipped, err := indexFileSections(ctx, ext, fileType, name, raw, at, hash, checkpoint, oldCount, &sections)
 			if err != nil {

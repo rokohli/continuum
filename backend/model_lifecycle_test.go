@@ -469,8 +469,13 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 
 			var req struct {
 				Model string `json:"model"`
+				Input any    `json:"input"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			count := 1
+			if arr, ok := req.Input.([]any); ok && len(arr) > 0 {
+				count = len(arr)
+			}
 			if strings.Contains(req.Model, "embed-a") {
 				embedACalls.Add(1)
 				firstOnce.Do(func() {
@@ -483,7 +488,12 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 			} else if strings.Contains(req.Model, "embed-b") {
 				embedBCalls.Add(1)
 			}
-			return respond(200, `{"embeddings":[[0.5,0.5,0.5,0.5]]}`), nil
+			vecs := make([][]float32, count)
+			for i := range vecs {
+				vecs[i] = []float32{0.5, 0.5, 0.5, 0.5}
+			}
+			raw, _ := json.Marshal(map[string]any{"embeddings": vecs})
+			return respond(200, string(raw)), nil
 		default:
 			return respond(404, `{}`), nil
 		}
@@ -556,7 +566,7 @@ func TestRebuildEmbeddingsPreservesReindexWhenJobRunning(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT active FROM jobs WHERE owner=$1 AND kind='embed' AND target=$2`, owner.owner, connID).Scan(&active); err != nil || active {
 		t.Fatalf("expected embed job to deactivate after converging on embed-b, active=%v err=%v", active, err)
 	}
-	if maxInFlight.Load() != 1 || embedACalls.Load() == 0 || embedBCalls.Load() != 3 {
+	if maxInFlight.Load() != 1 || embedACalls.Load() == 0 || embedBCalls.Load() != 1 {
 		t.Fatalf("unexpected concurrency/call counts: maxInFlight=%d embedA=%d embedB=%d", maxInFlight.Load(), embedACalls.Load(), embedBCalls.Load())
 	}
 }

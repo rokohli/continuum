@@ -243,7 +243,7 @@ func (a *app) enrichImport(ctx context.Context, j job, p importWork, until time.
 		}
 	}
 	for ctx.Err() == nil {
-		more, stop, err := a.enrichImportSource(ctx, j, p, mode, modelID, embeddingID)
+		more, stop, err := a.enrichImportBatch(ctx, j, p, mode, modelID, embeddingID)
 		if err != nil {
 			return err
 		}

@@ -628,6 +628,18 @@ func (a *app) localModelIdentity(ctx context.Context, model string) (string, err
 	return id, err
 }
 
+func validateEmbeddingVector(vec []float32) bool {
+	if len(vec) == 0 || len(vec) > 4096 {
+		return false
+	}
+	for _, val := range vec {
+		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *app) embedding(ctx context.Context, model, text string) ([]float32, error) {
 	if isRemoteOllamaName(model) {
 		return nil, fmt.Errorf("%w: remote embedding blocked", errRemoteModelBlocked)
@@ -638,15 +650,62 @@ func (a *app) embedding(ctx context.Context, model, text string) ([]float32, err
 	}
 	var result struct{ Embeddings [][]float32 }
 	err = a.modelRequest(ctx, base+"/api/embed", "", map[string]any{"model": model, "input": truncate(text, 6000), "truncate": true}, &result)
-	if err != nil || len(result.Embeddings) != 1 || len(result.Embeddings[0]) == 0 || len(result.Embeddings[0]) > 4096 {
+	if err != nil || len(result.Embeddings) != 1 || !validateEmbeddingVector(result.Embeddings[0]) {
 		return nil, errors.New("embedding unavailable")
 	}
-	for _, val := range result.Embeddings[0] {
-		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
-			return nil, errors.New("embedding unavailable")
+	return result.Embeddings[0], nil
+}
+
+// embeddings requests a batched Ollama /api/embed call when len(texts) > 1 and falls
+// back to per-item calls if the endpoint only returns a single embedding.
+func (a *app) embeddings(ctx context.Context, model string, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	if len(texts) == 1 {
+		vec, err := a.embedding(ctx, model, texts[0])
+		if err != nil {
+			return nil, err
+		}
+		return [][]float32{vec}, nil
+	}
+	if isRemoteOllamaName(model) {
+		return nil, fmt.Errorf("%w: remote embedding blocked", errRemoteModelBlocked)
+	}
+	base, err := localOllamaBaseURL()
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]string, len(texts))
+	for i, text := range texts {
+		inputs[i] = truncate(text, 6000)
+	}
+	var result struct{ Embeddings [][]float32 }
+	err = a.modelRequest(ctx, base+"/api/embed", "", map[string]any{"model": model, "input": inputs, "truncate": true}, &result)
+	if err == nil && len(result.Embeddings) == len(texts) {
+		valid := true
+		for _, vec := range result.Embeddings {
+			if !validateEmbeddingVector(vec) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return result.Embeddings, nil
 		}
 	}
-	return result.Embeddings[0], nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		vec, singleErr := a.embedding(ctx, model, text)
+		if singleErr != nil {
+			return nil, singleErr
+		}
+		out[i] = vec
+	}
+	return out, nil
 }
 func (a *app) modelRequest(ctx context.Context, url, key string, payload any, out any) error {
 	return requestModel(ctx, a.client, url, key, payload, out)
@@ -1030,32 +1089,38 @@ func (a *app) rebuildEmbeddings(ctx context.Context, owner, conn, model string) 
 	if err != nil {
 		return err
 	}
-	stored := 0
-	for _, e := range entries {
-		vector, err := a.embedding(ctx, model, e.text)
-		if err != nil {
-			return fmt.Errorf("local embedding: %w", err)
-		}
+	if len(entries) == 0 {
+		return nil
+	}
+	texts := make([]string, len(entries))
+	for i, e := range entries {
+		texts[i] = e.text
+	}
+	vectors, err := a.embeddings(ctx, model, texts)
+	if err != nil {
+		return fmt.Errorf("local embedding: %w", err)
+	}
+	for _, vector := range vectors {
 		if expectedDim == 0 {
 			expectedDim = len(vector)
 		} else if len(vector) != expectedDim {
 			return fmt.Errorf("local embedding: inconsistent vector dimensions %d (expected %d)", len(vector), expectedDim)
 		}
-		tx, err := a.db.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		err = storeVector(ctx, tx, owner, e.id, e.hash, modelID, vector)
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-		_ = tx.Rollback(ctx)
-		if err != nil {
-			return err
-		}
-		stored++
 	}
-	if len(entries) == 24 && stored > 0 {
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for i, e := range entries {
+		if err = storeVector(ctx, tx, owner, e.id, e.hash, modelID, vectors[i]); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(entries) == 24 {
 		return continueEmbedding
 	}
 	return nil

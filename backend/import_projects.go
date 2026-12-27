@@ -122,7 +122,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	a.query(w, r, `WITH linked AS (`+relatedSources+`),
+	a.query(w, r, `WITH linked AS MATERIALIZED (`+relatedSources+`),
  filters AS (SELECT $5::text kind,$6::text relationship,$7::text name
  ), linked_decisions AS MATERIALIZED (
  SELECT d.id,d.owner,d.resolution,d.replacement,d.owner_confirmed FROM memory_decisions d
@@ -130,7 +130,7 @@ func (a *app) projectTimeline(w http.ResponseWriter, r *http.Request) {
   SELECT m.id FROM memories m JOIN linked s ON (s.owner,s.id)=(m.owner,m.source)
   WHERE m.owner=$1 AND m.fact_type='decision' AND m.invalidated_at IS NULL
  )
- ), timeline AS(
+ ), timeline AS MATERIALIZED (
  `+timelineFields+`,s.connection,
  coalesce(m.fact_at,CASE WHEN s.kind IN('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL THEN NULL ELSE s.occurred_at END) AS recorded_at,
  CASE WHEN s.kind='local_file' THEN nullif(s.metadata->>'FilePath','') END AS file_path,

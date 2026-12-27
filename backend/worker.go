@@ -270,11 +270,12 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 	if err = lockOwner(ctx, tx, j.owner); err != nil {
 		return err
 	}
-	var allowed, busy bool
+	var allowed, busy, firstSync bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id=$1 AND lease_token=$2 AND active AND lease_until>now()) AND EXISTS
  (SELECT 1 FROM connections WHERE owner=$3 AND id=$4 AND status='connected'),
  EXISTS (SELECT 1 FROM runs r JOIN sources s ON (s.owner,s.id)=(r.owner,r.source)
-         WHERE r.owner=$3 AND s.connection=$4 AND r.state='executing')`, j.id, j.lease, j.owner, j.target).Scan(&allowed, &busy)
+         WHERE r.owner=$3 AND s.connection=$4 AND r.state='executing'),
+ coalesce((SELECT last_sync IS NULL FROM connections WHERE owner=$3 AND id=$4),false)`, j.id, j.lease, j.owner, j.target).Scan(&allowed, &busy, &firstSync)
 	if err != nil || !allowed {
 		return err
 	}
@@ -323,7 +324,7 @@ func (a *app) syncConnection(ctx context.Context, j job) error {
 	if err = updateWorkflowSyncReceipts(ctx, tx, c, raw); err != nil {
 		return err
 	}
-	if p.EmbeddingModel != "" {
+	if p.EmbeddingModel != "" && (len(b.Sources) > 0 || len(b.Reset) > 0 || firstSync) {
 		if err = enqueueConnectionEmbedJobTx(ctx, tx, j.owner, j.target); err != nil {
 			return err
 		}

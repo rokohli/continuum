@@ -63,12 +63,43 @@ type homeFlightGate struct {
 	flights map[string]*homeRequestFlight
 }
 
+type embedStatusKey struct {
+	owner, model string
+	dim          int
+}
+
+type embedStatusEntry struct {
+	revision            int64
+	totalEmbeddable     int
+	matched             int
+	mismatchedSameModel int
+	otherModelMismatch  bool
+	rebuilding          bool
+}
+
+type embedStatusCache struct {
+	mu      sync.RWMutex
+	entries map[embedStatusKey]embedStatusEntry
+}
+
+var embedStatusInitMu sync.Mutex
+
+func (a *app) embedStatusStore() *embedStatusCache {
+	embedStatusInitMu.Lock()
+	defer embedStatusInitMu.Unlock()
+	if a.embedStatus == nil {
+		a.embedStatus = &embedStatusCache{entries: map[embedStatusKey]embedStatusEntry{}}
+	}
+	return a.embedStatus
+}
+
 type app struct {
 	db                *pgxpool.Pool
 	key               cipher.AEAD
 	origin, apiOrigin string
 	client            *http.Client
 	homeFlights       *homeFlightGate
+	embedStatus       *embedStatusCache
 }
 
 func env(key, fallback string) string {
