@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -210,14 +212,7 @@ func discover(s source, zone string) *candidate {
 	return c
 }
 
-func truncate(s string, n int) string {
-	clean := strings.ReplaceAll(strings.ToValidUTF8(s, "�"), "\x00", "")
-	r := []rune(clean)
-	if len(r) > n {
-		return string(r[:n])
-	}
-	return clean
-}
+func truncate(s string, n int) string { return core.Truncate(s, n) }
 
 func ingest(ctx context.Context, tx pgx.Tx, owner, connection, provider, zone string, s source) error {
 	if s.ID == "" {

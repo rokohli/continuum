@@ -4,10 +4,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
 	"embed"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"continuum/internal/core"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -71,12 +70,7 @@ type app struct {
 	homeFlights       *homeFlightGate
 }
 
-func env(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return fallback
-}
+func env(key, fallback string) string { return core.Env(key, fallback) }
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -163,25 +157,14 @@ func migrate(ctx context.Context, db *pgxpool.Pool) error {
 	return tx.Commit(ctx)
 }
 
-func randomToken() string { return base64.RawURLEncoding.EncodeToString(randBytes(32)) }
-func randBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return b
-}
-func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+func randomToken() string { return core.RandomToken() }
+func randBytes(n int) []byte { return core.RandBytes(n) }
+func digest(b []byte) string { return core.Digest(b) }
 func (a *app) seal(value []byte, binding string) []byte {
-	nonce := randBytes(a.key.NonceSize())
-	return a.key.Seal(nonce, nonce, value, []byte(binding))
+	return core.Seal(a.key, value, binding)
 }
 func (a *app) unseal(value []byte, binding string) ([]byte, error) {
-	n := a.key.NonceSize()
-	if len(value) < n {
-		return nil, errors.New("missing credential")
-	}
-	return a.key.Open(nil, value[:n], value[n:], []byte(binding))
+	return core.Unseal(a.key, value, binding)
 }
 func encode(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

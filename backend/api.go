@@ -9,17 +9,17 @@ import (
 	"net/http"
 	"net/mail"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
-	"golang.org/x/crypto/argon2"
 )
 
-var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+var uuidRE = core.UUIDRE
 
 func (a *app) routes() http.Handler {
 	router := http.NewServeMux()
@@ -193,7 +193,7 @@ func (a *app) protected(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func passwordHash(password string, salt []byte) []byte {
-	return argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	return core.PasswordHash(password, salt)
 }
 func (a *app) cookie(w http.ResponseWriter, token string, age int) {
 	http.SetCookie(w, &http.Cookie{Name: "continuum_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: strings.HasPrefix(a.origin, "https://"), MaxAge: age})
@@ -345,13 +345,7 @@ func validTask(input taskInput) bool {
 func validKind(k string) bool {
 	return strings.Contains("|general|communication|scheduling|coding|review|triage|", "|"+k+"|") && k != "" && !strings.Contains(k, "|")
 }
-func validStatus(s string) bool {
-	switch s {
-	case "suggested", "open", "waiting", "in_progress", "awaiting_review", "blocked", "completed", "dismissed":
-		return true
-	}
-	return false
-}
+func validStatus(s string) bool { return core.ValidTaskStatus(s) }
 
 func (a *app) createTask(w http.ResponseWriter, r *http.Request) {
 	var p taskInput

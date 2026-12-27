@@ -100,7 +100,7 @@ func TestProjectReviewPlansAndVerifiesChecklistAndCalendar(t *testing.T) {
 	f.user.call("PATCH", "settings", settingsInput, 200, nil)
 	saved = settings{}
 	f.user.call("GET", "settings", nil, 200, &saved)
-	defaultStart, defaultEnd, ok := saved.WeekdayHours.clocks()
+	defaultStart, defaultEnd, ok := saved.WeekdayHours.Clocks()
 	if saved.WeekdayHours != nil || saved.Timezone != "America/Chicago" || saved.Model != "fixture" || !ok ||
 		defaultStart.Format("15:04") != "09:00" || defaultEnd.Format("15:04") != "17:00" {
 		t.Fatalf("reset must remove the custom window and preserve workspace settings: %+v", saved)

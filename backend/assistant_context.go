@@ -125,7 +125,7 @@ func (a *app) projectRecap(ctx context.Context, owner, name string) (assistantRe
 		}
 		item.Title = title
 		if title == "" {
-			item.Title = toolRegistry[tool].description
+			item.Title = toolRegistry[tool].Description
 		}
 		if tool == "file.edit" && title != "" {
 			item.Title = "Updated " + title

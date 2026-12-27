@@ -276,7 +276,7 @@ func (a *app) decideWorkflow(w http.ResponseWriter, r *http.Request) {
 			}
 			next := "queued"
 			if decision == "reconcile" {
-				switch toolRegistry[tool].provider {
+				switch toolRegistry[tool].Provider {
 				case "gmail", "calendar", "github":
 					allowed, err := a.providerRecoveryAllowed(ctx, tx, owner, target, tool)
 					if err != nil {

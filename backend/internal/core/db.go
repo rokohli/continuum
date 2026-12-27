@@ -1,0 +1,99 @@
+package core
+
+import (
+	"context"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// UUIDRE matches canonical 36-character UUID strings.
+var UUIDRE = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+
+// RepoRE matches owner/repository GitHub slugs.
+var RepoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// ActiveRelationship is the canonical SQL predicate filtering out excluded entity links.
+const ActiveRelationship = `x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(
+ SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
+ AND excluded.relationship='excluded'))`
+
+// Env returns the named environment variable if non-empty, otherwise fallback.
+func Env(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+// LockOwner acquires a row-level FOR UPDATE lock on the owner's user row.
+func LockOwner(ctx context.Context, tx pgx.Tx, owner string) error {
+	var id string
+	return tx.QueryRow(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", owner).Scan(&id)
+}
+
+// Truncate normalizes invalid UTF-8, strips null bytes, and caps at n runes.
+func Truncate(s string, n int) string {
+	clean := strings.ReplaceAll(strings.ToValidUTF8(s, "\ufffd"), "\x00", "")
+	r := []rune(clean)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return clean
+}
+
+// ValidRepo reports whether name is a valid owner/name repository slug.
+func ValidRepo(name string) bool {
+	if len(name) > 220 || !RepoRE.MatchString(name) {
+		return false
+	}
+	for _, p := range strings.Split(name, "/") {
+		if p == "." || p == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidTaskStatus reports whether s is a supported task status.
+func ValidTaskStatus(s string) bool {
+	switch s {
+	case "suggested", "open", "waiting", "in_progress", "awaiting_review", "blocked", "completed", "dismissed":
+		return true
+	}
+	return false
+}
+
+// IsCodingProvider reports whether name is one of the concrete coding runner providers.
+func IsCodingProvider(name string) bool {
+	return name == "codex" || name == "claude" || name == "grok" || name == "antigravity"
+}
+
+// IsComputerUseTool identifies browser, desktop, and computer-use tools so
+// existing ask/local/full tiers never implicitly authorize them.
+func IsComputerUseTool(tool string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tool))
+	return strings.HasPrefix(lower, "browser.") ||
+		strings.HasPrefix(lower, "desktop.") ||
+		strings.HasPrefix(lower, "computer.")
+}
+
+// WeekdayHours defines a daily HH:MM–HH:MM scheduling window.
+type WeekdayHours struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+// Clocks parses and validates the Start and End HH:MM bounds.
+func (p *WeekdayHours) Clocks() (time.Time, time.Time, bool) {
+	if p == nil {
+		p = &WeekdayHours{Start: "09:00", End: "17:00"}
+	}
+	const layout = "15:04"
+	start, startErr := time.Parse(layout, p.Start)
+	end, endErr := time.Parse(layout, p.End)
+	return start, end, startErr == nil && endErr == nil && start.Format(layout) == p.Start && end.Format(layout) == p.End && start.Before(end)
+}

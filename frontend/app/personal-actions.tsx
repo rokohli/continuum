@@ -8,8 +8,9 @@ import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
 import { invalidateWorkflows } from "./query-keys";
+import { generatedWorkflowTools } from "./tool-specs.generated";
 
-const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.update", "calendar.delete", "email.draft", "github.issue", "github.issue.update"];
+const workflowTools = generatedWorkflowTools;
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
 type Step = Run & {workflow_step:number; workflow_retries:number; depends_on?:number[]|null; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
 type Workflow = {

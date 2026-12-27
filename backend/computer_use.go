@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -179,12 +181,7 @@ func defaultComputerUsePolicy() computerUsePolicy {
 
 // isComputerUseTool identifies browser, desktop, and computer-use tools so
 // existing ask/local/full tiers never implicitly authorize them.
-func isComputerUseTool(tool string) bool {
-	lower := strings.ToLower(strings.TrimSpace(tool))
-	return strings.HasPrefix(lower, "browser.") ||
-		strings.HasPrefix(lower, "desktop.") ||
-		strings.HasPrefix(lower, "computer.")
-}
+func isComputerUseTool(tool string) bool { return core.IsComputerUseTool(tool) }
 
 func redactComputerUseText(raw string) string {
 	return redactDiagnosticsText(raw)

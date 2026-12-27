@@ -7,67 +7,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net/http"
 	"net/mail"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
+
+	"continuum/internal/core"
+	"continuum/internal/tools"
 
 	"github.com/jackc/pgx/v5"
 )
 
-type settingsAction struct {
-	Timezone          string        `json:"timezone,omitempty"`
-	WeekdayHours      *weekdayHours `json:"weekdayHours,omitempty"`
-	ResetWeekdayHours bool          `json:"resetWeekdayHours,omitempty"`
-	SyncMinutes       int           `json:"syncMinutes,omitempty"`
-	RetentionDays     int           `json:"retentionDays,omitempty"`
-	CodingMinutes     int           `json:"codingMinutes,omitempty"`
-	CodingProvider    string        `json:"codingProvider,omitempty"`
-}
+type settingsAction = tools.SettingsAction
 
-type action struct {
-	Status         string          `json:"status,omitempty"`
-	To             string          `json:"to,omitempty"`
-	Subject        string          `json:"subject,omitempty"`
-	Body           string          `json:"body,omitempty"`
-	Title          string          `json:"title,omitempty"`
-	Repository     string          `json:"repository,omitempty"`
-	Number         string          `json:"number,omitempty"`
-	Thread         string          `json:"thread,omitempty"`
-	ReplyTo        string          `json:"replyTo,omitempty"`
-	Calendar       string          `json:"calendar,omitempty"`
-	EventID        string          `json:"eventId,omitempty"`
-	Start          string          `json:"start,omitempty"`
-	End            string          `json:"end,omitempty"`
-	Timezone       string          `json:"timezone,omitempty"`
-	Attendees      []string        `json:"attendees,omitempty"`
-	Agent          string          `json:"agent,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	WireModel      string          `json:"wireModel,omitempty"`
-	FallbackAgent  string          `json:"fallbackAgent,omitempty"`
-	FallbackModel  string          `json:"fallbackModel,omitempty"`
-	ProjectContext string          `json:"projectContext,omitempty"`
-	Intent         string          `json:"intent,omitempty"`
-	Prompt         string          `json:"prompt,omitempty"`
-	Base           string          `json:"base,omitempty"`
-	Minutes        int             `json:"minutes,omitempty"`
-	Expected       string          `json:"expected,omitempty"`
-	SourceRunID    string          `json:"sourceRunId,omitempty"`
-	ArtifactDigest string          `json:"artifactDigest,omitempty"`
-	ArtifactBytes  int             `json:"artifactBytes,omitempty"`
-	ArtifactFiles  []string        `json:"artifactFiles,omitempty"`
-	File           *fileAction     `json:"file,omitempty"`
-	Settings       *settingsAction `json:"settings,omitempty"`
-
-	RepositoryID      int64 `json:"repositoryId,omitempty"`
-	RepositoryOwnerID int64 `json:"repositoryOwnerId,omitempty"`
-}
+type action = tools.Action
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
 	Payload                                             action
@@ -75,177 +31,27 @@ type runRecord struct {
 	Workflow, ReviewedAccount                           string
 	CheckCodingReceipt, Automatic                       bool
 }
-type toolSpec struct{ provider, scope, description string }
 
-var toolRegistry = map[string]toolSpec{
-	"task.update":     {"", "", "Update one local task"},
-	"settings.update": {"", "", "Update safe Continuum preferences"},
-	"email.draft":     {"gmail", gmailCompose, "Save one draft in Gmail"},
-	"email.send":      {"gmail", gmailSend, "Send one email"},
-	"calendar.create":     {"calendar", calendarWrite, "Create one event and notify listed attendees"},
-	"calendar.update":     {"calendar", calendarWrite, "Reschedule or update one Calendar event"},
-	"calendar.delete":     {"calendar", calendarWrite, "Delete one Calendar event"},
-	"github.issue":        {"github", "", "Create one GitHub issue"},
-	"github.issue.update": {"github", "", "Update or close one GitHub issue"},
-	"github.comment":      {"github", "", "Post one GitHub comment"},
-	"coding.run":          {"", "", "Delegate a technical task to the selected coding agent"},
-	"coding.apply":        {"", "", "Apply a verified coding patch to the approved target repository"},
-	"file.create":         {"files", "", "Create a text document"},
-	"file.edit":       {"files", "", "Apply reviewed text edits"},
-	"file.replace":    {"files", "", "Replace a text document"},
-	"file.rename":     {"files", "", "Rename a text document"},
-	"file.move":       {"files", "", "Move a text document"},
-	"file.mkdir":      {"files", "", "Create a directory"},
-	"file.restore":    {"files", "", "Restore a previous document version"},
-}
-var issueNumber = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
-var messageID = regexp.MustCompile(`^<[a-zA-Z0-9._%+=/-]+@[a-zA-Z0-9.-]+>$`)
-var shaRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
-var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
-var memorySourceURLRE = regexp.MustCompile(`^/\?view=memory&(?:source|conversation)=[0-9a-f-]{36}$`)
-var markdownLinkTargetRE = regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
-var unsafeURISchemeRE = regexp.MustCompile(`(?i)(?:^|[\s(<"'])((?:javascript|vbscript|data|blob|file|about|chrome|view-source)\s*:)`)
+var toolRegistry = tools.Registry
+var issueNumber = tools.IssueNumberRE
+var messageID = tools.MessageIDRE
+var shaRE = tools.SHARE
+var sha256RE = tools.SHA256RE
 
-var allowedExternalLinkHosts = map[string]bool{
-	"github.com":          true,
-	"mail.google.com":     true,
-	"www.google.com":      true,
-	"calendar.google.com": true,
-}
-
-var dangerousRefSchemes = map[string]bool{
-	"javascript": true, "vbscript": true, "data": true, "file": true, "blob": true,
-	"about": true, "chrome": true, "view-source": true, "jar": true, "php": true,
-	"phar": true, "ftp": true, "ldap": true, "ldaps": true, "smb": true,
-	"ssh": true, "telnet": true, "gopher": true, "ms-msdt": true, "intent": true,
-}
-
-var allowedRefPrefixes = map[string]bool{
-	"commit": true, "run": true, "base": true, "model": true, "artifact": true,
-	"issue": true, "pr": true, "pull": true, "branch": true, "tag": true,
-	"task": true, "source": true, "workflow": true, "tests_provenance": true, "sha256": true,
-}
-
-func isBidiControl(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
-}
-
+func isBidiControl(r rune) bool { return core.IsBidiControl(r) }
 func isUnsafeControlRune(r rune, allowNewlineTab bool) bool {
-	if isBidiControl(r) {
-		return true
-	}
-	if allowNewlineTab && (r == '\n' || r == '\r' || r == '\t') {
-		return false
-	}
-	return unicode.IsControl(r)
+	return core.IsUnsafeControlRune(r, allowNewlineTab)
 }
-
 func hasControlOrBidi(allowNewlineTab bool, values ...string) bool {
-	for _, v := range values {
-		if strings.ContainsFunc(v, func(r rune) bool { return isUnsafeControlRune(r, allowNewlineTab) }) {
-			return true
-		}
-	}
-	return false
+	return core.HasControlOrBidi(allowNewlineTab, values...)
 }
-
 func sanitizeUntrustedText(s string, allowNewlineTab bool) string {
-	if !hasControlOrBidi(allowNewlineTab, s) {
-		return s
-	}
-	return strings.Map(func(r rune) rune {
-		if isUnsafeControlRune(r, allowNewlineTab) {
-			return -1
-		}
-		return r
-	}, s)
+	return core.SanitizeUntrustedText(s, allowNewlineTab)
 }
-
-// sanitizeDisplayURL restricts clickable external URLs to known provider HTTPS origins and internal Memory routes.
-func sanitizeDisplayURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 2048 || hasControlOrBidi(false, trimmed) {
-		return ""
-	}
-	if memorySourceURLRE.MatchString(trimmed) {
-		return trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if !allowedExternalLinkHosts[host] {
-		return ""
-	}
-	return u.String()
-}
-
-func containsUnsafeURI(text string) bool {
-	if unsafeURISchemeRE.MatchString(text) {
-		return true
-	}
-	for _, match := range markdownLinkTargetRE.FindAllStringSubmatch(text, -1) {
-		target := strings.Map(func(r rune) rune {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, match[1])
-		lower := strings.ToLower(target)
-		if prefix, _, ok := strings.Cut(lower, ":"); ok && dangerousRefSchemes[prefix] {
-			return true
-		}
-	}
-	return false
-}
-
-func validArtifactPath(item string) bool {
-	if item == "" || item == "." || len(item) > 512 || hasControlOrBidi(false, item) {
-		return false
-	}
-	if strings.HasPrefix(item, "~") || strings.ContainsAny(item, `\:`) || !fs.ValidPath(item) {
-		return false
-	}
-	return true
-}
-
-func validAgentRef(item string) bool {
-	if item == "" || len(item) > 512 || hasControlOrBidi(false, item) {
-		return false
-	}
-	if strings.HasPrefix(item, "/") || strings.HasPrefix(item, "~") || strings.ContainsRune(item, '\\') {
-		return false
-	}
-	if strings.Contains(item, "://") {
-		u, err := url.Parse(item)
-		if err != nil || u.User != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
-			return false
-		}
-		return true
-	}
-	for _, seg := range strings.Split(item, "/") {
-		if seg == ".." {
-			return false
-		}
-	}
-	if prefix, rest, ok := strings.Cut(item, ":"); ok {
-		normalized := strings.ToLower(strings.Map(func(r rune) rune {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, prefix))
-		if dangerousRefSchemes[normalized] || strings.TrimSpace(rest) == "" {
-			return false
-		}
-		if allowedRefPrefixes[normalized] {
-			return !strings.Contains(rest, "..")
-		}
-		return validArtifactPath(prefix)
-	}
-	return true
-}
+func sanitizeDisplayURL(raw string) string { return core.SanitizeDisplayURL(raw) }
+func containsUnsafeURI(text string) bool   { return core.ContainsUnsafeURI(text) }
+func validArtifactPath(item string) bool   { return core.ValidArtifactPath(item) }
+func validAgentRef(item string) bool       { return core.ValidAgentRef(item) }
 
 func (a *app) auditSecurityFailure(ctx context.Context, owner, event string) {
 	if a == nil || a.db == nil || !uuidRE.MatchString(owner) {
@@ -258,127 +64,10 @@ func (a *app) auditSecurityFailure(ctx context.Context, owner, event string) {
 	_, _ = a.db.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, clean)
 }
 
-func safeMailbox(addr string) bool {
-	parsed, err := mail.ParseAddress(addr)
-	return err == nil && len(addr) <= 254 && parsed.Address == addr && !strings.ContainsAny(addr, "\r\n\x00")
-}
-func calendarTimesUsable(p action) bool {
-	start, err := time.Parse(time.RFC3339, p.Start)
-	if err != nil || !start.After(time.Now()) {
-		return false
-	}
-	end, err := time.Parse(time.RFC3339, p.End)
-	if err != nil || !end.After(start) || end.Sub(start) > 24*time.Hour {
-		return false
-	}
-	loc, err := time.LoadLocation(p.Timezone)
-	if err != nil || loc == time.Local {
-		return false
-	}
-	_, startOffset := start.Zone()
-	_, expectedStart := start.In(loc).Zone()
-	_, endOffset := end.Zone()
-	_, expectedEnd := end.In(loc).Zone()
-	return startOffset == expectedStart && endOffset == expectedEnd
-}
-
-func validateCalendarFields(p action, requireFutureStart bool) bool {
-	start, e1 := time.Parse(time.RFC3339, p.Start)
-	end, e2 := time.Parse(time.RFC3339, p.End)
-	loc, e3 := time.LoadLocation(p.Timezone)
-	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour ||
-		(requireFutureStart && !start.After(time.Now())) || (!requireFutureStart && !end.After(time.Now())) ||
-		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 || hasControlOrBidi(false, p.Title, p.Calendar) {
-		return false
-	}
-	_, startOffset := start.Zone()
-	_, expectedStart := start.In(loc).Zone()
-	_, endOffset := end.Zone()
-	_, expectedEnd := end.In(loc).Zone()
-	if startOffset != expectedStart || endOffset != expectedEnd {
-		return false
-	}
-	for _, email := range p.Attendees {
-		if !safeMailbox(email) {
-			return false
-		}
-	}
-	return true
-}
-
-func validateAction(tool string, p action) bool {
-	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 ||
-		hasControlOrBidi(false, p.Title, p.Subject, p.To, p.Repository, p.Calendar, p.EventID, p.Thread) ||
-		hasControlOrBidi(true, p.Body, p.Prompt) {
-		return false
-	}
-	for _, af := range p.ArtifactFiles {
-		if !validArtifactPath(af) {
-			return false
-		}
-	}
-	switch tool {
-	case "task.update":
-		return validStatus(p.Status) && p.Status != "suggested" && len(strings.TrimSpace(p.Body)) > 0
-	case "email.draft", "email.send":
-		return safeMailbox(p.To) && strings.TrimSpace(p.Subject) != "" && strings.TrimSpace(p.Body) != "" && (p.ReplyTo == "" || messageID.MatchString(p.ReplyTo)) && len(p.Thread) <= 100
-	case "github.issue":
-		return validRepo(p.Repository) && p.Title != "" && p.Body != ""
-	case "github.issue.update":
-		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) &&
-			(p.Status == "" || p.Status == "open" || p.Status == "closed") &&
-			(p.Status != "" || strings.TrimSpace(p.Title) != "" || strings.TrimSpace(p.Body) != "")
-	case "github.comment":
-		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) && p.Body != ""
-	case "calendar.create":
-		return validateCalendarFields(p, true)
-	case "calendar.update":
-		return len(p.Calendar) > 0 && len(p.EventID) > 0 && len(p.EventID) <= 240 &&
-			!strings.ContainsAny(p.EventID, "/?# \t\r\n\x00") && validateCalendarFields(p, false)
-	case "calendar.delete":
-		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
-	case "coding.run":
-		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.SourceRunID == "" || uuidRE.MatchString(p.SourceRunID)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
-	case "coding.apply":
-		return validRepo(p.Repository) && uuidRE.MatchString(p.SourceRunID) && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
-	case "settings.update":
-		s := p.Settings
-		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {
-			return false
-		}
-		if s.ResetWeekdayHours && s.WeekdayHours != nil {
-			return false
-		}
-		if s.Timezone != "" {
-			loc, err := time.LoadLocation(s.Timezone)
-			if err != nil || loc == time.Local || s.Timezone == "Local" {
-				return false
-			}
-		}
-		if s.WeekdayHours != nil {
-			if _, _, ok := s.WeekdayHours.clocks(); !ok {
-				return false
-			}
-		}
-		if s.SyncMinutes != 0 && (s.SyncMinutes < 5 || s.SyncMinutes > 1440) {
-			return false
-		}
-		if s.RetentionDays != 0 && (s.RetentionDays < 7 || s.RetentionDays > 3650) {
-			return false
-		}
-		if s.CodingMinutes != 0 && (s.CodingMinutes < 1 || s.CodingMinutes > 30) {
-			return false
-		}
-		if s.CodingProvider != "" && !(codingProvider(s.CodingProvider) || s.CodingProvider == "auto") {
-			return false
-		}
-		return true
-	}
-	return false
-}
-func codingProvider(name string) bool {
-	return name == "codex" || name == "claude" || name == "grok" || name == "antigravity"
-}
+func safeMailbox(addr string) bool             { return tools.SafeMailbox(addr) }
+func calendarTimesUsable(p action) bool        { return tools.CalendarTimesUsable(p) }
+func validateAction(tool string, p action) bool { return tools.ValidateAction(tool, p) }
+func codingProvider(name string) bool          { return core.IsCodingProvider(name) }
 
 type runInput struct {
 	Task, Tool, Connection, ParentRun, SourceHash string
@@ -505,14 +194,14 @@ func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunR
 	var c connection
 	if origin == "demo" {
 		c, err = a.loadConnection(ctx, owner, id)
-	} else if spec.provider != "" {
+	} else if spec.Provider != "" {
 		if req.Connection != "" {
 			if !uuidRE.MatchString(req.Connection) {
 				return planRunResult{}, svcFail(400, "Invalid connection")
 			}
 			id = req.Connection
 		} else {
-			err = a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2 AND status='connected'`, owner, spec.provider).Scan(&id)
+			err = a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2 AND status='connected'`, owner, spec.Provider).Scan(&id)
 		}
 		if err == nil {
 			c, err = a.loadConnection(ctx, owner, id)
@@ -524,7 +213,7 @@ func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunR
 	if err != nil {
 		return planRunResult{}, svcInternal(err)
 	}
-	if c.ID != "" && (c.Status != "connected" || (c.Provider != "demo" && c.Provider != spec.provider)) {
+	if c.ID != "" && (c.Status != "connected" || (c.Provider != "demo" && c.Provider != spec.Provider)) {
 		return planRunResult{}, svcFail(409, "Connection unavailable")
 	}
 	if req.ParentRun != "" {
@@ -570,7 +259,7 @@ func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunR
 				Payload:     p,
 				Connection:  c.ID,
 				SourceHash:  sourceHash,
-				Description: spec.description,
+				Description: spec.Description,
 				Demo:        c.Provider == "demo",
 			},
 		}, nil
@@ -607,7 +296,7 @@ func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunR
 			return planRunResult{}, svcFail(400, "Thread evidence does not match the action")
 		}
 	}
-	if c.Provider != "demo" && spec.scope != "" && !hasScope(c.Scopes, spec.scope) {
+	if c.Provider != "demo" && spec.Scope != "" && !hasScope(c.Scopes, spec.Scope) {
 		return planRunResult{}, svcFail(409, "Authorize write access on the Connections page first")
 	}
 	if tool == "calendar.delete" {
@@ -711,7 +400,7 @@ func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunR
 		return planRunResult{}, svcFail(409, "Source evidence or the connected account changed")
 	}
 	if err == nil {
-		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.description})
+		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.Description})
 	}
 	autoApproved := false
 	runState := "approval"
@@ -1396,7 +1085,7 @@ func (a *app) nextWeekdayCalendarSlot(ctx context.Context, c connection, p actio
 	if !selectedCalendar(c, p.Calendar) {
 		return p, errors.New("Select the calendar in Connections first")
 	}
-	opening, closing, ok := hours.clocks()
+	opening, closing, ok := hours.Clocks()
 	if !ok || duration > closing.Sub(opening) {
 		return p, errors.New("Choose a duration that fits your weekday hours or pick a time manually")
 	}
@@ -1707,7 +1396,7 @@ func (a *app) providerRecoveryAllowed(ctx context.Context, tx pgx.Tx, owner, id,
 	if c.Provider != "github" {
 		return providerRunAllowed(tool, c, payload), nil
 	}
-	if toolRegistry[tool].provider != c.Provider || !githubRecoveryCandidate(c, payload) {
+	if toolRegistry[tool].Provider != c.Provider || !githubRecoveryCandidate(c, payload) {
 		return false, nil
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1728,8 +1417,8 @@ func reserveRunRecovery(ctx context.Context, tx pgx.Tx, owner, id string) (bool,
 
 func providerRunAllowed(tool string, c connection, p action) bool {
 	cfg, ok := toolRegistry[tool]
-	return ok && c.Provider == cfg.provider && c.Status == "connected" &&
-		(cfg.scope == "" || hasScope(c.Scopes, cfg.scope)) &&
+	return ok && c.Provider == cfg.Provider && c.Status == "connected" &&
+		(cfg.Scope == "" || hasScope(c.Scopes, cfg.Scope)) &&
 		(c.Provider != "calendar" || selectedCalendar(c, p.Calendar)) &&
 		(c.Provider != "github" || containsFold(c.Config.Selected, p.Repository))
 }

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"continuum/internal/core"
 )
 
 func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
@@ -19,9 +21,7 @@ func (a *app) importProjects(w http.ResponseWriter, r *http.Request) {
 const relatedSources = `SELECT DISTINCT s.* FROM source_entities x JOIN sources s ON (x.owner,x.source)=(s.owner,s.id)
  WHERE x.owner=$1 AND x.entity=$2 AND NOT s.suppressed AND ` + activeRelationship
 
-const activeRelationship = `x.relationship<>'excluded' AND (x.relationship='confirmed' OR NOT EXISTS(
- SELECT 1 FROM source_entities excluded WHERE (excluded.owner,excluded.source,excluded.entity)=(x.owner,x.source,x.entity)
- AND excluded.relationship='excluded'))`
+const activeRelationship = core.ActiveRelationship
 
 const relatedEntityRows = `SELECT DISTINCT ON (e.id) e.id,e.name,e.kind,x.relationship,s.id AS source,s.title AS source_title,
  CASE WHEN s.kind NOT IN('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END AS occurred_at

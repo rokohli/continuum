@@ -8,6 +8,7 @@ import { Modal } from "../components/modal";
 import { Button, Input, Textarea } from "../components/ui";
 import { ApiError, api, date, kinds, pretty, runState, safeLink, statuses, tools, type Action, type AssistantThread, type Connection, type Run, type Settings, type Source, type Summary, type Task, type TaskDetail, type View } from "./api";
 import { invalidateConnections, invalidateDemo, invalidateSettings, invalidateTasks } from "./query-keys";
+import { generatedActionFields } from "./tool-specs.generated";
 
 import { AdvancedMonitoring, BriefingGroups, MonitoringSummary, ProactiveSettings, useBriefing, useMonitoringSettings, type BriefingPlan, type MonitoringProvider } from "./proactive";
 import { ActionInbox, Assistant, type Turn } from "./assistant";
@@ -597,19 +598,7 @@ function Sources({sources,numbered=false,inspect}:{sources:Source[];numbered?:bo
     <small>{s.provider&&providerNames[s.provider]+" · "}{date(s.occurred_at,true)}</small></li>)}</ul>;
 }
 type Preview={tool:string;payload:Action;connection:string;sourceHash:string;description:string;demo:boolean};
-const actionFields:Record<string,[keyof Action,string,boolean?][]> = {
-  "task.update":[["status","New status"],["body","Reason",true]],
-  "email.draft":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
-  "email.send":[["to","Recipient"],["subject","Subject"],["body","Message",true]],
-  "calendar.create":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
-  "calendar.update":[["title","Event title"],["calendar","Calendar ID"],["eventId","Event ID"],["start","Starts (RFC3339 with offset)"],["end","Ends (RFC3339 with offset)"],["timezone","Time zone"],["attendees","Attendee emails, separated by commas"],["body","Description",true]],
-  "calendar.delete":[["title","Event title"],["calendar","Calendar ID"],["start","Starts (RFC3339 with offset)"],["eventId","Event ID"]],
-  "github.issue":[["repository","Repository (owner/name)"],["title","Issue title"],["body","Description",true]],
-  "github.issue.update":[["repository","Repository (owner/name)"],["number","Issue number"],["status","State (open or closed)"],["title","Issue title"],["body","Description",true]],
-  "github.comment":[["repository","Repository (owner/name)"],["number","Issue or PR number"],["body","Comment",true]],
-  "coding.run":[["repository","Repository (owner/name)"],["agent","Provider"],["intent","Work type"],["base","Base commit (defaults to the runner’s registered commit)"],["prompt","Task instructions",true]],
-  "coding.apply":[["title","Title"],["repository","Repository (owner/name)"],["base","Base commit"],["sourceRunId","Source coding run"],["artifactDigest","Patch SHA-256 digest"]],
-};
+const actionFields:Record<string,[keyof Action,string,boolean?][]> = generatedActionFields;
 function DraftSheet({task,tool,parentRun,openConnections,close,created}:{task?:string;tool?:string;parentRun?:string;openConnections:()=>void;close:()=>void;created:(id:string)=>void}){
   const [selected,setSelected]=useState(tool??"email.draft"),[error,setError]=useState(""),[busy,setBusy]=useState(false);
   const auto=!!task&&!tool;

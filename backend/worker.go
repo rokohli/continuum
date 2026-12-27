@@ -521,7 +521,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return a.finishRun(ctx, j, r, "verified", effect{ref: "demo-" + r.ID, result: map[string]any{"verification": "Verified the synthetic receipt locally", "simulation": true}})
 	}
 	providerAllowed := providerRunAllowed(r.Tool, c, r.Payload)
-	githubAction := c.Provider == "github" && toolRegistry[r.Tool].provider == "github"
+	githubAction := c.Provider == "github" && toolRegistry[r.Tool].Provider == "github"
 	if githubAction && recovering {
 		providerAllowed = r.ReviewedAccount != "" && githubRecoveryCandidate(c, r.Payload)
 	}

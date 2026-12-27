@@ -20,6 +20,8 @@ import (
 	"time"
 	"unicode"
 
+	"continuum/internal/tools"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -969,9 +971,9 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 	}
 	stepTools, runs := map[string]string{}, map[string]string{}
 	for name, spec := range toolRegistry {
-		description := spec.description
-		if _, connected := connections[spec.provider]; spec.provider != "" && !connected {
-			description += " (requires connecting " + spec.provider + ")"
+		description := spec.Description
+		if _, connected := connections[spec.Provider]; spec.Provider != "" && !connected {
+			description += " (requires connecting " + spec.Provider + ")"
 		}
 		switch {
 		case workflowAllowed(name) && name != "file.restore":
@@ -1078,13 +1080,7 @@ func (a *app) homeCapabilities(ctx context.Context, owner string) (map[string]an
 	}, nil
 }
 
-func homeStandalone(tool string) bool {
-	switch tool {
-	case "task.update", "settings.update", "email.send", "github.comment", "coding.run":
-		return true
-	}
-	return false
-}
+func homeStandalone(tool string) bool { return tools.HomeStandalone(tool) }
 
 func normalizeHomeFilePath(p string) string {
 	p = strings.TrimSpace(p)
@@ -1401,7 +1397,7 @@ func (a *app) homeUse(ctx context.Context, owner string, cfg settings, in homeIn
 				result.Answer = "Coding reports are ready for review. Suggested changes require a separate review before they can be applied."
 			}
 			for i, step := range workflow.Steps {
-				item := assistantItem{Title: toolRegistry[step.Tool].description, Detail: step.State}
+				item := assistantItem{Title: toolRegistry[step.Tool].Description, Detail: step.State}
 				if step.Tool == "coding.run" {
 					item.Title = "Step " + strconv.Itoa(i+1) + " · " + step.Payload.Repository
 					switch {
@@ -1439,7 +1435,7 @@ func (a *app) homeUse(ctx context.Context, owner string, cfg settings, in homeIn
 				detail = sanitizeUntrustedText(runView.Outcome.Error, true)
 			}
 			result.Items = append(result.Items, assistantItem{
-				Title:  toolRegistry[runView.Tool].description,
+				Title:  toolRegistry[runView.Tool].Description,
 				Detail: detail,
 				URL:    sanitizeDisplayURL(runView.Outcome.URL),
 			})
@@ -2247,163 +2243,7 @@ func homePreparedReply(result preparedRecordResult, svcErr *serviceError, run bo
 
 var homeResponseSchema = homeSchema()
 
-func homeSchema() map[string]any {
-	text := map[string]any{"type": "string"}
-	number := map[string]any{"type": "integer"}
-	boolean := map[string]any{"type": "boolean"}
-	object := func(properties map[string]any, required ...string) map[string]any {
-		// The decoder sees the capability and action names before their arguments.
-		var ordered bytes.Buffer
-		ordered.WriteByte('{')
-		first := true
-		keys := slices.Sorted(maps.Keys(properties))
-		keys = slices.DeleteFunc(keys, func(key string) bool { return key == "use" || key == "tool" })
-		for _, key := range append([]string{"use", "tool"}, keys...) {
-			value, ok := properties[key]
-			if !ok {
-				continue
-			}
-			if !first {
-				ordered.WriteByte(',')
-			}
-			first = false
-			name, _ := json.Marshal(key)
-			raw, _ := json.Marshal(value)
-			ordered.Write(name)
-			ordered.WriteByte(':')
-			ordered.Write(raw)
-		}
-		ordered.WriteByte('}')
-		schema := map[string]any{"type": "object", "properties": json.RawMessage(ordered.Bytes()), "additionalProperties": false}
-		if len(required) > 0 {
-			schema["required"] = required
-		}
-		return schema
-	}
-	fields := func(names string) map[string]any {
-		properties := map[string]any{}
-		for _, name := range strings.Fields(names) {
-			properties[name] = text
-		}
-		return properties
-	}
-	var stepVariants, runVariants []map[string]any
-	var tools []string
-	for name := range toolRegistry {
-		tools = append(tools, name)
-	}
-	slices.Sort(tools)
-	for _, tool := range tools {
-		var payload map[string]any
-		var required []string
-		switch tool {
-		case "file.create", "file.edit", "file.replace":
-			payload = map[string]any{"file": object(fields("path"), "path"), "body": text}
-			required = []string{"file", "body"}
-		case "file.move", "file.rename":
-			payload = map[string]any{"file": object(fields("path destination"), "path", "destination")}
-			required = []string{"file"}
-		case "file.mkdir":
-			payload = map[string]any{"file": object(fields("path"), "path")}
-			required = []string{"file"}
-		case "calendar.create":
-			payload = fields("title start end timezone calendar body")
-			payload["attendees"] = map[string]any{"type": "array", "items": text, "maxItems": 20}
-			required = []string{"title"}
-		case "calendar.update":
-			payload = fields("title start end timezone calendar eventId body")
-			payload["attendees"] = map[string]any{"type": "array", "items": text, "maxItems": 20}
-		case "calendar.delete":
-			payload = fields("title start calendar eventId")
-			required = []string{"title"}
-		case "github.issue":
-			payload, required = fields("repository title body"), []string{"repository", "title", "body"}
-		case "github.issue.update":
-			payload = fields("repository number title body")
-			payload["status"] = map[string]any{"type": "string", "enum": []string{"open", "closed"}}
-			required = []string{"repository", "number"}
-		case "github.comment":
-			payload, required = fields("repository number body"), []string{"repository", "number", "body"}
-		case "email.draft", "email.send":
-			payload, required = fields("to subject body"), []string{"to", "subject", "body"}
-		case "task.update":
-			payload = map[string]any{
-				"status": map[string]any{"type": "string", "enum": []string{"open", "in_progress", "waiting", "awaiting_review", "blocked", "completed", "dismissed"}},
-				"body":   text,
-			}
-			required = []string{"status", "body"}
-		case "settings.update":
-			payload = map[string]any{
-				"settings": object(map[string]any{
-					"timezone":          text,
-					"weekdayHours":      object(fields("start end"), "start", "end"),
-					"resetWeekdayHours": boolean,
-					"syncMinutes":       number,
-					"retentionDays":     number,
-					"codingMinutes":     number,
-					"codingProvider":    map[string]any{"type": "string", "enum": []string{"codex", "claude", "grok", "antigravity", "auto"}},
-				}),
-			}
-			required = []string{"settings"}
-		case "coding.run":
-			payload, required = fields("repository intent prompt agent"), []string{"repository", "intent", "prompt"}
-		default:
-			continue
-		}
-		properties := map[string]any{
-			"tool":    map[string]any{"type": "string", "enum": []string{tool}},
-			"payload": object(payload, required...),
-		}
-		stepFields := []string{"tool", "payload"}
-		if tool == "calendar.create" || tool == "calendar.update" {
-			properties["durationMinutes"] = number
-			stepFields = []string{"tool", "durationMinutes", "payload"}
-		}
-
-		switch {
-		case workflowAllowed(tool):
-			stepVariants = append(stepVariants, object(properties, stepFields...))
-		case homeStandalone(tool):
-			properties["use"] = map[string]any{"type": "string", "enum": []string{"run"}}
-			properties["task"] = text
-			runRequired := []string{"use", "tool", "payload"}
-			if tool == "task.update" {
-				runRequired = []string{"use", "tool", "task", "payload"}
-			}
-			runVariants = append(runVariants, object(properties, runRequired...))
-		}
-	}
-	sources := map[string]any{"type": "array", "items": text, "maxItems": 8}
-	steps := map[string]any{"type": "array", "items": map[string]any{"oneOf": stepVariants}, "minItems": 1, "maxItems": 6}
-	var variants []map[string]any
-	add := func(use string, properties map[string]any, required ...string) {
-		properties["use"] = map[string]any{"type": "string", "enum": []string{use}}
-		variants = append(variants, object(properties, append([]string{"use"}, required...)...))
-	}
-	add("plan", map[string]any{"steps": steps, "sources": sources}, "steps")
-	add("revise", map[string]any{"steps": steps, "sources": sources}, "steps")
-	add("project_review", map[string]any{"project": text, "checklist": text, "calendarTiming": text, "text": text})
-	add("search", map[string]any{"query": text, "project": text, "provider": text}, "query")
-	add("read", map[string]any{"path": text}, "path")
-	add("agenda", map[string]any{"period": text, "present": boolean}, "period")
-	add("work", map[string]any{"project": text, "query": text, "period": text, "present": boolean})
-	add("recap", map[string]any{"project": text, "present": boolean}, "project")
-	add("status", map[string]any{"present": boolean})
-	add("calculate", map[string]any{"operation": text, "left": text, "right": text, "present": boolean}, "operation", "left", "right")
-	add("show", map[string]any{"result": number}, "result")
-	add("open", map[string]any{"view": text, "text": text}, "view")
-	add("task", map[string]any{"text": text}, "text")
-	add("remember", map[string]any{
-		"text":     text,
-		"title":    text,
-		"project":  text,
-		"category": map[string]any{"type": "string", "enum": []string{"preference", "fact", "decision", "commitment"}},
-	}, "text")
-	add("forget", map[string]any{"query": text, "project": text}, "query")
-	add("answer", map[string]any{"text": text, "sources": sources}, "text")
-	add("clarify", map[string]any{"text": text}, "text")
-	return map[string]any{"oneOf": append(variants, runVariants...)}
-}
+func homeSchema() map[string]any { return tools.HomeSchema() }
 
 var homeWriteVerbRE = regexp.MustCompile(`(?i)\b(create|add|make|save|write|edit|update|change|rename|move|delete|remove|schedule|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set|remind\s+me\s+(?:to|today|tomorrow|tonight|later|at|in|on|this|next|every))\b`)
 var homeRememberWriteRE = regexp.MustCompile(`(?i)^\s*(please\s+)?remember\b|\bremember\s+(that|this|my)\b`)

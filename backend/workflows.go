@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/tools"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -68,14 +70,7 @@ type workflowHomeReplay struct {
 	Scope, Question, RecentEntity, Project string
 }
 
-func workflowAllowed(tool string) bool {
-	switch tool {
-	case "file.create", "file.edit", "file.replace", "file.move", "file.rename", "file.mkdir", "file.restore",
-		"email.draft", "calendar.create", "calendar.update", "calendar.delete", "github.issue", "github.issue.update", "coding.run":
-		return true
-	}
-	return false
-}
+func workflowAllowed(tool string) bool { return tools.WorkflowAllowed(tool) }
 
 func (a *app) workflowConnection(ctx context.Context, owner, provider string) (connection, error) {
 	var id string
@@ -301,11 +296,11 @@ func (a *app) PrepareWorkflow(ctx context.Context, owner string, req workflowInp
 			return preparedRecordResult{}, svcFail(400, "Choose supported Personal Actions tools")
 		}
 		spec := toolRegistry[step.Tool]
-		c, err := a.workflowConnection(ctx, owner, spec.provider)
+		c, err := a.workflowConnection(ctx, owner, spec.Provider)
 		if err != nil {
-			return preparedRecordResult{}, svcFail(409, "Connect "+spec.provider+" before planning this step")
+			return preparedRecordResult{}, svcFail(409, "Connect "+spec.Provider+" before planning this step")
 		}
-		if spec.scope != "" && !hasScope(c.Scopes, spec.scope) {
+		if spec.Scope != "" && !hasScope(c.Scopes, spec.Scope) {
 			return preparedRecordResult{}, svcFail(409, "Authorize the required provider permission before planning")
 		}
 		if hours := cfg.WeekdayHours; req.ProjectReview && hours != nil && step.Tool == "calendar.create" && !calendarTimesUsable(step.Payload) {
@@ -819,16 +814,7 @@ func loadWorkflowPlan(ctx context.Context, tx pgx.Tx, owner, id string) (workflo
 	return p, nil
 }
 
-func actionHash(raw []byte, p action) (string, error) {
-	canonical, _ := json.Marshal(p)
-	// Decode a second time to reject fields outside the approved action contract.
-	d := json.NewDecoder(strings.NewReader(string(raw)))
-	d.DisallowUnknownFields()
-	if err := d.Decode(new(action)); err != nil {
-		return "", err
-	}
-	return digest(canonical), nil
-}
+func actionHash(raw []byte, p action) (string, error) { return tools.ActionHash(raw, p) }
 
 func workflowSourceCurrentSQL(ownerParam, workflowParam, hashExpr, alias string) string {
 	return `(` + alias + `.content_hash=` + hashExpr + ` OR (` + workflowParam + `<>'' AND EXISTS(
@@ -895,55 +881,7 @@ func workflowEvidenceCurrent(ctx context.Context, tx pgx.Tx, owner string, p wor
 }
 
 func workflowModelSchema(reviewIDs []string) map[string]any {
-	text := map[string]any{"type": "string"}
-	object := func(properties map[string]any, required ...string) map[string]any {
-		value := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
-		if len(required) > 0 {
-			value["required"] = required
-		}
-		return value
-	}
-	calendar := map[string]any{"title": text, "calendar": text, "start": text, "end": text, "timezone": text}
-	if len(reviewIDs) > 0 {
-		return object(map[string]any{
-			"evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": min(8, len(reviewIDs)),
-				"items": map[string]any{"type": "string", "enum": reviewIDs}},
-			"calendar": object(calendar, "title"),
-		}, "evidence", "calendar")
-	}
-	variants := []map[string]any{}
-	add := func(tools []string, payload map[string]any) {
-		// Put the action before its fields so constrained decoding chooses the action first.
-		step := object(map[string]any{
-			"action":  map[string]any{"type": "string", "enum": tools},
-			"payload": payload,
-		}, "action", "payload")
-		variants = append(variants, step)
-	}
-	document := object(map[string]any{"path": text}, "path")
-	move := object(map[string]any{"path": text, "destination": text}, "path", "destination")
-	add([]string{"file.create", "file.edit", "file.replace"}, object(map[string]any{"file": document, "body": text}, "file", "body"))
-	add([]string{"file.rename", "file.move"}, object(map[string]any{"file": move}, "file"))
-	add([]string{"file.mkdir"}, object(map[string]any{"file": document}, "file"))
-	add([]string{"email.draft"}, object(map[string]any{"to": text, "subject": text, "body": text}))
-	add([]string{"github.issue"}, object(map[string]any{"repository": text, "title": text, "body": text}))
-	add([]string{"github.issue.update"}, object(map[string]any{
-		"repository": text, "number": text,
-		"status": map[string]any{"type": "string", "enum": []string{"open", "closed"}},
-		"title":  text, "body": text,
-	}, "repository", "number"))
-	calendar["body"] = text
-	calendar["attendees"] = map[string]any{"type": "array", "items": text, "maxItems": 20}
-	add([]string{"calendar.create"}, object(calendar))
-	calendarUpdate := map[string]any{"eventId": text}
-	for k, v := range calendar {
-		calendarUpdate[k] = v
-	}
-	add([]string{"calendar.update"}, object(calendarUpdate))
-	add([]string{"calendar.delete"}, object(map[string]any{"title": text, "start": text, "calendar": text, "eventId": text}, "title"))
-	return object(map[string]any{"steps": map[string]any{
-		"type": "array", "items": map[string]any{"oneOf": variants}, "minItems": 1, "maxItems": 6,
-	}}, "steps")
+	return tools.WorkflowModelSchema(reviewIDs)
 }
 
 func (a *app) planningEvidence(ctx context.Context, owner, goal string) (json.RawMessage, error) {

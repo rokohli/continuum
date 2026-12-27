@@ -17,23 +17,13 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/core"
+	"continuum/internal/tools"
+
 	"github.com/jackc/pgx/v5"
 )
 
-type weekdayHours struct {
-	Start string `json:"start"`
-	End   string `json:"end"`
-}
-
-func (p *weekdayHours) clocks() (time.Time, time.Time, bool) {
-	if p == nil {
-		p = &weekdayHours{Start: "09:00", End: "17:00"}
-	}
-	const layout = "15:04"
-	start, startErr := time.Parse(layout, p.Start)
-	end, endErr := time.Parse(layout, p.End)
-	return start, end, startErr == nil && endErr == nil && start.Format(layout) == p.Start && end.Format(layout) == p.End && start.Before(end)
-}
+type weekdayHours = core.WeekdayHours
 
 type settings struct {
 	Timezone       string        `json:"timezone"`
@@ -57,11 +47,7 @@ func validApprovalPolicy(policy string) bool {
 	return policy == "ask" || policy == "local" || policy == "full"
 }
 
-var localPolicyTools = []string{"file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "file.restore", "task.update", "email.draft"}
-
-func isLocalPolicyTool(tool string) bool {
-	return slices.Contains(localPolicyTools, tool)
-}
+func isLocalPolicyTool(tool string) bool { return tools.IsLocalPolicyTool(tool) }
 
 func policyAllowsStep(policy, tool string) bool {
 	if isComputerUseTool(tool) {
@@ -186,7 +172,7 @@ func (a *app) saveSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Choose custom weekday hours or reset to the default window")
 		return
 	}
-	if _, _, ok := p.WeekdayHours.clocks(); !ok {
+	if _, _, ok := p.WeekdayHours.Clocks(); !ok {
 		fail(w, 400, "Choose a weekday start time before the end time")
 		return
 	}
