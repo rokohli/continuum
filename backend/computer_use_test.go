@@ -340,7 +340,7 @@ func TestComputerUseEmergencyStopRevocationAndRedaction(t *testing.T) {
 		"allowedOrigins":  []string{"https://app.example.test"},
 	}, 200, nil)
 
-	var paired struct {
+	var paired, secondPaired struct {
 		Host         computerUseHost `json:"host"`
 		PairingToken string          `json:"pairingToken"`
 	}
@@ -350,6 +350,12 @@ func TestComputerUseEmergencyStopRevocationAndRedaction(t *testing.T) {
 		"profileId":      "continuum-one",
 		"browserAllowed": true,
 	}, 201, &paired)
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label":          "host-two",
+		"fingerprint":    strings.Repeat("f", 64),
+		"profileId":      "continuum-two",
+		"browserAllowed": true,
+	}, 201, &secondPaired)
 
 	// Seed a queued run pinned to host-one to verify revocation cancels it immediately.
 	var pinnedRun string
@@ -378,7 +384,8 @@ func TestComputerUseEmergencyStopRevocationAndRedaction(t *testing.T) {
 		t.Fatalf("expected redacted emergency stop reason, got %+v", stopped)
 	}
 
-	// Policy save without clearEmergencyStop preserves stop; pairing during stop is blocked.
+	// Policy save without clearEmergencyStop preserves stop; pairing during stop is blocked,
+	// while revoking an existing paired host during emergency stop remains allowed.
 	var stillStopped computerUsePolicy
 	user.call("PUT", "computer-use/policy", map[string]any{
 		"browserEnabled": true, "isolatedProfile": true, "credentialMode": "owner_takeover_only", "allowedOrigins": []string{"https://app.example.test"},
@@ -389,6 +396,11 @@ func TestComputerUseEmergencyStopRevocationAndRedaction(t *testing.T) {
 	user.call("POST", "computer-use/hosts", map[string]any{
 		"label": "blocked-host", "fingerprint": strings.Repeat("e", 64), "profileId": "continuum-two", "browserAllowed": true,
 	}, 403, nil)
+	var revokedDuringStop computerUseHost
+	user.call("DELETE", "computer-use/hosts/"+secondPaired.Host.ID, nil, 200, &revokedDuringStop)
+	if revokedDuringStop.Status != "revoked" {
+		t.Fatalf("expected host revocation to succeed during emergency stop, got %+v", revokedDuringStop)
+	}
 
 	// Diagnostics bundle exposes computer_use gate and redacts secrets/cookies/screenshots.
 	var bundle map[string]any

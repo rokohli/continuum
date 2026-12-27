@@ -706,9 +706,10 @@ test("Settings AI and models surfaces discovered models, embedding identity, dim
 test("Settings Computer-use safety gate supports emergency stop, clear, and host revocation",async ({page})=>{
   let policy={
     browserEnabled:false,desktopEnabled:false,allowWrites:false,allowDownloads:false,allowUploads:false,
-    isolatedProfile:true,credentialMode:"owner_takeover_only",allowedOrigins:[],allowedApps:[],
+    isolatedProfile:true,credentialMode:"owner_takeover_only",allowedOrigins:[],allowedApps:[],maxDownloadBytes:1048576,
     emergencyStop:false,stopReason:"",policyVersion:1,pairedHosts:1,runtimeAvailable:false,
   };
+  const putBodies:{clearEmergencyStop?:boolean;maxDownloadBytes?:number}[]=[];
   let hosts=[
     {id:"11111111-1111-4111-8111-111111111111",label:"MacBook Pro",profileId:"continuum-work",status:"paired",browserAllowed:true,desktopAllowed:false},
   ];
@@ -719,8 +720,15 @@ test("Settings Computer-use safety gate supports emergency stop, clear, and host
     if(url.pathname==="/api/settings")return route.fulfill({json:{timezone:"America/Los_Angeles",inference:"ollama",model:"",embeddingModel:"",retentionDays:365,syncMinutes:20,dailyCents:100,codingProvider:"codex",codingMinutes:10,approvalPolicy:"full"}});
     if(url.pathname==="/api/computer-use/policy"){
       if(method==="PUT"){
-        const body=route.request().postDataJSON() as {clearEmergencyStop?:boolean};
-        policy={...policy,emergencyStop:body.clearEmergencyStop?false:policy.emergencyStop,stopReason:body.clearEmergencyStop?"":policy.stopReason,policyVersion:policy.policyVersion+1};
+        const body=route.request().postDataJSON() as {clearEmergencyStop?:boolean;maxDownloadBytes?:number};
+        putBodies.push(body);
+        policy={
+          ...policy,
+          maxDownloadBytes:body.maxDownloadBytes??5242880,
+          emergencyStop:body.clearEmergencyStop?false:policy.emergencyStop,
+          stopReason:body.clearEmergencyStop?"":policy.stopReason,
+          policyVersion:policy.policyVersion+1,
+        };
       }
       return route.fulfill({json:policy});
     }
@@ -748,12 +756,14 @@ test("Settings Computer-use safety gate supports emergency stop, clear, and host
   await expect(gate).toContainText("Isolated profile · Owner takeover only");
   await expect(gate.getByRole("list",{name:"Paired computer-use hosts"})).toContainText("MacBook Pro");
 
-  await gate.getByRole("button",{name:"Revoke host",exact:true}).click();
-  await expect(gate.getByRole("list",{name:"Paired computer-use hosts"})).toHaveCount(0);
-
   await gate.getByRole("button",{name:"Engage emergency stop",exact:true}).click();
   await expect(gate).toContainText("Emergency stop active");
 
+  await gate.getByRole("button",{name:"Revoke host",exact:true}).click();
+  await expect(gate.getByRole("list",{name:"Paired computer-use hosts"})).toHaveCount(0);
+
   await gate.getByRole("button",{name:"Clear emergency stop",exact:true}).click();
   await expect(gate).toContainText("Gated & disabled");
+  expect(putBodies.at(-1)?.maxDownloadBytes).toBe(1048576);
+  expect(policy.maxDownloadBytes).toBe(1048576);
 });

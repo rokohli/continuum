@@ -759,15 +759,6 @@ func (a *app) computerUseRevokeHost(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	policy, err := a.loadComputerUsePolicyTx(ctx, tx, owner)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	if policy.EmergencyStop {
-		fail(w, 403, "Clear computer-use emergency stop before pairing a host")
-		return
-	}
 	var host computerUseHost
 	err = tx.QueryRow(ctx, `UPDATE computer_use_hosts SET status='revoked',revoked_at=now()
  WHERE owner=$1 AND id=$2 AND status='paired'

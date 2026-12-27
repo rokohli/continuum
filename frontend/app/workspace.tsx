@@ -1414,7 +1414,7 @@ function ComputerUseGate({notify}:{notify:Notify}){
   const [busy,setBusy]=useState(false);
   const policy=useQuery({queryKey:["computer-use","policy"],queryFn:()=>api<{
     browserEnabled:boolean;desktopEnabled:boolean;allowWrites:boolean;allowDownloads:boolean;allowUploads:boolean;
-    isolatedProfile:boolean;credentialMode:string;allowedOrigins:string[];allowedApps:string[];
+    isolatedProfile:boolean;credentialMode:string;allowedOrigins:string[];allowedApps:string[];maxDownloadBytes:number;
     emergencyStop:boolean;stopReason?:string;policyVersion:number;pairedHosts:number;runtimeAvailable:boolean;
   }>("computer-use/policy")});
   const hosts=useQuery({queryKey:["computer-use","hosts"],queryFn:()=>api<{
@@ -1438,7 +1438,8 @@ function ComputerUseGate({notify}:{notify:Notify}){
         browserEnabled:p.browserEnabled,desktopEnabled:p.desktopEnabled,
         allowWrites:p.allowWrites,allowDownloads:p.allowDownloads,allowUploads:p.allowUploads,
         isolatedProfile:true,credentialMode:"owner_takeover_only",
-        allowedOrigins:p.allowedOrigins,allowedApps:p.allowedApps,clearEmergencyStop:true,
+        allowedOrigins:p.allowedOrigins,allowedApps:p.allowedApps,maxDownloadBytes:p.maxDownloadBytes,
+        clearEmergencyStop:true,
       });
       await client.invalidateQueries({queryKey:["computer-use"]});
       notify("Computer-use emergency stop cleared; automation remains gated");
