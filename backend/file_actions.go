@@ -10,25 +10,14 @@ import (
 	"path"
 	"strings"
 
+	"continuum/internal/tools"
+
 	"github.com/jackc/pgx/v5"
 )
 
 const fileActionLimit = 16000
 
-type fileAction struct {
-	Path               string `json:"path"`
-	Destination        string `json:"destination,omitempty"`
-	Previous           string `json:"previous"`
-	Expected           string `json:"expected"`
-	Parent             string `json:"parent"`
-	DestinationParent  string `json:"destinationParent,omitempty"`
-	Grant              string `json:"grant"`
-	DisplayPath        string `json:"displayPath"`
-	DisplayDestination string `json:"displayDestination,omitempty"`
-	Diff               string `json:"diff"`
-	Consequence        string `json:"consequence"`
-	Restores           string `json:"restores,omitempty"`
-}
+type fileAction = tools.FileAction
 
 type fileSnapshot struct {
 	body, version, identity string
@@ -167,17 +156,8 @@ func (a *app) readApprovedDocument(ctx context.Context, owner, name string) (fil
 	return snapshot, 200, nil
 }
 
-func fileActionKind(tool string) bool {
-	return strings.HasPrefix(tool, "file.")
-}
-
-func fileDestructive(tool string) bool {
-	switch tool {
-	case "file.edit", "file.replace", "file.rename", "file.move", "file.restore":
-		return true
-	}
-	return false
-}
+func fileActionKind(tool string) bool  { return tools.FileActionKind(tool) }
+func fileDestructive(tool string) bool { return tools.FileDestructive(tool) }
 
 func prepareFileAction(c connection, tool string, p action) (action, error) {
 	f := p.File

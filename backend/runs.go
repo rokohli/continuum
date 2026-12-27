@@ -7,67 +7,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net/http"
 	"net/mail"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
+
+	"continuum/internal/core"
+	"continuum/internal/tools"
 
 	"github.com/jackc/pgx/v5"
 )
 
-type settingsAction struct {
-	Timezone          string        `json:"timezone,omitempty"`
-	WeekdayHours      *weekdayHours `json:"weekdayHours,omitempty"`
-	ResetWeekdayHours bool          `json:"resetWeekdayHours,omitempty"`
-	SyncMinutes       int           `json:"syncMinutes,omitempty"`
-	RetentionDays     int           `json:"retentionDays,omitempty"`
-	CodingMinutes     int           `json:"codingMinutes,omitempty"`
-	CodingProvider    string        `json:"codingProvider,omitempty"`
-}
+type settingsAction = tools.SettingsAction
 
-type action struct {
-	Status         string          `json:"status,omitempty"`
-	To             string          `json:"to,omitempty"`
-	Subject        string          `json:"subject,omitempty"`
-	Body           string          `json:"body,omitempty"`
-	Title          string          `json:"title,omitempty"`
-	Repository     string          `json:"repository,omitempty"`
-	Number         string          `json:"number,omitempty"`
-	Thread         string          `json:"thread,omitempty"`
-	ReplyTo        string          `json:"replyTo,omitempty"`
-	Calendar       string          `json:"calendar,omitempty"`
-	EventID        string          `json:"eventId,omitempty"`
-	Start          string          `json:"start,omitempty"`
-	End            string          `json:"end,omitempty"`
-	Timezone       string          `json:"timezone,omitempty"`
-	Attendees      []string        `json:"attendees,omitempty"`
-	Agent          string          `json:"agent,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	WireModel      string          `json:"wireModel,omitempty"`
-	FallbackAgent  string          `json:"fallbackAgent,omitempty"`
-	FallbackModel  string          `json:"fallbackModel,omitempty"`
-	ProjectContext string          `json:"projectContext,omitempty"`
-	Intent         string          `json:"intent,omitempty"`
-	Prompt         string          `json:"prompt,omitempty"`
-	Base           string          `json:"base,omitempty"`
-	Minutes        int             `json:"minutes,omitempty"`
-	Expected       string          `json:"expected,omitempty"`
-	SourceRunID    string          `json:"sourceRunId,omitempty"`
-	ArtifactDigest string          `json:"artifactDigest,omitempty"`
-	ArtifactBytes  int             `json:"artifactBytes,omitempty"`
-	ArtifactFiles  []string        `json:"artifactFiles,omitempty"`
-	File           *fileAction     `json:"file,omitempty"`
-	Settings       *settingsAction `json:"settings,omitempty"`
-
-	RepositoryID      int64 `json:"repositoryId,omitempty"`
-	RepositoryOwnerID int64 `json:"repositoryOwnerId,omitempty"`
-}
+type action = tools.Action
 type runRecord struct {
 	ID, Owner, Task, Connection, Tool, State, Hash, Ref string
 	Payload                                             action
@@ -75,310 +31,39 @@ type runRecord struct {
 	Workflow, ReviewedAccount                           string
 	CheckCodingReceipt, Automatic                       bool
 }
-type toolSpec struct{ provider, scope, description string }
 
-var toolRegistry = map[string]toolSpec{
-	"task.update":     {"", "", "Update one local task"},
-	"settings.update": {"", "", "Update safe Continuum preferences"},
-	"email.draft":     {"gmail", gmailCompose, "Save one draft in Gmail"},
-	"email.send":      {"gmail", gmailSend, "Send one email"},
-	"calendar.create":     {"calendar", calendarWrite, "Create one event and notify listed attendees"},
-	"calendar.update":     {"calendar", calendarWrite, "Reschedule or update one Calendar event"},
-	"calendar.delete":     {"calendar", calendarWrite, "Delete one Calendar event"},
-	"github.issue":        {"github", "", "Create one GitHub issue"},
-	"github.issue.update": {"github", "", "Update or close one GitHub issue"},
-	"github.comment":      {"github", "", "Post one GitHub comment"},
-	"coding.run":          {"", "", "Delegate a technical task to the selected coding agent"},
-	"coding.apply":        {"", "", "Apply a verified coding patch to the approved target repository"},
-	"file.create":         {"files", "", "Create a text document"},
-	"file.edit":       {"files", "", "Apply reviewed text edits"},
-	"file.replace":    {"files", "", "Replace a text document"},
-	"file.rename":     {"files", "", "Rename a text document"},
-	"file.move":       {"files", "", "Move a text document"},
-	"file.mkdir":      {"files", "", "Create a directory"},
-	"file.restore":    {"files", "", "Restore a previous document version"},
-}
-var issueNumber = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
-var messageID = regexp.MustCompile(`^<[a-zA-Z0-9._%+=/-]+@[a-zA-Z0-9.-]+>$`)
-var shaRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
-var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
-var memorySourceURLRE = regexp.MustCompile(`^/\?view=memory&(?:source|conversation)=[0-9a-f-]{36}$`)
-var markdownLinkTargetRE = regexp.MustCompile(`\[[^\]]*\]\(([^)]+)\)`)
-var unsafeURISchemeRE = regexp.MustCompile(`(?i)(?:^|[\s(<"'])((?:javascript|vbscript|data|blob|file|about|chrome|view-source)\s*:)`)
+var toolRegistry = tools.Registry
+var issueNumber = tools.IssueNumberRE
+var messageID = tools.MessageIDRE
+var shaRE = tools.SHARE
+var sha256RE = tools.SHA256RE
 
-var allowedExternalLinkHosts = map[string]bool{
-	"github.com":          true,
-	"mail.google.com":     true,
-	"www.google.com":      true,
-	"calendar.google.com": true,
-}
-
-var dangerousRefSchemes = map[string]bool{
-	"javascript": true, "vbscript": true, "data": true, "file": true, "blob": true,
-	"about": true, "chrome": true, "view-source": true, "jar": true, "php": true,
-	"phar": true, "ftp": true, "ldap": true, "ldaps": true, "smb": true,
-	"ssh": true, "telnet": true, "gopher": true, "ms-msdt": true, "intent": true,
-}
-
-var allowedRefPrefixes = map[string]bool{
-	"commit": true, "run": true, "base": true, "model": true, "artifact": true,
-	"issue": true, "pr": true, "pull": true, "branch": true, "tag": true,
-	"task": true, "source": true, "workflow": true, "tests_provenance": true, "sha256": true,
-}
-
-func isBidiControl(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
-}
-
+func isBidiControl(r rune) bool { return core.IsBidiControl(r) }
 func isUnsafeControlRune(r rune, allowNewlineTab bool) bool {
-	if isBidiControl(r) {
-		return true
-	}
-	if allowNewlineTab && (r == '\n' || r == '\r' || r == '\t') {
-		return false
-	}
-	return unicode.IsControl(r)
+	return core.IsUnsafeControlRune(r, allowNewlineTab)
 }
-
 func hasControlOrBidi(allowNewlineTab bool, values ...string) bool {
-	for _, v := range values {
-		if strings.ContainsFunc(v, func(r rune) bool { return isUnsafeControlRune(r, allowNewlineTab) }) {
-			return true
-		}
-	}
-	return false
+	return core.HasControlOrBidi(allowNewlineTab, values...)
 }
-
 func sanitizeUntrustedText(s string, allowNewlineTab bool) string {
-	if !hasControlOrBidi(allowNewlineTab, s) {
-		return s
-	}
-	return strings.Map(func(r rune) rune {
-		if isUnsafeControlRune(r, allowNewlineTab) {
-			return -1
-		}
-		return r
-	}, s)
+	return core.SanitizeUntrustedText(s, allowNewlineTab)
 }
-
-// sanitizeDisplayURL restricts clickable external URLs to known provider HTTPS origins and internal Memory routes.
-func sanitizeDisplayURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 2048 || hasControlOrBidi(false, trimmed) {
-		return ""
-	}
-	if memorySourceURLRE.MatchString(trimmed) {
-		return trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if !allowedExternalLinkHosts[host] {
-		return ""
-	}
-	return u.String()
-}
-
-func containsUnsafeURI(text string) bool {
-	if unsafeURISchemeRE.MatchString(text) {
-		return true
-	}
-	for _, match := range markdownLinkTargetRE.FindAllStringSubmatch(text, -1) {
-		target := strings.Map(func(r rune) rune {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, match[1])
-		lower := strings.ToLower(target)
-		if prefix, _, ok := strings.Cut(lower, ":"); ok && dangerousRefSchemes[prefix] {
-			return true
-		}
-	}
-	return false
-}
-
-func validArtifactPath(item string) bool {
-	if item == "" || item == "." || len(item) > 512 || hasControlOrBidi(false, item) {
-		return false
-	}
-	if strings.HasPrefix(item, "~") || strings.ContainsAny(item, `\:`) || !fs.ValidPath(item) {
-		return false
-	}
-	return true
-}
-
-func validAgentRef(item string) bool {
-	if item == "" || len(item) > 512 || hasControlOrBidi(false, item) {
-		return false
-	}
-	if strings.HasPrefix(item, "/") || strings.HasPrefix(item, "~") || strings.ContainsRune(item, '\\') {
-		return false
-	}
-	if strings.Contains(item, "://") {
-		u, err := url.Parse(item)
-		if err != nil || u.User != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
-			return false
-		}
-		return true
-	}
-	for _, seg := range strings.Split(item, "/") {
-		if seg == ".." {
-			return false
-		}
-	}
-	if prefix, rest, ok := strings.Cut(item, ":"); ok {
-		normalized := strings.ToLower(strings.Map(func(r rune) rune {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, prefix))
-		if dangerousRefSchemes[normalized] || strings.TrimSpace(rest) == "" {
-			return false
-		}
-		if allowedRefPrefixes[normalized] {
-			return !strings.Contains(rest, "..")
-		}
-		return validArtifactPath(prefix)
-	}
-	return true
-}
+func sanitizeDisplayURL(raw string) string { return core.SanitizeDisplayURL(raw) }
+func containsUnsafeURI(text string) bool   { return core.ContainsUnsafeURI(text) }
+func validArtifactPath(item string) bool   { return core.ValidArtifactPath(item) }
+func validAgentRef(item string) bool       { return core.ValidAgentRef(item) }
 
 func (a *app) auditSecurityFailure(ctx context.Context, owner, event string) {
-	if a == nil || a.db == nil || !uuidRE.MatchString(owner) {
+	if a == nil {
 		return
 	}
-	clean := truncate(strings.TrimSpace(sanitizeUntrustedText(event, false)), 240)
-	if clean == "" {
-		return
-	}
-	_, _ = a.db.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, owner, clean)
+	core.AuditSecurityFailure(ctx, a.db, owner, event)
 }
 
-func safeMailbox(addr string) bool {
-	parsed, err := mail.ParseAddress(addr)
-	return err == nil && len(addr) <= 254 && parsed.Address == addr && !strings.ContainsAny(addr, "\r\n\x00")
-}
-func calendarTimesUsable(p action) bool {
-	start, err := time.Parse(time.RFC3339, p.Start)
-	if err != nil || !start.After(time.Now()) {
-		return false
-	}
-	end, err := time.Parse(time.RFC3339, p.End)
-	if err != nil || !end.After(start) || end.Sub(start) > 24*time.Hour {
-		return false
-	}
-	loc, err := time.LoadLocation(p.Timezone)
-	if err != nil || loc == time.Local {
-		return false
-	}
-	_, startOffset := start.Zone()
-	_, expectedStart := start.In(loc).Zone()
-	_, endOffset := end.Zone()
-	_, expectedEnd := end.In(loc).Zone()
-	return startOffset == expectedStart && endOffset == expectedEnd
-}
-
-func validateCalendarFields(p action, requireFutureStart bool) bool {
-	start, e1 := time.Parse(time.RFC3339, p.Start)
-	end, e2 := time.Parse(time.RFC3339, p.End)
-	loc, e3 := time.LoadLocation(p.Timezone)
-	if e1 != nil || e2 != nil || e3 != nil || loc == time.Local || !end.After(start) || end.Sub(start) > 24*time.Hour ||
-		(requireFutureStart && !start.After(time.Now())) || (!requireFutureStart && !end.After(time.Now())) ||
-		p.Title == "" || len(p.Attendees) > 20 || len(p.Calendar) > 240 || hasControlOrBidi(false, p.Title, p.Calendar) {
-		return false
-	}
-	_, startOffset := start.Zone()
-	_, expectedStart := start.In(loc).Zone()
-	_, endOffset := end.Zone()
-	_, expectedEnd := end.In(loc).Zone()
-	if startOffset != expectedStart || endOffset != expectedEnd {
-		return false
-	}
-	for _, email := range p.Attendees {
-		if !safeMailbox(email) {
-			return false
-		}
-	}
-	return true
-}
-
-func validateAction(tool string, p action) bool {
-	if len(p.Body) > 16000 || len(p.Title) > 240 || len(p.Subject) > 240 ||
-		hasControlOrBidi(false, p.Title, p.Subject, p.To, p.Repository, p.Calendar, p.EventID, p.Thread) ||
-		hasControlOrBidi(true, p.Body, p.Prompt) {
-		return false
-	}
-	for _, af := range p.ArtifactFiles {
-		if !validArtifactPath(af) {
-			return false
-		}
-	}
-	switch tool {
-	case "task.update":
-		return validStatus(p.Status) && p.Status != "suggested" && len(strings.TrimSpace(p.Body)) > 0
-	case "email.draft", "email.send":
-		return safeMailbox(p.To) && strings.TrimSpace(p.Subject) != "" && strings.TrimSpace(p.Body) != "" && (p.ReplyTo == "" || messageID.MatchString(p.ReplyTo)) && len(p.Thread) <= 100
-	case "github.issue":
-		return validRepo(p.Repository) && p.Title != "" && p.Body != ""
-	case "github.issue.update":
-		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) &&
-			(p.Status == "" || p.Status == "open" || p.Status == "closed") &&
-			(p.Status != "" || strings.TrimSpace(p.Title) != "" || strings.TrimSpace(p.Body) != "")
-	case "github.comment":
-		return validRepo(p.Repository) && issueNumber.MatchString(p.Number) && p.Body != ""
-	case "calendar.create":
-		return validateCalendarFields(p, true)
-	case "calendar.update":
-		return len(p.Calendar) > 0 && len(p.EventID) > 0 && len(p.EventID) <= 240 &&
-			!strings.ContainsAny(p.EventID, "/?# \t\r\n\x00") && validateCalendarFields(p, false)
-	case "calendar.delete":
-		return strings.TrimSpace(p.Title) != "" && len(p.Calendar) > 0 && len(p.Calendar) <= 240 && len(p.EventID) > 0 && len(p.EventID) <= 240 && !strings.ContainsAny(p.EventID, "/?# \t\r\n\x00")
-	case "coding.run":
-		return validRepo(p.Repository) && (codingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.SourceRunID == "" || uuidRE.MatchString(p.SourceRunID)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
-	case "coding.apply":
-		return validRepo(p.Repository) && uuidRE.MatchString(p.SourceRunID) && (p.Base == "" || shaRE.MatchString(p.Base)) && (p.ArtifactDigest == "" || sha256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
-	case "settings.update":
-		s := p.Settings
-		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {
-			return false
-		}
-		if s.ResetWeekdayHours && s.WeekdayHours != nil {
-			return false
-		}
-		if s.Timezone != "" {
-			loc, err := time.LoadLocation(s.Timezone)
-			if err != nil || loc == time.Local || s.Timezone == "Local" {
-				return false
-			}
-		}
-		if s.WeekdayHours != nil {
-			if _, _, ok := s.WeekdayHours.clocks(); !ok {
-				return false
-			}
-		}
-		if s.SyncMinutes != 0 && (s.SyncMinutes < 5 || s.SyncMinutes > 1440) {
-			return false
-		}
-		if s.RetentionDays != 0 && (s.RetentionDays < 7 || s.RetentionDays > 3650) {
-			return false
-		}
-		if s.CodingMinutes != 0 && (s.CodingMinutes < 1 || s.CodingMinutes > 30) {
-			return false
-		}
-		if s.CodingProvider != "" && !(codingProvider(s.CodingProvider) || s.CodingProvider == "auto") {
-			return false
-		}
-		return true
-	}
-	return false
-}
-func codingProvider(name string) bool {
-	return name == "codex" || name == "claude" || name == "grok" || name == "antigravity"
-}
+func safeMailbox(addr string) bool             { return tools.SafeMailbox(addr) }
+func calendarTimesUsable(p action) bool        { return tools.CalendarTimesUsable(p) }
+func validateAction(tool string, p action) bool { return tools.ValidateAction(tool, p) }
+func codingProvider(name string) bool          { return core.IsCodingProvider(name) }
 
 type runInput struct {
 	Task, Tool, Connection, ParentRun, SourceHash string
@@ -386,23 +71,44 @@ type runInput struct {
 	Preview, StartWork                            bool
 }
 
-func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
-	var req runInput
-	if decode(w, r, &req) {
-		a.planRunInput(w, r, req)
-	}
+type runPreviewResult struct {
+	Tool        string `json:"tool"`
+	Payload     action `json:"payload"`
+	Connection  string `json:"connection"`
+	SourceHash  string `json:"sourceHash"`
+	Description string `json:"description"`
+	Demo        bool   `json:"demo"`
 }
 
-func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput) {
-	ctx, owner := r.Context(), uid(r)
-	if isComputerUseTool(req.Tool) {
-		a.auditSecurityFailure(ctx, owner, "Blocked un-gated computer-use run proposal: "+redactComputerUseText(req.Tool))
-		fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+type planRunResult struct {
+	Preview  *runPreviewResult
+	Prepared preparedRecordResult
+}
+
+func (a *app) planRun(w http.ResponseWriter, r *http.Request) {
+	var req runInput
+	if !decode(w, r, &req) {
 		return
 	}
-	if fileActionKind(req.Tool) || req.Payload.File != nil {
-		fail(w, 400, "Propose file actions in Personal Actions")
+	res, svcErr := a.PlanRun(r.Context(), uid(r), req)
+	if svcErr != nil {
+		writeServiceError(w, svcErr)
 		return
+	}
+	if res.Preview != nil {
+		encode(w, 200, res.Preview)
+		return
+	}
+	encode(w, 201, res.Prepared)
+}
+
+func (a *app) PlanRun(ctx context.Context, owner string, req runInput) (planRunResult, *serviceError) {
+	if isComputerUseTool(req.Tool) {
+		a.auditSecurityFailure(ctx, owner, "Blocked un-gated computer-use run proposal: "+redactComputerUseText(req.Tool))
+		return planRunResult{}, svcFail(403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+	}
+	if fileActionKind(req.Tool) || req.Payload.File != nil {
+		return planRunResult{}, svcFail(400, "Propose file actions in Personal Actions")
 	}
 	p := req.Payload
 	var t taskInput
@@ -413,26 +119,22 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	var reportOutcome []byte
 	if req.ParentRun != "" {
 		if (req.Tool != "github.comment" && req.Tool != "coding.run" && req.Tool != "coding.apply") || !uuidRE.MatchString(req.ParentRun) {
-			fail(w, 400, "Invalid coding report request")
-			return
+			return planRunResult{}, svcFail(400, "Invalid coding report request")
 		}
 		var linkedTask string
 		err := a.db.QueryRow(ctx, `SELECT coalesce(task::text,''),coalesce(payload->>'repository',''),coalesce(outcome->>'summary',''),outcome
    FROM runs WHERE owner=$1 AND id=$2 AND tool='coding.run' AND state='observed'`, owner, req.ParentRun).Scan(&linkedTask, &reportRepo, &report, &reportOutcome)
 		if errors.Is(err, pgx.ErrNoRows) || err == nil && (report == "" || !validRepo(reportRepo)) {
-			fail(w, 404, "Coding report is unavailable")
-			return
+			return planRunResult{}, svcFail(404, "Coding report is unavailable")
 		}
 		if err != nil {
-			internal(w, err)
-			return
+			return planRunResult{}, svcInternal(err)
 		}
 		req.Task = linkedTask
 	}
 	if req.Task != "" {
 		if !uuidRE.MatchString(req.Task) {
-			fail(w, 400, "Invalid task")
-			return
+			return planRunResult{}, svcFail(400, "Invalid task")
 		}
 		var raw []byte
 		err := a.db.QueryRow(ctx, `SELECT t.title,t.description,t.kind,t.status,t.origin,coalesce(s.connection::text,''),coalesce(s.id::text,''),coalesce(s.title,''),coalesce(s.body,''),coalesce(s.metadata,'{}'),coalesce(s.content_hash,'')
@@ -440,25 +142,20 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
   WHERE e.owner=t.owner AND e.task=t.id AND NOT s.suppressed ORDER BY CASE WHEN t.kind IN('communication','scheduling') AND s.kind='mail' THEN 0 ELSE 1 END,s.occurred_at DESC LIMIT 1)s ON true
   WHERE t.owner=$1 AND t.id=$2`, owner, req.Task).Scan(&t.Title, &t.Description, &t.Kind, &t.Status, &origin, &id, &s.ID, &s.Title, &s.Body, &raw, &sourceHash)
 		if errors.Is(err, pgx.ErrNoRows) {
-			fail(w, 404, "Task not found")
-			return
+			return planRunResult{}, svcFail(404, "Task not found")
 		}
 		if err != nil {
-			internal(w, err)
-			return
+			return planRunResult{}, svcInternal(err)
 		}
 		if err = json.Unmarshal(raw, &s.Meta); err != nil {
-			internal(w, err)
-			return
+			return planRunResult{}, svcInternal(err)
 		}
 	}
 	if req.SourceHash != "" && req.SourceHash != sourceHash {
-		fail(w, 409, "Source evidence changed. Reopen the proposal to review it.")
-		return
+		return planRunResult{}, svcFail(409, "Source evidence changed. Reopen the proposal to review it.")
 	}
 	if t.Status == "historical_candidate" {
-		fail(w, 409, "Promote this historical candidate to an active task first")
-		return
+		return planRunResult{}, svcFail(409, "Promote this historical candidate to an active task first")
 	}
 	tool = req.Tool
 	if tool == "" {
@@ -477,51 +174,43 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		}
 	}
 	if req.StartWork && (tool != "coding.run" && tool != "task.update" || req.Task != "" && t.Status != "open" && (tool != "coding.run" || t.Status != "in_progress")) {
-		fail(w, 409, "This item is no longer ready to start. Ask for the next open item again.")
-		return
+		return planRunResult{}, svcFail(409, "This item is no longer ready to start. Ask for the next open item again.")
 	}
 	if (t.Kind == "coding" || t.Kind == "review" || t.Kind == "triage") && tool != "coding.run" && tool != "coding.apply" && req.ParentRun == "" {
-		fail(w, 400, "Technical tasks require a coding agent")
-		return
+		return planRunResult{}, svcFail(400, "Technical tasks require a coding agent")
 	}
 	spec, ok := toolRegistry[tool]
 	if !ok || (tool == "task.update" && req.Task == "") {
-		fail(w, 400, "Choose a supported tool or link a task")
-		return
+		return planRunResult{}, svcFail(400, "Choose a supported tool or link a task")
 	}
 	cfg, err := a.loadSettings(ctx, owner)
 	if err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
 	var c connection
 	if origin == "demo" {
 		c, err = a.loadConnection(ctx, owner, id)
-	} else if spec.provider != "" {
+	} else if spec.Provider != "" {
 		if req.Connection != "" {
 			if !uuidRE.MatchString(req.Connection) {
-				fail(w, 400, "Invalid connection")
-				return
+				return planRunResult{}, svcFail(400, "Invalid connection")
 			}
 			id = req.Connection
 		} else {
-			err = a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2 AND status='connected'`, owner, spec.provider).Scan(&id)
+			err = a.db.QueryRow(ctx, `SELECT id FROM connections WHERE owner=$1 AND provider=$2 AND status='connected'`, owner, spec.Provider).Scan(&id)
 		}
 		if err == nil {
 			c, err = a.loadConnection(ctx, owner, id)
 		}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 409, "Connect the required account")
-		return
+		return planRunResult{}, svcFail(409, "Connect the required account")
 	}
 	if err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
-	if c.ID != "" && (c.Status != "connected" || (c.Provider != "demo" && c.Provider != spec.provider)) {
-		fail(w, 409, "Connection unavailable")
-		return
+	if c.ID != "" && (c.Status != "connected" || (c.Provider != "demo" && c.Provider != spec.Provider)) {
+		return planRunResult{}, svcFail(409, "Connection unavailable")
 	}
 	if req.ParentRun != "" {
 		if tool == "github.comment" {
@@ -530,8 +219,7 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 				p.Body = "Coding agent report (requires review):\n\n" + truncate(report, 10000)
 			}
 			if !strings.EqualFold(p.Repository, reportRepo) {
-				fail(w, 400, "Use the repository from the coding report")
-				return
+				return planRunResult{}, svcFail(400, "Use the repository from the coding report")
 			}
 		} else {
 			p.SourceRunID = req.ParentRun
@@ -539,8 +227,7 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 				p.Repository = reportRepo
 			}
 			if !strings.EqualFold(p.Repository, reportRepo) {
-				fail(w, 400, "Use the repository from the coding report")
-				return
+				return planRunResult{}, svcFail(400, "Use the repository from the coding report")
 			}
 			if tool == "coding.apply" && req.Preview {
 				var outcome map[string]any
@@ -548,8 +235,7 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 				base, _ := outcome["base"].(string)
 				art, _, artErr := verifyCodingOutcomeArtifact(req.ParentRun, reportRepo, base, outcome)
 				if artErr != nil || art.Status != "ready" {
-					fail(w, 409, "The coding run has no verifiable patch artifact to apply")
-					return
+					return planRunResult{}, svcFail(409, "The coding run has no verifiable patch artifact to apply")
 				}
 				p.Base, p.ArtifactDigest, p.ArtifactBytes, p.ArtifactFiles = art.Base, art.Digest, art.Bytes, art.Files
 				if p.Title == "" {
@@ -561,11 +247,18 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	if req.Preview {
 		p, err = a.draft(ctx, owner, tool, c, cfg, s, t, p, 0)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
-		encode(w, 200, map[string]any{"tool": tool, "payload": p, "connection": c.ID, "sourceHash": sourceHash, "description": spec.description, "demo": c.Provider == "demo"})
-		return
+		return planRunResult{
+			Preview: &runPreviewResult{
+				Tool:        tool,
+				Payload:     p,
+				Connection:  c.ID,
+				SourceHash:  sourceHash,
+				Description: spec.Description,
+				Demo:        c.Provider == "demo",
+			},
+		}, nil
 	}
 	if tool == "coding.run" {
 		if p.Agent == "" {
@@ -584,94 +277,83 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 	p.RepositoryOwnerID = 0
 	if tool == "calendar.delete" {
 		if strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "" {
-			fail(w, 400, "Review the proposed action fields")
-			return
+			return planRunResult{}, svcFail(400, "Review the proposed action fields")
 		}
 	} else if tool == "calendar.update" {
 		if (strings.TrimSpace(p.Title) == "" && strings.TrimSpace(p.EventID) == "") ||
 			(p.Start == "" && p.End == "" && p.Timezone == "" && p.Body == "" && p.Attendees == nil && (p.EventID == "" || strings.TrimSpace(p.Title) == "")) {
-			fail(w, 400, "Specify the target Calendar event and updated fields")
-			return
+			return planRunResult{}, svcFail(400, "Specify the target Calendar event and updated fields")
 		}
 	} else if !validateAction(tool, p) {
-		fail(w, 400, "Review the proposed action fields")
-		return
+		return planRunResult{}, svcFail(400, "Review the proposed action fields")
 	}
 	if (tool == "email.draft" || tool == "email.send") && p.Thread != "" {
 		if p.Thread != s.Meta.Thread || p.ReplyTo != s.Meta.MessageID || p.ReplyTo == "" {
-			fail(w, 400, "Thread evidence does not match the action")
-			return
+			return planRunResult{}, svcFail(400, "Thread evidence does not match the action")
 		}
 	}
-	if c.Provider != "demo" && spec.scope != "" && !hasScope(c.Scopes, spec.scope) {
-		fail(w, 409, "Authorize write access on the Connections page first")
-		return
+	if c.Provider != "demo" && spec.Scope != "" && !hasScope(c.Scopes, spec.Scope) {
+		return planRunResult{}, svcFail(409, "Authorize write access on the Connections page first")
 	}
 	if tool == "calendar.delete" {
 		p, err = a.resolveCalendarDelete(ctx, c, cfg, p)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
 		if !validateAction(tool, p) {
-			fail(w, 400, "Review the proposed action fields")
-			return
+			return planRunResult{}, svcFail(400, "Review the proposed action fields")
 		}
 	}
 	if tool == "calendar.update" {
 		p, err = a.resolveCalendarUpdate(ctx, c, cfg, p, 0)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
 		if !validateAction(tool, p) {
-			fail(w, 400, "Review the proposed action fields")
-			return
+			return planRunResult{}, svcFail(400, "Review the proposed action fields")
 		}
 	}
 	if tool == "coding.run" {
 		if status, err := a.sealCodingAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
-			codingPlanError(w, status, err)
-			return
+			if status == 500 {
+				return planRunResult{}, svcInternal(err)
+			}
+			return planRunResult{}, svcFail(status, err.Error())
 		}
 	}
 	if tool == "coding.apply" {
 		if status, err := a.sealCodingApplyAction(ctx, owner, &p, c.Provider == "demo"); err != nil {
-			codingPlanError(w, status, err)
-			return
+			if status == 500 {
+				return planRunResult{}, svcInternal(err)
+			}
+			return planRunResult{}, svcFail(status, err.Error())
 		}
 		if !validateAction(tool, p) || !sealedCodingApplySnapshot(p) {
-			fail(w, 409, "The coding run has no verifiable patch artifact to apply")
-			return
+			return planRunResult{}, svcFail(409, "The coding run has no verifiable patch artifact to apply")
 		}
 	}
 	if tool == "calendar.create" && p.Calendar == "" {
 		p.Calendar = "primary"
 	}
 	if c.Provider == "github" && !containsFold(c.Config.Selected, p.Repository) {
-		fail(w, 403, "Select the repository in Connections first")
-		return
+		return planRunResult{}, svcFail(403, "Select the repository in Connections first")
 	}
 	if c.Provider == "github" {
 		if err = a.sealGitHubRepository(ctx, c, &p); err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
 	}
 	if tool == "github.issue.update" {
 		p, err = a.resolveGitHubIssueUpdate(ctx, c, p)
 		if err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
 		if !validateAction(tool, p) {
-			fail(w, 400, "Review the proposed action fields")
-			return
+			return planRunResult{}, svcFail(400, "Review the proposed action fields")
 		}
 	}
 	if c.Provider == "calendar" && !selectedCalendar(c, p.Calendar) {
-		fail(w, 403, "Select the calendar in Connections first")
-		return
+		return planRunResult{}, svcFail(403, "Select the calendar in Connections first")
 	}
 	if tool == "calendar.create" || tool == "calendar.update" {
 		exclude := ""
@@ -679,27 +361,23 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 			exclude = p.Calendar + ":" + p.EventID
 		}
 		if err = a.checkAvailabilityExclude(ctx, c, p, exclude); err != nil {
-			fail(w, 409, err.Error())
-			return
+			return planRunResult{}, svcFail(409, err.Error())
 		}
 	}
 	raw, _ := json.Marshal(p)
 	hash := digest(raw)
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
 	defer tx.Rollback(ctx)
 	if err = lockOwner(ctx, tx, owner); err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
 	requestedPolicy := cfg.ApprovalPolicy
 	cfg.ApprovalPolicy, err = currentApprovalPolicy(ctx, tx, owner)
 	if err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
 	var run string
 	err = tx.QueryRow(ctx, `INSERT INTO runs(owner,task,connection,source,tool,payload,payload_hash,state,parent_run,reviewed_account)
@@ -713,14 +391,12 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
  WHERE (d.owner,d.task)=(t.owner,t.id) AND dep.status<>'completed'))) RETURNING id`, owner, req.Task, c.ID, tool, raw, hash, s.ID, req.ParentRun, sourceHash, req.StartWork, c.Account).Scan(&run)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if req.StartWork {
-			fail(w, 409, "This item or its evidence changed. Ask for the next open item again.")
-		} else {
-			fail(w, 409, "Source evidence or the connected account changed")
+			return planRunResult{}, svcFail(409, "This item or its evidence changed. Ask for the next open item again.")
 		}
-		return
+		return planRunResult{}, svcFail(409, "Source evidence or the connected account changed")
 	}
 	if err == nil {
-		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.description})
+		err = event(ctx, tx, owner, run, "approval", map[string]string{"description": spec.Description})
 	}
 	autoApproved := false
 	runState := "approval"
@@ -765,16 +441,17 @@ func (a *app) planRunInput(w http.ResponseWriter, r *http.Request, req runInput)
 		err = tx.Commit(ctx)
 	}
 	if err != nil {
-		internal(w, err)
-		return
+		return planRunResult{}, svcInternal(err)
 	}
-	encode(w, 201, map[string]any{
-		"id":             run,
-		"hash":           hash,
-		"state":          runState,
-		"autoApproved":   autoApproved,
-		"approvalPolicy": cfg.ApprovalPolicy,
-	})
+	return planRunResult{
+		Prepared: preparedRecordResult{
+			ID:             run,
+			Hash:           hash,
+			State:          runState,
+			AutoApproved:   autoApproved,
+			ApprovalPolicy: cfg.ApprovalPolicy,
+		},
+	}, nil
 }
 
 func containsFold(values []string, v string) bool {
@@ -1404,7 +1081,7 @@ func (a *app) nextWeekdayCalendarSlot(ctx context.Context, c connection, p actio
 	if !selectedCalendar(c, p.Calendar) {
 		return p, errors.New("Select the calendar in Connections first")
 	}
-	opening, closing, ok := hours.clocks()
+	opening, closing, ok := hours.Clocks()
 	if !ok || duration > closing.Sub(opening) {
 		return p, errors.New("Choose a duration that fits your weekday hours or pick a time manually")
 	}
@@ -1476,13 +1153,37 @@ func (a *app) runs(w http.ResponseWriter, r *http.Request) {
  WHERE r.owner=$1 AND r.workflow IS NULL
  ORDER BY (r.state IN('queued','executing','uncertain') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, uid(r))
 }
+type runDetailView struct {
+	Raw     map[string]json.RawMessage
+	Tool    string
+	State   string
+	Outcome struct {
+		Verification string `json:"verification"`
+		Summary      string `json:"summary"`
+		Error        string `json:"error"`
+		URL          string `json:"url"`
+	}
+}
+
 func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
+	detail, svcErr := a.GetRun(r.Context(), uid(r), sqlID(r))
+	if svcErr != nil {
+		writeServiceError(w, svcErr)
+		return
+	}
+	encode(w, 200, detail.Raw)
+}
+
+func (a *app) GetRun(ctx context.Context, owner, id string) (runDetailView, *serviceError) {
+	if !uuidRE.MatchString(id) {
+		return runDetailView{}, svcFail(404, "Record not found")
+	}
 	var result map[string]json.RawMessage
 	var canReconcile bool
 	var c connection
-	var tool string
+	var tool, state string
 	var payload action
-	err := a.db.QueryRow(r.Context(), `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
+	err := a.db.QueryRow(ctx, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
  'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]')),
  coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.approved_at IS NOT NULL AND r.workflow_retries<2
@@ -1491,20 +1192,18 @@ func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
    (r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
    OR (r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
  ),false),
- coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.payload
- FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, uid(r), sqlID(r)).
-		Scan(&result, &canReconcile, &c.Provider, &c.Status, &c.Scopes, &c.Config, &tool, &payload)
+ coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.state,r.payload
+ FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, owner, id).
+		Scan(&result, &canReconcile, &c.Provider, &c.Status, &c.Scopes, &c.Config, &tool, &state, &payload)
 	if errors.Is(err, pgx.ErrNoRows) {
-		fail(w, 404, "Record not found")
-		return
+		return runDetailView{}, svcFail(404, "Record not found")
 	}
 	if err != nil {
-		internal(w, err)
-		return
+		return runDetailView{}, svcInternal(err)
 	}
 	var eligible bool
 	if tool == "coding.run" || tool == "coding.apply" {
-		eligible = c.Provider == "" && codingRecoveryAllowed(uid(r), payload)
+		eligible = c.Provider == "" && codingRecoveryAllowed(owner, payload)
 	} else {
 		eligible = providerRunAllowed(tool, c, payload)
 		if c.Provider == "github" {
@@ -1512,7 +1211,11 @@ func (a *app) runDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result["can_reconcile"], _ = json.Marshal(canReconcile && eligible)
-	encode(w, 200, result)
+	detail := runDetailView{Raw: result, Tool: tool, State: state}
+	if rawOutcome := result["outcome"]; len(rawOutcome) > 0 && string(rawOutcome) != "null" {
+		_ = json.Unmarshal(rawOutcome, &detail.Outcome)
+	}
+	return detail, nil
 }
 func (a *app) decide(w http.ResponseWriter, r *http.Request) {
 	var input struct{ Hash string }
@@ -1689,7 +1392,7 @@ func (a *app) providerRecoveryAllowed(ctx context.Context, tx pgx.Tx, owner, id,
 	if c.Provider != "github" {
 		return providerRunAllowed(tool, c, payload), nil
 	}
-	if toolRegistry[tool].provider != c.Provider || !githubRecoveryCandidate(c, payload) {
+	if toolRegistry[tool].Provider != c.Provider || !githubRecoveryCandidate(c, payload) {
 		return false, nil
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1710,8 +1413,8 @@ func reserveRunRecovery(ctx context.Context, tx pgx.Tx, owner, id string) (bool,
 
 func providerRunAllowed(tool string, c connection, p action) bool {
 	cfg, ok := toolRegistry[tool]
-	return ok && c.Provider == cfg.provider && c.Status == "connected" &&
-		(cfg.scope == "" || hasScope(c.Scopes, cfg.scope)) &&
+	return ok && c.Provider == cfg.Provider && c.Status == "connected" &&
+		(cfg.Scope == "" || hasScope(c.Scopes, cfg.Scope)) &&
 		(c.Provider != "calendar" || selectedCalendar(c, p.Calendar)) &&
 		(c.Provider != "github" || containsFold(c.Config.Selected, p.Repository))
 }

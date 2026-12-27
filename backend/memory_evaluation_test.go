@@ -168,9 +168,9 @@ func TestMemoryRetrievalAblations(t *testing.T) {
 		name string
 		mode retrievalMode
 	}{
-		{"lexical", retrievalMode{noVector: true, noResolution: true}},
-		{"vector", retrievalMode{noLexical: true, noResolution: true}},
-		{"hybrid", retrievalMode{noResolution: true}},
+		{"lexical", retrievalMode{NoVector: true, NoResolution: true}},
+		{"vector", retrievalMode{NoLexical: true, NoResolution: true}},
+		{"hybrid", retrievalMode{NoResolution: true}},
 		{"hybrid+resolution", retrievalMode{}},
 	} {
 		t.Run(variant.name, func(t *testing.T) {

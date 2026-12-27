@@ -5,6 +5,7 @@ import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
 import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, useAgentContributions} from "./imports";
+import {invalidateMemory} from "./query-keys";
 import "./memory.css";
 
 const views=["Timeline","Graph","Review","Agent memory"] as const;
@@ -218,7 +219,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
       if(adding)setCategory("");
       select(result?.id??"");
       onMutation();
-      await client.invalidateQueries();
+      await invalidateMemory(client);
       notify("Memory saved");
     } catch(error) {setError(error);} finally {setBusy(false);}
   }
@@ -230,7 +231,7 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
       await api(mode==="deleteSource"?"sources/"+current.source:"memory/"+current.id,"DELETE");
       select("");
       onMutation();
-      await client.invalidateQueries();
+      await invalidateMemory(client);
       notify("Data deleted");
     } catch(error) {setError(error);} finally {setBusy(false);}
   }

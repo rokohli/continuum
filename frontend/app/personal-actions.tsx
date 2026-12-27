@@ -7,8 +7,10 @@ import type { BriefingPlan } from "./proactive";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
+import { invalidateWorkflows } from "./query-keys";
+import { generatedWorkflowTools } from "./tool-specs.generated";
 
-const workflowTools = ["file.create", "file.edit", "file.replace", "file.rename", "file.move", "file.mkdir", "calendar.create", "calendar.update", "calendar.delete", "email.draft", "github.issue", "github.issue.update"];
+const workflowTools = generatedWorkflowTools;
 const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
 type Step = Run & {workflow_step:number; workflow_retries:number; depends_on?:number[]|null; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
 type Workflow = {
@@ -105,7 +107,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
       return {tool:step.tool,payload};
     });
     const created=await request<{id:string}>("workflows","POST",{goal,task,source,suggestion,replaces:replacing,steps:inputs});
-    if(created) { setReplacing("");setSuggestion("");setID(created.id);onPrepared?.(created.id);await client.invalidateQueries(); }
+    if(created) { setReplacing("");setSuggestion("");setID(created.id);onPrepared?.(created.id);await invalidateWorkflows(client); }
   }
   // TODO: Accept a conversational revision once the planner can revise a sealed version from a text instruction.
   function revise() {
@@ -128,11 +130,11 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     const payload:{hash:string;version:number;step?:number}={hash:review.plan_hash,version:review.version};
     if(step!==undefined)payload.step=step;
     const changed=await request<boolean>("workflows/"+review.id+"/"+decision,"POST",payload);
-    if(changed)await client.invalidateQueries();
+    if(changed)await invalidateWorkflows(client);
   }
   async function restore(step:Step) {
     const created=await request<{id:string}>("workflows","POST",{restore:step.id});
-    if(created) { setID(created.id);onPrepared?.(created.id);await client.invalidateQueries(); }
+    if(created) { setID(created.id);onPrepared?.(created.id);await invalidateWorkflows(client); }
   }
   return <section className="stack">
     {id&&details.isPending&&<p role="status">Loading proposal…</p>}

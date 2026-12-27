@@ -47,3 +47,22 @@ func TestHealthEndpointsExposeRevision(t *testing.T) {
 		t.Fatalf("expected 200 from /api/health/live, got %d", apiLiveRec.Code)
 	}
 }
+
+func TestAuthRateLimitDefaultsAndTestModeOverride(t *testing.T) {
+	t.Setenv("CONTINUUM_TEST_MODE", "")
+	t.Setenv("CONTINUUM_AUTH_RATE_LIMIT", "200")
+	if got := authRateLimit(); got != 12 {
+		t.Fatalf("expected default auth limit 12 outside test mode, got %d", got)
+	}
+
+	t.Setenv("CONTINUUM_TEST_MODE", "1")
+	t.Setenv("CONTINUUM_AUTH_RATE_LIMIT", "200")
+	if got := authRateLimit(); got != 200 {
+		t.Fatalf("expected override auth limit 200 in test mode, got %d", got)
+	}
+
+	t.Setenv("CONTINUUM_AUTH_RATE_LIMIT", "9999")
+	if got := authRateLimit(); got != 500 {
+		t.Fatalf("expected upper cap 500 in test mode, got %d", got)
+	}
+}

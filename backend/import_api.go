@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -40,10 +42,7 @@ func importBinding(owner, conversation string, ordinal int) string {
 	return fmt.Sprintf("import:%s:%s:%d", owner, conversation, ordinal)
 }
 
-func queryOffset(r *http.Request) int {
-	n, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	return max(0, n)
-}
+func queryOffset(r *http.Request) int { return core.QueryOffset(r) }
 
 func (a *app) importPreview(w http.ResponseWriter, r *http.Request) {
 	controller := http.NewResponseController(w)

@@ -8,16 +8,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
-	"regexp"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
-	"golang.org/x/crypto/argon2"
 )
 
-var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+var uuidRE = core.UUIDRE
 
 func (a *app) routes() http.Handler {
 	router := http.NewServeMux()
@@ -49,6 +51,7 @@ func (a *app) routes() http.Handler {
 	router.HandleFunc("GET /api/health/ready", readyHandler)
 	var mu sync.Mutex
 	count, reset := 0, time.Now()
+	limit := authRateLimit()
 	router.HandleFunc("POST /api/auth/{mode}", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		if time.Since(reset) > time.Minute {
@@ -56,7 +59,7 @@ func (a *app) routes() http.Handler {
 			reset = time.Now()
 		}
 		count++
-		allowed := count <= 12
+		allowed := count <= limit
 		mu.Unlock()
 		if !allowed {
 			fail(w, 429, "Try again in a minute")
@@ -72,7 +75,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/overview": a.overview, "POST /api/demo": a.demo,
 		"GET /api/tasks": a.tasks, "POST /api/tasks": a.createTask, "PATCH /api/tasks/{id}": a.updateTask,
 		"GET /api/tasks/{id}": a.taskDetail, "PUT /api/tasks/{id}/dependencies": a.setDependencies,
-		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/route": a.assistantRoute, "POST /api/assistant/turn": a.homeTurn,
+		"GET /api/memory": a.memoryList, "POST /api/memory/search": a.search, "POST /api/assistant/turn": a.homeTurn,
 		"GET /api/assistant/threads": a.assistantThreads, "POST /api/assistant/threads": a.createAssistantThread,
 		"PATCH /api/assistant/threads/{id}": a.renameAssistantThread, "DELETE /api/assistant/threads/{id}": a.deleteAssistantThread,
 		"GET /api/assistant/turns": a.homeTurns, "DELETE /api/assistant/turns": a.clearHomeTurns,
@@ -142,6 +145,25 @@ func (a *app) routes() http.Handler {
 	})
 }
 
+func authRateLimit() int {
+	const defaultLimit = 12
+	if os.Getenv("CONTINUUM_TEST_MODE") != "1" {
+		return defaultLimit
+	}
+	raw := strings.TrimSpace(os.Getenv("CONTINUUM_AUTH_RATE_LIMIT"))
+	if raw == "" {
+		return defaultLimit
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < defaultLimit {
+		return defaultLimit
+	}
+	if n > 500 {
+		return 500
+	}
+	return n
+}
+
 func sessionHash(r *http.Request) string {
 	cookie, err := r.Cookie("continuum_session")
 	if err != nil || len(cookie.Value) != 43 {
@@ -171,7 +193,7 @@ func (a *app) protected(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func passwordHash(password string, salt []byte) []byte {
-	return argon2.IDKey([]byte(password), salt, 3, 64*1024, 2, 32)
+	return core.PasswordHash(password, salt)
 }
 func (a *app) cookie(w http.ResponseWriter, token string, age int) {
 	http.SetCookie(w, &http.Cookie{Name: "continuum_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: strings.HasPrefix(a.origin, "https://"), MaxAge: age})
@@ -279,7 +301,7 @@ func (a *app) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	encode(w, 200, true)
 }
 
-const unqualifiedMailSuggestion = `(origin='gmail' AND status='suggested' AND NOT mail_actionable)`
+const unqualifiedMailSuggestion = core.UnqualifiedMailSuggestion
 
 func (a *app) overview(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT jsonb_build_object(
@@ -323,13 +345,7 @@ func validTask(input taskInput) bool {
 func validKind(k string) bool {
 	return strings.Contains("|general|communication|scheduling|coding|review|triage|", "|"+k+"|") && k != "" && !strings.Contains(k, "|")
 }
-func validStatus(s string) bool {
-	switch s {
-	case "suggested", "open", "waiting", "in_progress", "awaiting_review", "blocked", "completed", "dismissed":
-		return true
-	}
-	return false
-}
+func validStatus(s string) bool { return core.ValidTaskStatus(s) }
 
 func (a *app) createTask(w http.ResponseWriter, r *http.Request) {
 	var p taskInput
