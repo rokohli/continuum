@@ -2,19 +2,21 @@
 
 package main
 
-import "errors"
+import "continuum/internal/execengine"
 
-var unsupportedFileActions = errors.New("File actions require the Linux worker with secure directory handles")
-
-func fileDirectoryIdentity(string) (string, error)   { return "", unsupportedFileActions }
-func inspectActionFile(string) (fileSnapshot, error) { return fileSnapshot{}, unsupportedFileActions }
+func fileDirectoryIdentity(string) (string, error)   { return execengine.FileDirectoryIdentity("") }
+func inspectActionFile(string) (fileSnapshot, error) { return execengine.InspectActionFile("") }
 
 type fileExecution struct{}
 
-func openFileExecution(runRecord) (*fileExecution, error)  { return nil, unsupportedFileActions }
+func openFileExecution(r runRecord) (*fileExecution, error) {
+	_, err := execengine.OpenFileExecution(r)
+	return nil, err
+}
 func (*fileExecution) close()                              {}
-func (*fileExecution) stageFile(runRecord) (string, error) { return "", unsupportedFileActions }
-func (*fileExecution) apply(runRecord, bool) (effect, string) {
-	return fileError("failed", unsupportedFileActions.Error())
+func (*fileExecution) stageFile(r runRecord) (string, error) { return (&execengine.FileExecution{}).StageFile(r) }
+func (*fileExecution) apply(r runRecord, mayWrite bool) (effect, string) {
+	out, state := (&execengine.FileExecution{}).Apply(r, mayWrite)
+	return fromExecOutcome(out), state
 }
 func (*fileExecution) cleanup(runRecord, string) {}

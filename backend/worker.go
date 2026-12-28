@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"continuum/internal/actions"
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -19,6 +22,10 @@ type job struct {
 	id, owner, kind, target, lease string
 	attempt                        int
 	generation                     int64
+}
+
+func (j job) toCore() core.Job {
+	return core.Job{ID: j.id, Owner: j.owner, Kind: j.kind, Target: j.target, Lease: j.lease, Attempt: j.attempt, Generation: j.generation}
 }
 
 func (a *app) worker(ctx context.Context) {
@@ -614,7 +621,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	return a.finishRun(ctx, j, r, "uncertain", effect{ref: r.Ref, result: map[string]any{"error": "Provider outcome is uncertain. Check the original account before making another request."}})
 }
 
-var errAutomaticApprovalChanged = errors.New("Approval policy changed before execution")
+var errAutomaticApprovalChanged = core.ErrAutomaticApprovalChanged
 
 func (a *app) checkCodingSpoolReceipt(ctx context.Context, j job, r runRecord, readReceipt func(string, runRecord) (effect, string, error), missingMsg string) error {
 	if !codingRecoveryAllowed(r.Owner, r.Payload) {
@@ -631,200 +638,28 @@ func (a *app) checkCodingSpoolReceipt(ctx context.Context, j job, r runRecord, r
 }
 
 func (a *app) writeEffectWithApproval(ctx context.Context, c connection, tok string, r runRecord) (effect, error) {
-	if !r.Automatic {
-		return a.writeEffect(ctx, c, tok, r)
-	}
-	tx, err := a.db.Begin(ctx)
-	if err != nil {
-		return effect{}, err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx))
-	if err := lockOwner(ctx, tx, r.Owner); err != nil {
-		return effect{}, err
-	}
-	policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
-	if err != nil {
-		return effect{}, err
-	}
-	if !policyAllowsStep(policy, r.Tool) {
-		return effect{}, errAutomaticApprovalChanged
-	}
-	// Serialize a settings downgrade with the provider write itself.
-	return a.writeEffect(ctx, c, tok, r)
+	eff, err := a.actions().WriteEffectWithApproval(ctx, c, tok, r)
+	return fromActionsEffect(eff), wrapProviderError(err)
 }
 
-func stageFor(recovering bool) string {
-	if recovering {
-		return "uncertain"
-	}
-	return "failed"
-}
+func stageFor(recovering bool) string { return core.StageFor(recovering) }
+
 func (a *app) finishRun(ctx context.Context, j job, r runRecord, state string, result effect) error {
-	tx, err := a.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if err = lockOwner(ctx, tx, r.Owner); err != nil {
-		return err
-	}
-	if r.Automatic && r.Tool == "task.update" && state == "verified" {
-		policy, err := currentApprovalPolicy(ctx, tx, r.Owner)
-		if err != nil {
-			return err
-		}
-		if !policyAllowsStep(policy, r.Tool) {
-			state = "failed"
-			result = effect{result: map[string]any{"error": errAutomaticApprovalChanged.Error(), "retryable": false}}
-		}
-	}
-	if err = a.finalizeRun(ctx, tx, j, r, state, result); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return a.actions().FinishRun(ctx, j.toCore(), r, state, result.toActions())
 }
 
 func (a *app) finalizeRun(ctx context.Context, tx pgx.Tx, j job, r runRecord, state string, result effect) error {
-	raw, _ := json.Marshal(result.result)
-	err := tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' AND $3<>'uncertain' THEN state ELSE $3 END,
- provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
- WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool IN('coding.run','coding.apply'))
- AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)
- RETURNING state`, r.Owner, r.ID, state, result.ref, raw, j.id, j.lease).Scan(&state)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err = event(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.ref}); err != nil {
-		return err
-	}
-	if state == "verified" && result.synced != nil && r.Connection != "" {
-		if err = a.reconcileVerifiedReceiptMemory(ctx, tx, r, *result.synced); err != nil {
-			return err
-		}
-	}
-	if r.Workflow != "" && (state == "verified" || state == "observed" && r.Tool == "coding.run") {
-		if err = a.advanceWorkflow(ctx, tx, r); err != nil {
-			return err
-		}
-	}
-	if r.Workflow != "" && (state == "failed" || state == "cancelled" || state == "expired") {
-		if err = a.propagateWorkflowStop(ctx, tx, r, state); err != nil {
-			return err
-		}
-	}
-	if r.Tool == "coding.run" && state == "observed" {
-		if err = a.recordCodingRunHandoff(ctx, tx, r, result.result); err != nil {
-			return err
-		}
-	}
-	if r.Tool == "coding.apply" && state == "verified" {
-		if err = a.recordCodingApplyMemory(ctx, tx, r, result.result); err != nil {
-			return err
-		}
-	}
-	if state == "verified" && r.Task != "" && r.Workflow == "" && r.Tool != "settings.update" {
-		next := ""
-		switch r.Tool {
-		case "task.update":
-			next = r.Payload.Status
-		case "email.draft", "file.create", "file.edit", "file.mkdir", "file.move", "github.issue":
-			next = "in_progress"
-		case "email.send", "github.comment":
-			next = "waiting"
-		case "calendar.delete", "coding.apply":
-			next = "awaiting_review"
-		case "github.issue.update":
-			if r.Payload.Status == "closed" {
-				next = "awaiting_review"
-			} else {
-				next = "in_progress"
-			}
-		case "calendar.create", "calendar.update":
-			if len(r.Payload.Attendees) > 0 {
-				next = "waiting"
-			}
-		}
-		if _, err = tx.Exec(ctx, `WITH target AS (
- SELECT CASE WHEN $3<>'' THEN $3 WHEN t.kind='scheduling' THEN 'completed' ELSE 'in_progress' END AS status
- FROM tasks t WHERE t.owner=$1 AND t.id=$2
- ), t AS (
- UPDATE tasks SET status=(SELECT status FROM target),updated_at=now()
- WHERE owner=$1 AND id=$2 AND (status NOT IN('dismissed','completed') OR $5::boolean)
- AND status IS DISTINCT FROM (SELECT status FROM target) RETURNING id,status
- )
- INSERT INTO task_events(owner,task,status,reason) SELECT $1,id,status,$4 FROM t`, r.Owner, r.Task, next, "Verified run "+r.ID, r.Tool == "task.update"); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO audit(owner,event) VALUES($1,$2)`, r.Owner, r.Tool+" • "+state); err != nil {
-		return err
-	}
-	return nil
+	return a.actions().FinalizeRun(ctx, tx, j.toCore(), r, state, result.toActions())
 }
 
 func shouldSkipSyncedSource(provider string, cfg connectionConfig, p settings, s source) bool {
-	return sourceExcluded(s.Title, s.Body, cfg.Exclude) ||
-		(provider != "files" && !s.At.IsZero() && s.At.Before(time.Now().AddDate(0, 0, -p.RetentionDays)))
+	return actions.ShouldSkipSyncedSource(provider, cfg, p, s)
 }
 
 func (a *app) reconcileVerifiedReceiptMemory(ctx context.Context, tx pgx.Tx, r runRecord, synced source) error {
-	var connProvider string
-	var connCfgRaw, userSettingsRaw []byte
-	err := tx.QueryRow(ctx, `SELECT c.provider,c.config,u.settings
- FROM connections c JOIN users u ON u.id=c.owner WHERE c.owner=$1 AND c.id=$2`, r.Owner, r.Connection).Scan(&connProvider, &connCfgRaw, &userSettingsRaw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if connProvider == "" || connProvider == "demo" {
-		return nil
-	}
-	var connCfg connectionConfig
-	if len(connCfgRaw) > 0 {
-		if err = json.Unmarshal(connCfgRaw, &connCfg); err != nil {
-			return err
-		}
-	}
-	userCfg := defaults()
-	if len(userSettingsRaw) > 0 {
-		if err = json.Unmarshal(userSettingsRaw, &userCfg); err != nil {
-			return err
-		}
-	}
-	// Never physically delete sources inside run finalization (cascade would erase run/workflow rows).
-	if synced.Deleted || shouldSkipSyncedSource(connProvider, connCfg, userCfg, synced) {
-		return nil
-	}
-	var srcID, oldHash string
-	err = tx.QueryRow(ctx, `SELECT id::text,content_hash FROM sources WHERE owner=$1 AND connection=$2 AND remote_id=$3`,
-		r.Owner, r.Connection, synced.ID).Scan(&srcID, &oldHash)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if err = ingest(ctx, tx, r.Owner, r.Connection, connProvider, userCfg.Timezone, synced); err != nil {
-		return err
-	}
-	if r.Workflow == "" || oldHash == "" {
-		return nil
-	}
-	var newHash string
-	err = tx.QueryRow(ctx, `SELECT content_hash FROM sources WHERE owner=$1 AND id=$2::uuid`, r.Owner, srcID).Scan(&newHash)
-	if errors.Is(err, pgx.ErrNoRows) || newHash == "" || newHash == oldHash {
-		return err
-	}
-	return event(ctx, tx, r.Owner, r.ID, "receipt_synced", map[string]string{
-		"source": srcID, "old_hash": oldHash, "new_hash": newHash,
-	})
+	return a.actions().ReconcileVerifiedReceiptMemory(ctx, tx, r, synced)
 }
 
 func ingestSyncedSource(ctx context.Context, tx pgx.Tx, owner, connID, provider string, cfg connectionConfig, p settings, s source) error {
-	if shouldSkipSyncedSource(provider, cfg, p, s) {
-		s.Deleted = true
-	}
-	return ingest(ctx, tx, owner, connID, provider, p.Timezone, s)
+	return (&app{}).actions().IngestSyncedSource(ctx, tx, owner, connID, provider, cfg, p, s)
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/actions"
 	"continuum/internal/core"
 	"continuum/internal/tools"
 
@@ -17,23 +18,9 @@ import (
 
 type weekdayHours = core.WeekdayHours
 
-type settings struct {
-	Timezone       string        `json:"timezone"`
-	Inference      string        `json:"inference"`
-	Model          string        `json:"model"`
-	EmbeddingModel string        `json:"embeddingModel"`
-	RetentionDays  int           `json:"retentionDays"`
-	SyncMinutes    int           `json:"syncMinutes"`
-	DailyCents     int           `json:"dailyCents"`
-	CodingProvider string        `json:"codingProvider"`
-	CodingMinutes  int           `json:"codingMinutes"`
-	ApprovalPolicy string        `json:"approvalPolicy"`
-	WeekdayHours   *weekdayHours `json:"weekdayHours,omitempty"`
-}
+type settings = core.Settings
 
-func defaults() settings {
-	return settings{Timezone: "America/Los_Angeles", Inference: "ollama", RetentionDays: 365, SyncMinutes: 20, DailyCents: 100, CodingProvider: "codex", CodingMinutes: 10, ApprovalPolicy: "ask"}
-}
+func defaults() settings { return core.DefaultSettings() }
 
 func validApprovalPolicy(policy string) bool {
 	return policy == "ask" || policy == "local" || policy == "full"
@@ -41,45 +28,20 @@ func validApprovalPolicy(policy string) bool {
 
 func isLocalPolicyTool(tool string) bool { return tools.IsLocalPolicyTool(tool) }
 
-func policyAllowsStep(policy, tool string) bool {
-	if isComputerUseTool(tool) {
-		return false
-	}
-	switch policy {
-	case "local":
-		return isLocalPolicyTool(tool)
-	case "full":
-		return isLocalPolicyTool(tool) || tool == "calendar.create" || tool == "calendar.update" || tool == "calendar.delete" || tool == "github.issue" || tool == "github.issue.update" || tool == "github.comment" || tool == "email.send" || tool == "coding.run"
-	default:
-		return false
-	}
-}
+func policyAllowsStep(policy, tool string) bool { return actions.PolicyAllowsStep(policy, tool) }
 
 func policyAllowsWorkflow(policy string, steps []preparedWorkflowStep) bool {
-	if policy != "local" && policy != "full" || len(steps) == 0 {
-		return false
-	}
-	for _, step := range steps {
-		if !policyAllowsStep(policy, step.spec.Tool) {
-			return false
-		}
-	}
-	return true
+	return actions.PolicyAllowsWorkflow(policy, steps)
 }
 
-const autoExternalDailyLimit = 25
+const autoExternalDailyLimit = core.AutoExternalDailyLimit
 
-// The caller holds the owner lock and commits the reservation with the queue entry.
 func reserveAutomaticExternalActions(ctx context.Context, tx pgx.Tx, owner string, requested int) (bool, error) {
-	tag, err := tx.Exec(ctx, `INSERT INTO automatic_external_reservations(owner,actions)
- SELECT $1,$2::integer WHERE $2::integer + (SELECT coalesce(sum(actions),0) FROM automatic_external_reservations
- WHERE owner=$1 AND reserved_at>now()-interval '24 hours') <= $3`, owner, requested, autoExternalDailyLimit)
-	return tag.RowsAffected() == 1, err
+	return core.ReserveAutomaticExternalActions(ctx, tx, owner, requested)
 }
 
 func currentApprovalPolicy(ctx context.Context, tx pgx.Tx, owner string) (policy string, err error) {
-	err = tx.QueryRow(ctx, `SELECT coalesce(settings->>'approvalPolicy','ask') FROM users WHERE id=$1`, owner).Scan(&policy)
-	return policy, err
+	return core.CurrentApprovalPolicy(ctx, tx, owner)
 }
 
 func (a *app) loadSettings(ctx context.Context, owner string) (settings, error) {

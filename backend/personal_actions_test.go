@@ -145,7 +145,7 @@ func (f *personalFixture) provider(r *http.Request) (*http.Response, error) {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/drafts/draft-1"):
 			message, err := readFixtureMail(f.event)
 			f.check(err)
-			headers := []gmailHeader{{"Message-ID", message["Message-Id"]}, {"Subject", message["Subject"]}, {"To", message["To"]}, {"In-Reply-To", message["In-Reply-To"]}}
+			headers := []gmailHeader{{Name: "Message-ID", Value: message["Message-Id"]}, {Name: "Subject", Value: message["Subject"]}, {Name: "To", Value: message["To"]}, {Name: "In-Reply-To", Value: message["In-Reply-To"]}}
 			data, _ := json.Marshal(map[string]any{"id": "draft-1", "message": map[string]any{"threadId": "mail-thread", "labelIds": []string{"DRAFT"}, "payload": map[string]any{
 				"mimeType": "text/plain", "headers": headers, "body": map[string]string{"data": base64.RawURLEncoding.EncodeToString([]byte(message["Body"]))},
 			}}})

@@ -126,3 +126,12 @@ func QueryJSON(ctx context.Context, db *pgxpool.Pool, w http.ResponseWriter, que
 	}
 	Encode(w, 200, response)
 }
+
+// ReadBounded reads at most n bytes from r, failing if the stream exceeds n bytes.
+func ReadBounded(r io.Reader, n int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, n+1))
+	if int64(len(b)) > n {
+		return nil, errors.New("output exceeded limit")
+	}
+	return b, err
+}

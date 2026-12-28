@@ -1353,7 +1353,7 @@ func TestHomeDuplicateLookupRecoversBothPartsOfReadRequest(t *testing.T) {
 
 func TestHomeSearchFallbackKeepsRequestedWritesPending(t *testing.T) {
 	observations := []homeObservation{{Capability: "search", Result: homeSearchObservation{
-		assistantReply: assistantReply{
+		AssistantReply: assistantReply{
 			Answer:    "The Atlas release is on Friday.",
 			Status:    "supported",
 			Citations: []searchResult{{Body: "The Atlas release is on Friday."}},

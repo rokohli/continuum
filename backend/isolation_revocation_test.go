@@ -345,7 +345,7 @@ func TestEmbeddingsAndChatRetentionRevocation(t *testing.T) {
 	}
 	for i := 0; i < 32; i++ {
 		rec := httptest.NewRecorder()
-		a.finishHomeTurn(rec, ctx, owner.owner, homeThread, "Question "+string(rune('A'+(i%26))), homeReply{assistantReply: assistantReply{Answer: "Reply"}})
+		a.finishHomeTurn(rec, ctx, owner.owner, homeThread, "Question "+string(rune('A'+(i%26))), homeReply{AssistantReply: assistantReply{Answer: "Reply"}})
 	}
 	var storedCount int
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM home_turns WHERE owner=$1`, owner.owner).Scan(&storedCount); err != nil || storedCount != 30 {
