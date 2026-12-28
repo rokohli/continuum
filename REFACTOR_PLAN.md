@@ -205,10 +205,10 @@ Every proposed change includes exact evidence, effort, risk, prerequisites, acce
 
 ### Batch 4 — Execution Engine Boundary & Measured Performance Hardening (**Later / Pre-P3-09**)
 
-#### Change 4.1: Define `ExecutionEngine` Interface Around Coding Spool & DAG
+#### Change 4.1: Define `ExecutionEngine` Interface Around Coding Spool & DAG *(Done — `codex/refactor-batch-4`)*
 - **Current problem:** `backend/coding.go`, `coding_routing.go`, `workflow_execution.go`, and `worker.go` directly couple Continuum's DB worker to filesystem spool paths (`CODING_SPOOL`), host registry JSON polling, and local CLI detection (`exec.LookPath("codex")`).
 - **Supporting evidence:** `coding.go:657-971` (`executeCoding`, `pollCodingSpool`), `coding_routing.go`, `workflow_execution.go:300-661` (`advanceWorkflow`), `ORCHESTRATOR_EVALUATION.md`, `CONTINUUM_BACKLOG.md` (`P3-09`, `P3-10`).
-- **Proposed change:** Introduce `ExecutionEngine` interface inside `backend/internal/execengine` encapsulating job dispatch, milestone streaming, cancellation, and receipt collection, with the current `SpoolRunnerAdapter` (`host.mjs` / `cli.mjs` protocol) as its first implementation. Keep all existing Postgres `runs`/`workflows` state transitions and cryptographic approval seals inside Continuum (`internal/actions` / `internal/execengine`).
+- **Implemented:** Added `ExecutionEngine` interface and `SpoolRunnerAdapter` in `backend/internal/execengine/engine.go`, wired `execengine.Service` to depend on `ExecutionEngine` (defaulting to `NewSpoolRunnerAdapter()` in `backend/main.go`), preserved all wire formats / `coding.go` thin wrappers / 20s stop grace / `uncertain` recovery / `codingApprovalOverlaps` / `codingApplyDispatchOverlap` / `VerifyCodingOutcomeArtifact` / `RecordCodingRunHandoff` / `RecordCodingApplyMemory`, and added contract tests in `backend/internal/execengine/engine_test.go`.
 - **Expected benefit:** Directly provides the clean pluggable seam required by `P3-09` (**Agent Runtime & Harness Evaluation**) and `P3-10` (**External Agent Harness & Protocol Evaluation**) so external execution engines (`itervox` / `oh-my-symphony` / ACP harness) can be benchmarked side-by-side without rewriting Continuum workflows or memory integration.
 - **Implementation effort:** Medium (2 days).
 - **Regression risk:** Medium (must preserve exact cancellation, 20s stop grace, `uncertain` recovery, and `events.ndjson` streaming behavior).
@@ -216,7 +216,8 @@ Every proposed change includes exact evidence, effort, risk, prerequisites, acce
 - **Validation & acceptance criteria:** All `TestCoding*` tests (`coding_artifact_test.go`, `coding_dag_test.go`, `coding_events_test.go`, `coding_routing_test.go`, `coding_phase9_test.go`), `runner/*.test.mjs`, `runner/sandbox-test.mjs`, and `coding-workflow.spec.ts` pass against `SpoolRunnerAdapter`.
 - **Timing:** **Later** (immediately preceding `P3-09`/`P3-10` prototype evaluation).
 
-#### Change 4.2: Targeted Hot-Path Profiling & Scoped Lock / Alias Index Optimization
+#### Change 4.2: Targeted Hot-Path Profiling & Scoped Lock / Alias Index Optimization *(Mostly satisfied by `P2-04`, PR #37, `036.sql`)*
+- **Status note:** `resolveSearchContext` is ~320µs at 5k sources with `sources_alias_candidates_idx` (`036.sql`), `embedStatusCache` is invalidated by `users.retrieval_revision`, and `HomeCapabilities` is already called once per turn in `backend/internal/home/planner.go`. An `entity_aliases` table is not needed; `lockOwner` narrowing remains deferred until concurrent sync-vs-Home lock wait is benchmarked.
 - **Current problem:** Unmeasured scaling bottlenecks in: (a) `lockOwner` coarse user-level `FOR UPDATE` row lock serializing background sync/proactive/embed work against interactive Home turns; (b) uncached `resolveSearchContext` full-entity + body regex scan on every search/Home turn; (c) per-request `homeCapabilities()` DB+disk reads marshaled inside the 6-turn loop; (d) `searchMemory` running a full source+embedding status query per semantic search.
 - **Supporting evidence:** `memory_context.go:40-50`, `memory.go:612-625`, `home.go:952-1079`, `worker.go`.
 - **Proposed change:**
@@ -229,7 +230,8 @@ Every proposed change includes exact evidence, effort, risk, prerequisites, acce
 - **Validation & acceptance criteria:** Measurable p95 improvement in `BenchmarkSearchAndHomeLatency` + 100% pass rate on `go test -race ./...` (especially `TestHomeConcurrentRetryExecutesSideEffectsOnce`, `recovery_matrix_test.go`, `isolation_revocation_test.go`).
 - **Timing:** **Later** (after Batches 1–3, driven by measured corpus benchmark).
 
-#### Change 4.3: Clean Up Test Rate-Limit CI Workaround & Local Orphaned Docker Containers
+#### Change 4.3: Clean Up Test Rate-Limit CI Workaround & Local Orphaned Docker Containers *(Complete)*
+- **Status note:** `.github/workflows/ci.yml` uses `CONTINUUM_TEST_MODE=1` / `CONTINUUM_AUTH_RATE_LIMIT=200` with no API restarts, and `Makefile` provides `test-clean`.
 - **Current problem:** `.github/workflows/ci.yml:61-90` restarts the API container 3 times between Playwright batches to reset in-memory auth rate limits, and `docker ps` reveals 16 orphaned test/browser DB containers running locally for weeks.
 - **Supporting evidence:** `.github/workflows/ci.yml:61-90`, `scripts/verify_live.sh`, `docker ps` baseline.
 - **Proposed change:** Support a test-only rate-limit config override (explicitly gated behind non-production `CONTINUUM_TEST_MODE=1` or explicit high burst limit env, never active by default in production) OR consolidate E2E session setup to reuse verified test sessions, eliminating the 3 API restarts in `ci.yml`; add a `make test-clean` / cleanup guard in test scripts so disposable `pgvector` containers always remove themselves (`docker rm -f` / `--rm`).

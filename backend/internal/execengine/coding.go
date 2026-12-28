@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -155,7 +154,7 @@ func (s *Service) LoadVerifiedCodingArtifact(ctx context.Context, owner, sourceR
 	if err := json.Unmarshal(rawOutcome, &outcome); err != nil {
 		return "", "", "", core.CodingArtifact{}, nil, errors.New("Referenced coding run outcome is unreadable")
 	}
-	art, diff, err := VerifyCodingOutcomeArtifact(sourceRunID, repo, base, outcome)
+	art, diff, err := s.engine().VerifyArtifact(sourceRunID, repo, base, outcome)
 	if err != nil {
 		return "", "", "", core.CodingArtifact{}, nil, err
 	}
@@ -488,14 +487,15 @@ func (s *Service) SealCodingAction(ctx context.Context, owner string, p *tools.A
 		}
 		return 0, nil
 	}
-	if CodingSpool() == "" {
+	eng := s.engine()
+	if !eng.Configured() {
 		return 409, errors.New("Enable the isolated runner before requesting a live run")
 	}
-	if !CodingOwner(owner) {
+	if !eng.OwnerAllowed(owner) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	rawRepos := strings.TrimSpace(os.Getenv("CODING_REPOSITORIES"))
-	if rawRepos != "" && rawRepos != "*" && !AllowedCodingRepo(p.Repository) {
+	if rawRepos != "" && rawRepos != "*" && !eng.AllowedRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	var history map[[2]string]core.CodingProviderStatus
@@ -506,10 +506,10 @@ func (s *Service) SealCodingAction(ctx context.Context, owner string, p *tools.A
 			return 500, err
 		}
 	}
-	if err := BindCodingSnapshot(p, LoadCodingRegistry(), history); err != nil {
+	if err := BindCodingSnapshot(p, eng.LoadRegistry(), history); err != nil {
 		return 409, err
 	}
-	if !AllowedCodingRepo(p.Repository) {
+	if !eng.AllowedRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	handoffs, err := s.CodingHandoffs(ctx, owner, p.Repository, p.Prompt)
@@ -551,17 +551,18 @@ func (s *Service) SealCodingApplyAction(ctx context.Context, owner string, p *to
 		}
 		return 0, nil
 	}
-	if CodingSpool() == "" {
+	eng := s.engine()
+	if !eng.Configured() {
 		return 409, errors.New("Enable the isolated runner before requesting a patch apply")
 	}
-	if !CodingOwner(owner) {
+	if !eng.OwnerAllowed(owner) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	rawRepos := strings.TrimSpace(os.Getenv("CODING_REPOSITORIES"))
-	if rawRepos != "" && rawRepos != "*" && !AllowedCodingRepo(p.Repository) {
+	if rawRepos != "" && rawRepos != "*" && !eng.AllowedRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
-	registry := LoadCodingRegistry()
+	registry := eng.LoadRegistry()
 	if registry.UpdatedAt.IsZero() {
 		return 409, errors.New("Start the isolated coding runner to prepare a patch apply")
 	}
@@ -569,7 +570,7 @@ func (s *Service) SealCodingApplyAction(ctx context.Context, owner string, p *to
 	if !tools.SHARE.MatchString(current) {
 		return 409, errors.New("The runner has no commit for this repository")
 	}
-	if !AllowedCodingRepo(p.Repository) {
+	if !eng.AllowedRepo(p.Repository) {
 		return 403, errors.New("Repository is outside the configured coding allowlist")
 	}
 	if current != p.Base {
@@ -605,24 +606,8 @@ func CodingApprovalOverlaps(ctx context.Context, tx pgx.Tx, owner, id string, wo
 
 // CodingInfo handles GET /api/coding/info.
 func (s *Service) CodingInfo(w http.ResponseWriter, r *http.Request, owner string) {
-	_, codex := exec.LookPath("codex")
-	_, claude := exec.LookPath("claude")
-	repos := []string{}
-	providers := []core.CodingRunnerProvider{}
-	available := false
-	var updatedAt *time.Time
-	enabled := CodingOwner(owner) && CodingSpool() != ""
-	if enabled {
-		repos = CodingRepos()
-		registry := LoadCodingRegistry()
-		available = !registry.UpdatedAt.IsZero()
-		if available {
-			ts := registry.UpdatedAt
-			updatedAt = &ts
-		}
-		providers = append(providers, registry.Providers...)
-	}
-	core.Encode(w, 200, map[string]any{"enabled": enabled, "available": available, "updatedAt": updatedAt, "repositories": repos, "providers": providers, "codexCli": codex == nil, "claudeCli": claude == nil})
+	caps := s.engine().Capabilities(owner)
+	core.Encode(w, 200, caps)
 }
 
 // AtomicFile atomically writes payload to path in the same directory using fsync + rename.
@@ -646,24 +631,20 @@ func AtomicFile(path string, payload []byte) error {
 	return os.Rename(file.Name(), path)
 }
 
-// ExecuteCoding dispatches a coding.run request to the spool and polls until receipt or cancellation.
+// ExecuteCoding dispatches a coding.run request to the configured ExecutionEngine and polls until receipt or cancellation.
 func (s *Service) ExecuteCoding(ctx context.Context, j core.Job, r tools.RunRecord) (StepOutcome, string, error) {
-	spool := CodingSpool()
-	if spool == "" || !CodingOwner(r.Owner) || !AllowedCodingRepo(r.Payload.Repository) {
+	eng := s.engine()
+	if !eng.Configured() || !eng.OwnerAllowed(r.Owner) || !eng.AllowedRepo(r.Payload.Repository) {
 		if r.State == "cancelled" {
 			return StepOutcome{Result: map[string]any{"error": "Runner unavailable to confirm that the sandbox stopped"}}, "uncertain", nil
 		}
 		return StepOutcome{Result: map[string]any{"error": "Coding runner or repository unavailable"}}, "failed", nil
 	}
-	dir := filepath.Join(spool, r.ID)
-	requestPath := filepath.Join(dir, "request.json")
+	requestPath := eng.DispatchTarget(r.ID)
+	dir := filepath.Dir(requestPath)
 	if !SealedCodingSnapshot(r.Payload.Base, r.Payload.Agent, r.Payload.Model, r.Payload.WireModel) {
 		if r.State == "executing" || r.State == "cancelled" {
-			if _, err := os.Stat(dir); err == nil {
-				if err = AtomicFile(filepath.Join(dir, "cancel"), nil); err != nil {
-					return StepOutcome{}, "", err
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
+			if err := eng.Cancel(ctx, r.ID); err != nil {
 				return StepOutcome{}, "", err
 			}
 		}
@@ -690,20 +671,22 @@ func (s *Service) ExecuteCoding(ctx context.Context, j core.Job, r tools.RunReco
 	if err != nil || state == "" {
 		return StepOutcome{}, "", err
 	}
-	return s.PollCodingSpool(ctx, r, dir, requestPath, deadline, state, ReadCodingReceipt)
+	return s.PollCodingSpool(ctx, r, dir, requestPath, deadline, state, func(_ string, rr tools.RunRecord) (StepOutcome, string, error) {
+		return eng.ReadReceipt(ctx, rr)
+	})
 }
 
 // ExecuteCodingApply verifies upstream patch digests, guards against repository overlap, and polls coding.apply execution.
 func (s *Service) ExecuteCodingApply(ctx context.Context, j core.Job, r tools.RunRecord) (StepOutcome, string, error) {
-	spool := CodingSpool()
-	if spool == "" || !CodingOwner(r.Owner) || !AllowedCodingRepo(r.Payload.Repository) {
+	eng := s.engine()
+	if !eng.Configured() || !eng.OwnerAllowed(r.Owner) || !eng.AllowedRepo(r.Payload.Repository) {
 		if r.State == "cancelled" {
 			return StepOutcome{Result: map[string]any{"error": "Runner unavailable to confirm that the patch apply stopped"}}, "uncertain", nil
 		}
 		return StepOutcome{Result: map[string]any{"error": "Coding runner or repository unavailable"}}, "failed", nil
 	}
-	dir := filepath.Join(spool, r.ID)
-	requestPath := filepath.Join(dir, "request.json")
+	requestPath := eng.DispatchTarget(r.ID)
+	dir := filepath.Dir(requestPath)
 	if !SealedCodingApplySnapshot(r.Payload) {
 		return StepOutcome{Result: map[string]any{"error": "Prepare a fresh patch apply proposal with an exact commit and artifact digest"}},
 			core.StageFor(r.State == "executing" || r.State == "cancelled"), nil
@@ -720,18 +703,23 @@ func (s *Service) ExecuteCodingApply(ctx context.Context, j core.Job, r tools.Ru
 	if err != nil || state == "" {
 		return StepOutcome{}, "", err
 	}
-	return s.PollCodingSpool(ctx, r, dir, requestPath, deadline, state, ReadCodingApplyReceipt)
+	return s.PollCodingSpool(ctx, r, dir, requestPath, deadline, state, func(_ string, rr tools.RunRecord) (StepOutcome, string, error) {
+		return eng.ReadReceipt(ctx, rr)
+	})
 }
 
 // PollCodingSpool streams NDJSON runner progress events and monitors for cancellation, timeout, or receipt.
 func (s *Service) PollCodingSpool(ctx context.Context, r tools.RunRecord, dir, requestPath string, deadline time.Time, state string, readReceipt func(string, tools.RunRecord) (StepOutcome, string, error)) (StepOutcome, string, error) {
-	if _, err := os.Stat(requestPath); errors.Is(err, os.ErrNotExist) {
+	eng := s.engine()
+	dispatched, err := eng.HasDispatch(requestPath)
+	if err != nil {
+		return StepOutcome{}, "", err
+	}
+	if !dispatched {
 		if state == "cancelled" {
 			return StepOutcome{Result: map[string]any{"summary": "Cancelled before runner dispatch"}}, "cancelled", nil
 		}
 		return StepOutcome{Result: map[string]any{"error": "The approved time limit elapsed before runner dispatch"}}, "expired", nil
-	} else if err != nil {
-		return StepOutcome{}, "", err
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -746,33 +734,22 @@ func (s *Service) PollCodingSpool(ctx context.Context, r tools.RunRecord, dir, r
 			return StepOutcome{}, "", err
 		}
 		if stopBy.IsZero() && (currentState == "cancelled" || !time.Now().Before(deadline)) {
-			if err := AtomicFile(filepath.Join(dir, "cancel"), nil); err != nil {
+			if err := eng.Cancel(ctx, r.ID); err != nil {
 				return StepOutcome{}, "", err
 			}
 			stopBy = time.Now().Add(20 * time.Second)
 		}
 		// The runner publishes its receipt after closing the milestone stream.
 		result, receiptState, receiptErr := readReceipt(dir, r)
-		events, e := os.Open(filepath.Join(dir, "events.ndjson"))
-		if e == nil {
-			log, readErr := core.ReadBounded(events, 1<<20)
-			_ = events.Close()
-			if readErr != nil {
-				return StepOutcome{}, "", readErr
-			}
-			lines := strings.Split(string(log), "\n")
-			for _, line := range lines[min(seq, len(lines)-1) : len(lines)-1] {
-				event, parseErr := NormalizeCodingEvent(line)
-				if parseErr != nil {
-					return StepOutcome{}, "", parseErr
-				}
-				if _, err := s.deps.DB.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, event); err != nil {
-					return StepOutcome{}, "", err
-				}
-				seq++
-			}
-		} else if !errors.Is(e, os.ErrNotExist) {
+		events, e := eng.ReadEvents(ctx, r.ID, seq)
+		if e != nil {
 			return StepOutcome{}, "", e
+		}
+		for _, event := range events {
+			if _, err := s.deps.DB.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,'provider',$3)`, r.Owner, r.ID, event); err != nil {
+				return StepOutcome{}, "", err
+			}
+			seq++
 		}
 		if !stopBy.IsZero() && !time.Now().Before(stopBy) {
 			return StepOutcome{Result: map[string]any{"error": "Runner did not confirm that the sandbox stopped"}}, "uncertain", nil
@@ -798,7 +775,8 @@ func (s *Service) codingApplyDispatchOverlap(ctx context.Context, tx pgx.Tx, r t
 		return false, err
 	}
 	defer rows.Close()
-	spool := CodingSpool()
+	eng := s.engine()
+	configured := eng.Configured()
 	for rows.Next() {
 		var otherID, otherState string
 		if err := rows.Scan(&otherID, &otherState); err != nil {
@@ -807,9 +785,17 @@ func (s *Service) codingApplyDispatchOverlap(ctx context.Context, tx pgx.Tx, r t
 		if otherState == "uncertain" || otherState == "cancelled" {
 			return true, nil
 		}
-		if spool != "" {
-			if _, statErr := os.Stat(filepath.Join(spool, otherID, "request.json")); statErr == nil {
-				if _, resErr := os.Stat(filepath.Join(spool, otherID, "result.json")); errors.Is(resErr, os.ErrNotExist) {
+		if configured {
+			dispatched, err := eng.HasDispatch(eng.DispatchTarget(otherID))
+			if err != nil {
+				return false, err
+			}
+			if dispatched {
+				hasReceipt, err := eng.HasReceipt(otherID)
+				if err != nil {
+					return false, err
+				}
+				if !hasReceipt {
 					return true, nil
 				}
 			}
@@ -850,8 +836,13 @@ func (s *Service) DispatchCodingRequest(ctx context.Context, j core.Job, r tools
 		deadline = r.Expires
 	}
 	// Publish while holding the same owner lock as cancellation.
+	eng := s.engine()
 	if state == "executing" && time.Now().Before(deadline) {
-		if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		dispatched, err := eng.HasDispatch(path)
+		if err != nil {
+			return deadline, "", err
+		}
+		if !dispatched {
 			if r.Tool == "coding.apply" {
 				overlap, err := s.codingApplyDispatchOverlap(ctx, tx, r)
 				if err != nil {
@@ -870,22 +861,14 @@ func (s *Service) DispatchCodingRequest(ctx context.Context, j core.Job, r tools
 					return deadline, "", core.ErrAutomaticApprovalChanged
 				}
 			}
-			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				return deadline, "", err
-			}
 			envelope["deadline"] = deadline
-			if art, ok := envelope["artifact"].(map[string]any); envelope["artifact"] == nil || (ok && art == nil) {
-				delete(envelope, "artifact")
+			kind := "run"
+			if r.Tool == "coding.apply" {
+				kind = "apply"
 			}
-			payload, err := json.Marshal(envelope)
-			if err != nil {
+			if err = eng.Dispatch(ctx, DispatchRequest{RunID: r.ID, Kind: kind, Path: path, Envelope: envelope}); err != nil {
 				return deadline, "", err
 			}
-			if err = AtomicFile(path, payload); err != nil {
-				return deadline, "", err
-			}
-		} else if err != nil {
-			return deadline, "", err
 		}
 	}
 	return deadline, state, tx.Commit(ctx)
