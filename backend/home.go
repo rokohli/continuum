@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"time"
 
 	"continuum/internal/home"
@@ -38,7 +39,11 @@ func homeSearchFallback(observations []homeObservation, lastContext *searchConte
 	return home.HomeSearchFallback(observations, lastContext, message)
 }
 
+var homeGateInitMu sync.Mutex
+
 func (a *app) homeGate() *homeFlightGate {
+	homeGateInitMu.Lock()
+	defer homeGateInitMu.Unlock()
 	if a.homeFlights == nil {
 		a.homeFlights = home.NewFlightGate()
 	}
