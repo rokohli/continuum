@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Disclosure } from "../../../components/choices";
 import { Modal } from "../../../components/modal";
@@ -53,7 +53,11 @@ export function SetupChecklist() {
 
 export function ConnectionsAndData({ demo, notify }: { demo: () => void; notify: Notify }) {
   const { params } = useAppNavigation();
-  const [agentsOpen, setAgentsOpen] = useState(() => typeof window !== "undefined" && params.has("connectAgent"));
+  const connectAgent = params.has("connectAgent");
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  useEffect(() => {
+    if (connectAgent) setAgentsOpen(true);
+  }, [connectAgent]);
   return (
     <div className="stack" id="connections">
       <Connections demo={demo} notify={notify} />
