@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"regexp"
 	"strings"
@@ -134,4 +136,57 @@ func (p *WeekdayHours) Clocks() (time.Time, time.Time, bool) {
 	start, startErr := time.Parse(layout, p.Start)
 	end, endErr := time.Parse(layout, p.End)
 	return start, end, startErr == nil && endErr == nil && start.Format(layout) == p.Start && end.Format(layout) == p.End && start.Before(end)
+}
+
+// AutoExternalDailyLimit caps automatic external actions per owner in a rolling 24-hour window.
+const AutoExternalDailyLimit = 25
+
+// ReserveAutomaticExternalActions atomically checks and reserves requested automatic external actions.
+// The caller must hold LockOwner and commit the reservation together with the queue entry.
+func ReserveAutomaticExternalActions(ctx context.Context, tx pgx.Tx, owner string, requested int) (bool, error) {
+	tag, err := tx.Exec(ctx, `INSERT INTO automatic_external_reservations(owner,actions)
+ SELECT $1,$2::integer WHERE $2::integer + (SELECT coalesce(sum(actions),0) FROM automatic_external_reservations
+ WHERE owner=$1 AND reserved_at>now()-interval '24 hours') <= $3`, owner, requested, AutoExternalDailyLimit)
+	return tag.RowsAffected() == 1, err
+}
+
+// CurrentApprovalPolicy loads the owner's configured approvalPolicy ("ask", "local", or "full").
+func CurrentApprovalPolicy(ctx context.Context, tx pgx.Tx, owner string) (policy string, err error) {
+	err = tx.QueryRow(ctx, `SELECT coalesce(settings->>'approvalPolicy','ask') FROM users WHERE id=$1`, owner).Scan(&policy)
+	return policy, err
+}
+
+// RecordRunEvent appends a structured stage event for a run inside tx.
+func RecordRunEvent(ctx context.Context, tx pgx.Tx, owner, id, stage string, data any) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO run_events(owner,run,stage,data) VALUES($1,$2,$3,$4)`, owner, id, stage, raw)
+	return err
+}
+
+// ValidFileFolders validates local file folder selections for disjointness and path safety.
+func ValidFileFolders(folders []string) bool {
+	if len(folders) == 0 || len(folders) > 32 {
+		return false
+	}
+	for i, folder := range folders {
+		if !fs.ValidPath(folder) || len(folder) > 512 || strings.ContainsAny(folder, "\\\x00\r\n") {
+			return false
+		}
+		if folder != "." {
+			for _, part := range strings.Split(folder, "/") {
+				if strings.HasPrefix(part, ".") {
+					return false
+				}
+			}
+		}
+		for _, other := range folders[:i] {
+			if folder == other || folder == "." || other == "." || strings.HasPrefix(folder, other+"/") || strings.HasPrefix(other, folder+"/") {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,9 +18,14 @@ import (
 	"syscall"
 	"time"
 
+	"continuum/internal/actions"
 	"continuum/internal/core"
+	"continuum/internal/execengine"
+	"continuum/internal/home"
 	"continuum/internal/memory"
+	"continuum/internal/tools"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -51,14 +57,8 @@ func (a *app) buildTimestamp() string {
 	return strings.TrimSpace(os.Getenv("CONTINUUM_BUILD_TIME"))
 }
 
-type homeRequestFlight struct {
-	done chan struct{}
-}
-
-type homeFlightGate struct {
-	mu      sync.Mutex
-	flights map[string]*homeRequestFlight
-}
+type homeRequestFlight = home.RequestFlight
+type homeFlightGate = home.FlightGate
 
 var embedStatusInitMu sync.Mutex
 
@@ -79,6 +79,167 @@ type app struct {
 	homeFlights       *homeFlightGate
 	embedStatus       *memory.EmbedStatusCache
 	memSvc            *memory.Service
+	homeSvc           *home.Service
+	actionsSvc        *actions.Service
+	execSvc           *execengine.Service
+}
+
+func (a *app) actions() *actions.Service {
+	if a.actionsSvc != nil {
+		return a.actionsSvc
+	}
+	svc := actions.New(actions.Deps{
+		DB:             a.db,
+		Client:         a.client,
+		Memory:         a.mem(),
+		LoadSettings:   a.loadSettings,
+		LoadConnection: a.loadConnection,
+		AccessToken:    a.access,
+		LocalChatModel: a.localChatModel,
+		LocalModel:     a.localModel,
+		ModelRequest:   a.modelRequest,
+		HomeValidateStep: func(goal, tool string, p tools.Action) string {
+			return home.HomeValidateStepAction(goal, tool, p, false, home.ProposalContext{})
+		},
+		SealCodingAction:          func(ctx context.Context, owner string, p *tools.Action, demo bool) (int, error) { return a.exec().SealCodingAction(ctx, owner, p, demo) },
+		SealCodingApplyAction:     func(ctx context.Context, owner string, p *tools.Action, demo bool) (int, error) { return a.exec().SealCodingApplyAction(ctx, owner, p, demo) },
+		CodingApprovalOverlaps:    execengine.CodingApprovalOverlaps,
+		VerifyCodingArtifact:      execengine.VerifyCodingOutcomeArtifact,
+		SealedCodingSnapshot:      execengine.SealedCodingSnapshot,
+		SealedCodingApplySnapshot: execengine.SealedCodingApplySnapshot,
+		CodingRecoveryAllowed:     codingRecoveryAllowed,
+		ValidateCodingWorkflowDAG: execengine.ValidateCodingWorkflowDAG,
+		HasWorkflowCycle:          execengine.HasWorkflowCycle,
+		QueueWorkflowEntrySteps:   execengine.QueueWorkflowEntrySteps,
+		AdvanceWorkflow:           execengine.AdvanceWorkflow,
+		PropagateWorkflowStop:     execengine.PropagateWorkflowStop,
+		RecordCodingRunHandoff:    func(ctx context.Context, tx pgx.Tx, r tools.RunRecord, result map[string]any) error { return a.exec().RecordCodingRunHandoff(ctx, tx, r, result) },
+		RecordCodingApplyMemory:   execengine.RecordCodingApplyMemory,
+		RedactComputerUseText:     execengine.RedactComputerUseText,
+		ValidActionPath:           execengine.ValidActionPath,
+		FileReadable:              execengine.FileReadable,
+		FileWritable:              execengine.FileWritable,
+		PrepareFileAction:         execengine.PrepareFileAction,
+		ValidateApprovedFiles:     execengine.ValidateApprovedFiles,
+		InspectActionFile:         execengine.InspectActionFile,
+		RestoreFileProposal:       func(ctx context.Context, owner, id string, c core.Connection) (tools.Action, error) { return a.exec().RestoreFileProposal(ctx, owner, id, c) },
+		ReadFileNote:              readFileNote,
+		NoteFrontmatter:           noteFrontmatter,
+		ProjectNoteFacts: func(body, project, mode string) []actions.FileFactAt {
+			facts := projectNoteFacts(body, project, mode)
+			out := make([]actions.FileFactAt, len(facts))
+			for i, f := range facts {
+				out[i] = actions.FileFactAt{Start: f.start, End: f.end, Fact: f.fact}
+			}
+			return out
+		},
+		SplitProjectNoteSections: func(body string, facts []actions.FileFactAt, size int) []string {
+			converted := make([]projectFactAt, len(facts))
+			for i, f := range facts {
+				converted[i] = projectFactAt{start: f.Start, end: f.End, fact: f.Fact}
+			}
+			return splitProjectNoteSections(body, converted, size)
+		},
+		ExplicitImportProject:       explicitImportProject,
+		ExplicitImportProjectStatus: explicitImportProjectStatus,
+		LinkImportProject:           linkImportProject,
+		RuleImportFacts:             ruleImportFacts,
+		StoreImportFact:             storeImportFact,
+		EnqueueEmbedJob:             enqueueConnectionEmbedJobTx,
+	})
+	return svc
+}
+
+func (a *app) exec() *execengine.Service {
+	if a.execSvc != nil {
+		return a.execSvc
+	}
+	return execengine.New(execengine.Deps{
+		DB:                      a.db,
+		Client:                  a.client,
+		LoadSettings:            a.loadSettings,
+		WorkflowConnection:      a.workflowConnection,
+		LoadWorkflowPlan:        a.loadWorkflowPlan,
+		WorkflowEvidenceCurrent: actions.WorkflowEvidenceCurrent,
+		WorkflowHash:            actions.WorkflowHash,
+		PolicyAllowsStep:        actions.PolicyAllowsStep,
+		ProviderRecoveryAllowed: a.providerRecoveryAllowed,
+		ReserveRunRecovery:      actions.ReserveRunRecovery,
+		FinishRun: func(ctx context.Context, j core.Job, r tools.RunRecord, state string, result execengine.StepOutcome) error {
+			return a.actions().FinishRun(ctx, j, r, state, actions.FromExecOutcome(result))
+		},
+		FinalizeRun: func(ctx context.Context, tx pgx.Tx, j core.Job, r tools.RunRecord, state string, result execengine.StepOutcome) error {
+			return a.actions().FinalizeRun(ctx, tx, j, r, state, actions.FromExecOutcome(result))
+		},
+	})
+}
+
+func (a *app) home() *home.Service {
+	if a.homeSvc != nil {
+		return a.homeSvc
+	}
+	return home.New(home.Deps{
+		DB:                        a.db,
+		Client:                    a.client,
+		Memory:                    a.mem(),
+		Flights:                   a.homeGate(),
+		Seal:                      a.seal,
+		Unseal:                    a.unseal,
+		LoadSettings:              a.loadSettings,
+		WorkflowConnection:        a.workflowConnection,
+		AccessToken:               a.access,
+		ProviderRequest:           a.providerRequest,
+		ReadApprovedDocument:      a.readApprovedDocument,
+		FileWritable:              fileWritable,
+		LoadComputerUsePolicy:     func(ctx context.Context, owner string) (core.ComputerUsePolicy, error) { return a.loadComputerUsePolicyTx(ctx, a.db, owner) },
+		CodingOwner:               codingOwner,
+		CodingSpool:               codingSpool,
+		CodingRepos:               codingRepos,
+		LoadCodingRegistry:        loadCodingRegistry,
+		LoadWorkflowPlan:          a.loadWorkflowPlan,
+		WorkflowEvidenceCurrent:   workflowEvidenceCurrent,
+		PrepareWorkflow:           a.PrepareWorkflow,
+		GetWorkflow:               a.GetWorkflow,
+		PlanRun:                   a.PlanRun,
+		GetRun:                    a.GetRun,
+		LocalChatModel:            a.localChatModel,
+		LocalModel:                a.localModel,
+		LocalInstalledChatModels: func(ctx context.Context) ([]string, error) {
+			installed, err := a.localInstalledChatModels(ctx)
+			if err != nil {
+				return nil, err
+			}
+			names := make([]string, 0, len(installed))
+			for _, m := range installed {
+				names = append(names, m.Name)
+			}
+			return names, nil
+		},
+		ReviewModelDisclosure:     a.reviewModelDisclosure,
+		ReserveModelCall:          a.reserveModelCall,
+		SendModelDisclosure:       a.sendModelDisclosure,
+		RecordModelCall:           a.recordModelCall,
+		RequestModel:              requestModel,
+		LoadMonitoringPreferences: a.loadMonitoringPreferences,
+		ChooseChecklistPath:       chooseChecklistPath,
+	})
+}
+
+func (a *app) loadMonitoringPreferences(ctx context.Context, owner string) map[string]any {
+	monitorCfg := defaultProactive()
+	var monitorRaw []byte
+	if a.db != nil {
+		if mErr := a.db.QueryRow(ctx, `SELECT config FROM proactive_monitor WHERE owner=$1`, owner).Scan(&monitorRaw); mErr == nil {
+			_ = json.Unmarshal(monitorRaw, &monitorCfg)
+		}
+	}
+	return map[string]any{
+		"enabled":    monitorCfg.Enabled,
+		"mode":       monitorCfg.Mode,
+		"sources":    monitorCfg.Sources,
+		"quietStart": monitorCfg.QuietStart,
+		"quietEnd":   monitorCfg.QuietEnd,
+	}
 }
 
 func (a *app) mem() *memory.Service {

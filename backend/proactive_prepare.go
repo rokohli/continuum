@@ -114,8 +114,8 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (preparationCandidate, error) {
 		var item preparationCandidate
 		var raw []byte
-		src := &item.evidence.evidence
-		task := &item.evidence.task
+		src := &item.evidence.Evidence
+		task := &item.evidence.Task
 		err := row.Scan(&item.id, &item.title, &item.due, &item.plan.Source, &item.plan.SourceHash, &src.Title,
 			&src.URL, &raw, &item.sourceConnection, &item.sourceAccount, &item.plan.Task, &item.plan.TaskVersion, &task.Title, &task.Project, &item.documentRequest, &item.mail, &item.key)
 		src.ID = item.plan.Source
@@ -133,15 +133,15 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 		plan, evidence := item.plan, item.evidence
 		var steps []preparedWorkflowStep
 		plan.Goal = truncate("Set aside time for "+item.title, 200)
-		evidence.reason = "A confirmed task or explicitly labeled Calendar deadline is due soon."
+		evidence.Reason = "A confirmed task or explicitly labeled Calendar deadline is due soon."
 		if item.mail {
-			evidence.evidence.Kind = "mail"
-			evidence.reason = "A recent inbound message explicitly requested action."
+			evidence.Evidence.Kind = "mail"
+			evidence.Reason = "A recent inbound message explicitly requested action."
 			plan.Goal = truncate("Acknowledge "+item.title, 200)
 			step := workflowStepInput{Tool: "email.draft", Payload: action{Body: "Hi,\n\nThanks for your message.\n"}}
 			step.Payload, err = a.prepareWorkflowStep(ctx, connection{ID: item.sourceConnection, Owner: owner, Provider: "gmail"}, settings{}, step, plan.Goal, evidence, "")
 			if err == nil && step.Payload.Thread != "" {
-				steps = append(steps, preparedWorkflowStep{step, item.sourceConnection, item.sourceAccount})
+				steps = append(steps, preparedWorkflowStep{Spec: step, Connection: item.sourceConnection, Account: item.sourceAccount})
 			}
 		}
 		if item.documentRequest != "" && files.ID != "" {
@@ -151,8 +151,8 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 			}
 			if ok {
 				plan.Goal = truncate("Update "+item.title, 200)
-				evidence.reason = "You confirmed a task with an exact document path and replacement text."
-				steps = append(steps, preparedWorkflowStep{step, files.ID, files.Account})
+				evidence.Reason = "You confirmed a task with an exact document path and replacement text."
+				steps = append(steps, preparedWorkflowStep{Spec: step, Connection: files.ID, Account: files.Account})
 			}
 		}
 		if item.documentRequest == "" && calendar.ID != "" && item.due != nil && item.due.Before(now.AddDate(0, 0, 7)) && (!item.mail || item.plan.Task != "" && len(steps) == 1) {
@@ -161,10 +161,10 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 				return err
 			}
 			if available {
-				steps = append([]preparedWorkflowStep{{step, calendar.ID, calendar.Account}}, steps...)
+				steps = append([]preparedWorkflowStep{{Spec: step, Connection: calendar.ID, Account: calendar.Account}}, steps...)
 				if item.mail {
 					plan.Goal = truncate("Reserve time and prepare a reply for "+item.title, 200)
-					evidence.reason = "A recent inbound request has a confirmed deadline. The work session has no guests."
+					evidence.Reason = "A recent inbound request has a confirmed deadline. The work session has no guests."
 				}
 			}
 		}
@@ -187,8 +187,8 @@ func (a *app) prepareProactiveWork(ctx context.Context, tx pgx.Tx, owner string,
 			return err
 		}
 		expires := now.Add(24 * time.Hour)
-		if steps[0].spec.Tool == "calendar.create" {
-			start, _ := time.Parse(time.RFC3339, steps[0].spec.Payload.Start)
+		if steps[0].Spec.Tool == "calendar.create" {
+			start, _ := time.Parse(time.RFC3339, steps[0].Spec.Payload.Start)
 			if start.Before(expires) {
 				expires = start
 			}

@@ -1,17 +1,18 @@
 "use client";
 
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionReview, actionLabel as label } from "./action-review";
 import type { BriefingPlan } from "./proactive";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input, Textarea } from "../components/ui";
 import { actionStatus, api, date, pretty, runState, safeLink, type Action, type Run, type Source, type Task, type TaskDetail } from "./api";
+import { Field, errorText } from "./components/shared";
 import { invalidateWorkflows } from "./query-keys";
 import { generatedWorkflowTools } from "./tool-specs.generated";
 
 const workflowTools = generatedWorkflowTools;
-const message = (error:unknown) => error instanceof Error ? error.message : "The request failed";
+const message = (error: unknown) => errorText(error, "The request failed");
 type Step = Run & {workflow_step:number; workflow_retries:number; depends_on?:number[]|null; started_at?:string; finished_at?:string; can_check_after_cancel?:boolean};
 type Workflow = {
   id:string; goal:string; version:number; state:string; created_at:string; expires_at:string; cancelled_at?:string;
@@ -22,10 +23,6 @@ type Focus = Pick<Task,"id"|"title"|"status"|"due_at"> & {
   score:number; priority_points:number; due_points:number; project_points:number; recency_points:number; blocker_points:number; has_dependencies:boolean;
 };
 type InputStep = {key:number; tool:string; dependsOn?:number[]; initial?:Action};
-
-function Field({title,children}:{title:string;children:ReactNode}) {
-  return <label className="field"><span>{title}</span>{children}</label>;
-}
 
 export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=false,briefingPlan,openTask,openConnections,onPrepared,onReviseInChat,onStateChange,chat=false,standalone=false}:{initialTask?:string;initialWorkflow?:string;codingOnly?:boolean;briefingPlan?:BriefingPlan;openTask:(id:string)=>void;openConnections:()=>void;onPrepared?:(id:string)=>void;onReviseInChat?:(goal:string)=>void;onStateChange?:(state:string)=>void;chat?:boolean;standalone?:boolean}) {
   const client=useQueryClient();

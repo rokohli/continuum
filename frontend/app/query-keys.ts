@@ -42,6 +42,7 @@ export const qk = {
   agentGrants: ["agent-grants"] as const,
   assistantThreads: ["assistant-threads"] as const,
   assistantTurns: ["assistant-turns"] as const,
+  computerUse: ["computer-use"] as const,
 };
 
 function invalidatePrefixes(client: QueryClient, keys: readonly (readonly unknown[])[]) {

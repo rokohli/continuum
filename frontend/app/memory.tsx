@@ -4,7 +4,9 @@ import {useEffect, useLayoutEffect, useRef, useState, type FormEvent} from "reac
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
+import {Problem as SharedProblem} from "./components/shared";
 import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, useAgentContributions} from "./imports";
+import {useAppNavigation} from "./navigation";
 import {invalidateMemory} from "./query-keys";
 import "./memory.css";
 
@@ -31,25 +33,21 @@ const provenanceLabel = (provenance?: string) => ({
 }[provenance ?? ""] ?? "Saved memory");
 
 function Problem({error}:{error:unknown}) {
-  return error?<p role="alert" className="form-error">{error instanceof Error?error.message:"Memory is unavailable"}</p>:null;
+  return <SharedProblem error={error} fallback="Memory is unavailable"/>;
 }
 
 export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:string)=>void;open:(id:string)=>void;initialQuery:string;ask:(project:string,name:string)=>void}) {
-  const [location,setLocation]=useState({source:"",conversation:"",project:""});
+  const {memoryParams}=useAppNavigation();
   const [view,setView]=useState<MemoryViewName>("Timeline");
   const [project,setProject]=useState("");
   const [agentProject,setAgentProject]=useState("");
   const [memoryRevision,setMemoryRevision]=useState(0);
   useEffect(()=>{
-    const params=new URLSearchParams(window.location.search);
-    const requested=params.get("project")??"";
-    const project=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requested)?requested:"";
-    setLocation({source:params.get("source")??"",conversation:params.get("conversation")??"",project});
-    if(project)setProject(project);
-    if(params.get("panel")==="projects")setView("Graph");
-  },[]);
+    if(memoryParams.project)setProject(memoryParams.project);
+    if(memoryParams.panel==="projects")setView("Graph");
+  },[memoryParams.project,memoryParams.panel]);
   const changed=()=>setMemoryRevision(revision=>revision+1);
-  const showingProject=!!location.project;
+  const showingProject=!!memoryParams.project;
   const review=useQuery({queryKey:conflictKey,queryFn:()=>api<Memory[]>(conflictPath),enabled:!showingProject});
   const pending=useAgentContributions(0,"",!showingProject);
   const reviewCount=review.data?conflicts(review.data).length:0;
@@ -60,9 +58,9 @@ export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:strin
         {name}{name==="Review"&&reviewCount>0&&" · "+reviewCount+(review.data?.length===100?"+":"")}{name==="Agent memory"&&pendingCount>0&&<small> · {pendingCount}</small>}
       </Button>)}
     </div>}
-    {(location.source||location.conversation)&&<ImportedConversation source={location.source} conversation={location.conversation} onChanged={changed}/>}
+    {(memoryParams.source||memoryParams.conversation)&&<ImportedConversation source={memoryParams.source} conversation={memoryParams.conversation} onChanged={changed}/>}
     {showingProject?<ProjectTimelines open={open} project={project} onProject={setProject} view="Timeline" onChanged={changed}
-      initialPanel={location.project?new URLSearchParams(window.location.search).get("panel")==="overview"?"overview":"timeline":undefined}
+      initialPanel={memoryParams.panel==="overview"?"overview":"timeline"}
       ask={ask} search={scope=><MemorySearch key={memoryRevision} project={scope} initialQuery={initialQuery}/>}/>:
       view==="Agent memory"?<AgentMemoryPanel project={agentProject} setProject={setAgentProject}/>:
       view==="Review"?<MemoryRecords notify={notify} onMutation={changed} review/>:<>

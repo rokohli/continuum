@@ -66,12 +66,12 @@ func TestGmailReplyDiscovery(t *testing.T) {
 		{name: "optional request", body: "Could you share this with the team if you want?"},
 		{name: "no reply needed", body: ask + "\nNo response is required."},
 		{name: "group request", body: ask, to: account + ", team@example.test"},
-		{name: "copied", body: ask, to: "team@example.test", headers: []gmailHeader{{"Cc", account}}},
+		{name: "copied", body: ask, to: "team@example.test", headers: []gmailHeader{{Name: "Cc", Value: account}}},
 		{name: "no reply address", body: ask, from: "Updates <no-reply@example.test>"},
-		{name: "automatic reply", body: ask, headers: []gmailHeader{{"Auto-Submitted", "auto-replied"}}},
-		{name: "mailing list", body: ask, headers: []gmailHeader{{"List-Id", "<news.example.test>"}}},
-		{name: "unsubscribe header", body: ask, headers: []gmailHeader{{"List-Unsubscribe", "<mailto:news@example.test>"}}},
-		{name: "bulk precedence", body: ask, headers: []gmailHeader{{"Precedence", "bulk"}}},
+		{name: "automatic reply", body: ask, headers: []gmailHeader{{Name: "Auto-Submitted", Value: "auto-replied"}}},
+		{name: "mailing list", body: ask, headers: []gmailHeader{{Name: "List-Id", Value: "<news.example.test>"}}},
+		{name: "unsubscribe header", body: ask, headers: []gmailHeader{{Name: "List-Unsubscribe", Value: "<mailto:news@example.test>"}}},
+		{name: "bulk precedence", body: ask, headers: []gmailHeader{{Name: "Precedence", Value: "bulk"}}},
 		{name: "promotion", body: ask, labels: []string{"CATEGORY_PROMOTIONS"}},
 		{name: "quoted request", body: "Thanks!\n\nOn Tuesday, Mira wrote:\n" + ask},
 		{name: "already answered", body: ask, answered: true},
@@ -88,7 +88,7 @@ func TestGmailReplyDiscovery(t *testing.T) {
 				to = "Owner <OWNER@example.test>"
 			}
 			m := gmailMessage{Id: "message", ThreadId: "thread", InternalDate: "1794951000000", Snippet: tt.body, LabelIds: tt.labels}
-			m.Payload.Headers = append([]gmailHeader{{"From", from}, {"To", to}, {"Subject", tt.subject}}, tt.headers...)
+			m.Payload.Headers = append([]gmailHeader{{Name: "From", Value: from}, {Name: "To", Value: to}, {Name: "Subject", Value: tt.subject}}, tt.headers...)
 			s, err := normalizeMail(m, connection{Account: account})
 			if err != nil || s.Deleted || s.Body != tt.body {
 				t.Fatalf("mail should remain available as a source: %+v, %v", s, err)
@@ -104,7 +104,7 @@ func TestGmailReplyDiscovery(t *testing.T) {
 
 func TestGmailHTMLQuoteDoesNotSuggestTask(t *testing.T) {
 	m := gmailMessage{Id: "message", ThreadId: "thread", InternalDate: "1794951000000"}
-	m.Payload.Headers = []gmailHeader{{"From", "mira@example.test"}, {"To", "owner@example.test"}}
+	m.Payload.Headers = []gmailHeader{{Name: "From", Value: "mira@example.test"}, {Name: "To", Value: "owner@example.test"}}
 	m.Payload.MimeType = "text/html"
 	m.Payload.Body.Data = base64.RawURLEncoding.EncodeToString([]byte(`<div>Thanks!</div><div class="gmail_quote">Could you share the proposal?</div>`))
 	s, err := normalizeMail(m, connection{Account: "owner@example.test"})

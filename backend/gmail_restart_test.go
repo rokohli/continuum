@@ -19,10 +19,10 @@ var restartMail = action{To: "recipient@example.test", Subject: "Résumé follow
 func sentMailFixture(r runRecord) gmailMessage {
 	m := gmailMessage{Id: "provider-id", ThreadId: "sent-thread", LabelIds: []string{"SENT"}}
 	m.Payload = gmailPart{MimeType: "text/plain", Headers: []gmailHeader{
-		{"To", r.Payload.To}, {"Subject", mime.QEncoding.Encode("utf-8", r.Payload.Subject)}, {"Message-ID", mailKey(r.ID)},
+		{Name: "To", Value: r.Payload.To}, {Name: "Subject", Value: mime.QEncoding.Encode("utf-8", r.Payload.Subject)}, {Name: "Message-ID", Value: mailKey(r.ID)},
 	}}
 	if r.Payload.ReplyTo != "" {
-		m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"In-Reply-To", r.Payload.ReplyTo}, gmailHeader{"References", r.Payload.ReplyTo})
+		m.Payload.Headers = append(m.Payload.Headers, gmailHeader{Name: "In-Reply-To", Value: r.Payload.ReplyTo}, gmailHeader{Name: "References", Value: r.Payload.ReplyTo})
 	}
 	m.Payload.Body.Data = base64.RawURLEncoding.EncodeToString([]byte(r.Payload.Body))
 	return m
@@ -44,9 +44,9 @@ func TestGmailSentChecksApprovedFields(t *testing.T) {
 		{"reply target", func(m *gmailMessage) { m.Payload.Headers[3].Value = "<different@example.test>" }},
 		{"references", func(m *gmailMessage) { m.Payload.Headers[4].Value = "<different@example.test>" }},
 		{"extra recipient", func(m *gmailMessage) {
-			m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"Bcc", "someone@example.test"})
+			m.Payload.Headers = append(m.Payload.Headers, gmailHeader{Name: "Bcc", Value: "someone@example.test"})
 		}},
-		{"duplicate recipient header", func(m *gmailMessage) { m.Payload.Headers = append(m.Payload.Headers, gmailHeader{"TO", r.Payload.To}) }},
+		{"duplicate recipient header", func(m *gmailMessage) { m.Payload.Headers = append(m.Payload.Headers, gmailHeader{Name: "TO", Value: r.Payload.To}) }},
 		{"thread", func(m *gmailMessage) { m.ThreadId = "different-thread" }},
 		{"body", func(m *gmailMessage) {
 			m.Payload.Body.Data = base64.RawURLEncoding.EncodeToString([]byte("Changed body"))

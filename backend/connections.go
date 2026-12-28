@@ -6,14 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"continuum/internal/actions"
 	"continuum/internal/core"
 	"continuum/internal/tools"
 
@@ -26,7 +25,7 @@ const gmailSend = tools.GmailSendScope
 const calendarRead = "https://www.googleapis.com/auth/calendar.readonly"
 const calendarWrite = tools.CalendarWriteScope
 
-var errProviderReconnect = errors.New("reconnect required")
+var errProviderReconnect = core.ErrProviderReconnect
 
 type oauthSpec struct{ id, secret, authorize, token, scopes string }
 
@@ -55,20 +54,8 @@ type token struct {
 	ExpiresIn int64     `json:"expires_in"`
 	Expiry    time.Time `json:"expiry"`
 }
-type connectionConfig struct {
-	Selected     []string        `json:"selected"`
-	Exclude      []string        `json:"exclude"`
-	HistoryDays  int             `json:"historyDays"`
-	WriteFolders map[string]bool `json:"writeFolders,omitempty"`
-	WriteGrant   string          `json:"writeGrant,omitempty"`
-	HostSync     bool            `json:"hostSync,omitempty"`
-}
-type connection struct {
-	ID, Owner, Provider, Account, Status, Scopes string
-	Credential                                   []byte
-	Config                                       connectionConfig
-	Cursor                                       map[string]string
-}
+type connectionConfig = core.ConnectionConfig
+type connection = core.Connection
 
 func (a *app) loadConnection(ctx context.Context, owner, id string) (connection, error) {
 	c := connection{Owner: owner}
@@ -262,22 +249,9 @@ func (a *app) exchange(ctx context.Context, cfg oauthSpec, form url.Values) (tok
 	}
 	return value.token, nil
 }
-func rejectedRefresh(code string) bool {
-	switch code {
-	case "invalid_grant", "bad_refresh_token", "expired_token":
-		return true
-	}
-	return false
-}
+func rejectedRefresh(code string) bool { return actions.RejectedRefresh(code) }
 
-func hasScope(granted, wanted string) bool {
-	for _, s := range strings.Fields(granted) {
-		if s == wanted {
-			return true
-		}
-	}
-	return false
-}
+func hasScope(granted, wanted string) bool { return actions.HasScope(granted, wanted) }
 func (a *app) access(ctx context.Context, c connection) (string, error) {
 	if c.Status != "connected" {
 		return "", errors.New("connection disconnected")
@@ -334,139 +308,29 @@ func (a *app) access(ctx context.Context, c connection) (string, error) {
 
 const gmailQuotaWindow = 65 * time.Second
 
-type upstreamError struct {
-	status  int
-	retryAt time.Time
-	reason  string
-}
-
-func (e upstreamError) Error() string {
-	message := fmt.Sprintf("provider returned HTTP %d", e.status)
-	if e.reason != "" {
-		message += " (" + e.reason + ")"
-	}
-	return message
-}
-func isHTTP(err error, status int) bool {
-	var e upstreamError
-	return errors.As(err, &e) && e.status == status
-}
 func (a *app) do(req *http.Request, out any) error {
-	return requestJSON(a.client, req, out)
+	return wrapProviderError(a.actions().Do(req, out))
 }
 
 func requestJSON(client *http.Client, req *http.Request, out any) error {
-	res, err := client.Do(req)
-	if err != nil {
-		return errors.New("provider request unavailable")
-	}
-	defer res.Body.Close()
-	return decodeProviderResponse(res, out)
+	return wrapProviderError(actions.RequestJSON(client, req, out))
 }
 
 func decodeProviderResponse(res *http.Response, out any) error {
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		wait := time.Time{}
-		if d, e := time.ParseDuration(res.Header.Get("Retry-After") + "s"); e == nil {
-			wait = time.Now().Add(d)
-		} else if t, e := http.ParseTime(res.Header.Get("Retry-After")); e == nil {
-			wait = t
-		}
-		if wait.IsZero() && (res.StatusCode == 403 || res.StatusCode == 429) && res.Header.Get("X-RateLimit-Remaining") == "0" {
-			var epoch int64
-			_, _ = fmt.Sscan(res.Header.Get("X-RateLimit-Reset"), &epoch)
-			if epoch > 0 {
-				wait = time.Unix(epoch, 0)
-			}
-		}
-		reason := ""
-		if res.StatusCode == http.StatusBadRequest && res.Request != nil &&
-			(res.Request.URL.Hostname() == "oauth2.googleapis.com" || res.Request.URL.Hostname() == "github.com" && res.Request.URL.Path == "/login/oauth/access_token") {
-			var detail struct{ Error string }
-			if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&detail) == nil && rejectedRefresh(detail.Error) {
-				reason = detail.Error
-			}
-		}
-		if res.StatusCode == http.StatusForbidden && res.Request != nil && res.Request.URL.Hostname() == "gmail.googleapis.com" {
-			var detail struct {
-				Error struct{ Errors []struct{ Reason string } }
-			}
-			if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&detail) == nil {
-				for _, item := range detail.Error.Errors {
-					switch item.Reason {
-					case "userRateLimitExceeded", "rateLimitExceeded":
-						reason = item.Reason
-						window := time.Now().Add(gmailQuotaWindow)
-						if wait.Before(window) {
-							wait = window
-						}
-					case "dailyLimitExceeded", "domainPolicy", "insufficientPermissions":
-						if reason == "" {
-							reason = item.Reason
-						}
-					}
-				}
-			}
-		}
-		return upstreamError{status: res.StatusCode, retryAt: wait, reason: reason}
-	}
-	if out == nil {
-		_, err := io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-		return err
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 12<<20)).Decode(out); err != nil {
-		return errors.New("invalid provider JSON")
-	}
-	return nil
+	return wrapProviderError(actions.DecodeProviderResponse(res, out))
 }
+
 func (a *app) providerRequest(ctx context.Context, access, method, endpoint string, input, out any) error {
-	req, err := providerHTTP(ctx, access, method, endpoint, input)
-	if err != nil {
-		return err
-	}
-	return a.do(req, out)
+	return wrapProviderError(a.actions().ProviderRequest(ctx, access, method, endpoint, input, out))
 }
+
 func providerHTTP(ctx context.Context, access, method, endpoint string, input any) (*http.Request, error) {
-	var body io.Reader
-	if input != nil {
-		raw, err := json.Marshal(input)
-		if err != nil {
-			return nil, err
-		}
-		body = strings.NewReader(string(raw))
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+access)
-	req.Header.Set("Accept", "application/json")
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if strings.HasPrefix(endpoint, ghBase+"/") {
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	}
-	return req, nil
+	return actions.ProviderHTTP(ctx, access, method, endpoint, input)
 }
+
 func (a *app) conditionalGet(ctx context.Context, token, endpoint, etag string, out any) (string, bool, error) {
-	req, err := providerHTTP(ctx, token, "GET", endpoint, nil)
-	if err != nil {
-		return "", false, err
-	}
-	if etag != "" {
-		req.Header.Set("If-None-Match", etag)
-	}
-	res, err := a.client.Do(req)
-	if err != nil {
-		return "", false, errors.New("provider request unavailable")
-	}
-	defer res.Body.Close()
-	if res.StatusCode == http.StatusNotModified {
-		return etag, false, nil
-	}
-	err = decodeProviderResponse(res, out)
-	return res.Header.Get("ETag"), true, err
+	nextETag, changed, err := a.actions().ConditionalGet(ctx, token, endpoint, etag, out)
+	return nextETag, changed, wrapProviderError(err)
 }
 
 func (a *app) connections(w http.ResponseWriter, r *http.Request) {

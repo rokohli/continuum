@@ -126,7 +126,7 @@ func TestToolSpecsFrontendAndSchemaParity(t *testing.T) {
 		{"frontend/app/api.ts", `generatedTools`},
 		{"frontend/app/action-review.tsx", `generatedFileActionLabels`},
 		{"frontend/app/personal-actions.tsx", `generatedWorkflowTools`},
-		{"frontend/app/workspace.tsx", `generatedActionFields`},
+		{"frontend/app/views/coding-runs.tsx", `generatedActionFields`},
 	}
 	for _, check := range checks {
 		raw, err := os.ReadFile(filepath.Join(root, check.rel))

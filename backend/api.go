@@ -333,11 +333,7 @@ func (a *app) tasks(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, tasksJSON, uid(r), q.Get("status"), q.Get("origin"), q.Get("project"), q.Get("kind"), priority, q.Get("soon") == "true", max(0, offset), q.Get("activity") == "history")
 }
 
-type taskInput struct {
-	Title, Description, Project, Kind, Status string
-	Priority                                  int
-	DueAt                                     *time.Time
-}
+type taskInput = core.TaskInput
 
 func validTask(input taskInput) bool {
 	return len(strings.TrimSpace(input.Title)) > 0 && len(input.Title) <= 240 && len(input.Description) <= 12000 && len(input.Project) <= 160 && input.Priority >= 1 && input.Priority <= 3 && validKind(input.Kind)
