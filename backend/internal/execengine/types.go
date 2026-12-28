@@ -19,10 +19,11 @@ type StepOutcome struct {
 	Synced *memory.Source
 }
 
-// Deps supplies external database, settings, workflow planning, and run-finalization collaborators.
+// Deps supplies external database, settings, workflow planning, execution engine, and run-finalization collaborators.
 type Deps struct {
 	DB                      *pgxpool.Pool
 	Client                  *http.Client
+	Engine                  ExecutionEngine
 	LoadSettings            func(ctx context.Context, owner string) (core.Settings, error)
 	WorkflowConnection      func(ctx context.Context, owner, provider string) (core.Connection, error)
 	LoadWorkflowPlan        func(ctx context.Context, tx pgx.Tx, owner, id string) (tools.WorkflowPlan, error)
@@ -42,5 +43,15 @@ type Service struct {
 
 // New constructs an execengine Service with the supplied dependencies.
 func New(deps Deps) *Service {
+	if deps.Engine == nil {
+		deps.Engine = NewSpoolRunnerAdapter()
+	}
 	return &Service{deps: deps}
+}
+
+func (s *Service) engine() ExecutionEngine {
+	if s.deps.Engine != nil {
+		return s.deps.Engine
+	}
+	return NewSpoolRunnerAdapter()
 }

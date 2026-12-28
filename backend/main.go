@@ -157,6 +157,7 @@ func (a *app) exec() *execengine.Service {
 	return execengine.New(execengine.Deps{
 		DB:                      a.db,
 		Client:                  a.client,
+		Engine:                  execengine.NewSpoolRunnerAdapter(),
 		LoadSettings:            a.loadSettings,
 		WorkflowConnection:      a.workflowConnection,
 		LoadWorkflowPlan:        a.loadWorkflowPlan,
