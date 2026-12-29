@@ -569,6 +569,25 @@ func normalizeGitHubTarget(p *tools.Action) {
 	p.Number = strings.TrimPrefix(num, "#")
 }
 
+func backfillGitHubTarget(p *tools.Action, refs []GitHubIssueRef, repos []string) {
+	normalizeGitHubTarget(p)
+	if len(refs) == 1 {
+		ref := refs[0]
+		if p.Repository == "" || (!strings.Contains(p.Repository, "/") && strings.HasSuffix(ref.Repository, "/"+p.Repository)) {
+			p.Repository = ref.Repository
+		}
+		if p.Number == "" && strings.EqualFold(p.Repository, ref.Repository) {
+			p.Number = ref.Number
+		}
+	} else if len(repos) == 1 && (p.Repository == "" || (!strings.Contains(p.Repository, "/") && strings.HasSuffix(repos[0], "/"+p.Repository))) {
+		p.Repository = repos[0]
+	}
+}
+
+func fileContentChanging(tool string) bool {
+	return tool == "file.edit" || tool == "file.replace"
+}
+
 func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choice, observations []Observation, lastContext **memory.SearchContext) (any, *Reply, string) {
 	if core.IsComputerUseTool(c.Tool) {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: computer-use tool "+core.RedactDiagnosticsText(c.Tool))
@@ -579,17 +598,7 @@ func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choi
 		return nil, nil, "Choose a registered standalone action."
 	}
 	if c.Tool == "github.comment" {
-		normalizeGitHubTarget(&c.Payload)
-		if refs := ExplicitGitHubIssueRefs(in.Message); len(refs) == 1 {
-			if c.Payload.Repository == "" || (!strings.Contains(c.Payload.Repository, "/") && strings.HasSuffix(refs[0].Repository, "/"+c.Payload.Repository)) {
-				c.Payload.Repository = refs[0].Repository
-			}
-			if c.Payload.Number == "" {
-				c.Payload.Number = refs[0].Number
-			}
-		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && (c.Payload.Repository == "" || (!strings.Contains(c.Payload.Repository, "/") && strings.HasSuffix(repos[0], "/"+c.Payload.Repository))) {
-			c.Payload.Repository = repos[0]
-		}
+		backfillGitHubTarget(&c.Payload, ExplicitGitHubIssueRefs(in.Message), HomeExplicitRepos(in.Message))
 		if !core.ValidRepo(c.Payload.Repository) {
 			return nil, nil, "Invalid GitHub repository \"" + c.Payload.Repository + "\"; supply owner/repo."
 		}
@@ -657,6 +666,13 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 	explicitEventIDs := ExplicitCalendarEventIDs(in.Message)
 	explicitIssueRefs := ExplicitGitHubIssueRefs(in.Message)
 	explicitRepos := HomeExplicitRepos(in.Message)
+	type autoReadFile struct {
+		path    string
+		version string
+		tool    string
+		body    string
+	}
+	var autoReads []autoReadFile
 	for i := range req.Steps {
 		step := &req.Steps[i]
 		if core.IsComputerUseTool(step.Tool) {
@@ -676,22 +692,12 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 			!(step.Tool == "github.issue" && homeGitHubCreateIntentRE.MatchString(in.Message)) {
 			return nil, nil, `The user asked to post a comment on an existing issue, not create or update an issue. Call {"use":"run","tool":"github.comment","payload":{"repository":...,"number":...,"body":...}} instead.`
 		}
+		if step.Tool == "github.issue.update" {
+			backfillGitHubTarget(&step.Payload, explicitIssueRefs, explicitRepos)
+		}
 		if problem := HomeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise", priorProposal); problem != "" {
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+" ("+step.Tool+"): "+problem)
 			return nil, nil, problem
-		}
-		if step.Tool == "github.issue.update" {
-			normalizeGitHubTarget(&step.Payload)
-			if len(explicitIssueRefs) == 1 {
-				if step.Payload.Repository == "" {
-					step.Payload.Repository = explicitIssueRefs[0].Repository
-				}
-				if step.Payload.Number == "" {
-					step.Payload.Number = explicitIssueRefs[0].Number
-				}
-			} else if len(explicitRepos) == 1 && step.Payload.Repository == "" {
-				step.Payload.Repository = explicitRepos[0]
-			}
 		}
 		if (step.Tool == "calendar.create" || step.Tool == "calendar.update" || step.Tool == "calendar.delete") &&
 			len(explicitCalendars) == 1 && !strings.Contains(strings.ToLower(in.Message), "primary") &&
@@ -724,22 +730,66 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 			}
 			if origin.ReadVersions[step.Payload.File.Path] == "" {
 				if ExplicitlyMentionsFilePath(in.Message, step.Payload.File.Path) {
-					snap, _, readErr := s.deps.ReadApprovedDocument(ctx, owner, step.Payload.File.Path)
-					if readErr != nil || snap.Version == "" {
-						if readErr != nil {
-							return nil, nil, readErr.Error()
+					target := step.Payload.File.Path
+					if fileContentChanging(step.Tool) {
+						if slices.ContainsFunc(autoReads, func(ar autoReadFile) bool { return ar.path == target }) {
+							continue
 						}
-						return nil, nil, "Document is unavailable or cannot be safely read"
+						snap, _, readErr := s.deps.ReadApprovedDocument(ctx, owner, target)
+						if readErr != nil || snap.Version == "" {
+							if readErr != nil {
+								return nil, nil, readErr.Error()
+							}
+							return nil, nil, "Document is unavailable or cannot be safely read"
+						}
+						autoReads = append(autoReads, autoReadFile{
+							path:    target,
+							version: snap.Version,
+							tool:    step.Tool,
+							body:    core.SanitizeUntrustedText(snap.Body, true),
+						})
+					} else {
+						snap, _, readErr := s.deps.ReadApprovedDocument(ctx, owner, target)
+						if readErr != nil || snap.Version == "" {
+							if readErr != nil {
+								return nil, nil, readErr.Error()
+							}
+							return nil, nil, "Document is unavailable or cannot be safely read"
+						}
+						if origin.ReadVersions == nil {
+							origin.ReadVersions = map[string]string{}
+						}
+						origin.ReadVersions[target] = snap.Version
 					}
-					if origin.ReadVersions == nil {
-						origin.ReadVersions = map[string]string{}
-					}
-					origin.ReadVersions[step.Payload.File.Path] = snap.Version
 				} else {
 					return nil, nil, "Call read on " + step.Payload.File.Path + " first to inspect its current contents before proposing " + step.Tool + "."
 				}
 			}
 		}
+	}
+	if len(autoReads) > 0 {
+		if origin.ReadVersions == nil {
+			origin.ReadVersions = map[string]string{}
+		}
+		for _, ar := range autoReads {
+			origin.ReadVersions[ar.path] = ar.version
+		}
+		if len(autoReads) == 1 {
+			ar := autoReads[0]
+			return map[string]string{
+				"path":    ar.path,
+				"body":    ar.body,
+				"message": "Read the current contents of " + ar.path + " automatically. Because " + ar.tool + " replaces the entire file body, preserve unrelated existing content and submit the complete updated file in a new " + c.Use + ".",
+			}, nil, ""
+		}
+		files := make([]map[string]string, 0, len(autoReads))
+		for _, ar := range autoReads {
+			files = append(files, map[string]string{"path": ar.path, "body": ar.body})
+		}
+		return map[string]any{
+			"files":   files,
+			"message": "Read the current contents automatically. Because file.edit and file.replace replace the entire file body, preserve unrelated existing content and submit complete updated files in a new " + c.Use + ".",
+		}, nil, ""
 	}
 	if c.Use == "revise" {
 		req.Replaces = in.Workflow

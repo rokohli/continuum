@@ -21,7 +21,7 @@ var (
 	homeForgetRE               = regexp.MustCompile(`(?i)\b(?:forget|remove|delete|erase|drop|clear|unsave)\b`)
 	homeConfirmYesRE           = regexp.MustCompile(`(?i)^(?:yes|yeah|yep|confirm|confirmed|forget\s+it|delete\s+it|remove\s+it|do\s+it|ok|okay|sure|please\s+do)(?:[,\s]+(?:confirm|forget\s+it|delete\s+it|remove\s+it|do\s+it|please|thanks))?[.!]*$`)
 	homeConfirmNoRE            = regexp.MustCompile(`(?i)^(?:no|nope|cancel|keep\s+it|never\s*mind|don'?t)(?:[,\s]+(?:keep\s+it|cancel|thanks|please))?[.!]*$`)
-	homeNonCodingActionVerbRE  = regexp.MustCompile(`(?i)\b(prepare|create|add|make|save|write|edit|update|change|rename|move|delete|remove|schedule|reserve|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set|reset|remind|put|hold|post|comment|reply|respond|organize|mark|block|dismiss|finish|archive)\b|\bfile\s+(?:a|an|the|new)?\s*issue\b`)
+	homeNonCodingActionVerbRE  = regexp.MustCompile(`(?i)\b(prepare|create|add|append|prepend|insert|make|save|write|edit|update|change|rename|move|delete|remove|schedule|reserve|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set|reset|remind|put|hold|post|comment|reply|respond|organize|mark|block|dismiss|finish|archive)\b|\bfile\s+(?:a|an|the|new)?\s*issue\b`)
 	homeCodingActionVerbRE     = regexp.MustCompile(`(?i)\b(review|triage|debug|audit|implement|refactor|inspect|investigate)\b`)
 	homeReviseIntentRE         = regexp.MustCompile(`(?i)\b(actually|instead|leave|keep|switch|revise|replace|omit|drop|shorter|longer|earlier|later|extend|shorten)\b`)
 	homeSendIntentRE           = regexp.MustCompile(`(?i)\b(send|reply|respond)\b`)
@@ -147,7 +147,8 @@ func ExplicitlyMentionsFilePath(message, path string) bool {
 		start := offset + idx
 		end := start + len(path)
 		leftOK := start == 0 || !isPathChar(message[start-1])
-		rightOK := end == len(message) || !isPathChar(message[end])
+		rightOK := end == len(message) || !isPathChar(message[end]) ||
+			(message[end] == '.' && (end+1 == len(message) || !isPathChar(message[end+1])))
 		if leftOK && rightOK {
 			return true
 		}

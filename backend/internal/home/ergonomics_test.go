@@ -100,11 +100,17 @@ func TestExplicitlyMentionsFilePath(t *testing.T) {
 	if !ExplicitlyMentionsFilePath(`Update continuum-atlas-live/p0-live-test-20261229.md now.`, "continuum-atlas-live/p0-live-test-20261229.md") {
 		t.Fatal("expected exact mentioned file path to match")
 	}
+	if !ExplicitlyMentionsFilePath(`Append a note to continuum-atlas-live/p0-live-test-20261229.md.`, "continuum-atlas-live/p0-live-test-20261229.md") {
+		t.Fatal("expected mentioned file path followed by sentence period to match")
+	}
 	if ExplicitlyMentionsFilePath(`Update other/continuum-atlas-live/p0-live-test-20261229.md`, "continuum-atlas-live/p0-live-test-20261229.md") {
 		t.Fatal("expected prefixed path not to match")
 	}
 	if ExplicitlyMentionsFilePath(`Update continuum-atlas-live/p0-live-test-20261229.md.bak`, "continuum-atlas-live/p0-live-test-20261229.md") {
 		t.Fatal("expected suffixed path not to match")
+	}
+	if ExplicitlyMentionsFilePath(`Update continuum-atlas-live/p0-live-test-20261229.md..`, "continuum-atlas-live/p0-live-test-20261229.md") {
+		t.Fatal("expected double-dot suffixed path not to match")
 	}
 }
 
@@ -332,22 +338,184 @@ func TestHomeErgonomicsDispatch(t *testing.T) {
 		}
 	})
 
-	t.Run("file_edit_auto_reads_explicitly_mentioned_writable_file", func(t *testing.T) {
+	t.Run("file_edit_auto_reads_and_returns_body_before_preparing", func(t *testing.T) {
 		readPaths, workflowCalls = nil, 0
-		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
-			Message: `Update notes/plan.md to say "v2".`,
+		origin := tools.WorkflowPreparation{ReadVersions: map[string]string{}}
+		res, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Append "- Review PR #42" to notes/plan.md.`,
 		}, nil, Choice{
 			Use: "plan",
 			Steps: []tools.WorkflowStepInput{{
 				Tool:    "file.edit",
-				Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md"}, Body: "v2"},
+				Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md"}, Body: "- Review PR #42"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if problem != "" || reply != nil || workflowCalls != 0 {
+			t.Fatalf("expected auto pre-read to return body without preparing, got res=%+v reply=%+v problem=%q wf=%d", res, reply, problem, workflowCalls)
+		}
+		obs, ok := res.(map[string]string)
+		if !ok || obs["path"] != "notes/plan.md" || obs["body"] != "old" || !strings.Contains(obs["message"], "preserve unrelated existing content") {
+			t.Fatalf("expected auto-read observation with path/body/message, got %#v", res)
+		}
+		if len(readPaths) != 1 || readPaths[0] != "notes/plan.md" || origin.ReadVersions["notes/plan.md"] != "ver-123" {
+			t.Fatalf("expected notes/plan.md auto-read ver-123, got paths=%v versions=%v", readPaths, origin.ReadVersions)
+		}
+		// Second turn with the existing content preserved prepares the workflow.
+		_, reply, problem = svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Append "- Review PR #42" to notes/plan.md.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "file.edit",
+				Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md"}, Body: "old\n- Review PR #42"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if problem != "" || reply == nil || workflowCalls != 1 {
+			t.Fatalf("expected second turn after auto-read to prepare workflow, got reply=%+v problem=%q wf=%d", reply, problem, workflowCalls)
+		}
+		if len(readPaths) != 1 || lastOrigin.ReadVersions["notes/plan.md"] != "ver-123" || lastWorkflow.Steps[0].Payload.Body != "old\n- Review PR #42" {
+			t.Fatalf("unexpected prepared workflow after auto-read: reads=%v versions=%v body=%q", readPaths, lastOrigin.ReadVersions, lastWorkflow.Steps[0].Payload.Body)
+		}
+	})
+
+	t.Run("file_replace_auto_reads_and_returns_body_before_preparing", func(t *testing.T) {
+		readPaths, workflowCalls = nil, 0
+		origin := tools.WorkflowPreparation{ReadVersions: map[string]string{}}
+		res, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Update notes/plan.md to replace the draft line.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "file.replace",
+				Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md"}, Body: "updated"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if problem != "" || reply != nil || workflowCalls != 0 {
+			t.Fatalf("expected file.replace auto pre-read to return body without preparing, got res=%+v reply=%+v problem=%q wf=%d", res, reply, problem, workflowCalls)
+		}
+		obs, ok := res.(map[string]string)
+		if !ok || obs["path"] != "notes/plan.md" || obs["body"] != "old" {
+			t.Fatalf("expected auto-read observation with path/body, got %#v", res)
+		}
+	})
+
+	t.Run("file_edit_multi_step_failure_does_not_record_read_version", func(t *testing.T) {
+		readPaths, workflowCalls = nil, 0
+		origin := tools.WorkflowPreparation{ReadVersions: map[string]string{}}
+		_, _, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Update notes/plan.md and update the other notes.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{
+				{Tool: "file.edit", Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md"}, Body: "v2"}},
+				{Tool: "file.edit", Payload: tools.Action{File: &tools.FileAction{Path: "notes/secret.md"}, Body: "v2"}},
+			},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if !strings.Contains(problem, "Call read on notes/secret.md first") || workflowCalls != 0 {
+			t.Fatalf("expected failure on unmentioned second file, got problem=%q wf=%d", problem, workflowCalls)
+		}
+		if origin.ReadVersions["notes/plan.md"] != "" {
+			t.Fatalf("expected ReadVersions not to be mutated when a later step fails, got %v", origin.ReadVersions)
+		}
+	})
+
+	t.Run("file_edit_auto_reads_multiple_mentioned_files_once_each", func(t *testing.T) {
+		readPaths, workflowCalls = nil, 0
+		origin := tools.WorkflowPreparation{ReadVersions: map[string]string{}}
+		res, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Update notes/a.md and notes/b.md.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{
+				{Tool: "file.edit", Payload: tools.Action{File: &tools.FileAction{Path: "notes/a.md"}, Body: "a2"}},
+				{Tool: "file.edit", Payload: tools.Action{File: &tools.FileAction{Path: "notes/a.md"}, Body: "a3"}},
+				{Tool: "file.edit", Payload: tools.Action{File: &tools.FileAction{Path: "notes/b.md"}, Body: "b2"}},
+			},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if problem != "" || reply != nil || workflowCalls != 0 {
+			t.Fatalf("expected multi-file auto-read observation, got res=%#v reply=%+v problem=%q wf=%d", res, reply, problem, workflowCalls)
+		}
+		obs, ok := res.(map[string]any)
+		files, okFiles := obs["files"].([]map[string]string)
+		if !ok || !okFiles || len(files) != 2 || len(readPaths) != 2 {
+			t.Fatalf("expected 2 deduplicated auto-read files, got obs=%#v readPaths=%v", res, readPaths)
+		}
+		if origin.ReadVersions["notes/a.md"] != "ver-123" || origin.ReadVersions["notes/b.md"] != "ver-123" {
+			t.Fatalf("expected both ReadVersions recorded, got %v", origin.ReadVersions)
+		}
+	})
+
+	t.Run("file_rename_auto_reads_version_and_prepares_directly", func(t *testing.T) {
+		readPaths, workflowCalls = nil, 0
+		origin := tools.WorkflowPreparation{ReadVersions: map[string]string{}}
+		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Rename notes/plan.md to notes/archive-plan.md.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "file.rename",
+				Payload: tools.Action{File: &tools.FileAction{Path: "notes/plan.md", Destination: "notes/archive-plan.md"}},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, origin)
+		if problem != "" || reply == nil || workflowCalls != 1 {
+			t.Fatalf("expected file.rename to auto-read version and prepare directly, got reply=%+v problem=%q wf=%d", reply, problem, workflowCalls)
+		}
+		if len(readPaths) != 1 || readPaths[0] != "notes/plan.md" || lastOrigin.ReadVersions["notes/plan.md"] != "ver-123" {
+			t.Fatalf("unexpected rename auto-read state: paths=%v versions=%v", readPaths, lastOrigin.ReadVersions)
+		}
+	})
+
+	t.Run("github_comment_does_not_backfill_number_for_mismatched_repo", func(t *testing.T) {
+		runCalls = 0
+		_, _, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Comment on acme/frontend#41 about the changes in acme/backend.`,
+		}, nil, Choice{
+			Use:     "run",
+			Tool:    "github.comment",
+			Payload: tools.Action{Repository: "acme/backend", Body: "Follow-up"},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if !strings.Contains(problem, `Invalid GitHub issue number ""`) || runCalls != 0 {
+			t.Fatalf("expected mismatched repo not to receive #41, got problem=%q runCalls=%d", problem, runCalls)
+		}
+	})
+
+	t.Run("github_issue_update_does_not_backfill_number_for_mismatched_repo", func(t *testing.T) {
+		workflowCalls = 0
+		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Close acme/frontend#41 after checking acme/backend.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "github.issue.update",
+				Payload: tools.Action{Repository: "acme/backend", Status: "closed"},
 			}},
 		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
 		if problem != "" || reply == nil || workflowCalls != 1 {
-			t.Fatalf("expected auto pre-read to succeed, got reply=%+v problem=%q", reply, problem)
+			t.Fatalf("expected stub PrepareWorkflow call, got reply=%+v problem=%q", reply, problem)
 		}
-		if len(readPaths) != 1 || readPaths[0] != "notes/plan.md" || lastOrigin.ReadVersions["notes/plan.md"] != "ver-123" {
-			t.Fatalf("expected notes/plan.md auto-read ver-123, got paths=%v versions=%v", readPaths, lastOrigin.ReadVersions)
+		got := lastWorkflow.Steps[0].Payload
+		if got.Repository != "acme/backend" || got.Number != "" {
+			t.Fatalf("expected mismatched repo not to receive #41, got %+v", got)
+		}
+	})
+
+	t.Run("github_issue_update_normalizes_inline_ref_and_short_repo", func(t *testing.T) {
+		workflowCalls = 0
+		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Close acme/frontend#41 after checking acme/backend.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "github.issue.update",
+				Payload: tools.Action{Repository: "frontend", Status: "closed"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if problem != "" || reply == nil || workflowCalls != 1 {
+			t.Fatalf("expected short repo match to succeed, got reply=%+v problem=%q", reply, problem)
+		}
+		got := lastWorkflow.Steps[0].Payload
+		if got.Repository != "acme/frontend" || got.Number != "41" {
+			t.Fatalf("expected acme/frontend#41, got %+v", got)
 		}
 	})
 
