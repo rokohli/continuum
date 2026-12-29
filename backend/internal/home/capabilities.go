@@ -359,34 +359,7 @@ func (s *Service) HomeUse(ctx context.Context, owner string, cfg core.Settings, 
 	case "plan", "revise":
 		return s.homeUsePlanOrRevise(ctx, owner, in, proposal, c, observations, evidence, lastContext, origin)
 	case "run":
-		if core.IsComputerUseTool(c.Tool) {
-			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: computer-use tool "+core.RedactDiagnosticsText(c.Tool))
-			return nil, nil, "Browser and desktop automation tools are disabled by the computer-use security gate."
-		}
-		if !tools.HomeStandalone(c.Tool) {
-			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: disallowed tool")
-			return nil, nil, "Choose a registered standalone action."
-		}
-		if !HomeAllowsWriteCapability("run", in.Message, false, []tools.WorkflowStepInput{{Tool: c.Tool, Payload: c.Payload}}, len(observations) > 0) {
-			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run ("+c.Tool+"): read-only user request")
-			return nil, nil, "Only prepare an action when the user explicitly requests it."
-		}
-		if problem := HomeValidateStepAction(in.Message, c.Tool, c.Payload, false, ProposalContext{}); problem != "" {
-			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run ("+c.Tool+"): "+problem)
-			return nil, nil, problem
-		}
-		if c.Tool == "task.update" && !core.UUIDRE.MatchString(c.Task) {
-			if slices.ContainsFunc(observations, func(o Observation) bool { return o.Capability == "work" }) {
-				return nil, nil, `Copy the exact UUID from items[0].task in the work result into the top-level "task" field of run (not the title or a placeholder).`
-			}
-			return nil, nil, "Look up the task with work first so you have its exact task ID."
-		}
-		runRes, svcErr := s.deps.PlanRun(ctx, owner, tools.RunInput{Task: c.Task, Tool: c.Tool, Payload: c.Payload})
-		result, prepared, problem := HomePreparedReply(runRes.Prepared, svcErr, true)
-		if prepared != nil && prepared.Run != "" {
-			prepared.Context = *lastContext
-		}
-		return result, prepared, problem
+		return s.homeUseRun(ctx, owner, in, c, observations, lastContext)
 	case "remember":
 		return s.homeUseRemember(ctx, owner, in, c, lastContext, origin)
 	case "forget":
@@ -562,6 +535,49 @@ func (s *Service) homeUseStatus(ctx context.Context, owner string, in Input, c C
 	return nil, nil, "There is no workflow or action from this conversation to check."
 }
 
+func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choice, observations []Observation, lastContext **memory.SearchContext) (any, *Reply, string) {
+	if core.IsComputerUseTool(c.Tool) {
+		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: computer-use tool "+core.RedactDiagnosticsText(c.Tool))
+		return nil, nil, "Browser and desktop automation tools are disabled by the computer-use security gate."
+	}
+	if !tools.HomeStandalone(c.Tool) {
+		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: disallowed tool")
+		return nil, nil, "Choose a registered standalone action."
+	}
+	if c.Tool == "github.comment" {
+		if refs := ExplicitGitHubIssueRefs(in.Message); len(refs) == 1 {
+			if strings.TrimSpace(c.Payload.Repository) == "" {
+				c.Payload.Repository = refs[0].Repository
+			}
+			if strings.TrimSpace(c.Payload.Number) == "" {
+				c.Payload.Number = refs[0].Number
+			}
+		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && strings.TrimSpace(c.Payload.Repository) == "" {
+			c.Payload.Repository = repos[0]
+		}
+	}
+	if !HomeAllowsWriteCapability("run", in.Message, false, []tools.WorkflowStepInput{{Tool: c.Tool, Payload: c.Payload}}, len(observations) > 0) {
+		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run ("+c.Tool+"): read-only user request")
+		return nil, nil, "Only prepare an action when the user explicitly requests it."
+	}
+	if problem := HomeValidateStepAction(in.Message, c.Tool, c.Payload, false, ProposalContext{}); problem != "" {
+		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run ("+c.Tool+"): "+problem)
+		return nil, nil, problem
+	}
+	if c.Tool == "task.update" && !core.UUIDRE.MatchString(c.Task) {
+		if slices.ContainsFunc(observations, func(o Observation) bool { return o.Capability == "work" }) {
+			return nil, nil, `Copy the exact UUID from items[0].task in the work result into the top-level "task" field of run (not the title or a placeholder).`
+		}
+		return nil, nil, "Look up the task with work first so you have its exact task ID."
+	}
+	runRes, svcErr := s.deps.PlanRun(ctx, owner, tools.RunInput{Task: c.Task, Tool: c.Tool, Payload: c.Payload})
+	result, prepared, problem := HomePreparedReply(runRes.Prepared, svcErr, true)
+	if prepared != nil && prepared.Run != "" {
+		prepared.Context = *lastContext
+	}
+	return result, prepared, problem
+}
+
 func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Input, proposal json.RawMessage, c Choice, observations []Observation, evidence map[string]memory.SearchResult, lastContext **memory.SearchContext, origin tools.WorkflowPreparation) (any, *Reply, string) {
 	if len(c.Steps) == 0 || len(c.Steps) > 6 {
 		return nil, nil, "Propose between one and six registered workflow steps."
@@ -569,6 +585,16 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 	hasProposal := len(proposal) != 0 && string(proposal) != "null"
 	if c.Use == "revise" && !hasProposal {
 		return nil, nil, "There is no unapproved workflow to revise."
+	}
+	// Seamless single-step bridge: if a model places a standalone-only tool (e.g. email.send or github.comment)
+	// in a 1-step "plan", run it through homeUseRun with all identical guards and approval checks.
+	if c.Use == "plan" && len(c.Steps) == 1 && tools.HomeStandalone(c.Steps[0].Tool) && !tools.WorkflowAllowed(c.Steps[0].Tool) {
+		return s.homeUseRun(ctx, owner, in, Choice{
+			Use:     "run",
+			Tool:    c.Steps[0].Tool,
+			Payload: c.Steps[0].Payload,
+			Task:    c.Task,
+		}, observations, lastContext)
 	}
 	if !HomeAllowsWriteCapability(c.Use, in.Message, hasProposal, c.Steps, len(observations) > 0) {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+": read-only user request")
@@ -584,6 +610,9 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 	}
 	req := tools.WorkflowInput{Goal: in.Message, Steps: c.Steps}
 	explicitCalendars := ExplicitCalendarIDs(in.Message)
+	explicitEventIDs := ExplicitCalendarEventIDs(in.Message)
+	explicitIssueRefs := ExplicitGitHubIssueRefs(in.Message)
+	explicitRepos := HomeExplicitRepos(in.Message)
 	for i := range req.Steps {
 		step := &req.Steps[i]
 		if core.IsComputerUseTool(step.Tool) {
@@ -594,14 +623,34 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+": disallowed tool "+step.Tool)
 			return nil, nil, "Choose registered workflow steps."
 		}
+		if step.Tool == "email.draft" && c.Use == "plan" &&
+			homeSendIntentRE.MatchString(in.Message) && !homeDraftIntentRE.MatchString(in.Message) {
+			return nil, nil, `The user asked to send an email, not save a draft. Call {"use":"run","tool":"email.send","payload":{...}} instead.`
+		}
 		if problem := HomeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise", priorProposal); problem != "" {
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+" ("+step.Tool+"): "+problem)
 			return nil, nil, problem
+		}
+		if step.Tool == "github.issue.update" {
+			if len(explicitIssueRefs) == 1 {
+				if strings.TrimSpace(step.Payload.Repository) == "" {
+					step.Payload.Repository = explicitIssueRefs[0].Repository
+				}
+				if strings.TrimSpace(step.Payload.Number) == "" {
+					step.Payload.Number = explicitIssueRefs[0].Number
+				}
+			} else if len(explicitRepos) == 1 && strings.TrimSpace(step.Payload.Repository) == "" {
+				step.Payload.Repository = explicitRepos[0]
+			}
 		}
 		if (step.Tool == "calendar.create" || step.Tool == "calendar.update" || step.Tool == "calendar.delete") &&
 			len(explicitCalendars) == 1 && !strings.Contains(strings.ToLower(in.Message), "primary") &&
 			(strings.TrimSpace(step.Payload.Calendar) == "" || strings.EqualFold(strings.TrimSpace(step.Payload.Calendar), "primary")) {
 			step.Payload.Calendar = explicitCalendars[0]
+		}
+		if (step.Tool == "calendar.update" || step.Tool == "calendar.delete") &&
+			len(explicitEventIDs) == 1 && strings.TrimSpace(step.Payload.EventID) == "" {
+			step.Payload.EventID = explicitEventIDs[0]
 		}
 		if step.Tool == "calendar.create" || step.Tool == "calendar.update" {
 			if problem := HomeCalendarStep(step); problem != "" {
@@ -624,7 +673,21 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 				return nil, nil, "Local file editing is not authorized for " + step.Payload.File.Path + ". Authorize folder editing in Settings, or omit the file edit step."
 			}
 			if origin.ReadVersions[step.Payload.File.Path] == "" {
-				return nil, nil, "Call read on " + step.Payload.File.Path + " first to inspect its current contents before proposing " + step.Tool + "."
+				if ExplicitlyMentionsFilePath(in.Message, step.Payload.File.Path) {
+					snap, _, readErr := s.deps.ReadApprovedDocument(ctx, owner, step.Payload.File.Path)
+					if readErr != nil || snap.Version == "" {
+						if readErr != nil {
+							return nil, nil, readErr.Error()
+						}
+						return nil, nil, "Document is unavailable or cannot be safely read"
+					}
+					if origin.ReadVersions == nil {
+						origin.ReadVersions = map[string]string{}
+					}
+					origin.ReadVersions[step.Payload.File.Path] = snap.Version
+				} else {
+					return nil, nil, "Call read on " + step.Payload.File.Path + " first to inspect its current contents before proposing " + step.Tool + "."
+				}
 			}
 		}
 	}

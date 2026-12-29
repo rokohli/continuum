@@ -25,6 +25,7 @@ var (
 	homeCodingActionVerbRE     = regexp.MustCompile(`(?i)\b(review|triage|debug|audit|implement|refactor|inspect|investigate)\b`)
 	homeReviseIntentRE         = regexp.MustCompile(`(?i)\b(actually|instead|leave|keep|switch|revise|replace|omit|drop|shorter|longer|earlier|later|extend|shorten)\b`)
 	homeSendIntentRE           = regexp.MustCompile(`(?i)\b(send|reply|respond)\b`)
+	homeDraftIntentRE          = regexp.MustCompile(`(?i)\b(drafts?|save\s+(?:a|an|the)?\s*(?:gmail\s+|email\s+)?draft|prepare\s+(?:a|an|the)?\s*(?:gmail\s+|email\s+)?draft|write\s+(?:a|an|the)?\s*(?:gmail\s+|email\s+)?draft)\b`)
 	homeEmailIntentRE          = regexp.MustCompile(`(?i)\b(email|mail|draft|reply|respond|message|send)\b`)
 	homeCalendarIntentRE       = regexp.MustCompile(`(?i)\b(calendar|schedule|event|meeting|appointment|invite|reschedule|book|reserve|slot|session|block\s+time)\b`)
 	homeGitHubIntentRE         = regexp.MustCompile(`(?i)\b(github|issue|pr|pull\s+request|comment|repo(?:sitory)?)\b`)
@@ -32,6 +33,9 @@ var (
 	homeSettingsIntentRE       = regexp.MustCompile(`(?i)\b(settings?|preferences?|timezone|time\s+zone|weekday|hours|sync|retention|coding\s+minutes|coding\s+provider|provider)\b`)
 	homeEmailAddrRE            = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	homeCalendarIDRE           = regexp.MustCompile(`(?i)\b[a-z0-9._%+#-]+@group\.(?:v\.)?calendar\.google\.com\b`)
+	homeCalendarEventIDRE      = regexp.MustCompile(`(?i)\bevent(?:\s+id)?[:#\s]+["'` + "`" + `]?([a-z0-9_-]{16,128})["'` + "`" + `]?`)
+	homeRepoIssueRE            = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)#([1-9][0-9]*)\b`)
+	homeIssueNumberRE          = regexp.MustCompile(`(?i)(?:\bissue\s+#?|\bpr\s+#?|\bpull\s+request\s+#?|#)([1-9][0-9]*)\b`)
 	homeRepoTokenRE            = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:#[0-9]+)?\b`)
 	homeURLTokenRE             = regexp.MustCompile(`(?i)\b(?:https?|ssh|git\+ssh)://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
 	homeGitHubHostPathRE       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\],]*)?`)
@@ -59,6 +63,93 @@ func ExplicitCalendarIDs(text string) []string {
 		out = append(out, m)
 	}
 	return out
+}
+
+// ExplicitCalendarEventIDs extracts unique Google Calendar event IDs explicitly written in text
+// after an "event" or "event ID" label. Candidates must contain at least one digit so plain words never match.
+func ExplicitCalendarEventIDs(text string) []string {
+	matches := homeCalendarEventIDRE.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		id := m[1]
+		if !strings.ContainsAny(id, "0123456789") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// GitHubIssueRef represents an explicit owner/repo#number reference found in user text.
+type GitHubIssueRef struct {
+	Repository string
+	Number     string
+}
+
+// ExplicitGitHubIssueRefs extracts explicit owner/repo#number references from text,
+// or pairs a single explicit owner/repo slug with explicit issue/PR numbers.
+func ExplicitGitHubIssueRefs(text string) []GitHubIssueRef {
+	seen := map[string]bool{}
+	var out []GitHubIssueRef
+	add := func(repo, num string) {
+		repo = strings.ToLower(repo)
+		if !core.ValidRepo(repo) || !tools.IssueNumberRE.MatchString(num) {
+			return
+		}
+		key := repo + "#" + num
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, GitHubIssueRef{Repository: repo, Number: num})
+	}
+	for _, m := range homeRepoIssueRE.FindAllStringSubmatch(text, -1) {
+		if owner, _, ok := strings.Cut(m[1], "/"); ok && !strings.Contains(owner, ".") {
+			add(m[1], m[2])
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	repos := HomeExplicitRepos(text)
+	if len(repos) != 1 {
+		return nil
+	}
+	for _, m := range homeIssueNumberRE.FindAllStringSubmatch(text, -1) {
+		add(repos[0], m[1])
+	}
+	return out
+}
+
+// ExplicitlyMentionsFilePath reports whether normalized relative path appears as a distinct token in message.
+func ExplicitlyMentionsFilePath(message, path string) bool {
+	if path == "" || message == "" {
+		return false
+	}
+	isPathChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+			b == '/' || b == '_' || b == '-' || b == '.'
+	}
+	offset := 0
+	for {
+		idx := strings.Index(message[offset:], path)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(path)
+		leftOK := start == 0 || !isPathChar(message[start-1])
+		rightOK := end == len(message) || !isPathChar(message[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
 }
 
 // HomeAllowsWriteCapability reports whether the user message authorizes a write-capable Home action.
