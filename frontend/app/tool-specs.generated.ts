@@ -14,6 +14,7 @@ export const generatedTools: Record<string, string> = {
   "github.comment": "Post GitHub comment",
   "coding.run": "Delegate coding task",
   "coding.apply": "Apply verified patch",
+  "browser.inspect": "Inspect web page",
 };
 
 export const generatedFileActionLabels: Record<string, string> = {

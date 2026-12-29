@@ -81,7 +81,7 @@ func fieldsSchema(fields []FieldSpec, required []string, priorityKeys []string) 
 	return OrderedObject(props, priorityKeys, required...)
 }
 
-// HomeSchema generates the constrained JSON Schema for Continuum Home from the canonical 19-tool registry.
+// HomeSchema generates the constrained JSON Schema for Continuum Home from the canonical 20-tool registry.
 func HomeSchema() map[string]any {
 	text := map[string]any{"type": "string"}
 	number := map[string]any{"type": "integer"}
@@ -139,6 +139,7 @@ func HomeSchema() map[string]any {
 	add("project_review", map[string]any{"project": text, "checklist": text, "calendarTiming": text, "text": text})
 	add("search", map[string]any{"query": text, "project": text, "provider": text}, "query")
 	add("read", map[string]any{"path": text}, "path")
+	add("browser_inspect", map[string]any{"url": text, "hostId": text}, "url")
 	add("agenda", map[string]any{"period": text, "present": boolean}, "period")
 	add("work", map[string]any{"project": text, "query": text, "period": text, "present": boolean})
 	add("recap", map[string]any{"project": text, "present": boolean}, "project")

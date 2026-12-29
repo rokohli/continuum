@@ -63,6 +63,9 @@ type Action struct {
 	ArtifactFiles  []string        `json:"artifactFiles,omitempty"`
 	File           *FileAction     `json:"file,omitempty"`
 	Settings       *SettingsAction `json:"settings,omitempty"`
+	URL            string          `json:"url,omitempty"`
+	HostID         string          `json:"hostId,omitempty"`
+	ProfileID      string          `json:"profileId,omitempty"`
 
 	RepositoryID      int64 `json:"repositoryId,omitempty"`
 	RepositoryOwnerID int64 `json:"repositoryOwnerId,omitempty"`

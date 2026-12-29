@@ -804,6 +804,7 @@ paths:
                     - github.comment
                     - coding.run
                     - coding.apply
+                  description: Registered run tools accepted by POST /runs (browser.inspect is invoked read-only from Home when computer-use policy, pairing, and runtime checks pass, and is never accepted as a write/approval bypass here).
                 task: {type: string, format: uuid}
                 connection: {type: string, format: uuid}
                 parentRun: {type: string, format: uuid, description: Observed coding.run UUID when preparing coding.apply, coding.run, or github.comment downstream}

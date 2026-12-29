@@ -105,6 +105,10 @@ func ValidateAction(tool string, p Action) bool {
 		return core.ValidRepo(p.Repository) && (core.IsCodingProvider(p.Agent) || p.Agent == "auto") && (p.Intent == "coding" || p.Intent == "review" || p.Intent == "triage") && len(p.Prompt) > 0 && len(p.Prompt) <= 12000 && (p.Base == "" || SHARE.MatchString(p.Base)) && (p.SourceRunID == "" || core.UUIDRE.MatchString(p.SourceRunID)) && (p.ArtifactDigest == "" || SHA256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
 	case "coding.apply":
 		return core.ValidRepo(p.Repository) && core.UUIDRE.MatchString(p.SourceRunID) && (p.Base == "" || SHARE.MatchString(p.Base)) && (p.ArtifactDigest == "" || SHA256RE.MatchString(p.ArtifactDigest)) && p.ArtifactBytes >= 0 && p.ArtifactBytes < 500000 && p.Minutes > 0 && p.Minutes <= 30
+	case "browser.inspect":
+		return strings.TrimSpace(p.URL) != "" && len(p.URL) <= 2048 &&
+			!core.HasControlOrBidi(false, p.URL, p.HostID, p.ProfileID) && !core.ContainsUnsafeURI(p.URL) &&
+			core.UUIDRE.MatchString(p.HostID) && len(p.ProfileID) <= 64
 	case "settings.update":
 		s := p.Settings
 		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {

@@ -17,11 +17,15 @@ const fieldLabels:Record<string,string> = {
   fallbackAgent:"Backup agent",fallbackModel:"Backup model",
   sourceRunId:"Source coding run",artifactDigest:"Patch SHA-256 digest",artifactBytes:"Patch size (bytes)",artifactFiles:"Patch files",
   projectContext:"Context shared with the agent",minutes:"Time limit (minutes)",intent:"Task type",prompt:"Instructions",
+  url:"Inspected URL",hostId:"Paired host ID",profileId:"Isolated browser profile",
 };
 const outcomeLabels:Record<string,string> = {
   summary:"Summary",error:"What went wrong",reason:"Reason",verification:"Confirmation",
   provider:"Coding agent used",model:"Model used",files:"Changed files",tests:"Reported test results",
   patchUnavailable:"Suggested changes",artifactDigest:"Verified patch SHA-256",diffVerified:"Diff integrity verified",
+  origin:"Authorized origin",url:"Inspected URL",title:"Page title",domHash:"DOM snapshot hash",
+  profileId:"Browser profile",runtime:"Browser runtime",blockedRequests:"Blocked requests",
+  blockedReasons:"Blocked request types",takeoverRequired:"Takeover gate hit",takeoverReason:"Takeover gate reason",
 };
 const confirmations:Record<string,string> = {
   "github.issue":"Issue confirmed on GitHub.", "github.issue.update":"Issue update confirmed on GitHub.", "github.comment":"Comment confirmed on GitHub.",
@@ -60,12 +64,13 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
     : (step.tool === "email.draft" || step.tool === "email.send") ? p.subject
     : (step.tool === "github.issue" || step.tool === "github.issue.update" || step.tool === "github.comment") && p.repository ? p.repository + (p.number ? " #" + p.number : "") + (p.title ? " · " + p.title : "")
     : step.tool === "coding.run" && p.repository ? p.repository + (p.intent ? " · " + pretty(p.intent) : "") + (p.agent ? " · " + p.agent : "")
+    : step.tool === "browser.inspect" && p.url ? p.url
     : "";
   return <li className="chat-step">
     <div className="chat-step-head">
       <p className="eyebrow">{actionLabel(step.tool)}{step.provider&&" · "+pretty(step.provider)}</p>
       {target&&<strong>{target}</strong>}
-      {showState && <>{" "}<small className="chat-step-state">{actionStatus(state)}</small></>}
+      {showState && <>{" "}<small className="chat-step-state">{actionStatus(state, step.tool)}</small></>}
     </div>
     {(step.tool === "calendar.create" || step.tool === "calendar.update" || step.tool === "calendar.delete") && <p className="chat-step-meta">
       {calName}
@@ -94,6 +99,12 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
         {extraFields.map(field=><div key={field}><dt>{fieldLabels[field]}</dt><dd className="preline">{p[field]}</dd></div>)}
       </dl>
     </details>}
+    {step.tool === "browser.inspect" && step.outcome && <p className="chat-step-meta">
+      {typeof step.outcome.profileId === "string" && <>Profile: <code>{step.outcome.profileId}</code></>}
+      {typeof step.outcome.domHash === "string" && <> · Hash: <code>{step.outcome.domHash.slice(0, 12)}</code></>}
+      {typeof step.outcome.blockedRequests === "number" && step.outcome.blockedRequests > 0 && <> · Blocked: {step.outcome.blockedRequests}</>}
+      {step.outcome.takeoverRequired === true && <> · Stopped at takeover gate</>}
+    </p>}
     {summary && <p className="chat-step-meta">{summary}</p>}
     {err && <p className="form-error">{err}</p>}
     {url && <p className="chat-step-meta"><a href={url}>Open result</a></p>}
@@ -110,11 +121,11 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
   const actor = steps[0]?.events?.find(event=>event.stage==="queued")?.data.actor;
   const approvedBy = actor==="policy"?"Approved automatically":actor==="user"?"Approved by you":null;
-  const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state);
+  const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state, step.tool);
   if (chat) {
     return <article className="stack chat-review" aria-label="Action review">
       <div className="chat-review-head">
-        <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
+        <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state, steps.length===1?steps[0].tool:undefined)}</span>
         {version>1 && <small>Version {version}</small>}
         {approvedBy && <small>{approvedBy}</small>}
         {approval && expires && <small>Approve by {date(expires,true)}</small>}
@@ -138,7 +149,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     <div className="review-heading"><div><h3>{title}</h3>{(version>1||approval&&expires)&&<small>
       {version>1&&"Version "+version}{approval&&expires&&(version>1?" · ":"")+"Approve by "+date(expires,true)}
     </small>}</div>
-      <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state)}</span>
+      <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state, steps.length===1?steps[0].tool:undefined)}</span>
     </div>
     {approvedBy && <p className="muted">{approvedBy}</p>}
     {standalone&&recovering&&<section className="run-recovery-note stack" aria-label="Run recovery">

@@ -10,6 +10,10 @@ import { qk } from "../../query-keys";
 export function ComputerUseGate({ notify }: { notify: Notify }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const [originInput, setOriginInput] = useState("");
+  const [hostLabel, setHostLabel] = useState("Local isolated browser");
+  const [hostFingerprint, setHostFingerprint] = useState("");
+  const [hostProfileId, setHostProfileId] = useState("continuum-local");
   const policy = useQuery({
     queryKey: [...qk.computerUse, "policy"],
     queryFn: () =>
@@ -29,6 +33,13 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
         policyVersion: number;
         pairedHosts: number;
         runtimeAvailable: boolean;
+        runtimeError?: string;
+        runtimeHosts?: {
+          profileId: string;
+          fingerprint: string;
+          runtime: string;
+          loopbackOnly: boolean;
+        }[];
       }>("computer-use/policy"),
   });
   const hosts = useQuery({
@@ -96,7 +107,51 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
       setBusy(false);
     }
   }
+  async function updatePolicy(patch: { browserEnabled?: boolean; allowedOrigins?: string[] }, message: string) {
+    if (!p) return;
+    setBusy(true);
+    try {
+      await api("computer-use/policy", "PUT", {
+        browserEnabled: patch.browserEnabled ?? p.browserEnabled,
+        desktopEnabled: p.desktopEnabled,
+        allowWrites: p.allowWrites,
+        allowDownloads: p.allowDownloads,
+        allowUploads: p.allowUploads,
+        isolatedProfile: true,
+        credentialMode: "owner_takeover_only",
+        allowedOrigins: patch.allowedOrigins ?? p.allowedOrigins,
+        allowedApps: p.allowedApps,
+        maxDownloadBytes: p.maxDownloadBytes,
+      });
+      await client.invalidateQueries({ queryKey: qk.computerUse });
+      notify(message);
+    } catch (e) {
+      notify(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function pairHost(label: string, fingerprint: string, profileId: string) {
+    setBusy(true);
+    try {
+      await api("computer-use/hosts", "POST", {
+        label,
+        fingerprint,
+        profileId,
+        browserAllowed: true,
+        desktopAllowed: false,
+      });
+      setHostFingerprint("");
+      await client.invalidateQueries({ queryKey: qk.computerUse });
+      notify("Isolated browser host paired");
+    } catch (e) {
+      notify(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   const activeHosts = hosts.data?.filter((h) => h.status === "paired") ?? [];
+  const runtimeHosts = p?.runtimeHosts ?? [];
   return (
     <section className="settings-section stack" aria-label="Computer-use safety gate">
       <div className="inline">
@@ -113,7 +168,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
           <dl className="health-grid">
             <div>
               <dt>Automation status</dt>
-              <dd>{p.emergencyStop ? "Emergency stop active" : p.runtimeAvailable ? "Enabled" : "Gated & disabled"}</dd>
+              <dd>{p.emergencyStop ? "Emergency stop active" : p.browserEnabled && p.runtimeAvailable ? "Loopback inspect ready" : p.browserEnabled ? "Enabled (runtime unavailable)" : "Gated & disabled"}</dd>
             </div>
             <div>
               <dt>Browser / Desktop</dt>
@@ -136,6 +191,14 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
             </p>
           )}
           <div className="inline">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || p.emergencyStop}
+              onClick={() => void updatePolicy({ browserEnabled: !p.browserEnabled }, p.browserEnabled ? "Browser inspection disabled" : "Browser inspection enabled (read-only loopback)")}
+            >
+              {p.browserEnabled ? "Disable browser inspection" : "Enable browser inspection"}
+            </Button>
             {!p.emergencyStop ? (
               <Button type="button" variant="danger" disabled={busy} onClick={() => void engageEmergencyStop()}>
                 Engage emergency stop
@@ -145,6 +208,103 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
                 Clear emergency stop
               </Button>
             )}
+          </div>
+          <div className="stack">
+            <h3>Allowed loopback origins</h3>
+            <p className="muted">Slice 1 permits read-only inspection only on explicitly authorized loopback origins (e.g., http://127.0.0.1:43210). Browser writes, transfers, and public sites stay disabled.</p>
+            <form
+              className="inline"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const value = originInput.trim();
+                if (!value) return;
+                setOriginInput("");
+                void updatePolicy({ allowedOrigins: [...new Set([...p.allowedOrigins, value])] }, "Authorized origin saved");
+              }}
+            >
+              <input
+                type="url"
+                aria-label="Allowed loopback origin"
+                placeholder="http://127.0.0.1:43210"
+                value={originInput}
+                onChange={(e) => setOriginInput(e.target.value)}
+                disabled={busy}
+              />
+              <Button type="submit" variant="outline" disabled={busy || !originInput.trim()}>
+                Add origin
+              </Button>
+            </form>
+            {p.allowedOrigins.length > 0 && (
+              <ul className="history" aria-label="Allowed browser origins">
+                {p.allowedOrigins.map((origin) => (
+                  <li key={origin}>
+                    <code>{origin}</code>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void updatePolicy({ allowedOrigins: p.allowedOrigins.filter((item) => item !== origin) }, "Removed authorized origin")}
+                    >
+                      Remove
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="stack">
+            <h3>Isolated browser host pairing</h3>
+            {p.runtimeError && <p className="muted">Runner probe: {p.runtimeError}</p>}
+            {runtimeHosts.length > 0 && (
+              <ul className="history" aria-label="Detected isolated browser runtimes">
+                {runtimeHosts.map((rh) => {
+                  const alreadyPaired = activeHosts.some((h) => h.profileId.toLowerCase() === rh.profileId.toLowerCase());
+                  return (
+                    <li key={rh.fingerprint + ":" + rh.profileId}>
+                      <span>
+                        <strong>{rh.runtime}</strong>{" "}
+                        <small className="event-data">
+                          <code>{rh.profileId}</code> · <code>{rh.fingerprint.slice(0, 12)}…</code>
+                        </small>
+                      </span>
+                      {!alreadyPaired ? (
+                        <Button type="button" variant="outline" disabled={busy || p.emergencyStop} onClick={() => void pairHost("Local isolated browser", rh.fingerprint, rh.profileId)}>
+                          Pair detected host
+                        </Button>
+                      ) : (
+                        <Badge state="ok" />
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!hostLabel.trim() || !hostFingerprint.trim() || !hostProfileId.trim()) return;
+                void pairHost(hostLabel.trim(), hostFingerprint.trim(), hostProfileId.trim());
+              }}
+            >
+              <div className="inline">
+                <input type="text" aria-label="Host label" placeholder="Local isolated browser" value={hostLabel} onChange={(e) => setHostLabel(e.target.value)} disabled={busy} />
+                <input type="text" aria-label="Profile ID" placeholder="continuum-local" value={hostProfileId} onChange={(e) => setHostProfileId(e.target.value)} disabled={busy} />
+              </div>
+              <div className="inline">
+                <input
+                  type="text"
+                  aria-label="Host SHA-256 fingerprint"
+                  placeholder="64-character SHA-256 fingerprint"
+                  value={hostFingerprint}
+                  onChange={(e) => setHostFingerprint(e.target.value)}
+                  disabled={busy}
+                />
+                <Button type="submit" variant="outline" disabled={busy || p.emergencyStop || !hostFingerprint.trim()}>
+                  Pair host
+                </Button>
+              </div>
+            </form>
           </div>
           {activeHosts.length > 0 && (
             <ul className="history" aria-label="Paired computer-use hosts">

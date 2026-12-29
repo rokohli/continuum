@@ -193,6 +193,7 @@ func (a *app) home() *home.Service {
 		ReadApprovedDocument:      a.readApprovedDocument,
 		FileWritable:              fileWritable,
 		LoadComputerUsePolicy:     func(ctx context.Context, owner string) (core.ComputerUsePolicy, error) { return a.loadComputerUsePolicyTx(ctx, a.db, owner) },
+		EvaluateComputerUseGate:   a.evaluateComputerUseGate,
 		CodingOwner:               codingOwner,
 		CodingSpool:               codingSpool,
 		CodingRepos:               codingRepos,

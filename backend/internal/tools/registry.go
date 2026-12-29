@@ -28,7 +28,7 @@ var (
 	calendarUpdateFields = append(slices.Clone(calendarCommonFields), FieldSpec{Name: "eventId", Kind: FieldString})
 )
 
-// Specs is the canonical, ordered 19-tool catalog for Continuum.
+// Specs is the canonical, ordered 20-tool catalog for Continuum.
 var Specs = []ToolSpec{
 	{
 		Name:             "task.update",
@@ -421,9 +421,15 @@ var Specs = []ToolSpec{
 		FileAction:      true,
 		DestructiveFile: true,
 	},
+	{
+		Name:        "browser.inspect",
+		Category:    CategoryPersonal,
+		Description: "Inspect one authorized loopback web page (read-only)",
+		UILabel:     "Inspect web page",
+	},
 }
 
-// Registry indexes all 19 canonical ToolSpecs by name.
+// Registry indexes all 20 canonical ToolSpecs by name.
 var Registry = func() map[string]ToolSpec {
 	m := make(map[string]ToolSpec, len(Specs))
 	for _, spec := range Specs {

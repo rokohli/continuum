@@ -34,6 +34,8 @@ var (
 	computerUseProfileIDRE  = regexp.MustCompile(`^continuum-[a-z0-9][a-z0-9_-]{1,62}$`)
 	computerUseAppIDRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	computerUseDownloadFile = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	sensitiveURLParamRE     = regexp.MustCompile(`(?i)^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$`)
+	urlInTextRE             = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 )
 
 var blockedComputerUseApps = map[string]bool{
@@ -115,6 +117,262 @@ func DefaultComputerUsePolicy() core.ComputerUsePolicy {
 // RedactComputerUseText masks secrets, emails, and tokens inside computer-use diagnostic strings.
 func RedactComputerUseText(raw string) string {
 	return core.RedactDiagnosticsText(raw)
+}
+
+// RedactComputerUseTextBounded masks secrets, cookies, tokens, emails, and base64 images while preserving bounded page text.
+func RedactComputerUseTextBounded(raw string, maxLen int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = core.SanitizeUntrustedText(s, true)
+	// Reuse core redaction rules on bounded chunks so long page text is redacted without truncating at 240 bytes.
+	if maxLen <= 240 {
+		return core.RedactDiagnosticsText(s)
+	}
+	lines := strings.Split(s, "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(core.RedactDiagnosticsText(line))
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	out := b.String()
+	if len(out) > maxLen {
+		out = out[:maxLen]
+	}
+	return out
+}
+
+// BrowserInspectRuntimeReady verifies that a fresh runner registry advertises an isolated loopback browser runtime matching profileID and fingerprint.
+func BrowserInspectRuntimeReady(profileID, fingerprint string) (bool, string) {
+	reg := LoadCodingRegistry()
+	if reg.UpdatedAt.IsZero() {
+		return false, "Start the isolated runner to enable browser inspection"
+	}
+	if !reg.Browser.Available || !reg.Browser.LoopbackOnly {
+		if msg := strings.TrimSpace(reg.Browser.Error); msg != "" {
+			return false, RedactComputerUseText(msg)
+		}
+		return false, "Browser inspection runtime is not ready on the runner"
+	}
+	for _, host := range reg.Browser.Hosts {
+		if host.LoopbackOnly &&
+			strings.EqualFold(host.ProfileID, strings.TrimSpace(profileID)) &&
+			strings.EqualFold(host.Fingerprint, strings.TrimSpace(fingerprint)) {
+			return true, ""
+		}
+	}
+	return false, "No verified isolated browser runtime matches the paired host and profile"
+}
+
+// HasCredentialBearingURL reports whether raw carries URL userinfo credentials or sensitive query/fragment parameters.
+func HasCredentialBearingURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if u.User != nil {
+		return true
+	}
+	checkQuery := func(rawQuery string) bool {
+		if rawQuery == "" {
+			return false
+		}
+		vals, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			// Fail closed if query is unparseable and resembles key=value secret assignment.
+			lower := strings.ToLower(rawQuery)
+			for _, k := range []string{"token=", "password=", "passwd=", "secret=", "api_key=", "apikey=", "session=", "cookie=", "authorization=", "otp=", "mfa="} {
+				if strings.Contains(lower, k) {
+					return true
+				}
+			}
+			return false
+		}
+		for k := range vals {
+			if sensitiveURLParamRE.MatchString(strings.TrimSpace(k)) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkQuery(u.RawQuery) {
+		return true
+	}
+	if u.Fragment != "" && checkQuery(u.Fragment) {
+		return true
+	}
+	return false
+}
+
+// ScrubSensitiveURLsInText masks URL userinfo credentials and sensitive query/fragment parameters inside free text while preserving ordinary URLs.
+func ScrubSensitiveURLsInText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return urlInTextRE.ReplaceAllStringFunc(raw, func(match string) string {
+		trimmed := match
+		suffix := ""
+		for len(trimmed) > 0 && strings.ContainsRune(".,);!?", rune(trimmed[len(trimmed)-1])) {
+			suffix = trimmed[len(trimmed)-1:] + suffix
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return match
+		}
+		changed := false
+		if u.User != nil {
+			u.User = url.User("[REDACTED]")
+			changed = true
+		}
+		if u.RawQuery != "" {
+			parts := strings.Split(u.RawQuery, "&")
+			for i, part := range parts {
+				k, _, hasEq := strings.Cut(part, "=")
+				decodedKey, err := url.QueryUnescape(k)
+				if err != nil {
+					decodedKey = k
+				}
+				if hasEq && sensitiveURLParamRE.MatchString(strings.TrimSpace(decodedKey)) {
+					parts[i] = k + "=[REDACTED]"
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = strings.Join(parts, "&")
+			}
+		}
+		if u.Fragment != "" && HasCredentialBearingURL("http://x/?"+u.Fragment) {
+			u.Fragment = "[REDACTED]"
+			changed = true
+		}
+		if !changed {
+			return match
+		}
+		return u.String() + suffix
+	})
+}
+
+// RedactComputerUseURL masks sensitive query parameter values and fragments on a normalized URL.
+func RedactComputerUseURL(raw string) string {
+	_, clean, ok := NormalizeComputerUseDestinationURL(raw)
+	if !ok {
+		return ""
+	}
+	u, err := url.Parse(clean)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	changed := false
+	for qk := range q {
+		if sensitiveURLParamRE.MatchString(qk) {
+			q.Set(qk, "[REDACTED]")
+			changed = true
+		}
+	}
+	if changed {
+		u.RawQuery = q.Encode()
+	}
+	u.Fragment = ""
+	return core.Truncate(u.String(), 512)
+}
+
+// RedactBrowserInspectReceipt returns a bounded, redacted receipt map for browser.inspect outcomes.
+func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
+	out := map[string]any{}
+	if len(raw) == 0 {
+		return out
+	}
+	copyStr := func(key string, limit int) {
+		if v, ok := raw[key].(string); ok && strings.TrimSpace(v) != "" {
+			if key == "url" {
+				if safe := RedactComputerUseURL(v); safe != "" {
+					out[key] = core.Truncate(safe, limit)
+				}
+				return
+			}
+			out[key] = RedactComputerUseTextBounded(v, limit)
+		}
+	}
+	copyStr("origin", 240)
+	copyStr("url", 512)
+	copyStr("title", 160)
+	if v, ok := raw["domHash"].(string); ok {
+		h := strings.ToLower(strings.TrimSpace(v))
+		if tools.SHA256RE.MatchString(h) {
+			out["domHash"] = h
+		}
+	}
+	copyStr("profileId", 80)
+	copyStr("runtime", 80)
+	copyStr("takeoverReason", 80)
+	copyStr("summary", 400)
+	copyStr("verification", 400)
+	copyStr("error", 400)
+	if v, ok := raw["takeoverRequired"].(bool); ok {
+		out["takeoverRequired"] = v
+	}
+	if v, ok := raw["httpStatus"].(float64); ok && v >= 0 && v < 1000 {
+		out["httpStatus"] = int(v)
+	}
+	if v, ok := raw["blockedRequests"].(float64); ok && v >= 0 && v < 100000 {
+		out["blockedRequests"] = int(v)
+	}
+	if reasons, ok := raw["blockedReasons"].([]any); ok {
+		cleanReasons := make([]string, 0, min(len(reasons), 6))
+		for _, item := range reasons {
+			if s, ok := item.(string); ok && len(cleanReasons) < 6 {
+				cleanReasons = append(cleanReasons, RedactComputerUseText(s))
+			}
+		}
+		if len(cleanReasons) > 0 {
+			out["blockedReasons"] = cleanReasons
+		}
+	}
+	if takeover, _ := out["takeoverRequired"].(bool); !takeover {
+		copyStr("text", 4000)
+		if fieldsRaw, ok := raw["fields"].([]any); ok {
+			fields := make([]map[string]string, 0, min(len(fieldsRaw), 20))
+			for _, item := range fieldsRaw {
+				if len(fields) >= 20 {
+					break
+				}
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := m["name"].(string)
+				value, _ := m["value"].(string)
+				name = RedactComputerUseText(name)
+				if name == "" {
+					continue
+				}
+				if regexp.MustCompile(`(?i)(password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card)`).MatchString(name) {
+					value = "[REDACTED]"
+				} else {
+					value = RedactComputerUseText(value)
+				}
+				fields = append(fields, map[string]string{"name": name, "value": value})
+			}
+			if len(fields) > 0 {
+				out["fields"] = fields
+			}
+		}
+	} else {
+		out["text"] = ""
+	}
+	return out
 }
 
 // RedactComputerUseMap redacts credential-bearing keys and values from a computer-use parameter map.
@@ -340,6 +598,30 @@ func (s *Service) LoadComputerUsePolicyTx(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, owner string) (core.ComputerUsePolicy, error) {
 	p := DefaultComputerUsePolicy()
+	reg := LoadCodingRegistry()
+	if !reg.UpdatedAt.IsZero() {
+		p.RuntimeHosts = reg.Browser.Hosts
+		p.RuntimeError = RedactComputerUseText(reg.Browser.Error)
+	}
+	checkRuntime := func() {
+		if reg.UpdatedAt.IsZero() || !reg.Browser.Available || !reg.Browser.LoopbackOnly || len(reg.Browser.Hosts) == 0 {
+			return
+		}
+		var profileID, fingerprint string
+		for _, host := range reg.Browser.Hosts {
+			if !host.LoopbackOnly {
+				continue
+			}
+			err := q.QueryRow(ctx, `SELECT profile_id,fingerprint FROM computer_use_hosts
+ WHERE owner=$1 AND status='paired' AND browser_allowed=true
+ AND lower(profile_id)=lower($2) AND lower(fingerprint)=lower($3) LIMIT 1`,
+				owner, host.ProfileID, host.Fingerprint).Scan(&profileID, &fingerprint)
+			if err == nil && profileID != "" {
+				p.RuntimeAvailable = true
+				return
+			}
+		}
+	}
 	var originsRaw, appsRaw []byte
 	var updatedAt time.Time
 	err := q.QueryRow(ctx, `SELECT browser_enabled,desktop_enabled,allow_writes,allow_downloads,allow_uploads,
@@ -354,6 +636,7 @@ func (s *Service) LoadComputerUsePolicyTx(ctx context.Context, q interface {
 		var count int
 		_ = q.QueryRow(ctx, `SELECT count(*) FROM computer_use_hosts WHERE owner=$1 AND status='paired'`, owner).Scan(&count)
 		p.PairedHosts = count
+		checkRuntime()
 		return p, nil
 	}
 	if err != nil {
@@ -368,6 +651,7 @@ func (s *Service) LoadComputerUsePolicyTx(ctx context.Context, q interface {
 		p.AllowedApps = []string{}
 	}
 	p.UpdatedAt = &updatedAt
+	checkRuntime()
 	return p, nil
 }
 
