@@ -537,14 +537,36 @@ func (s *Service) homeUseStatus(ctx context.Context, owner string, in Input, c C
 
 func normalizeGitHubTarget(p *tools.Action) {
 	p.Repository = strings.TrimSpace(p.Repository)
-	p.Number = strings.TrimPrefix(strings.TrimSpace(p.Number), "#")
+	lower := strings.ToLower(p.Repository)
+	for _, prefix := range []string{"https://github.com/", "http://github.com/", "https://www.github.com/", "http://www.github.com/", "github.com/", "www.github.com/"} {
+		if strings.HasPrefix(lower, prefix) {
+			p.Repository = p.Repository[len(prefix):]
+			lower = lower[len(prefix):]
+			break
+		}
+	}
+	if repo, rest, ok := strings.Cut(p.Repository, "/issues/"); ok {
+		p.Repository = strings.TrimSpace(repo)
+		if p.Number == "" {
+			if n, _, _ := strings.Cut(rest, "/"); n != "" {
+				p.Number = strings.TrimSpace(n)
+			}
+		}
+	}
 	if repo, num, ok := strings.Cut(p.Repository, "#"); ok {
 		p.Repository = strings.TrimSpace(repo)
 		if p.Number == "" {
-			p.Number = strings.TrimPrefix(strings.TrimSpace(num), "#")
+			p.Number = strings.TrimSpace(num)
 		}
 	}
-	p.Repository = strings.ToLower(p.Repository)
+	p.Repository = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p.Repository)), ".git")
+	num := strings.TrimSpace(p.Number)
+	for _, prefix := range []string{"pull request ", "issue ", "pr ", "#"} {
+		if strings.HasPrefix(strings.ToLower(num), prefix) {
+			num = strings.TrimSpace(num[len(prefix):])
+		}
+	}
+	p.Number = strings.TrimPrefix(num, "#")
 }
 
 func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choice, observations []Observation, lastContext **memory.SearchContext) (any, *Reply, string) {
@@ -559,14 +581,20 @@ func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choi
 	if c.Tool == "github.comment" {
 		normalizeGitHubTarget(&c.Payload)
 		if refs := ExplicitGitHubIssueRefs(in.Message); len(refs) == 1 {
-			if c.Payload.Repository == "" {
+			if c.Payload.Repository == "" || (!strings.Contains(c.Payload.Repository, "/") && strings.HasSuffix(refs[0].Repository, "/"+c.Payload.Repository)) {
 				c.Payload.Repository = refs[0].Repository
 			}
 			if c.Payload.Number == "" {
 				c.Payload.Number = refs[0].Number
 			}
-		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && c.Payload.Repository == "" {
+		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && (c.Payload.Repository == "" || (!strings.Contains(c.Payload.Repository, "/") && strings.HasSuffix(repos[0], "/"+c.Payload.Repository))) {
 			c.Payload.Repository = repos[0]
+		}
+		if !core.ValidRepo(c.Payload.Repository) {
+			return nil, nil, "Invalid GitHub repository \"" + c.Payload.Repository + "\"; supply owner/repo."
+		}
+		if !tools.IssueNumberRE.MatchString(c.Payload.Number) {
+			return nil, nil, "Invalid GitHub issue number \"" + c.Payload.Number + "\"; supply digits only."
 		}
 		if strings.TrimSpace(c.Payload.Body) == "" {
 			return nil, nil, "Include the comment text in payload.body."

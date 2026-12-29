@@ -261,6 +261,23 @@ func TestHomeErgonomicsDispatch(t *testing.T) {
 		}
 	})
 
+	t.Run("github_comment_normalizes_url_issue_prefix_and_short_repo", func(t *testing.T) {
+		runCalls = 0
+		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Post a comment on GitHub issue #41 in rokohli/continuum saying "Looks good".`,
+		}, nil, Choice{
+			Use:     "run",
+			Tool:    "github.comment",
+			Payload: tools.Action{Repository: "continuum", Number: "issue #41", Body: "Looks good"},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if problem != "" || reply == nil || runCalls != 1 {
+			t.Fatalf("expected normalized github.comment to succeed, got reply=%+v problem=%q", reply, problem)
+		}
+		if lastRun.Payload.Repository != "rokohli/continuum" || lastRun.Payload.Number != "41" {
+			t.Fatalf("expected rokohli/continuum#41, got %+v", lastRun.Payload)
+		}
+	})
+
 	t.Run("github_comment_normalizes_hash_prefix_and_inline_repo_number", func(t *testing.T) {
 		runCalls = 0
 		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
