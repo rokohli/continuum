@@ -63,6 +63,7 @@ jobs:
       - run: >
           npm run e2e --
           tests/assistant.spec.ts
+          tests/home-action-ergonomics.spec.ts
           tests/plain-language.spec.ts
           tests/coding-workflow.spec.ts
           tests/connections-and-agent-memory.spec.ts
