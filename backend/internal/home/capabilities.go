@@ -583,6 +583,7 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 		priorProposal = s.HomePriorProposalContext(ctx, owner, in.Workflow, proposal)
 	}
 	req := tools.WorkflowInput{Goal: in.Message, Steps: c.Steps}
+	explicitCalendars := ExplicitCalendarIDs(in.Message)
 	for i := range req.Steps {
 		step := &req.Steps[i]
 		if core.IsComputerUseTool(step.Tool) {
@@ -596,6 +597,11 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 		if problem := HomeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise", priorProposal); problem != "" {
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+" ("+step.Tool+"): "+problem)
 			return nil, nil, problem
+		}
+		if (step.Tool == "calendar.create" || step.Tool == "calendar.update" || step.Tool == "calendar.delete") &&
+			len(explicitCalendars) == 1 && !strings.Contains(strings.ToLower(in.Message), "primary") &&
+			(strings.TrimSpace(step.Payload.Calendar) == "" || strings.EqualFold(strings.TrimSpace(step.Payload.Calendar), "primary")) {
+			step.Payload.Calendar = explicitCalendars[0]
 		}
 		if step.Tool == "calendar.create" || step.Tool == "calendar.update" {
 			if problem := HomeCalendarStep(step); problem != "" {

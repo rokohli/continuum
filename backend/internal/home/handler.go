@@ -315,6 +315,37 @@ func (s *Service) HomeTurns(w http.ResponseWriter, r *http.Request, owner string
 		core.Internal(w, rows.Err())
 		return
 	}
+	var wfIDs []string
+	seenWF := map[string]bool{}
+	for _, t := range turns {
+		if t.Reply.Workflow != "" && !seenWF[t.Reply.Workflow] {
+			seenWF[t.Reply.Workflow] = true
+			wfIDs = append(wfIDs, t.Reply.Workflow)
+		}
+	}
+	if len(wfIDs) > 0 {
+		wrows, werr := s.deps.DB.Query(r.Context(), `WITH RECURSIVE chain(root, id, depth) AS (
+ SELECT id, id, 0 FROM workflows WHERE owner=$1 AND id=ANY($2::uuid[])
+ UNION ALL
+ SELECT c.root, w.id, c.depth+1 FROM chain c JOIN workflows w ON w.owner=$1 AND w.replaces=c.id WHERE c.depth < 20
+)
+SELECT DISTINCT ON (root) root::text, id::text FROM chain ORDER BY root, depth DESC`, owner, wfIDs)
+		if werr == nil {
+			latest := map[string]string{}
+			for wrows.Next() {
+				var root, id string
+				if wrows.Scan(&root, &id) == nil {
+					latest[root] = id
+				}
+			}
+			wrows.Close()
+			for i := range turns {
+				if next := latest[turns[i].Reply.Workflow]; next != "" {
+					turns[i].Reply.Workflow = next
+				}
+			}
+		}
+	}
 	core.Encode(w, 200, turns)
 }
 
