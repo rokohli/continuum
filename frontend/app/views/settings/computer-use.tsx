@@ -82,8 +82,8 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
         allowUploads: p.allowUploads,
         isolatedProfile: true,
         credentialMode: "owner_takeover_only",
-        allowedOrigins: p.allowedOrigins,
-        allowedApps: p.allowedApps,
+        allowedOrigins: Array.isArray(p.allowedOrigins) ? p.allowedOrigins : [],
+        allowedApps: Array.isArray(p.allowedApps) ? p.allowedApps : [],
         maxDownloadBytes: p.maxDownloadBytes,
         clearEmergencyStop: true,
       });
@@ -119,8 +119,8 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
         allowUploads: p.allowUploads,
         isolatedProfile: true,
         credentialMode: "owner_takeover_only",
-        allowedOrigins: patch.allowedOrigins ?? p.allowedOrigins,
-        allowedApps: p.allowedApps,
+        allowedOrigins: patch.allowedOrigins ?? (Array.isArray(p.allowedOrigins) ? p.allowedOrigins : []),
+        allowedApps: Array.isArray(p.allowedApps) ? p.allowedApps : [],
         maxDownloadBytes: p.maxDownloadBytes,
       });
       await client.invalidateQueries({ queryKey: qk.computerUse });
@@ -150,8 +150,9 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
       setBusy(false);
     }
   }
-  const activeHosts = hosts.data?.filter((h) => h.status === "paired") ?? [];
-  const runtimeHosts = p?.runtimeHosts ?? [];
+  const activeHosts = Array.isArray(hosts.data) ? hosts.data.filter((h) => h.status === "paired") : [];
+  const runtimeHosts = Array.isArray(p?.runtimeHosts) ? p.runtimeHosts : [];
+  const allowedOrigins = Array.isArray(p?.allowedOrigins) ? p.allowedOrigins : [];
   return (
     <section className="settings-section stack" aria-label="Computer-use safety gate">
       <div className="inline">
@@ -219,7 +220,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
                 const value = originInput.trim();
                 if (!value) return;
                 setOriginInput("");
-                void updatePolicy({ allowedOrigins: [...new Set([...p.allowedOrigins, value])] }, "Authorized origin saved");
+                void updatePolicy({ allowedOrigins: [...new Set([...allowedOrigins, value])] }, "Authorized origin saved");
               }}
             >
               <input
@@ -234,16 +235,16 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
                 Add origin
               </Button>
             </form>
-            {p.allowedOrigins.length > 0 && (
+            {allowedOrigins.length > 0 && (
               <ul className="history" aria-label="Allowed browser origins">
-                {p.allowedOrigins.map((origin) => (
+                {allowedOrigins.map((origin) => (
                   <li key={origin}>
                     <code>{origin}</code>
                     <Button
                       type="button"
                       variant="outline"
                       disabled={busy}
-                      onClick={() => void updatePolicy({ allowedOrigins: p.allowedOrigins.filter((item) => item !== origin) }, "Removed authorized origin")}
+                      onClick={() => void updatePolicy({ allowedOrigins: allowedOrigins.filter((item) => item !== origin) }, "Removed authorized origin")}
                     >
                       Remove
                     </Button>
