@@ -126,26 +126,7 @@ func RedactComputerUseTextBounded(raw string, maxLen int) string {
 		return ""
 	}
 	s = core.SanitizeUntrustedText(s, true)
-	// Reuse core redaction rules on bounded chunks so long page text is redacted without truncating at 240 bytes.
-	if maxLen <= 240 {
-		return core.RedactDiagnosticsText(s)
-	}
-	lines := strings.Split(s, "\n")
-	var b strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(core.RedactDiagnosticsText(line))
-		if b.Len() >= maxLen {
-			break
-		}
-	}
-	out := b.String()
-	if len(out) > maxLen {
-		out = out[:maxLen]
-	}
-	return out
+	return core.RedactDiagnosticsTextBounded(s, maxLen)
 }
 
 // BrowserInspectRuntimeReady verifies that a fresh runner registry advertises an isolated loopback browser runtime matching profileID and fingerprint.
@@ -358,7 +339,7 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 				if name == "" {
 					continue
 				}
-				if regexp.MustCompile(`(?i)(password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card)`).MatchString(name) {
+				if regexp.MustCompile(`(?i)(password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)`).MatchString(name) {
 					value = "[REDACTED]"
 				} else {
 					value = RedactComputerUseText(value)

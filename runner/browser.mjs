@@ -5,7 +5,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { access, chmod, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   isIsolatedProfileId,
@@ -190,12 +190,15 @@ export async function verifyIsolatedBrowserRuntime({
   fingerprint = "",
   executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
 }) {
+  let probeDir = "";
   try {
     const { chromium, runtime } = await loadPlaywright();
     const fp = await ensureHostFingerprint(profileRoot, fingerprint);
-    const { profileDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
+    const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
     const execPath = await resolveChromiumExecutable(chromium, executablePath);
-    const context = await chromium.launchPersistentContext(profileDir, launchOptions(execPath));
+    probeDir = await mkdtemp(join(rootDir, `${safeProfileId}-probe-`));
+    await chmod(probeDir, 0o700).catch(() => {});
+    const context = await chromium.launchPersistentContext(probeDir, launchOptions(execPath));
     try {
       const page = context.pages()[0] ?? await context.newPage();
       await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 });
@@ -222,6 +225,10 @@ export async function verifyIsolatedBrowserRuntime({
       error: redactComputerUseText(error instanceof Error ? error.message : "Browser runtime probe failed"),
       hosts: [],
     };
+  } finally {
+    if (probeDir) {
+      await rm(probeDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -246,7 +253,7 @@ export async function inspectPage({
 }) {
   const { parsed: targetURL, origin: targetOrigin } = parseAuthorizedLoopbackURL(url, allowedOrigins);
   const { chromium, runtime } = await loadPlaywright();
-  const { profileDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
+  const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
   const execPath = await resolveChromiumExecutable(chromium, executablePath);
   if (signal?.aborted) {
     return { status: "cancelled", result: { summary: "Stopped before launching browser." } };
@@ -261,9 +268,16 @@ export async function inspectPage({
 
   await onStage?.("launching");
   const exactOriginOnly = [targetOrigin];
-  const context = await chromium.launchPersistentContext(profileDir, launchOptions(execPath));
+  // Use a fresh ephemeral isolated profile directory per inspection so cookies/localStorage
+  // never persist across owners or across runs in Slice 1's unauthenticated read-only mode.
+  const runProfileDir = await mkdtemp(join(rootDir, `${safeProfileId}-run-`));
+  await chmod(runProfileDir, 0o700).catch(() => {});
+  let context;
   let abortListener;
+  let pendingMainRedirect = "";
+  let mainPage = null;
   try {
+    context = await chromium.launchPersistentContext(runProfileDir, launchOptions(execPath));
     if (signal) {
       abortListener = () => { void context.close().catch(() => {}); };
       signal.addEventListener("abort", abortListener, { once: true });
@@ -315,6 +329,7 @@ export async function inspectPage({
         await route.abort("blockedbyclient");
         return;
       }
+      const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && mainPage && req.frame() === mainPage.mainFrame();
       // Manually check redirects (maxRedirects: 0) on every request so Chromium never fetches a cross-origin 3xx target.
       try {
         let currentURL = reqURL;
@@ -341,6 +356,13 @@ export async function inspectPage({
               await route.abort("blockedbyclient");
               return;
             }
+            // For top-level same-origin redirects, re-navigate via page.goto so Chromium updates
+            // document.URL, relative asset resolution, and path-based domHash accurately.
+            if (isMainNav) {
+              pendingMainRedirect = nextURL;
+              await route.abort("aborted");
+              return;
+            }
             currentURL = nextURL;
             continue;
           }
@@ -355,6 +377,7 @@ export async function inspectPage({
     });
 
     const page = context.pages()[0] ?? await context.newPage();
+    mainPage = page;
     page.on("download", download => {
       recordBlock("download_blocked");
       void download.cancel().catch(() => {});
@@ -363,11 +386,41 @@ export async function inspectPage({
 
     await onStage?.("inspecting");
     let response;
+    let navURL = targetURL.toString();
+    const visitedRedirects = new Set([navURL]);
     try {
-      response = await page.goto(targetURL.toString(), {
-        waitUntil: "domcontentloaded",
-        timeout: Math.max(1000, Math.min(timeoutMs, 25000)),
-      });
+      for (let hop = 0; hop <= 5; hop++) {
+        pendingMainRedirect = "";
+        try {
+          response = await page.goto(navURL, {
+            waitUntil: "domcontentloaded",
+            timeout: Math.max(1000, Math.min(timeoutMs, 25000)),
+          });
+          break;
+        } catch (navErr) {
+          if (pendingMainRedirect) {
+            const nextURL = pendingMainRedirect;
+            pendingMainRedirect = "";
+            if (hop >= 5 || visitedRedirects.has(nextURL) || !isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+              recordBlock("redirect_blocked");
+              return {
+                status: "failed",
+                result: {
+                  error: "Redirect limit exceeded or left the authorized loopback origin",
+                  origin: targetOrigin,
+                  profileId: safeProfileId,
+                  blockedRequests,
+                  blockedReasons: [...blockedReasons],
+                },
+              };
+            }
+            visitedRedirects.add(nextURL);
+            navURL = nextURL;
+            continue;
+          }
+          throw navErr;
+        }
+      }
     } catch (navErr) {
       if (signal?.aborted) {
         return { status: "cancelled", result: { summary: "Browser inspection cancelled." } };
@@ -465,7 +518,7 @@ export async function inspectPage({
         };
       }
 
-      const secretKeyRE = /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card)/i;
+      const secretKeyRE = /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i;
       const fields = [];
       const pushField = (name, value) => {
         if (fields.length >= maxFields) return;
@@ -487,6 +540,21 @@ export async function inspectPage({
           }
           dt.appendChild(document.createTextNode(": "));
           if (dd) dd.appendChild(document.createTextNode("\n"));
+        }
+        for (const row of bodyClone.querySelectorAll("tr")) {
+          const cells = row.querySelectorAll("th,td");
+          if (cells.length === 2) {
+            if (secretKeyRE.test(cells[0].textContent || "")) {
+              cells[1].textContent = "[REDACTED]";
+            }
+            cells[0].appendChild(document.createTextNode(": "));
+          }
+        }
+        for (const el of bodyClone.querySelectorAll("[data-field], [data-key]")) {
+          const k = el.getAttribute("data-field") || el.getAttribute("data-key") || "";
+          if (secretKeyRE.test(k)) {
+            el.textContent = "[REDACTED]";
+          }
         }
         for (const block of bodyClone.querySelectorAll("h1,h2,h3,h4,p,li,tr,div")) {
           block.appendChild(document.createTextNode("\n"));
@@ -571,9 +639,9 @@ export async function inspectPage({
       };
     }
 
-    const safeFields = extracted.fields.map(f => ({
+    const safeFields = extractedFields.map(f => ({
       name: redactComputerUseText(f.name, 80),
-      value: /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card)/i.test(f.name)
+      value: /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i.test(f.name)
         ? "[REDACTED]"
         : redactComputerUseText(f.value, MAX_FIELD_LEN),
     }));
@@ -604,6 +672,9 @@ export async function inspectPage({
     if (abortListener && signal) {
       signal.removeEventListener("abort", abortListener);
     }
-    await context.close().catch(() => {});
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    await rm(runProfileDir, { recursive: true, force: true }).catch(() => {});
   }
 }

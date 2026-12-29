@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"continuum/internal/core"
+	"continuum/internal/execengine"
 )
 
 func writeBrowserRegistry(t *testing.T, spool, profileID, fingerprint string, available bool) {
@@ -369,5 +372,31 @@ func TestBrowserInspectRejectsCredentialBearingURLsAndScrubsTitles(t *testing.T)
 	}
 	if directState != "failed" || strings.Contains(string(directOutcome), qSecret) {
 		t.Fatalf("expected failed redacted outcome for credential-bearing URL, got state=%q outcome=%s", directState, string(directOutcome))
+	}
+}
+
+func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
+	filler := strings.Repeat("ordinary page context ", 25) // ~550 bytes on one line
+	longLine := "Intro " + filler + "password=abcsecret123 owner@example.test TAIL_FACT_8841"
+	receipt := execengine.RedactBrowserInspectReceipt(map[string]any{
+		"origin":           "http://127.0.0.1:43210",
+		"url":              "http://127.0.0.1:43210/long",
+		"domHash":          strings.Repeat("e", 64),
+		"takeoverRequired": false,
+		"text":             longLine,
+	})
+	text, _ := receipt["text"].(string)
+	if !strings.Contains(text, "TAIL_FACT_8841") {
+		t.Fatalf("expected long line preserved past 240 bytes, got len=%d tail=%q", len(text), text[max(0, len(text)-80):])
+	}
+	if strings.Contains(text, "abcsecret123") || strings.Contains(text, "owner@example.test") {
+		t.Fatalf("expected secrets redacted from long line, got %q", text)
+	}
+	if receipt["domHash"] != strings.Repeat("e", 64) {
+		t.Fatalf("expected exact domHash preserved, got %v", receipt["domHash"])
+	}
+	// Existing diagnostic truncation limit remains 240 bytes.
+	if diag := core.RedactDiagnosticsText(longLine); len(diag) > 240 {
+		t.Fatalf("expected diagnostics text truncated to 240 bytes, got %d", len(diag))
 	}
 }

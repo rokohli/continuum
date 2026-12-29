@@ -27,6 +27,11 @@ var (
 
 // RedactDiagnosticsText masks credentials, bearer tokens, emails, and long secrets from log and diagnostic strings.
 func RedactDiagnosticsText(raw string) string {
+	return RedactDiagnosticsTextBounded(raw, 240)
+}
+
+// RedactDiagnosticsTextBounded masks credentials, bearer tokens, emails, and long secrets, then truncates to maxLen bytes.
+func RedactDiagnosticsTextBounded(raw string, maxLen int) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
@@ -46,7 +51,10 @@ func RedactDiagnosticsText(raw string) string {
 		}
 		return "[REDACTED_SECRET]"
 	})
-	return Truncate(s, 240)
+	if maxLen > 0 {
+		return Truncate(s, maxLen)
+	}
+	return s
 }
 
 var allowedExternalLinkHosts = map[string]bool{
