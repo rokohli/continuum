@@ -21,6 +21,7 @@ func CalendarID(id string) string { return strings.ReplaceAll(id, "-", "") }
 type CalendarMatch struct {
 	Cal, ID, Title, Start, End, TZ, Description string
 	Attendees                                   []string
+	Recurring                                   bool
 }
 
 // CalendarBusyInterval represents a busy start/end window returned by Google Calendar freeBusy.
@@ -75,16 +76,17 @@ func (s *Service) ResolveCalendarEvent(ctx context.Context, c core.Connection, c
 	}
 	var matches []CalendarMatch
 	if c.Provider == "demo" {
-		rows, err := s.deps.DB.Query(ctx, `SELECT remote_id,title,body,coalesce(metadata->>'Calendar','primary'),coalesce(metadata->>'Start',''),coalesce(metadata->>'End',''),coalesce(metadata->>'Timezone',''),coalesce(metadata->'People','[]'::jsonb)
+		rows, err := s.deps.DB.Query(ctx, `SELECT remote_id,title,body,coalesce(metadata->>'Calendar','primary'),coalesce(metadata->>'Start',''),coalesce(metadata->>'End',''),coalesce(metadata->>'Timezone',''),coalesce(metadata->'People','[]'::jsonb),coalesce(metadata->>'Thread',''),coalesce(jsonb_array_length(nullif(metadata->'Recurrence','null')),0)>0
  FROM sources WHERE owner=$1 AND connection=$2 AND kind='event' AND NOT suppressed`, c.Owner, c.ID)
 		if err != nil {
 			return CalendarMatch{}, errors.New("Could not look up demo Calendar events")
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var remote, title, desc, cal, start, end, tz string
+			var remote, title, desc, cal, start, end, tz, thread string
 			var peopleRaw []byte
-			if err := rows.Scan(&remote, &title, &desc, &cal, &start, &end, &tz, &peopleRaw); err != nil {
+			var hasRecurrence bool
+			if err := rows.Scan(&remote, &title, &desc, &cal, &start, &end, &tz, &peopleRaw, &thread, &hasRecurrence); err != nil {
 				return CalendarMatch{}, err
 			}
 			var attendees []string
@@ -105,7 +107,7 @@ func (s *Service) ResolveCalendarEvent(ctx context.Context, c core.Connection, c
 			if !withinWindow(start) {
 				continue
 			}
-			matches = append(matches, CalendarMatch{cal, eventID, title, start, end, tz, desc, attendees})
+			matches = append(matches, CalendarMatch{cal, eventID, title, start, end, tz, desc, attendees, hasRecurrence || strings.TrimSpace(thread) != ""})
 		}
 		if rows.Err() != nil {
 			return CalendarMatch{}, rows.Err()
@@ -149,7 +151,7 @@ func (s *Service) ResolveCalendarEvent(ctx context.Context, c core.Connection, c
 						attendees = append(attendees, att.Email)
 					}
 				}
-				matches = append(matches, CalendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees})
+				matches = append(matches, CalendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees, len(ev.Recurrence) > 0 || strings.TrimSpace(ev.RecurringEventID) != ""})
 				break
 			}
 		} else {
@@ -196,7 +198,7 @@ func (s *Service) ResolveCalendarEvent(ctx context.Context, c core.Connection, c
 							attendees = append(attendees, att.Email)
 						}
 					}
-					matches = append(matches, CalendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees})
+					matches = append(matches, CalendarMatch{cal, ev.ID, ev.Summary, start, end, tz, ev.Description, attendees, len(ev.Recurrence) > 0 || strings.TrimSpace(ev.RecurringEventID) != ""})
 				}
 			}
 		}
@@ -215,6 +217,9 @@ func (s *Service) ResolveCalendarDelete(ctx context.Context, c core.Connection, 
 	m, err := s.ResolveCalendarEvent(ctx, c, cfg, p, true, true)
 	if err != nil {
 		return p, err
+	}
+	if m.Recurring {
+		return p, errors.New("Deleting recurring Calendar events or series is not supported; remove them in Google Calendar")
 	}
 	p.Calendar, p.EventID, p.Title, p.Start, p.End = m.Cal, m.ID, m.Title, m.Start, m.End
 	if m.TZ != "" {

@@ -234,6 +234,10 @@ func (s *Service) ConnectionOptionsHTTP(w http.ResponseWriter, r *http.Request, 
 	}
 	options, err := s.Connector(c.Provider).Options(r.Context(), c, tok)
 	if err != nil {
+		if IsHTTP(err, http.StatusUnauthorized) || errors.Is(err, core.ErrProviderReconnect) || strings.HasPrefix(err.Error(), "provider returned HTTP 401") {
+			core.Fail(w, 409, "Reconnect this provider")
+			return
+		}
 		core.Fail(w, 502, "Could not list authorized sources")
 		return
 	}

@@ -1188,6 +1188,12 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 	if runView.State != "verified" || deletes != 2 {
 		t.Fatalf("expected verified standalone calendar.delete run, got %+v deletes=%d", runView, deletes)
 	}
+	var manualAutoCount, autoPolicyCount int
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT count(*) FROM run_events WHERE owner=$1 AND run=$2 AND stage='queued' AND coalesce(data->>'autoApproved','')<>''`, f.user.owner, done.Steps[0].ID).Scan(&manualAutoCount))
+	f.check(f.a.db.QueryRow(t.Context(), `SELECT count(*) FROM run_events WHERE owner=$1 AND run=$2 AND stage='queued' AND data->>'actor'='policy' AND data->>'autoApproved'='full'`, f.user.owner, autoRun.ID).Scan(&autoPolicyCount))
+	if manualAutoCount != 0 || autoPolicyCount != 1 {
+		t.Fatalf("expected receipts to distinguish manual vs automatic approval, manualAuto=%d autoPolicy=%d", manualAutoCount, autoPolicyCount)
+	}
 
 	start := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 	f.user.call("POST", "workflows", workflowInput{
@@ -1204,6 +1210,58 @@ func TestCalendarDeleteExecutionAndSafety(t *testing.T) {
 			documentStep("file.create", "work/dup.md", "Two"),
 		},
 	}, 409, nil)
+}
+
+func TestCalendarDeleteRejectsRecurringTargets(t *testing.T) {
+	f := newPersonalFixture(t)
+	f.deferProviderSync()
+
+	deletes := 0
+	f.a.client.Transport = transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "www.googleapis.com" {
+			switch req.Method {
+			case "DELETE":
+				deletes++
+				return respond(204, ""), nil
+			case "GET":
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/events/master-series"):
+					return respond(200, `{"id":"master-series","status":"confirmed","summary":"Weekly Atlas sync","recurrence":["RRULE:FREQ=WEEKLY"],"start":{"dateTime":"2030-04-08T15:00:00Z"},"end":{"dateTime":"2030-04-08T15:30:00Z"}}`), nil
+				case strings.HasSuffix(req.URL.Path, "/events/series-1_20300408"):
+					return respond(200, `{"id":"series-1_20300408","status":"confirmed","summary":"Weekly Atlas instance","recurringEventId":"series-1","start":{"dateTime":"2030-04-08T15:00:00Z"},"end":{"dateTime":"2030-04-08T15:30:00Z"}}`), nil
+				case strings.HasSuffix(req.URL.Path, "/events"):
+					if req.URL.Query().Get("q") == "Weekly Atlas instance" {
+						return respond(200, `{"items":[{"id":"series-1_20300408","status":"confirmed","summary":"Weekly Atlas instance","recurringEventId":"series-1","start":{"dateTime":"2030-04-08T15:00:00Z"},"end":{"dateTime":"2030-04-08T15:30:00Z"}}]}`), nil
+					}
+					return respond(200, `{"items":[]}`), nil
+				}
+			}
+		}
+		return f.provider(req)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload action
+	}{
+		{"master series by id", action{EventID: "master-series"}},
+		{"recurring instance by id", action{EventID: "series-1_20300408"}},
+		{"recurring instance by title", action{Title: "Weekly Atlas instance"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.user.call("POST", "workflows", workflowInput{
+				Goal:  "Delete " + tc.name,
+				Steps: []workflowStepInput{{Tool: "calendar.delete", Payload: tc.payload}},
+			}, 409, nil)
+			f.user.call("POST", "runs", map[string]any{
+				"tool":    "calendar.delete",
+				"payload": tc.payload,
+			}, 409, nil)
+		})
+	}
+	if deletes != 0 {
+		t.Fatalf("expected zero deletes for recurring targets, got %d", deletes)
+	}
 }
 
 func TestCalendarUpdateAndGitHubIssueUpdate(t *testing.T) {

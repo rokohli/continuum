@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,7 +147,8 @@ func (a *app) workOne(ctx context.Context) error {
 }
 func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 	continuing := errors.Is(cause, continueImport) || errors.Is(cause, continueEmbedding)
-	retry := continuing || cause != nil && j.attempt < 5
+	nonRetryableSync := j.kind == "sync" && cause != nil && (errors.Is(cause, errProviderReconnect) || strings.HasPrefix(cause.Error(), "provider returned HTTP 401"))
+	retry := continuing || cause != nil && !nonRetryableSync && j.attempt < 5
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		return err

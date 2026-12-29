@@ -461,6 +461,53 @@ test("Home can check an uncertain Calendar outcome after cancelling remaining st
   expect(checked).toBe(true);
 });
 
+test("reloading a revised thread renders the replacement workflow version and status",async ({page})=>{
+  const threadId="22222222-2222-4222-8222-222222222222";
+  const v1="33333333-3333-4333-8333-333333333333";
+  const v2="44444444-4444-4444-8444-444444444444";
+  const targetCal="classroom104807362314647421435@group.calendar.google.com";
+  let revised=false;
+  const errors:string[]=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("console",m=>{if(m.type()==="error")errors.push(m.text());});
+  await page.route("**/api/**",async route=>{
+    const {pathname}=new URL(route.request().url());
+    if(pathname==="/api/me")return route.fulfill({json:{id:"fixture-owner",email:"reload@example.test"}});
+    if(pathname==="/api/assistant/threads")return route.fulfill({json:[{id:threadId,title:"Calendar edit thread",updated_at:"2026-12-28T22:45:00Z",turn_count:1}]});
+    if(pathname==="/api/assistant/turns")return route.fulfill({json:[{
+      id:9,question:"Create Continuum P0-03 Live Manual",
+      reply:{answer:"I prepared this for your review.",workflow:revised?v2:v1},
+    }]});
+    if(pathname===`/api/workflows/${v1}`)return route.fulfill({json:{
+      id:v1,goal:"Create Continuum P0-03 Live Manual",version:1,plan_hash:"hash-v1",state:"cancelled",evidence:{},
+      steps:[{id:"step-v1",tool:"calendar.create",state:"cancelled",workflow_step:1,
+        payload:{title:"Continuum P0-03 Live Manual",calendar:"primary",start:"2030-06-15T16:00:00Z",end:"2030-06-15T16:30:00Z",timezone:"UTC"}}],
+    }});
+    if(pathname===`/api/workflows/${v2}`)return route.fulfill({json:{
+      id:v2,goal:"Create Continuum P0-03 Live Manual",version:2,replaces:v1,plan_hash:"hash-v2",state:"completed",
+      approved_hash:"hash-v2",evidence:{},
+      steps:[{id:"step-v2",tool:"calendar.create",state:"verified",workflow_step:1,
+        payload:{title:"Continuum P0-03 Live Manual",calendar:targetCal,start:"2030-06-15T16:00:00Z",end:"2030-06-15T16:30:00Z",timezone:"UTC"},
+        outcome:{verification:"Event exists in the selected calendar"}}],
+    }});
+    return route.fulfill({json:pathname==="/api/overview"?{hasSources:true}:pathname==="/api/proactive/briefing"?{suggestions:[]}:pathname==="/api/settings"?{approvalPolicy:"ask"}:[]});
+  });
+
+  await page.goto(`/?view=threads&thread=${threadId}`);
+  const before=page.getByRole("article",{name:"Action review"});
+  await expect(before.getByRole("status")).toHaveText("Cancelled");
+  await expect(before).toContainText("Primary calendar");
+
+  revised=true;
+  await page.reload();
+  const after=page.getByRole("article",{name:"Action review"});
+  await expect(after.getByRole("status")).toHaveText("Complete");
+  await expect(after).toContainText("Version 2");
+  await expect(after).toContainText(targetCal);
+  await expect(after).not.toContainText("Primary calendar");
+  expect(errors).toEqual([]);
+});
+
 test("Knowledge capture distinguishes provenance, promotes thread turns, and confirms forget",async ({page})=>{
   const threadId="22222222-2222-4222-8222-222222222222";
   const projectId="33333333-3333-4333-8333-333333333333";

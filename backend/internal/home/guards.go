@@ -31,6 +31,7 @@ var (
 	homeCodingIntentRE         = regexp.MustCompile(`(?i)\b(cod(?:e|ing)|repo(?:sitory)?|review|triage|debug|fix|patch|test|implement|refactor|audit|inspect|investigate|bug|pr|pull\s+request|issue|branch|commit)\b`)
 	homeSettingsIntentRE       = regexp.MustCompile(`(?i)\b(settings?|preferences?|timezone|time\s+zone|weekday|hours|sync|retention|coding\s+minutes|coding\s+provider|provider)\b`)
 	homeEmailAddrRE            = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	homeCalendarIDRE           = regexp.MustCompile(`(?i)\b[a-z0-9._%+#-]+@group\.(?:v\.)?calendar\.google\.com\b`)
 	homeRepoTokenRE            = regexp.MustCompile(`\b([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)(?:#[0-9]+)?\b`)
 	homeURLTokenRE             = regexp.MustCompile(`(?i)\b(?:https?|ssh|git\+ssh)://[^\s<>"{}|\\^` + "`" + `()\[\]]+`)
 	homeGitHubHostPathRE       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.\-@/])(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)(?:[/?#][^\s<>"{}|\\^` + "`" + `()\[\],]*)?`)
@@ -40,6 +41,25 @@ var (
 	homeWriteVerbRE            = regexp.MustCompile(`(?i)\b(create|add|make|save|write|edit|update|change|rename|move|delete|remove|schedule|book|reschedule|cancel|draft|send|merge|run|fix|forget|complete|close|reopen|approve|reject|set|reset|remind\s+me\s+(?:to|today|tomorrow|tonight|later|at|in|on|this|next|every))\b`)
 	homeRememberWriteRE        = regexp.MustCompile(`(?i)^\s*(please\s+)?remember\b|\bremember\s+(that|this|my)\b`)
 )
+
+// ExplicitCalendarIDs extracts unique Google Calendar group IDs explicitly written in text.
+func ExplicitCalendarIDs(text string) []string {
+	matches := homeCalendarIDRE.FindAllString(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		key := strings.ToLower(m)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, m)
+	}
+	return out
+}
 
 // HomeAllowsWriteCapability reports whether the user message authorizes a write-capable Home action.
 func HomeAllowsWriteCapability(use, message string, hasProposal bool, steps []tools.WorkflowStepInput, hasObservations bool) bool {
