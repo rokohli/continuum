@@ -29,6 +29,8 @@ var (
 	homeEmailIntentRE          = regexp.MustCompile(`(?i)\b(email|mail|draft|reply|respond|message|send)\b`)
 	homeCalendarIntentRE       = regexp.MustCompile(`(?i)\b(calendar|schedule|event|meeting|appointment|invite|reschedule|book|reserve|slot|session|block\s+time)\b`)
 	homeGitHubIntentRE         = regexp.MustCompile(`(?i)\b(github|issue|pr|pull\s+request|comment|repo(?:sitory)?)\b`)
+	homeGitHubCommentIntentRE  = regexp.MustCompile(`(?i)\b(comment|reply|respond)\b`)
+	homeGitHubUpdateIntentRE   = regexp.MustCompile(`(?i)\b(update|edit|change|rename|retitle|close|reopen|modify)\b`)
 	homeCodingIntentRE         = regexp.MustCompile(`(?i)\b(cod(?:e|ing)|repo(?:sitory)?|review|triage|debug|fix|patch|test|implement|refactor|audit|inspect|investigate|bug|pr|pull\s+request|issue|branch|commit)\b`)
 	homeSettingsIntentRE       = regexp.MustCompile(`(?i)\b(settings?|preferences?|timezone|time\s+zone|weekday|hours|sync|retention|coding\s+minutes|coding\s+provider|provider)\b`)
 	homeEmailAddrRE            = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)

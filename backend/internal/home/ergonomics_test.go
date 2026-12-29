@@ -212,6 +212,40 @@ func TestHomeErgonomicsDispatch(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_comment_steers_issue_update_to_github_comment", func(t *testing.T) {
+		_, _, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Post a comment on GitHub issue #41 in rokohli/continuum saying "Proposal only".`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "github.issue.update",
+				Payload: tools.Action{Repository: "rokohli/continuum", Number: "41", Title: "Proposal only"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if !strings.Contains(problem, "github.comment") {
+			t.Fatalf("expected steer message mentioning github.comment, got %q", problem)
+		}
+	})
+
+	t.Run("issue_update_request_still_allows_github_issue_update", func(t *testing.T) {
+		workflowCalls = 0
+		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Close GitHub issue #41 in rokohli/continuum.`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "github.issue.update",
+				Payload: tools.Action{Status: "closed"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if problem != "" || reply == nil || workflowCalls != 1 {
+			t.Fatalf("expected close request to allow github.issue.update, got reply=%+v problem=%q", reply, problem)
+		}
+		if lastWorkflow.Steps[0].Payload.Repository != "rokohli/continuum" || lastWorkflow.Steps[0].Payload.Number != "41" {
+			t.Fatalf("expected backfilled rokohli/continuum#41, got %+v", lastWorkflow.Steps[0].Payload)
+		}
+	})
+
 	t.Run("github_comment_backfills_explicit_repo_and_number", func(t *testing.T) {
 		runCalls = 0
 		_, reply, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
