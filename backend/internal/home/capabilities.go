@@ -535,6 +535,18 @@ func (s *Service) homeUseStatus(ctx context.Context, owner string, in Input, c C
 	return nil, nil, "There is no workflow or action from this conversation to check."
 }
 
+func normalizeGitHubTarget(p *tools.Action) {
+	p.Repository = strings.TrimSpace(p.Repository)
+	p.Number = strings.TrimPrefix(strings.TrimSpace(p.Number), "#")
+	if repo, num, ok := strings.Cut(p.Repository, "#"); ok {
+		p.Repository = strings.TrimSpace(repo)
+		if p.Number == "" {
+			p.Number = strings.TrimPrefix(strings.TrimSpace(num), "#")
+		}
+	}
+	p.Repository = strings.ToLower(p.Repository)
+}
+
 func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choice, observations []Observation, lastContext **memory.SearchContext) (any, *Reply, string) {
 	if core.IsComputerUseTool(c.Tool) {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home run: computer-use tool "+core.RedactDiagnosticsText(c.Tool))
@@ -545,15 +557,19 @@ func (s *Service) homeUseRun(ctx context.Context, owner string, in Input, c Choi
 		return nil, nil, "Choose a registered standalone action."
 	}
 	if c.Tool == "github.comment" {
+		normalizeGitHubTarget(&c.Payload)
 		if refs := ExplicitGitHubIssueRefs(in.Message); len(refs) == 1 {
-			if strings.TrimSpace(c.Payload.Repository) == "" {
+			if c.Payload.Repository == "" {
 				c.Payload.Repository = refs[0].Repository
 			}
-			if strings.TrimSpace(c.Payload.Number) == "" {
+			if c.Payload.Number == "" {
 				c.Payload.Number = refs[0].Number
 			}
-		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && strings.TrimSpace(c.Payload.Repository) == "" {
+		} else if repos := HomeExplicitRepos(in.Message); len(repos) == 1 && c.Payload.Repository == "" {
 			c.Payload.Repository = repos[0]
+		}
+		if strings.TrimSpace(c.Payload.Body) == "" {
+			return nil, nil, "Include the comment text in payload.body."
 		}
 	}
 	if !HomeAllowsWriteCapability("run", in.Message, false, []tools.WorkflowStepInput{{Tool: c.Tool, Payload: c.Payload}}, len(observations) > 0) {
@@ -637,14 +653,15 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 			return nil, nil, problem
 		}
 		if step.Tool == "github.issue.update" {
+			normalizeGitHubTarget(&step.Payload)
 			if len(explicitIssueRefs) == 1 {
-				if strings.TrimSpace(step.Payload.Repository) == "" {
+				if step.Payload.Repository == "" {
 					step.Payload.Repository = explicitIssueRefs[0].Repository
 				}
-				if strings.TrimSpace(step.Payload.Number) == "" {
+				if step.Payload.Number == "" {
 					step.Payload.Number = explicitIssueRefs[0].Number
 				}
-			} else if len(explicitRepos) == 1 && strings.TrimSpace(step.Payload.Repository) == "" {
+			} else if len(explicitRepos) == 1 && step.Payload.Repository == "" {
 				step.Payload.Repository = explicitRepos[0]
 			}
 		}
