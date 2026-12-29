@@ -212,6 +212,21 @@ func TestHomeErgonomicsDispatch(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_comment_steers_issue_create_to_github_comment", func(t *testing.T) {
+		_, _, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
+			Message: `Post a comment on GitHub issue #41 in rokohli/continuum saying "Proposal only".`,
+		}, nil, Choice{
+			Use: "plan",
+			Steps: []tools.WorkflowStepInput{{
+				Tool:    "github.issue",
+				Payload: tools.Action{Repository: "rokohli/continuum", Title: "41", Body: "Proposal only"},
+			}},
+		}, nil, map[string]memory.SearchResult{}, &scope, tools.WorkflowPreparation{ReadVersions: map[string]string{}})
+		if !strings.Contains(problem, "github.comment") {
+			t.Fatalf("expected steer message mentioning github.comment, got %q", problem)
+		}
+	})
+
 	t.Run("explicit_comment_steers_issue_update_to_github_comment", func(t *testing.T) {
 		_, _, problem := svc.HomeUse(ctx, "owner", core.Settings{}, Input{
 			Message: `Post a comment on GitHub issue #41 in rokohli/continuum saying "Proposal only".`,

@@ -627,9 +627,10 @@ func (s *Service) homeUsePlanOrRevise(ctx context.Context, owner string, in Inpu
 			homeSendIntentRE.MatchString(in.Message) && !homeDraftIntentRE.MatchString(in.Message) {
 			return nil, nil, `The user asked to send an email, not save a draft. Call {"use":"run","tool":"email.send","payload":{...}} instead.`
 		}
-		if step.Tool == "github.issue.update" && c.Use == "plan" &&
-			homeGitHubCommentIntentRE.MatchString(in.Message) && !homeGitHubUpdateIntentRE.MatchString(in.Message) {
-			return nil, nil, `The user asked to post a comment on an issue, not update its title, body, or status. Call {"use":"run","tool":"github.comment","payload":{"repository":...,"number":...,"body":...}} instead.`
+		if (step.Tool == "github.issue.update" || step.Tool == "github.issue") && c.Use == "plan" &&
+			homeGitHubCommentIntentRE.MatchString(in.Message) && !homeGitHubUpdateIntentRE.MatchString(in.Message) &&
+			!(step.Tool == "github.issue" && homeGitHubCreateIntentRE.MatchString(in.Message)) {
+			return nil, nil, `The user asked to post a comment on an existing issue, not create or update an issue. Call {"use":"run","tool":"github.comment","payload":{"repository":...,"number":...,"body":...}} instead.`
 		}
 		if problem := HomeValidateStepAction(in.Message, step.Tool, step.Payload, c.Use == "revise", priorProposal); problem != "" {
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home "+c.Use+" ("+step.Tool+"): "+problem)
