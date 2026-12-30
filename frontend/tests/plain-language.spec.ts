@@ -152,3 +152,145 @@ test("Command menu, accurate OAuth scope wording, and disclosed Local account ID
 
   expect(consoleErrors.filter((err) => /duplicate key|same key/i.test(err))).toEqual([]);
 });
+
+test("Everyday settings cleanup preserves syncMinutes, links Local files, shows live setup progress, and clarifies intervals", async ({ page }) => {
+  let savedSettingsPayload: Record<string, unknown> | undefined;
+  let cancelSyncCalled = false;
+  await page.route("**/api/**", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    switch (path) {
+      case "/api/me":
+        return route.fulfill({ json: { id: "fixture-account", email: "cleanup@example.test" } });
+      case "/api/overview":
+        return route.fulfill({ json: { approval: 0, hasSources: true } });
+      case "/api/settings":
+        if (req.method() === "PATCH") {
+          savedSettingsPayload = req.postDataJSON() as Record<string, unknown>;
+          return route.fulfill({ json: savedSettingsPayload });
+        }
+        return route.fulfill({
+          json: {
+            timezone: "UTC",
+            inference: "ollama",
+            model: "",
+            embeddingModel: "",
+            retentionDays: 365,
+            syncMinutes: 37,
+            dailyCents: 100,
+            codingProvider: "auto",
+            codingMinutes: 10,
+            approvalPolicy: "ask",
+          },
+        });
+      case "/api/connections":
+        return route.fulfill({
+          json: [
+            {
+              id: "conn-github",
+              provider: "github",
+              account: "octo",
+              scopes: "repo",
+              status: "connected",
+              sync_state: "syncing",
+              error: "",
+              config: { selected: ["octo/alpha"] },
+            },
+            {
+              id: "conn-files",
+              provider: "files",
+              account: "",
+              scopes: "",
+              status: "connected",
+              error: "",
+              config: { selected: ["docs", "notes"] },
+            },
+          ],
+        });
+      case "/api/connections/conn-github/cancel-sync":
+        cancelSyncCalled = true;
+        return route.fulfill({ json: true });
+      case "/api/connections/files/indexed":
+        return route.fulfill({ json: [] });
+      case "/api/connections/files/folders":
+        return route.fulfill({ status: 403, json: { error: "File root not configured" } });
+      case "/api/proactive/settings":
+        return route.fulfill({
+          json: {
+            enabled: true,
+            sources: ["github", "files"],
+            minutes: 15,
+            quietStart: "",
+            quietEnd: "",
+            dailyLimit: 5,
+            confidence: 70,
+            mode: "observe",
+            proposalLimit: 2,
+            perScanLimit: 2,
+            attemptLimit: 2,
+            prepare: false,
+            notifications: false,
+          },
+        });
+      case "/api/proactive/briefing":
+        return route.fulfill({ json: { enabled: true, suggestions: [] } });
+      case "/api/assistant/threads":
+        return route.fulfill({
+          json: [
+            { id: "11111111-1111-4111-8111-111111111111", title: "Alpha check", turn_count: 2 },
+            { id: "22222222-2222-4222-8222-222222222222", title: "Empty draft", turn_count: 0 },
+          ],
+        });
+      case "/api/diagnostics":
+        return route.fulfill({ json: { jobs: [], models: { requests: 0, tokens: 0, reservedCents: 0, failures: 0 } } });
+      default:
+        return route.fulfill({ json: [] });
+    }
+  });
+
+  // 1. AI and models hides Sync interval (minutes) while preserving syncMinutes in PATCH.
+  await page.goto("/?view=settings#models");
+  await expect(page.getByLabel("Sync interval (minutes)")).toHaveCount(0);
+  await page.getByLabel("Reasoning model").fill("qwen3:8b");
+  await page.getByRole("button", { name: "Save settings", exact: true }).click();
+  await expect.poll(() => savedSettingsPayload).toBeTruthy();
+  expect(savedSettingsPayload?.syncMinutes).toBe(37);
+  expect(savedSettingsPayload?.model).toBe("qwen3:8b");
+
+  // 2. Sources -> Local files links cleanly to #folders with no duplicate inline controls,
+  //    and cancel-sync toast does not hardcode "20 minutes".
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
+  const filesRow = page.locator(".settings-list > li").filter({ hasText: "Local files" });
+  const manageFilesLink = filesRow.getByRole("link", { name: "Manage Local files", exact: true });
+  await expect(manageFilesLink).toHaveAttribute("href", "#folders");
+  await expect(filesRow.getByRole("button", { name: "Manage Local files" })).toHaveCount(0);
+  await expect(filesRow.getByRole("button", { name: /Pause file updates|Check for file changes|Change folders/ })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Manage GitHub", exact: true }).click();
+  await page.getByRole("region", { name: "GitHub details" }).getByRole("button", { name: "Cancel sync", exact: true }).click();
+  await expect.poll(() => cancelSyncCalled).toBe(true);
+  await expect(page.getByText("Sync cancelled. Automatic updates will resume on schedule.")).toBeVisible();
+  await expect(page.getByText(/20 minutes/)).toHaveCount(0);
+
+  await manageFilesLink.click();
+  await expect(page.getByRole("heading", { name: "Local files", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Searchable files" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Revoke access", exact: true })).toHaveCount(1);
+
+  // 3. SetupChecklist (Get started) reflects live completion across all 4 steps.
+  await page.getByRole("link", { name: "Get started", exact: true }).click();
+  const setup = page.getByRole("region", { name: "Workspace setup" });
+  await expect(setup.getByText("2 connected", { exact: true })).toBeVisible();
+  await expect(setup.getByText("2 folders indexed", { exact: true })).toBeVisible();
+  await expect(setup.getByText("Enabled · 2 sources", { exact: true })).toBeVisible();
+  await expect(setup.getByText("1 thread started", { exact: true })).toBeVisible();
+  await expect(setup.getByText("Done", { exact: true })).toHaveCount(4);
+
+  // 4. Advanced relabels Scan interval -> Proactive check interval with helper note.
+  await page.getByRole("link", { name: "Advanced", exact: true }).click();
+  const intervalInput = page.getByLabel("Proactive check interval (minutes)", { exact: true });
+  await expect(intervalInput).toBeVisible();
+  await expect(intervalInput).toHaveAttribute("name", "minutes");
+  await expect(intervalInput).toHaveAccessibleDescription(/Only affects proactive monitoring checks, not background source sync/i);
+  await expect(page.getByLabel("Scan interval (minutes)")).toHaveCount(0);
+});

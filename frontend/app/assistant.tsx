@@ -195,11 +195,11 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
   },[cloudReview]);
 
 
-  const append = (turn:Turn) => setTurns(previous=>[...previous,turn].slice(-10));
+  const append = (turn:Turn) => setTurns(previous=>[...previous,turn].slice(-20));
   const say = (result:Omit<Turn,"question">) => setTurns(previous=>{
     const last=previous.at(-1);
     if(last?.question&&!last.text&&!last.answer&&!last.action&&!last.workflow&&!last.run)return [...previous.slice(0,-1),{...last,...result}];
-    return [...previous,{question:"",...result}].slice(-10);
+    return [...previous,{question:"",...result}].slice(-20);
   });
 
   async function stage(path:"runs"|"tasks", payload:unknown) {
@@ -435,6 +435,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
         const project = !answer?.context?.ambiguous&&answer?.context?.projects?.length===1?answer.context.projects[0]:undefined;
         const related = ["sources","ambiguous","unsupported"].includes(answer?.status??"");
         const showRanked = answer?.status==="sources"||answer?.status==="ambiguous";
+        const recalledCount = new Set([...(answer?.citations??[]),...(answer?.results??[])].map(item=>item.id)).size;
         const sources = (answer?.citations?.length ? answer.citations : showRanked ? answer?.results??[] : [])
           .filter(item=>item.id&&(item.title?.trim()||item.body?.trim()||item.evidence?.some(span=>span.text?.trim())));
         return <li key={index} id={"conversation-turn-"+index} tabIndex={-1} ref={index===turns.length-1?latestTurn:undefined}>
@@ -462,7 +463,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
               {answer?.warning&&<p className="muted">{answer.warning}</p>}
               <div className="inline">
                 <button type="button" className="turn-context-link" aria-label={"Inspect reply "+(index+1)+" context"} aria-controls="thread-context" aria-expanded={showContext&&contextTurn===turn}
-                  onClick={()=>{setInspectedTurn(turn);setShowContext(true);}}>▸ Recalled {new Set([...(answer?.citations??[]),...(answer?.results??[])].map(item=>item.id)).size} sources · Inspect context →</button>
+                  onClick={()=>{setInspectedTurn(turn);setShowContext(true);}}>{recalledCount > 0 ? `▸ Recalled ${recalledCount} ${recalledCount === 1 ? "source" : "sources"} · Inspect context →` : "▸ Inspect context →"}</button>
                 {turn.turnId!==undefined&&turn.question&&!promoted[turn.turnId]&&<Button variant="ghost" disabled={busy||offline}
                   onClick={()=>setPromoting({turnId:turn.turnId!,statement:turn.question,kind:"note",project:activeThread?.project??projectScope??"",includeAssistant:false,busy:false})}>Save to memory</Button>}
                 {turn.turnId!==undefined&&promoted[turn.turnId]&&<a href={promoted[turn.turnId].url}>Saved to Memory</a>}

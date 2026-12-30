@@ -94,6 +94,8 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.fill("What did we approve for the missing project?");
   await input.press("Enter");
   await expect(conversation.getByText("I couldn’t find enough evidence to answer that.")).toBeVisible();
+  await expect(conversation.getByRole("button",{name:"Inspect reply 5 context"})).toHaveText("▸ Inspect context →");
+  await expect(conversation.getByText(/Recalled 0 sources/)).toHaveCount(0);
   await expect(conversation.locator(".assistant-reply-content > details")).toHaveCount(1);
   await input.fill("Remind me to check the fixture launch notes");
   await input.press("Enter");

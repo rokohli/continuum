@@ -5,48 +5,103 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Disclosure } from "../../../components/choices";
 import { Modal } from "../../../components/modal";
 import { Button, Input, Textarea } from "../../../components/ui";
-import { api, date, pretty, runState, tools, type Connection, type Run } from "../../api";
+import { api, date, pretty, runState, tools, type AssistantThread, type Connection, type Run } from "../../api";
 import { ErrorLine, Field, SourceIcon, errorText, providerNames, type Notify } from "../../components/shared";
 import { useAppNavigation } from "../../navigation";
-import { useMonitoringSettings, type MonitoringProvider } from "../../proactive";
+import { useMonitoringSettings, type MonitoringConfig, type MonitoringProvider } from "../../proactive";
 import { invalidateConnections, qk } from "../../query-keys";
 import { AgentConnections, macLauncher } from "../agent-connections";
 import { ImportSettings } from "../imports-wizard";
 
 export function SetupChecklist() {
   const sources = useQuery({ queryKey: qk.connections, queryFn: () => api<Connection[]>("connections") });
-  const connected = sources.data?.filter((item) => item.status === "connected" && item.provider !== "demo");
+  const monitoring = useQuery({ queryKey: qk.proactiveSettings, queryFn: () => api<MonitoringConfig>("proactive/settings") });
+  const threads = useQuery({ queryKey: qk.assistantThreads, queryFn: () => api<AssistantThread[]>("assistant/threads") });
+  const connectedCount = sources.data?.filter((item) => item.status === "connected" && item.provider !== "demo").length ?? 0;
+  const filesConn = sources.data?.find((item) => item.provider === "files");
+  const folderCount = filesConn?.config.selected?.filter(Boolean).length ?? 0;
+  const filesActive = filesConn?.status === "connected";
+  const filesPaused = filesConn?.status === "paused";
+  const monitoringEnabled = !!monitoring.data?.enabled;
+  const monitoringSourcesCount = monitoring.data?.sources?.length ?? 0;
+  const monitoringConfigured = monitoringEnabled || monitoringSourcesCount > 0;
+  const activeThreadCount = threads.data?.filter((item) => (item.turn_count ?? 0) > 0).length ?? 0;
+  const steps = [
+    {
+      title: "Connect a source",
+      done: connectedCount > 0,
+      text: sources.isPending
+        ? "Checking sources…"
+        : connectedCount
+          ? `${connectedCount} connected`
+          : "Add an account or import past conversations.",
+      href: "#connections",
+      link: "Sources →",
+    },
+    {
+      title: "Choose local folders",
+      done: filesActive,
+      text: sources.isPending
+        ? "Checking folders…"
+        : filesActive
+          ? folderCount
+            ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} indexed`
+            : "Local files connected"
+          : filesPaused
+            ? folderCount
+              ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} · Paused`
+              : "File updates paused"
+            : "Choose files that can provide context for your work.",
+      href: "#folders",
+      link: "Local files →",
+    },
+    {
+      title: "Decide what Continuum can do",
+      done: monitoringConfigured,
+      text: monitoring.isPending
+        ? "Checking assistance settings…"
+        : monitoringEnabled
+          ? monitoringSourcesCount
+            ? `Enabled · ${monitoringSourcesCount} ${monitoringSourcesCount === 1 ? "source" : "sources"}`
+            : "Proactive assistance enabled"
+          : monitoringSourcesCount
+            ? `Configured · ${monitoringSourcesCount} ${monitoringSourcesCount === 1 ? "source" : "sources"} allowed`
+            : "Choose how it monitors sources and prepares work.",
+      href: "#monitoring",
+      link: "Assistance →",
+    },
+    {
+      title: "Ask about your work",
+      done: activeThreadCount > 0,
+      text: threads.isPending
+        ? "Checking conversations…"
+        : activeThreadCount
+          ? `${activeThreadCount} ${activeThreadCount === 1 ? "thread" : "threads"} started`
+          : "Recall a decision or prepare a task from Home.",
+      href: "/",
+      link: "Home →",
+    },
+  ];
   return (
     <section className="setup-checklist stack" aria-label="Workspace setup">
-      <ErrorLine error={sources.error} />
-      <div className="setup-step">
-        <div>
-          <h2>Connect a source</h2>
-          <p>{sources.isPending ? "Checking sources…" : connected?.length ? `${connected.length} connected` : "Add an account or import past conversations."}</p>
+      <ErrorLine error={sources.error || monitoring.error || threads.error} />
+      {steps.map((step) => (
+        <div className="setup-step" key={step.title}>
+          <div>
+            <h2>{step.title}</h2>
+            <p>{step.text}</p>
+          </div>
+          <div className="inline">
+            {step.done && (
+              <span className="pill state-ok">
+                <span />
+                Done
+              </span>
+            )}
+            <a href={step.href}>{step.link}</a>
+          </div>
         </div>
-        <a href="#connections">Sources →</a>
-      </div>
-      <div className="setup-step">
-        <div>
-          <h2>Choose local folders</h2>
-          <p>Choose files that can provide context for your work.</p>
-        </div>
-        <a href="#folders">Local files →</a>
-      </div>
-      <div className="setup-step">
-        <div>
-          <h2>Decide what Continuum can do</h2>
-          <p>Choose how it monitors sources and prepares work.</p>
-        </div>
-        <a href="#monitoring">Assistance →</a>
-      </div>
-      <div className="setup-step">
-        <div>
-          <h2>Ask about your work</h2>
-          <p>Recall a decision or prepare a task from Home.</p>
-        </div>
-        <a href="/">Home →</a>
-      </div>
+      ))}
     </section>
   );
 }
@@ -116,7 +171,7 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
     try {
       await api("connections/" + id + (cancel ? "/cancel-sync" : "/sync"), "POST", {});
       await invalidateConnections(client, !cancel);
-      notify(cancel ? "Sync cancelled. The next poll is in 20 minutes." : "Synchronization scheduled");
+      notify(cancel ? "Sync cancelled. Automatic updates will resume on schedule." : "Synchronization scheduled");
     } catch (e) {
       notify(errorText(e));
     }
@@ -238,7 +293,8 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                       } as const
                     )[provider];
             const name = provider === "demo" ? "Sample data" : filesOnly ? "Indexed folders" : providerNames[provider];
-            const shown = selected === provider;
+            const linkFiles = provider === "files" && !filesOnly;
+            const shown = !linkFiles && selected === provider;
             const syncState = c?.sync_state;
             const syncing = syncState
               ? ["syncing", "queued", "retrying"].includes(syncState)
@@ -289,15 +345,21 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                   {(active || c) && (
                     <div className="inline">
                       {active && provider === "github" && chosen.length === 0 && !shown && <Button onClick={() => setEditing(c)}>Choose repositories</Button>}
-                      <Button
-                        variant="outline"
-                        aria-label={shown ? "Close " + name + " details" : undefined}
-                        aria-expanded={shown}
-                        aria-controls={shown ? "connection-" + provider : undefined}
-                        onClick={() => setSelected(shown ? "" : provider)}
-                      >
-                        {shown ? "Close" : "Manage " + name}
-                      </Button>
+                      {linkFiles ? (
+                        <a className="button button-outline" href="#folders">
+                          Manage {name}
+                        </a>
+                      ) : (
+                        <Button
+                          variant="outline"
+                          aria-label={shown ? "Close " + name + " details" : undefined}
+                          aria-expanded={shown}
+                          aria-controls={shown ? "connection-" + provider : undefined}
+                          onClick={() => setSelected(shown ? "" : provider)}
+                        >
+                          {shown ? "Close" : "Manage " + name}
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -356,23 +418,6 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                         </Button>
                       )}
                       {provider === "files" && <Button onClick={() => setFolders(true)}>{c ? "Change folders" : "Choose folders"}</Button>}
-                      {provider === "files" &&
-                        c &&
-                        !filesOnly &&
-                        (paused ? (
-                          <Button variant="outline" disabled={busy} onClick={() => void controlFiles("connect")}>
-                            Resume file updates
-                          </Button>
-                        ) : (
-                          <>
-                            <Button variant="outline" disabled={busy} onClick={() => void controlFiles("pause")}>
-                              Pause file updates
-                            </Button>
-                            <Button variant="outline" disabled={busy} onClick={() => void controlFiles("reindex")}>
-                              Check for file changes
-                            </Button>
-                          </>
-                        ))}
                       {active && provider === "github" && (
                         <Button variant={chosen.length === 0 ? undefined : "outline"} onClick={() => setEditing(c)}>
                           {chosen.length ? "Change repositories" : "Choose repositories"}
@@ -398,7 +443,7 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                           Reconnect {name}
                         </Button>
                       )}
-                      {c && (
+                      {c && !(filesOnly && provider === "files") && (
                         <Button variant="ghost" onClick={() => setDisconnect(c)}>
                           {provider === "files" ? "Revoke access" : active ? "Disconnect" : "Manage data"}
                         </Button>

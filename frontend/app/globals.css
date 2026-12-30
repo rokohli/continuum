@@ -149,6 +149,7 @@ select { padding-right:26px; }
 .modal-body { padding:19px; }
 .field { display:grid; gap:6px; font-size:.9rem; color:var(--muted); font-weight:570; }
 .field .input,.field select { width:100%; font-weight:400; }
+.field small { font-weight:400; }
 .stack { display:grid; gap:15px; }
 .stack>.button { justify-self:start; }
 .form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; }
@@ -492,7 +493,7 @@ summary { cursor:pointer; padding-block:8px; }
 .source-activity li,.model-usage > div { padding-block:8px; border-bottom:1px solid var(--line-soft); }
 .source-activity strong,.source-activity small { display:block; }
 .model-usage div { display:flex; justify-content:space-between; gap:12px; }
-.model-usage dd { font-family:var(--font-mono),monospace; }
+.model-usage dd { font-family:var(--font-mono),monospace; min-width:0; overflow-wrap:anywhere; text-align:right; }
 .setup-step { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:12px 0; border-bottom:1px solid var(--line-soft); }
 .setup-step p { color:var(--muted); }
 .setup-step a { white-space:nowrap; }
