@@ -24,6 +24,20 @@ const SLICE1_INSPECT_TOOL = "browser.inspect";
 
 export const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
 
+export function hasSensitiveFragment(rawHash) {
+  const raw = String(rawHash ?? "").replace(/^#/, "");
+  if (!raw) return false;
+  const qIdx = raw.indexOf("?");
+  const candidates = qIdx >= 0 ? [raw, raw.slice(qIdx + 1)] : [raw];
+  for (const candidate of candidates) {
+    const params = new URLSearchParams(candidate);
+    for (const key of params.keys()) {
+      if (SENSITIVE_URL_PARAM_RE.test(key.trim())) return true;
+    }
+  }
+  return false;
+}
+
 const STRIPPED_ENV_KEYS = new Set([
   "CONTINUUM_KEY", "POSTGRES_PASSWORD", "DATABASE_URL", "CLOUD_MODEL_KEY",
   "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
@@ -111,15 +125,7 @@ export function redactComputerUseURL(raw, maxLen = 512) {
   }
   if (parsed.hash) {
     const rawFrag = parsed.hash.slice(1);
-    const fragParams = new URLSearchParams(rawFrag);
-    let fragSensitive = false;
-    for (const k of fragParams.keys()) {
-      if (SENSITIVE_URL_PARAM_RE.test(k.trim())) {
-        fragSensitive = true;
-        break;
-      }
-    }
-    if (fragSensitive || rawFrag === "") {
+    if (rawFrag === "" || hasSensitiveFragment(parsed.hash)) {
       parsed.hash = "";
     }
   }

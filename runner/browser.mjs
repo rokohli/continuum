@@ -8,6 +8,7 @@ import { constants as fsConstants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  hasSensitiveFragment,
   isIsolatedProfileId,
   isLoopbackHostname,
   redactComputerUseText,
@@ -140,7 +141,7 @@ function parseAuthorizedLoopbackURL(rawURL, allowedOrigins) {
       throw new Error("Credential-bearing URL query parameters are blocked");
     }
   }
-  if (parsed.hash && SENSITIVE_URL_PARAM_RE.test(parsed.hash.slice(1).split("=")[0]?.trim() || "")) {
+  if (hasSensitiveFragment(parsed.hash)) {
     throw new Error("Credential-bearing URL fragment parameters are blocked");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {

@@ -399,6 +399,19 @@ func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
 	if diag := core.RedactDiagnosticsText(longLine); len(diag) > 240 {
 		t.Fatalf("expected diagnostics text truncated to 240 bytes, got %d", len(diag))
 	}
+	// Hash-route query credentials must be detected and stripped while plain hash routes stay intact.
+	if !execengine.HasCredentialBearingURL("http://127.0.0.1:43210/#/callback?client_secret=violet-17") {
+		t.Fatalf("expected hash-route query secret detected as credential-bearing")
+	}
+	if execengine.HasCredentialBearingURL("http://127.0.0.1:43210/#/releases/42") {
+		t.Fatalf("expected plain hash route allowed")
+	}
+	if got := execengine.PreserveSafeURLFragment("http://127.0.0.1:43210/#/callback?client_secret=violet-17", "http://127.0.0.1:43210/"); strings.Contains(got, "violet-17") {
+		t.Fatalf("expected hash-route secret stripped, got %q", got)
+	}
+	if got := execengine.PreserveSafeURLFragment("http://127.0.0.1:43210/#/releases/42", "http://127.0.0.1:43210/"); got != "http://127.0.0.1:43210/#/releases/42" {
+		t.Fatalf("expected plain hash route preserved, got %q", got)
+	}
 }
 
 func TestBrowserInspectRecoveryIngestsRunnerReceipt(t *testing.T) {

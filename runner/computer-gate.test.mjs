@@ -107,7 +107,7 @@ test("computer-use env sanitizer and receipt redactor strip secrets, cookies, an
     status: "failed",
     result: {
       url: "http://127.0.0.1:43210/callback?client_secret=violet-17&auth_token=amber-99&id_token=rose-11&apikey=k-22&sig=s-33&view=ok",
-      text: "See http://127.0.0.1/cb?client%5Fsecret=enc-secret-1 and http://127.0.0.1/cb#client_secret=frag-secret-2 and http://127.0.0.1/ok?view=release",
+      text: "See http://127.0.0.1/cb?client%5Fsecret=enc-secret-1 and http://127.0.0.1/cb#client_secret=frag-secret-2 and http://127.0.0.1/#/callback?client_secret=hash-route-secret-3 and http://127.0.0.1/#/releases/42 and http://127.0.0.1/ok?view=release",
       error: "Cookie: session=xyz; password=hunter2; https://x.test/?token=abc123&auth_token=def456",
       screenshot: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
       password: "raw-password",
@@ -115,7 +115,8 @@ test("computer-use env sanitizer and receipt redactor strip secrets, cookies, an
   });
   assert.doesNotMatch(scrubbed.result.url, /violet-17|amber-99|rose-11|k-22|s-33/);
   assert.match(scrubbed.result.url, /view=ok/);
-  assert.doesNotMatch(scrubbed.result.text, /enc-secret-1|frag-secret-2/);
+  assert.doesNotMatch(scrubbed.result.text, /enc-secret-1|frag-secret-2|hash-route-secret-3/);
+  assert.match(scrubbed.result.text, /#\/releases\/42/);
   assert.match(scrubbed.result.text, /view=release/);
   assert.equal(scrubbed.result.password, "[REDACTED]");
   assert.equal(scrubbed.result.screenshot, "[REDACTED]");

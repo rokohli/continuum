@@ -280,6 +280,12 @@ test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket blo
     profileRoot,
     profileId: "continuum-local",
   }));
+  await assert.rejects(() => inspectPage({
+    url: `${fixture.origin}/#/callback?client_secret=hash_route_secret`,
+    allowedOrigins: [fixture.origin],
+    profileRoot,
+    profileId: "continuum-local",
+  }));
 
   // 3. Redirect to second origin (even if second is in policy allowedOrigins) is blocked with 0 hits.
   const redirRes = await inspectPage({

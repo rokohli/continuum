@@ -152,6 +152,41 @@ func BrowserInspectRuntimeReady(profileID, fingerprint string) (bool, string) {
 	return false, "No verified isolated browser runtime matches the paired host and profile"
 }
 
+func hasSensitiveQueryString(rawQuery string) bool {
+	if rawQuery == "" {
+		return false
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		// Fail closed if query is unparseable and resembles key=value secret assignment.
+		lower := strings.ToLower(rawQuery)
+		for _, k := range []string{"token=", "password=", "passwd=", "secret=", "api_key=", "apikey=", "session=", "cookie=", "authorization=", "otp=", "mfa="} {
+			if strings.Contains(lower, k) {
+				return true
+			}
+		}
+		return false
+	}
+	for k := range vals {
+		if sensitiveURLParamRE.MatchString(strings.TrimSpace(k)) {
+			return true
+		}
+	}
+	return false
+}
+
+func fragmentHasSensitiveParam(rawFrag string) bool {
+	if rawFrag == "" {
+		return false
+	}
+	if _, fragQuery, hasQ := strings.Cut(rawFrag, "?"); hasQ {
+		if hasSensitiveQueryString(fragQuery) {
+			return true
+		}
+	}
+	return hasSensitiveQueryString(rawFrag)
+}
+
 // HasCredentialBearingURL reports whether raw carries URL userinfo credentials or sensitive query/fragment parameters.
 func HasCredentialBearingURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
@@ -165,35 +200,10 @@ func HasCredentialBearingURL(raw string) bool {
 	if u.User != nil {
 		return true
 	}
-	checkQuery := func(rawQuery string) bool {
-		if rawQuery == "" {
-			return false
-		}
-		vals, err := url.ParseQuery(rawQuery)
-		if err != nil {
-			// Fail closed if query is unparseable and resembles key=value secret assignment.
-			lower := strings.ToLower(rawQuery)
-			for _, k := range []string{"token=", "password=", "passwd=", "secret=", "api_key=", "apikey=", "session=", "cookie=", "authorization=", "otp=", "mfa="} {
-				if strings.Contains(lower, k) {
-					return true
-				}
-			}
-			return false
-		}
-		for k := range vals {
-			if sensitiveURLParamRE.MatchString(strings.TrimSpace(k)) {
-				return true
-			}
-		}
-		return false
-	}
-	if checkQuery(u.RawQuery) {
+	if hasSensitiveQueryString(u.RawQuery) {
 		return true
 	}
-	if u.Fragment != "" && checkQuery(u.Fragment) {
-		return true
-	}
-	return false
+	return fragmentHasSensitiveParam(u.Fragment)
 }
 
 // ScrubSensitiveURLsInText masks URL userinfo credentials and sensitive query/fragment parameters inside free text while preserving ordinary URLs.
@@ -234,7 +244,7 @@ func ScrubSensitiveURLsInText(raw string) string {
 				u.RawQuery = strings.Join(parts, "&")
 			}
 		}
-		if u.Fragment != "" && HasCredentialBearingURL("http://x/?"+u.Fragment) {
+		if u.Fragment != "" && fragmentHasSensitiveParam(u.Fragment) {
 			u.Fragment = "[REDACTED]"
 			changed = true
 		}
@@ -251,7 +261,7 @@ func PreserveSafeURLFragment(raw, clean string) string {
 	if err != nil || u.Fragment == "" {
 		return clean
 	}
-	if HasCredentialBearingURL("http://x/?" + u.Fragment) {
+	if fragmentHasSensitiveParam(u.Fragment) {
 		return clean
 	}
 	return clean + "#" + u.EscapedFragment()
