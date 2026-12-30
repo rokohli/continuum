@@ -52,8 +52,8 @@ export function SettingsSections({
           <p>{current.description}</p>
         </header>
         {section === "monitoring" && <ProactiveSettings />}
-        {section === "connections" && <ConnectionsAndData demo={demo} notify={notify} />}
-        {section === "folders" && <Connections key="folders" demo={demo} notify={notify} filesOnly />}
+        {section === "connections" && <ConnectionsAndData accountId={accountId} demo={demo} notify={notify} />}
+        {section === "folders" && <Connections key="folders" accountId={accountId} demo={demo} notify={notify} filesOnly />}
         {section === "models" && <SettingsView logout={logout} notify={notify} models />}
         {section === "models-privacy" && (
           <>

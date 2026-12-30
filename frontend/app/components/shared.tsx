@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { CalendarDays, GitPullRequest, Inbox, ListTodo, Mail, Sparkles } from "lucide-react";
+import { CalendarDays, FolderOpen, GitPullRequest, Inbox, ListTodo, Mail, Sparkles } from "lucide-react";
 import { Button } from "../../components/ui";
 import { pretty } from "../api";
 
@@ -86,6 +86,7 @@ export function SourceIcon({ provider, size = 16 }: { provider: string; size?: n
   if (provider === "github" || provider === "issue" || provider === "pull") return <GitPullRequest size={size} />;
   if (provider === "calendar" || provider === "event") return <CalendarDays size={size} />;
   if (provider === "gmail" || provider === "mail") return <Mail size={size} />;
+  if (provider === "files" || provider === "local_file") return <FolderOpen size={size} />;
   if (provider === "demo") return <Sparkles size={size} />;
   return <ListTodo size={size} />;
 }

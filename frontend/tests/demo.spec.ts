@@ -39,7 +39,7 @@ test("Google Connect requests write scopes on the first authorization", async ({
     await page.getByRole("button",{name:"Manage "+name,exact:true}).click();
     const card=page.getByRole("region",{name:name+" details"});
     const request=page.waitForRequest("**/api/connections/"+provider+"/start");
-    await card.getByRole("button",{name:provider==="gmail"?"Allow Gmail drafts":"Allow new events",exact:true}).click();
+    await card.getByRole("button",{name:provider==="gmail"?"Allow Gmail drafts and send":"Allow Calendar event changes",exact:true}).click();
     expect((await request).postDataJSON()).toEqual({write:true});
   }
 });

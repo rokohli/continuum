@@ -84,7 +84,7 @@ test("Home answers questions, reviews a personal task, and works by keyboard on 
   await input.fill("do i have anything on my calendar for this coming week");
   await input.press("Enter");
   await expect(conversation.getByText(/Connect Google Calendar in Settings/)).toBeVisible();
-  await expect(conversation.getByRole("button",{name:"Open Connections"})).toBeVisible();
+  await expect(conversation.getByRole("button",{name:"Open Sources"})).toBeVisible();
   await input.fill("Show me what's on my calendar next week");
   await input.press("Enter");
   await expect(conversation.getByRole("link",{name:"Weekly sync"})).toHaveAttribute("href","https://calendar.google.com/calendar/event?eid=fixture");
