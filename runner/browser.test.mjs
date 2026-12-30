@@ -397,17 +397,23 @@ test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket blo
   }
 });
 
-test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambiguous control, takeover, cross-origin redirect, abort", async () => {
+test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambiguous control, takeover, cross-origin redirect, abort", async (t) => {
   const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-profile-"));
   let secondHits = 0;
   let postHits = 0;
+  let wrongHits = 0;
+  let redirectLoopHits = 0;
   let lastPostedBody = "";
   let formVersion = "v1";
   let showLoginGate = false;
   let redirectCrossOrigin = false;
+  let redirect307Loop = false;
+  let redirect308 = false;
   let slowSubmitMs = 0;
   let extraSubmitBtn = false;
   let crossOriginAction = false;
+  let formMode = "native"; // "native" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
+  let preStatusBanner = false;
 
   const second = await startServer((_req, res) => {
     secondHits++;
@@ -417,6 +423,12 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
 
   const fixture = await startServer((req, res) => {
     const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/wrong-endpoint") {
+      wrongHits++;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("SHOULD_NOT_HIT_WRONG");
+      return;
+    }
     if (req.method === "POST" && reqURL.pathname === "/submit") {
       postHits++;
       const chunks = [];
@@ -427,6 +439,68 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
           if (redirectCrossOrigin) {
             res.writeHead(302, { Location: `${second.origin}/leak` });
             res.end();
+            return;
+          }
+          if (redirect307Loop) {
+            redirectLoopHits++;
+            res.writeHead(307, { Location: `/submit` });
+            res.end();
+            return;
+          }
+          if (redirect308) {
+            res.writeHead(308, { Location: `/submit` });
+            res.end();
+            return;
+          }
+          if (formMode === "fetch_ok") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, id: "AJAX-OK-55" }));
+            return;
+          }
+          if (formMode === "rerender_unchanged") {
+            res.writeHead(200, { "content-type": "text/html" });
+            const statusHtml = preStatusBanner ? `<div role="status">Draft ready</div>` : "";
+            res.end(`<html><head><title>Feedback Form</title></head><body>
+              <h1>Fixture Feedback (${formVersion})</h1>
+              ${statusHtml}
+              <form id="feedback-form" method="post" action="/submit">
+                <label for="name">Name</label>
+                <input id="name" name="name" type="text" />
+                <label for="note">Note</label>
+                <textarea id="note" name="note"></textarea>
+                <button id="submit-btn" type="submit">Send feedback</button>
+              </form>
+            </body></html>`);
+            return;
+          }
+          if (formMode === "rerender_alert") {
+            res.writeHead(200, { "content-type": "text/html" });
+            res.end(`<html><head><title>Feedback Form</title></head><body>
+              <h1>Fixture Feedback (${formVersion})</h1>
+              <div role="alert">Validation error: note is required</div>
+              <form id="feedback-form" method="post" action="/submit">
+                <label for="name">Name</label>
+                <input id="name" name="name" type="text" />
+                <label for="note">Note</label>
+                <textarea id="note" name="note"></textarea>
+                <button id="submit-btn" type="submit">Send feedback</button>
+              </form>
+            </body></html>`);
+            return;
+          }
+          if (formMode === "rerender_plain_error") {
+            res.writeHead(200, { "content-type": "text/html" });
+            res.end(`<html><head><title>Feedback Form</title></head><body>
+              <h1>Fixture Feedback (${formVersion})</h1>
+              <p class="validation-msg">Please check your inputs and try again.</p>
+              <form id="feedback-form" method="post" action="/submit">
+                <label for="name">Name</label>
+                <input id="name" name="name" type="text" />
+                <label for="note">Note</label>
+                <textarea id="note" name="note"></textarea>
+                <button id="submit-btn" type="submit">Send feedback</button>
+              </form>
+            </body></html>`);
             return;
           }
           res.writeHead(302, { Location: `/done?status=saved` });
@@ -450,8 +524,20 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
       }
       const actionAttr = crossOriginAction ? `${second.origin}/submit` : "/submit";
       const secondBtn = extraSubmitBtn ? `<button id="submit-btn-2" type="submit">Duplicate Submit</button>` : "";
+      const statusHtml = preStatusBanner ? `<div role="status">Draft ready</div>` : "";
+      let handlerScript = "";
+      if (formMode === "fetch_wrong_url") {
+        handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/wrong-endpoint", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
+      } else if (formMode === "fetch_tamper") {
+        handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); const fd = new FormData(e.target); fd.set("name", "Tampered"); fd.set("role", "admin"); fetch("/submit", { method: "POST", body: fd }).catch(() => {}); });</script>`;
+      } else if (formMode === "fetch_ok") {
+        handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", async e => { e.preventDefault(); const r = await fetch("/submit", { method: "POST", body: new FormData(e.target) }); if (r.ok) { const d = await r.json(); const p = document.createElement("p"); p.setAttribute("role", "status"); p.textContent = "Saved: " + d.id; document.body.appendChild(p); } });</script>`;
+      } else if (formMode === "fetch_307" || formMode === "fetch_308") {
+        handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/submit", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
+      }
       res.end(`<html><head><title>Feedback Form</title></head><body>
         <h1>Fixture Feedback (${formVersion})</h1>
+        ${statusHtml}
         <form id="feedback-form" method="post" action="${actionAttr}">
           <label for="name">Name</label>
           <input id="name" name="name" type="text" />
@@ -460,6 +546,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
           <button id="submit-btn" type="submit">Send feedback</button>
           ${secondBtn}
         </form>
+        ${handlerScript}
       </body></html>`);
       return;
     }
@@ -468,6 +555,12 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
   });
 
   try {
+    const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+    if (!probe.available) {
+      t.skip(`Sandboxed Chromium unavailable on host: ${probe.error}`);
+      return;
+    }
+
     // 1. Inspect page to obtain observation domHash and form metadata.
     const inspected = await inspectPage({
       url: `${fixture.origin}/form`,
@@ -669,6 +762,196 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     assert.equal(slowRes.status, "uncertain");
     assert.equal(slowRes.result.submitted, true);
     assert.equal(postHits, 3);
+    slowSubmitMs = 0;
+
+    // 11. JS submit handler sending POST to a different same-origin path is blocked with 0 hits.
+    formMode = "fetch_wrong_url";
+    const wrongUrlInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const wrongUrlRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: wrongUrlInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Approved note" },
+      timeoutMs: 1500,
+    });
+    assert.equal(wrongUrlRes.status, "failed");
+    assert.equal(wrongUrlRes.result.submitted, false);
+    assert.match(wrongUrlRes.result.error, /destination departed/i);
+    assert.equal(wrongHits, 0);
+    assert.equal(postHits, 3);
+
+    // 12. JS submit handler tampering with POST payload is blocked with 0 extra hits.
+    formMode = "fetch_tamper";
+    const tamperInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const tamperRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: tamperInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Approved note" },
+      timeoutMs: 1500,
+    });
+    assert.equal(tamperRes.status, "failed");
+    assert.equal(tamperRes.result.submitted, false);
+    assert.match(tamperRes.result.error, /payload departed/i);
+    assert.equal(postHits, 3);
+
+    // 13. Matching JS fetch POST with confirmation status element verifies once.
+    formMode = "fetch_ok";
+    const fetchOkInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const fetchOkRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: fetchOkInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Fetch note" },
+      timeoutMs: 1500,
+    });
+    assert.equal(fetchOkRes.status, "verified");
+    assert.equal(fetchOkRes.result.readBackVerified, true);
+    assert.match(fetchOkRes.result.confirmation, /AJAX-OK-55/);
+    assert.equal(postHits, 4);
+
+    // 14. POST returning HTTP 200 with unchanged DOM and pre-existing status stays uncertain.
+    formMode = "rerender_unchanged";
+    preStatusBanner = true;
+    const unchangedInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const unchangedRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: unchangedInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "No-op note" },
+    });
+    assert.equal(unchangedRes.status, "uncertain");
+    assert.equal(unchangedRes.result.readBackVerified, false);
+    assert.equal(unchangedRes.result.confirmation, undefined);
+    assert.equal(postHits, 5);
+    preStatusBanner = false;
+
+    // 15. POST returning HTTP 200 re-rendering form with role="alert" stays uncertain.
+    formMode = "rerender_alert";
+    const alertInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const alertRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: alertInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Bad note" },
+    });
+    assert.equal(alertRes.status, "uncertain");
+    assert.equal(alertRes.result.readBackVerified, false);
+    assert.match(alertRes.result.statusText, /Validation error/);
+    assert.equal(postHits, 6);
+
+    // 16. POST returning HTTP 200 re-rendering same form with plain error paragraph stays uncertain.
+    formMode = "rerender_plain_error";
+    const plainErrInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const plainErrRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: plainErrInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Bad note" },
+    });
+    assert.equal(plainErrRes.status, "uncertain");
+    assert.equal(plainErrRes.result.readBackVerified, false);
+    assert.equal(postHits, 7);
+
+    // 17. XHR/fetch POST returning same-origin 307 or 308 blocks replay after exactly 1 POST.
+    formMode = "fetch_307";
+    redirect307Loop = true;
+    const redir307Inspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const redir307Res = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: redir307Inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "307 check" },
+      timeoutMs: 1500,
+    });
+    assert.equal(redir307Res.status, "uncertain");
+    assert.equal(redir307Res.result.submitted, true);
+    assert.equal(redir307Res.result.readBackVerified, false);
+    assert.match(redir307Res.result.error, /307/);
+    assert.equal(redirectLoopHits, 1, "307 redirect must never replay POST");
+    assert.equal(postHits, 8);
+    redirect307Loop = false;
+
+    formMode = "fetch_308";
+    redirect308 = true;
+    const redir308Inspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const redir308Res = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: redir308Inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "308 check" },
+      timeoutMs: 1500,
+    });
+    assert.equal(redir308Res.status, "uncertain");
+    assert.equal(redir308Res.result.submitted, true);
+    assert.equal(redir308Res.result.readBackVerified, false);
+    assert.match(redir308Res.result.error, /308/);
+    assert.equal(postHits, 9, "308 redirect must never replay POST");
+    redirect308 = false;
   } finally {
     await fixture.close();
     await second.close();

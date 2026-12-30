@@ -59,6 +59,134 @@ function normalizedComparableURL(rawURL) {
   return `${parsed.origin.toLowerCase()}${path}${parsed.search}`;
 }
 
+function normalizeEOL(value) {
+  return String(value ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+function normalizeFormPairs(pairs) {
+  return (Array.isArray(pairs) ? pairs : [])
+    .map(([k, v]) => [String(k), normalizeEOL(v)])
+    .sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
+}
+
+function formPairsEqual(actual, expected) {
+  if (actual.length !== expected.length) return false;
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i][0] !== expected[i][0] || actual[i][1] !== expected[i][1]) return false;
+  }
+  return true;
+}
+
+function parseMultipartFormData(bodyText, boundary) {
+  const delimiter = `--${boundary}`;
+  const rawParts = bodyText.split(delimiter);
+  if (rawParts.length < 2) return { ok: false, reason: "invalid_multipart", error: "Malformed multipart form payload" };
+  const pairs = [];
+  for (let i = 1; i < rawParts.length; i++) {
+    const part = rawParts[i];
+    if (part.startsWith("--")) break;
+    const trimmedStart = part.startsWith("\r\n") ? part.slice(2) : part.startsWith("\n") ? part.slice(1) : part;
+    let sepIdx = trimmedStart.indexOf("\r\n\r\n");
+    let sepLen = 4;
+    if (sepIdx < 0) {
+      sepIdx = trimmedStart.indexOf("\n\n");
+      sepLen = 2;
+    }
+    if (sepIdx < 0) return { ok: false, reason: "invalid_multipart", error: "Malformed multipart part headers" };
+    const headerBlock = trimmedStart.slice(0, sepIdx);
+    let value = trimmedStart.slice(sepIdx + sepLen);
+    if (value.endsWith("\r\n")) value = value.slice(0, -2);
+    else if (value.endsWith("\n")) value = value.slice(0, -1);
+    const dispLine = headerBlock.split(/\r?\n/).find(line => /^content-disposition\s*:/i.test(line)) || "";
+    if (/;\s*filename\*?\s*=/i.test(dispLine)) {
+      return { ok: false, reason: "upload_blocked", error: "File uploads are blocked in Slice 2" };
+    }
+    const nameMatch = dispLine.match(/;\s*name="((?:\\.|[^"\\])*)"/i);
+    if (!nameMatch) return { ok: false, reason: "invalid_multipart", error: "Multipart form part missing field name" };
+    const fieldName = nameMatch[1].replace(/\\(.)/g, "$1");
+    pairs.push([fieldName, value]);
+  }
+  return { ok: true, pairs };
+}
+
+function parseOutgoingPostPairs(postDataBuffer, contentTypeHeader, expectedCount) {
+  const ct = String(contentTypeHeader || "").trim();
+  const mime = ct.split(";")[0].trim().toLowerCase();
+  const bodyBuf = postDataBuffer && Buffer.isBuffer(postDataBuffer) ? postDataBuffer : null;
+  if (!bodyBuf || bodyBuf.length === 0) {
+    if (expectedCount === 0 && (!mime || mime === "application/x-www-form-urlencoded")) {
+      return { ok: true, pairs: [] };
+    }
+    if (mime === "application/json") {
+      return { ok: false, reason: "submit_payload_mismatch", error: "Outgoing JSON submission payload was empty" };
+    }
+    return { ok: false, reason: "submit_payload_mismatch", error: "Outgoing submission payload was empty or unreadable" };
+  }
+  if (mime === "application/x-www-form-urlencoded") {
+    const params = new URLSearchParams(bodyBuf.toString("utf8"));
+    return { ok: true, pairs: [...params.entries()] };
+  }
+  if (mime === "multipart/form-data") {
+    const boundaryMatch = ct.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    if (!boundaryMatch) {
+      return { ok: false, reason: "submit_payload_mismatch", error: "Multipart form submission missing boundary" };
+    }
+    const boundary = boundaryMatch[1] || boundaryMatch[2];
+    return parseMultipartFormData(bodyBuf.toString("utf8"), boundary);
+  }
+  if (mime === "application/json") {
+    let parsed;
+    try {
+      parsed = JSON.parse(bodyBuf.toString("utf8"));
+    } catch {
+      return { ok: false, reason: "submit_payload_mismatch", error: "Outgoing JSON submission payload could not be parsed" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "submit_payload_mismatch", error: "Outgoing JSON submission payload must be a flat object" };
+    }
+    const pairs = [];
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v !== "string") {
+        return { ok: false, reason: "submit_payload_mismatch", error: "Outgoing JSON submission payload contains non-string fields" };
+      }
+      pairs.push([k, v]);
+    }
+    return { ok: true, pairs };
+  }
+  return { ok: false, reason: "submit_content_type_blocked", error: `Unsupported outgoing submission Content-Type: ${mime || "missing"}` };
+}
+
+function validateOutgoingSubmitRequest(req, approvedActionURL, expectedSubmitPairs) {
+  let reqComparable;
+  try {
+    reqComparable = normalizedComparableURL(req.url());
+  } catch {
+    return { ok: false, reason: "submit_destination_mismatch", error: "Outgoing submission URL was invalid" };
+  }
+  if (!approvedActionURL || reqComparable !== approvedActionURL) {
+    return {
+      ok: false,
+      reason: "submit_destination_mismatch",
+      error: "Outgoing POST destination departed from the approved form action; blocked without submitting",
+    };
+  }
+  const headers = req.headers();
+  const contentType = headers["content-type"] || headers["Content-Type"] || "";
+  const parsed = parseOutgoingPostPairs(req.postDataBuffer(), contentType, expectedSubmitPairs.length);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const actualPairs = normalizeFormPairs(parsed.pairs);
+  if (!formPairsEqual(actualPairs, expectedSubmitPairs)) {
+    return {
+      ok: false,
+      reason: "submit_payload_mismatch",
+      error: "Outgoing POST payload departed from the approved form values; blocked without submitting",
+    };
+  }
+  return { ok: true };
+}
+
 export function computeDomHash({ origin, pathname, title, fields, forms, textDigest }) {
   return createHash("sha256")
     .update(JSON.stringify({
@@ -247,8 +375,11 @@ async function extractPageSnapshot(page) {
       .trim()
       .slice(0, maxText);
 
-    const statusEl = document.querySelector("[data-confirmation], .confirmation, [role='status'], [role='alert']");
-    const statusText = statusEl ? String(statusEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+    const confirmationEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
+    const confirmationText = confirmationEl ? String(confirmationEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+    const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
+    const alertText = alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+    const statusText = confirmationText || alertText;
 
     for (const dt of document.querySelectorAll("dl dt")) {
       const dd = dt.nextElementSibling;
@@ -333,6 +464,8 @@ async function extractPageSnapshot(page) {
       takeoverReason: "",
       text: rawText,
       statusText,
+      confirmationText,
+      alertText,
       fields,
       forms,
       hasPasswordInput,
@@ -374,6 +507,8 @@ async function extractPageSnapshot(page) {
     takeoverReason,
     domHash,
     statusText: takeoverReason ? "" : redactComputerUseText(extracted.statusText || "", 320),
+    confirmationText: takeoverReason ? "" : redactComputerUseText(extracted.confirmationText || "", 320),
+    alertText: takeoverReason ? "" : redactComputerUseText(extracted.alertText || "", 320),
     safeText: takeoverReason ? "" : redactComputerUseText(extracted.text, MAX_TEXT_LEN),
     safeFields: takeoverReason ? [] : sanitizeExtractedFields(extractedFields),
     safeForms: takeoverReason ? [] : sanitizeExtractedForms(extractedForms),
@@ -885,7 +1020,11 @@ export async function submitForm({
   };
   let allowSingleSubmit = false;
   let submitRequestFired = false;
+  let submitBlockedError = "";
+  let approvedActionURL = "";
+  let expectedSubmitPairs = [];
   let submitRedirectBlocked = false;
+  let submitRedirectReason = "";
   let submitHttpStatus = 0;
   let submitResponseDone = false;
   let pendingMainRedirect = "";
@@ -938,6 +1077,14 @@ export async function submitForm({
           await route.abort("blockedbyclient");
           return;
         }
+        const check = validateOutgoingSubmitRequest(req, approvedActionURL, expectedSubmitPairs);
+        if (!check.ok) {
+          recordBlock(check.reason || "submit_mismatch_blocked");
+          submitBlockedError = check.error || "Outgoing POST departed from the approved form action or values";
+          allowSingleSubmit = false;
+          await route.abort("blockedbyclient");
+          return;
+        }
         submitRequestFired = true;
         allowSingleSubmit = false;
       }
@@ -948,6 +1095,13 @@ export async function submitForm({
         let postData = isMutation ? req.postDataBuffer() : undefined;
         let headers = isMutation ? req.headers() : undefined;
         for (let hop = 0; hop < 5; hop++) {
+          if (hop > 0 && currentMethod === "POST") {
+            recordBlock("post_redirect_blocked");
+            submitRedirectBlocked = true;
+            submitRedirectReason = "Blocked redirect that attempted to replay the POST submission; verify target state before retrying.";
+            await route.abort("blockedbyclient");
+            return;
+          }
           const fetchOpts = { url: currentURL, method: currentMethod, maxRedirects: 0 };
           if (currentMethod === "POST" && postData) {
             fetchOpts.data = postData;
@@ -971,7 +1125,10 @@ export async function submitForm({
             const loc = resp.headers()["location"];
             if (!loc) {
               recordBlock("redirect_blocked");
-              if (isMutation) submitRedirectBlocked = true;
+              if (isMutation) {
+                submitRedirectBlocked = true;
+                submitRedirectReason = "Submission response returned a redirect without a Location header. Redirect was blocked; verify target state before retrying.";
+              }
               await route.abort("blockedbyclient");
               return;
             }
@@ -980,13 +1137,27 @@ export async function submitForm({
               nextURL = new URL(loc, currentURL).toString();
             } catch {
               recordBlock("redirect_blocked");
-              if (isMutation) submitRedirectBlocked = true;
+              if (isMutation) {
+                submitRedirectBlocked = true;
+                submitRedirectReason = "Submission response returned an invalid redirect URL. Redirect was blocked; verify target state before retrying.";
+              }
               await route.abort("blockedbyclient");
               return;
             }
             if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
               recordBlock("redirect_blocked");
-              if (isMutation) submitRedirectBlocked = true;
+              if (isMutation) {
+                submitRedirectBlocked = true;
+                submitRedirectReason = "Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.";
+              }
+              await route.abort("blockedbyclient");
+              return;
+            }
+            if (currentMethod === "POST" && status !== 301 && status !== 302 && status !== 303) {
+              recordBlock("post_redirect_blocked");
+              submitRedirectBlocked = true;
+              submitRedirectReason = `Submission response returned HTTP ${status} redirect, which would replay the POST request. Redirect was blocked; verify target state before retrying.`;
+              submitResponseDone = true;
               await route.abort("blockedbyclient");
               return;
             }
@@ -1193,7 +1364,7 @@ export async function submitForm({
         }
       }
 
-      const rawAction = form.getAttribute("action") || "";
+      const rawAction = submitEl.getAttribute("formaction") || form.getAttribute("action") || "";
       let actionURL;
       try {
         actionURL = new URL(rawAction || window.location.href, window.location.href);
@@ -1206,7 +1377,7 @@ export async function submitForm({
       if (actionURL.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
         return { ok: false, error: "Form action targets a different origin than authorized" };
       }
-      const method = (form.getAttribute("method") || "GET").toUpperCase();
+      const method = (submitEl.getAttribute("formmethod") || form.getAttribute("method") || "GET").toUpperCase();
       if (method !== "POST") {
         return { ok: false, error: `Unsupported form method ${method}; Slice 2 supports POST forms only` };
       }
@@ -1332,6 +1503,49 @@ export async function submitForm({
       };
     }
 
+    approvedActionURL = normalizedComparableURL(planCheck.action);
+    const snapshot = await page.evaluate(() => {
+      const submitEl = document.querySelector('[data-continuum-submit-id="continuum-submit-target"]');
+      const form = submitEl?.closest("form");
+      if (!submitEl || !form) return { ok: false, error: "Target form disappeared before submission" };
+      const rawAction = submitEl.getAttribute("formaction") || form.getAttribute("action") || "";
+      const rawMethod = (submitEl.getAttribute("formmethod") || form.getAttribute("method") || "GET").toUpperCase();
+      let action = "";
+      try {
+        action = new URL(rawAction || window.location.href, window.location.href).toString();
+      } catch {
+        return { ok: false, error: "Form action URL became invalid before submission" };
+      }
+      const pairs = [];
+      for (const [k, v] of new FormData(form, submitEl).entries()) {
+        if (typeof v !== "string") {
+          return { ok: false, error: "File uploads are blocked in Slice 2" };
+        }
+        pairs.push([k, v]);
+      }
+      return { ok: true, action, method: rawMethod, pairs };
+    });
+    if (!snapshot.ok || snapshot.method !== "POST" || normalizedComparableURL(snapshot.action) !== approvedActionURL) {
+      return {
+        status: "failed",
+        result: {
+          error: snapshot.error || "Form action or method changed before submission; aborted without submitting",
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+    expectedSubmitPairs = normalizeFormPairs(snapshot.pairs);
+
     await onStage?.("submitting");
     allowSingleSubmit = true;
     const submitLocator = page.locator('[data-continuum-submit-id="continuum-submit-target"]');
@@ -1386,7 +1600,7 @@ export async function submitForm({
       return {
         status: "uncertain",
         result: {
-          error: "Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.",
+          error: submitRedirectReason || "Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.",
           origin: targetOrigin,
           profileId: safeProfileId,
           runtime,
@@ -1407,7 +1621,7 @@ export async function submitForm({
       return {
         status: "failed",
         result: {
-          error: "Clicking submit did not dispatch a POST request to the authorized origin.",
+          error: submitBlockedError || "Clicking submit did not dispatch a POST request to the authorized origin.",
           origin: targetOrigin,
           url: preSnap.safeURL,
           profileId: safeProfileId,
@@ -1529,20 +1743,48 @@ export async function submitForm({
       };
     }
 
-    const confirmationText = postSnap.statusText || (postSnap.safeText.split("\n")[0] || "").slice(0, 240);
+    const preLines = new Set(
+      preSnap.safeText.split("\n").map(line => line.trim()).filter(Boolean),
+    );
+    const addedLines = postSnap.safeText
+      .split("\n")
+      .map(line => line.trim())
+      .filter(line => line && !preLines.has(line));
+    const newConfirmation = Boolean(
+      postSnap.confirmationText && postSnap.confirmationText !== preSnap.confirmationText,
+    );
+    const newAlert = Boolean(
+      postSnap.alertText && postSnap.alertText !== preSnap.alertText,
+    );
+    const effectiveStatus = finalStatus || submitHttpStatus;
+    const httpOK = (submitHttpStatus >= 200 && submitHttpStatus < 400) &&
+      (effectiveStatus >= 200 && effectiveStatus < 400);
+    const domChanged = postSnap.domHash !== wantHash;
+    const sameFormStillPresent = postSnap.safeForms.some(pf =>
+      preSnap.safeForms.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
+    );
+    const confirmationText = newConfirmation
+      ? postSnap.confirmationText
+      : (!newAlert && addedLines.length > 0 ? addedLines[0].slice(0, 240) : "");
+    const hasOutcomeChange = Boolean(
+      newConfirmation ||
+      (!sameFormStillPresent && addedLines.length > 0),
+    );
     const hasReadBackEvidence = Boolean(
-      (submitHttpStatus >= 200 && submitHttpStatus < 400) &&
-      (postSnap.domHash !== wantHash || postSnap.statusText || postSnap.safeText.length > 0),
+      httpOK && domChanged && !newAlert && hasOutcomeChange,
     );
     if (!hasReadBackEvidence) {
+      const uncertainError = newAlert
+        ? `Submission returned a page alert without confirmation (${postSnap.alertText.slice(0, 200)}); verify target state before retrying.`
+        : "Submission request fired, but no post-submit outcome change or confirmation could be verified.";
       return {
         status: "uncertain",
         result: {
-          error: "Submission request fired, but no post-submit read-back evidence could be confirmed.",
+          error: uncertainError,
           origin: postSnap.finalParsed.origin.toLowerCase(),
           url: postSnap.safeURL,
           resultUrl: postSnap.safeURL,
-          httpStatus: finalStatus || submitHttpStatus,
+          httpStatus: effectiveStatus,
           preDomHash: wantHash,
           postDomHash: postSnap.domHash,
           observationRunId,
@@ -1551,6 +1793,7 @@ export async function submitForm({
           runtime,
           submitted: true,
           readBackVerified: false,
+          statusText: (newAlert ? postSnap.alertText : "") || undefined,
           submittedFields: redactedSubmitted,
           blockedRequests,
           blockedReasons: [...blockedReasons],
@@ -1565,7 +1808,7 @@ export async function submitForm({
         url: postSnap.safeURL,
         resultUrl: postSnap.safeURL,
         title: postSnap.safeTitle,
-        httpStatus: finalStatus || submitHttpStatus,
+        httpStatus: effectiveStatus,
         domHash: postSnap.domHash,
         preDomHash: wantHash,
         postDomHash: postSnap.domHash,
@@ -1576,7 +1819,7 @@ export async function submitForm({
         takeoverRequired: false,
         submitted: true,
         readBackVerified: true,
-        statusText: postSnap.statusText || confirmationText,
+        statusText: confirmationText,
         confirmation: confirmationText,
         submittedFields: redactedSubmitted,
         text: postSnap.safeText,
