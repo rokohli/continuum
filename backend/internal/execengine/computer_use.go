@@ -245,7 +245,19 @@ func ScrubSensitiveURLsInText(raw string) string {
 	})
 }
 
-// RedactComputerUseURL masks sensitive query parameter values and fragments on a normalized URL.
+// PreserveSafeURLFragment appends raw's escaped fragment to clean when non-empty and free of credential parameters.
+func PreserveSafeURLFragment(raw, clean string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Fragment == "" {
+		return clean
+	}
+	if HasCredentialBearingURL("http://x/?" + u.Fragment) {
+		return clean
+	}
+	return clean + "#" + u.EscapedFragment()
+}
+
+// RedactComputerUseURL masks sensitive query parameter values and sensitive fragments on a normalized URL.
 func RedactComputerUseURL(raw string) string {
 	_, clean, ok := NormalizeComputerUseDestinationURL(raw)
 	if !ok {
@@ -267,7 +279,8 @@ func RedactComputerUseURL(raw string) string {
 		u.RawQuery = q.Encode()
 	}
 	u.Fragment = ""
-	return core.Truncate(u.String(), 512)
+	out := PreserveSafeURLFragment(raw, u.String())
+	return core.Truncate(out, 512)
 }
 
 // RedactBrowserInspectReceipt returns a bounded, redacted receipt map for browser.inspect outcomes.

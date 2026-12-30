@@ -86,6 +86,7 @@ func (a *app) executeBrowserInspect(ctx context.Context, j job, r runRecord) err
 	if !ok {
 		return fail("Destination URL uses an unsafe scheme, private network, or invalid origin", true)
 	}
+	cleanURL = execengine.PreserveSafeURLFragment(rawURL, cleanURL)
 	parsed, _ := url.Parse(origin)
 	if parsed == nil || !execengine.IsLoopbackHostname(parsed.Hostname()) {
 		return fail("Slice 1 browser inspection supports loopback fixture origins only", true)

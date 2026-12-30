@@ -124,6 +124,7 @@ func (s *Service) homeUseBrowserInspect(ctx context.Context, owner string, in In
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home browser_inspect: invalid or unsafe URL")
 		return nil, nil, "Destination URL uses an unsafe scheme, private network, or invalid origin."
 	}
+	cleanURL = execengine.PreserveSafeURLFragment(rawURL, cleanURL)
 	parsedOrigin, err := url.Parse(origin)
 	if err != nil || !execengine.IsLoopbackHostname(parsedOrigin.Hostname()) {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home browser_inspect: non-loopback origin")
