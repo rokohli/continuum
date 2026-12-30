@@ -373,6 +373,13 @@ func (a *app) reconcileBrowserSubmit(ctx context.Context, j job, r runRecord) er
 				"submitted": false,
 			}})
 		}
+		var retries int
+		_ = a.db.QueryRow(ctx, `SELECT workflow_retries FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&retries)
+		if r.State == "uncertain" || retries > 0 {
+			return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{
+				"error": "Browser submission receipt is unavailable after recovery cleanup. Verify the target page before retrying; do not duplicate-submit.",
+			}})
+		}
 		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
 			"error":     "Browser submission did not start before worker recovery",
 			"submitted": false,

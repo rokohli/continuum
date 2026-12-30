@@ -199,6 +199,11 @@ export function computeDomHash({ origin, pathname, title, fields, forms, textDig
         action: form.action || "",
         method: String(form.method || "GET").toUpperCase(),
         submitSelector: form.submitSelector || "",
+        submitters: (form.submitters || []).map(s => ({
+          selector: s.selector || "",
+          method: String(s.method || "GET").toUpperCase(),
+          action: s.action || "",
+        })),
         inputs: (form.inputs || []).map(inp => ({
           name: inp.name || "",
           type: inp.type || "",
@@ -225,6 +230,13 @@ function sanitizeExtractedForms(extractedForms) {
     method: String(form.method || "GET").toUpperCase().slice(0, 12),
     ...(form.action ? { action: redactComputerUseURL(form.action, 256) } : {}),
     ...(form.submitSelector ? { submitSelector: redactComputerUseText(form.submitSelector, 160) } : {}),
+    ...(Array.isArray(form.submitters) && form.submitters.length > 0 ? {
+      submitters: form.submitters.slice(0, 8).map(s => ({
+        selector: redactComputerUseText(s.selector, 160),
+        method: String(s.method || "GET").toUpperCase().slice(0, 12),
+        ...(s.action ? { action: redactComputerUseURL(s.action, 256) } : {}),
+      })),
+    } : {}),
     inputs: (Array.isArray(form.inputs) ? form.inputs : []).slice(0, MAX_FORM_INPUTS).map(inp => ({
       name: redactComputerUseText(inp.name, 80),
       type: String(inp.type || "text").toLowerCase().slice(0, 32),
@@ -462,23 +474,33 @@ async function extractPageSnapshot(page) {
       return String(el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 80);
     };
 
+    const resolveFormAction = (formEl, submitEl = null) => {
+      const hasSubmitAction = Boolean(submitEl?.hasAttribute("formaction"));
+      const raw = (hasSubmitAction ? submitEl.getAttribute("formaction") : formEl.getAttribute("action")) || "";
+      const prop = hasSubmitAction ? submitEl.formAction : formEl.action;
+      try {
+        return typeof prop === "string" && prop
+          ? prop
+          : (raw ? new URL(raw, document.baseURI).toString() : window.location.href);
+      } catch {
+        return "";
+      }
+    };
     const forms = [];
     const formEls = Array.from(document.querySelectorAll("form")).slice(0, maxForms);
     for (let i = 0; i < formEls.length; i++) {
       const form = formEls[i];
       const selector = buildUniqueSelector(form);
       const method = (form.getAttribute("method") || "GET").toUpperCase();
-      const rawAction = form.getAttribute("action") || "";
-      let action = "";
-      try {
-        action = typeof form.action === "string" && form.action
-          ? form.action
-          : (rawAction ? new URL(rawAction, document.baseURI).toString() : window.location.href);
-      } catch {
-        action = "";
-      }
-      const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+      const action = resolveFormAction(form);
+      const submitEls = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).slice(0, 8);
+      const submitBtn = submitEls[0] || null;
       const submitSelector = submitBtn ? buildUniqueSelector(submitBtn, selector) : "";
+      const submitters = submitEls.map(el => ({
+        selector: buildUniqueSelector(el, selector),
+        method: (el.getAttribute("formmethod") || method).toUpperCase(),
+        action: resolveFormAction(form, el),
+      }));
       const inputs = [];
       for (const el of form.querySelectorAll("input, textarea, select")) {
         if (inputs.length >= maxInputs) break;
@@ -495,7 +517,7 @@ async function extractPageSnapshot(page) {
           : `[name="${cssAttr(name)}"]`;
         inputs.push({ name, type, selector: inpSelector, label: labelFor(el) });
       }
-      forms.push({ selector, method, action, submitSelector, inputs });
+      forms.push({ selector, method, action, submitSelector, submitters, inputs });
     }
 
     return {
@@ -1581,10 +1603,23 @@ export async function submitForm({
     }
 
     approvedActionURL = normalizedComparableURL(planCheck.action);
-    const snapshot = await page.evaluate(() => {
+    const snapshot = await page.evaluate((expectedFields) => {
       const submitEl = document.querySelector('[data-continuum-submit-id="continuum-submit-target"]');
       const form = submitEl?.closest("form");
       if (!submitEl || !form) return { ok: false, error: "Target form disappeared before submission" };
+      const normEOL = (v) => String(v ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      for (const f of expectedFields) {
+        const el = document.querySelector(`[data-continuum-fill-id="${f.marker}"]`);
+        if (!el) return { ok: false, error: `Field "${f.key}" disappeared before submission` };
+        if (f.type === "checkbox" || f.type === "radio") {
+          const wantChecked = ["true", "on", "yes", "1", "checked"].includes(f.value.toLowerCase());
+          if (Boolean(el.checked) !== wantChecked) {
+            return { ok: false, error: `Field "${f.key}" changed from its approved value before submission; aborted without submitting` };
+          }
+        } else if (normEOL(el.value) !== normEOL(f.value)) {
+          return { ok: false, error: `Field "${f.key}" changed from its approved value before submission; aborted without submitting` };
+        }
+      }
       const hasSubmitAction = submitEl.hasAttribute("formaction");
       const rawAction = (hasSubmitAction ? submitEl.getAttribute("formaction") : form.getAttribute("action")) || "";
       const propAction = hasSubmitAction ? submitEl.formAction : form.action;
@@ -1605,7 +1640,7 @@ export async function submitForm({
         pairs.push([k, v]);
       }
       return { ok: true, action, method: rawMethod, pairs };
-    });
+    }, planCheck.fields);
     if (!snapshot.ok || snapshot.method !== "POST" || normalizedComparableURL(snapshot.action) !== approvedActionURL) {
       return {
         status: "failed",

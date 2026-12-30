@@ -839,3 +839,66 @@ func TestBrowserSubmitCancelPreservesReceiptAndUncertainty(t *testing.T) {
 		t.Fatalf("expected emergency-stopped executing submit to preserve uncertain receipt, got %+v", detail6)
 	}
 }
+
+func TestBrowserUncertainReceiptRetainedAndMissingSpoolStaysUncertain(t *testing.T) {
+	a, user, spool, hostID, _ := setupBrowserSlice2(t, true)
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	domHash := strings.Repeat("c", 64)
+	obsID := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, domHash)
+	pRaw, _ := json.Marshal(tools.Action{
+		URL:              "http://127.0.0.1:43210/form",
+		HostID:           hostID,
+		ProfileID:        "continuum-local",
+		Expected:         strconv.Itoa(policy.PolicyVersion),
+		ObservationRunID: obsID,
+		DOMHash:          domHash,
+		TargetSelector:   "form#feedback-form",
+		FormValues:       map[string]string{"name": "Ada"},
+		ActionHash:       strings.Repeat("2", 64),
+	})
+
+	// 1. Aged result.json for an uncertain browser.submit run is retained through the 24h recovery window.
+	var retainedID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'uncertain',now()-interval '5 minutes') RETURNING id`,
+		user.owner, pRaw, digest(pRaw)).Scan(&retainedID); err != nil {
+		t.Fatal(err)
+	}
+	rDir := filepath.Join(spool, retainedID)
+	if err := os.MkdirAll(rDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resPath := filepath.Join(rDir, "result.json")
+	if err := os.WriteFile(resPath, []byte(`{"status":"verified","result":{"readBackVerified":true,"submitted":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twoMinAgo := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(resPath, twoMinAgo, twoMinAgo); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.removeConsumedCodingFiles(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(resPath); err != nil {
+		t.Fatalf("expected uncertain browser.submit result.json to be retained, stat err=%v", err)
+	}
+
+	// 2. Reconciling an uncertain browser.submit run (state=executing, workflow_retries=1) with missing spool stays uncertain.
+	var missingID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at,workflow_retries)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'executing',now()-interval '2 hours',1) RETURNING id`,
+		user.owner, pRaw, digest(pRaw)).Scan(&missingID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, user.owner, missingID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, missingID).Scan(&state); err != nil || state != "uncertain" {
+		t.Fatalf("expected missing-spool reconciliation to remain uncertain, got state=%q err=%v", state, err)
+	}
+}

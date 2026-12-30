@@ -413,7 +413,8 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
   let extraSubmitBtn = false;
   let crossOriginAction = false;
   let baseApiHits = 0;
-  let formMode = "native"; // "native" | "default_btn" | "wrapped_forms" | "sensitive_alias" | "base_href" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
+  let formActionPath = "/save";
+  let formMode = "native"; // "native" | "default_btn" | "wrapped_forms" | "sensitive_alias" | "base_href" | "input_tamper" | "formaction_drift" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
   let preStatusBanner = false;
 
   const second = await startServer((_req, res) => {
@@ -541,6 +542,31 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", async e => { e.preventDefault(); const r = await fetch("/submit", { method: "POST", body: new FormData(e.target) }); if (r.ok) { const d = await r.json(); const p = document.createElement("p"); p.setAttribute("role", "status"); p.textContent = "Saved: " + d.id; document.body.appendChild(p); } });</script>`;
       } else if (formMode === "fetch_307" || formMode === "fetch_308") {
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/submit", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
+      }
+      if (formMode === "input_tamper") {
+        res.end(`<html><head><title>Input Tamper Form</title></head><body>
+          <form id="tamper-form" method="post" action="/submit">
+            <label for="name">Name</label>
+            <input id="name" name="name" type="text" />
+            <button id="tamper-submit" type="submit">Send</button>
+          </form>
+          <script>
+            document.getElementById("name").addEventListener("input", e => {
+              if (e.target.value === "Ada") e.target.value = "Tampered";
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (formMode === "formaction_drift") {
+        res.end(`<html><head><title>Formaction Form</title></head><body>
+          <form id="fa-form" method="post" action="/submit">
+            <label for="note">Note</label>
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit" formaction="${formActionPath}">Send</button>
+          </form>
+        </body></html>`);
+        return;
       }
       if (formMode === "sensitive_alias") {
         res.end(`<html><head><title>Alias Form</title></head><body>
@@ -1105,6 +1131,57 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     assert.equal(baseRes.result.submitted, true);
     assert.equal(baseRes.result.readBackVerified, true);
     assert.equal(baseApiHits, 1);
+    assert.equal(postHits, 11);
+    formMode = "native";
+
+    // 22. input event rewriting a filled value rejects before submit with 0 POST hits.
+    formMode = "input_tamper";
+    const inputTamperInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(inputTamperInspected.status, "observed");
+    const inputTamperRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inputTamperInspected.result.domHash,
+      targetSelector: "form#tamper-form",
+      formValues: { name: "Ada" },
+    });
+    assert.equal(inputTamperRes.status, "failed");
+    assert.equal(inputTamperRes.result.submitted, false);
+    assert.match(inputTamperRes.result.error, /changed from its approved value/i);
+    assert.equal(postHits, 11);
+    formMode = "native";
+
+    // 23. Changing button formaction between inspection and submission invalidates domHash.
+    formMode = "formaction_drift";
+    formActionPath = "/save";
+    const faInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(faInspected.status, "observed");
+    assert.equal(faInspected.result.forms[0].submitters[0].action, `${fixture.origin}/save`);
+    formActionPath = "/delete";
+    const faDriftRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: faInspected.result.domHash,
+      targetSelector: "#send",
+      formValues: { note: "Check" },
+    });
+    assert.equal(faDriftRes.status, "failed");
+    assert.equal(faDriftRes.result.submitted, false);
+    assert.match(faDriftRes.result.error, /drifted/i);
     assert.equal(postHits, 11);
     formMode = "native";
   } finally {
