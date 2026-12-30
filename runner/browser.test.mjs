@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   ensureIsolatedProfileDir,
   inspectPage,
+  parseAuthorizedLoopbackURL,
   verifyIsolatedBrowserRuntime,
 } from "./browser.mjs";
 import { validateComputerUseDispatch } from "./computer-gate.mjs";
@@ -84,6 +85,17 @@ test("validateComputerUseDispatch gates Slice 1 browser.inspect on verified runt
   assert.equal(validateComputerUseDispatch(req, null, { ...runtime, hosts: [{ ...runtime.hosts[0], fingerprint: "b".repeat(64) }] }).runtimeEnabled, false);
   assert.equal(validateComputerUseDispatch({ ...req, action: { ...req.action, destination: "https://public.example.test/x" } }, null, runtime).allowed, false);
   assert.equal(validateComputerUseDispatch({ ...req, action: { ...req.action, actionKind: "write", operation: "submit" } }, null, runtime).allowed, false);
+
+  // Explicit default ports in allowlisted origins must match JS URL.origin semantics.
+  const defaultPortReq = {
+    ...req,
+    action: { ...req.action, destination: "http://127.0.0.1:80/status" },
+    policy: { ...policy, allowedOrigins: ["http://127.0.0.1:80"] },
+  };
+  assert.deepEqual(validateComputerUseDispatch(defaultPortReq, null, runtime), { allowed: true, runtimeEnabled: true, reason: "" });
+  assert.equal(parseAuthorizedLoopbackURL("http://127.0.0.1:80/status", ["http://127.0.0.1:80"]).origin, "http://127.0.0.1");
+  assert.equal(parseAuthorizedLoopbackURL("http://127.0.0.1/status", ["http://127.0.0.1:80"]).origin, "http://127.0.0.1");
+  assert.throws(() => parseAuthorizedLoopbackURL("http://127.0.0.1/status", ["http://127.0.0.1/sub", "*"]));
 });
 
 test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket block, URL integrity, takeover-before-extraction", async (t) => {

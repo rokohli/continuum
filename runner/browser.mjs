@@ -8,6 +8,7 @@ import { constants as fsConstants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  canonicalOrigin,
   hasSensitiveFragment,
   isIsolatedProfileId,
   isLoopbackHostname,
@@ -126,7 +127,7 @@ export async function resolveChromiumExecutable(chromium, explicitPath = process
   throw new Error("Chromium executable is unavailable on this host");
 }
 
-function parseAuthorizedLoopbackURL(rawURL, allowedOrigins) {
+export function parseAuthorizedLoopbackURL(rawURL, allowedOrigins) {
   let parsed;
   try {
     parsed = new URL(String(rawURL ?? "").trim());
@@ -151,7 +152,7 @@ function parseAuthorizedLoopbackURL(rawURL, allowedOrigins) {
     throw new Error("Slice 1 browser inspection supports loopback fixture origins only");
   }
   const origin = parsed.origin.toLowerCase();
-  const allow = Array.isArray(allowedOrigins) ? allowedOrigins.map(o => String(o).trim().toLowerCase()) : [];
+  const allow = Array.isArray(allowedOrigins) ? allowedOrigins.map(canonicalOrigin).filter(Boolean) : [];
   if (!allow.includes(origin)) {
     throw new Error(`Origin ${origin} is outside the approved site allowlist`);
   }
@@ -168,7 +169,7 @@ function isRequestOriginAllowed(rawURL, allowedOrigins) {
   if (parsed.username || parsed.password) return false;
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   if (!isLoopbackHostname(parsed.hostname)) return false;
-  const allow = new Set((allowedOrigins || []).map(o => String(o).trim().toLowerCase()));
+  const allow = new Set((allowedOrigins || []).map(canonicalOrigin).filter(Boolean));
   return allow.has(parsed.origin.toLowerCase());
 }
 

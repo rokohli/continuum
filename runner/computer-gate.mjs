@@ -24,6 +24,21 @@ const SLICE1_INSPECT_TOOL = "browser.inspect";
 
 export const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
 
+export function canonicalOrigin(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.includes("*")) return "";
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return "";
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+  if (parsed.pathname && parsed.pathname !== "/") return "";
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  return parsed.origin.toLowerCase();
+}
+
 export function hasSensitiveFragment(rawHash) {
   const raw = String(rawHash ?? "").replace(/^#/, "");
   if (!raw) return false;
@@ -207,7 +222,7 @@ export function validateComputerUseDispatch(request, policy = null, runtime = nu
     if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
       return { allowed: false, reason: "Browser destination scheme is blocked" };
     }
-    const origins = Array.isArray(gate.allowedOrigins) ? gate.allowedOrigins.map(o => String(o).toLowerCase()) : [];
+    const origins = Array.isArray(gate.allowedOrigins) ? gate.allowedOrigins.map(canonicalOrigin).filter(Boolean) : [];
     if (!origins.includes(parsed.origin.toLowerCase())) {
       return { allowed: false, reason: `Origin ${parsed.origin} is outside the approved site allowlist` };
     }
