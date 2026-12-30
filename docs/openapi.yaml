@@ -804,7 +804,8 @@ paths:
                     - github.comment
                     - coding.run
                     - coding.apply
-                  description: Registered run tools accepted by POST /runs (browser.inspect is invoked read-only from Home when computer-use policy, pairing, and runtime checks pass, and is never accepted as a write/approval bypass here).
+                    - browser.submit
+                  description: Registered run tools accepted by POST /runs (browser.inspect is invoked read-only from Home; browser.submit requires a valid observation-bound proposal seal with matching browser.inspect receipt, allowWrites enabled, and manual owner approval).
                 task: {type: string, format: uuid}
                 connection: {type: string, format: uuid}
                 parentRun: {type: string, format: uuid, description: Observed coding.run UUID when preparing coding.apply, coding.run, or github.comment downstream}
@@ -864,13 +865,25 @@ paths:
     parameters:
       - $ref: "#/components/parameters/RecordId"
     post:
-      summary: Check the original receipt of an uncertain standalone provider action
+      summary: Check the original receipt of an uncertain standalone provider or browser action
       requestBody:
         $ref: "#/components/requestBodies/RunHashDecision"
       responses:
         "200": {description: Read-only receipt check queued}
         "404": {description: Run unavailable}
         "409": {description: Hash, state, original account, grants, or retry limit prevents reconciliation}
+  /runs/{id}/resume:
+    parameters:
+      - $ref: "#/components/parameters/RecordId"
+    post:
+      summary: Resume a paused owner_takeover_required browser run by scheduling a fresh read-only observation
+      requestBody:
+        $ref: "#/components/requestBodies/RunHashDecision"
+      responses:
+        "200": {description: Fresh read-only observation scheduled (never blindly replays a stale submit)}
+        "403": {description: Computer-use policy, emergency stop, host, or origin blocks resumption}
+        "404": {description: Run unavailable}
+        "409": {description: State, hash, expiry, policy version, or runtime prevents resumption}
   /workflows:
     get:
       summary: List recent workflows grouped for Activity and Home

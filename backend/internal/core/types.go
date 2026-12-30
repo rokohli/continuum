@@ -184,6 +184,8 @@ type ComputerUseActionRequest struct {
 	Payload             map[string]string `json:"payload,omitempty"`
 	HostID              string            `json:"hostId"`
 	ProfileID           string            `json:"profileId,omitempty"`
+	ObservationRunID    string            `json:"observationRunId,omitempty"`
+	DOMHash             string            `json:"domHash,omitempty"`
 	UploadPath          string            `json:"uploadPath,omitempty"`
 	DownloadName        string            `json:"downloadName,omitempty"`
 	DownloadBytes       int64             `json:"downloadBytes,omitempty"`

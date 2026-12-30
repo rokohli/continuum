@@ -1,7 +1,8 @@
-// Thin Playwright/Chromium controller for Slice 1 read-only browser.inspect (P1-22).
+// Thin Playwright/Chromium controller for Slice 1 read-only browser.inspect and Slice 2 browser.submit (P1-22).
 // Enforces dedicated isolated Continuum profiles, loopback-only origin allowlists,
-// blocked service workers/mutations/redirects/transfers, takeover gate stops, and
-// bounded redacted receipts.
+// blocked service workers/mutations/redirects/transfers, takeover gate stops,
+// observation-bound domHash + unique-control checks, single-shot submission, and
+// bounded redacted read-back receipts.
 
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
@@ -15,6 +16,7 @@ import {
   redactComputerUseText,
   redactComputerUseURL,
   sanitizeComputerUseEnv,
+  SENSITIVE_FORM_FIELD_RE,
   SENSITIVE_URL_PARAM_RE,
 } from "./computer-gate.mjs";
 
@@ -44,6 +46,339 @@ const MAX_TEXT_LEN = 4000;
 const MAX_FIELD_COUNT = 20;
 const MAX_FIELD_LEN = 160;
 const MAX_TITLE_LEN = 160;
+const MAX_FORM_COUNT = 6;
+const MAX_FORM_INPUTS = 16;
+
+function isDeadlineExpired(deadlineAt) {
+  return Number.isFinite(deadlineAt) && deadlineAt > 0 && Date.now() >= deadlineAt;
+}
+
+function normalizedComparableURL(rawURL) {
+  const parsed = new URL(String(rawURL));
+  const path = parsed.pathname === "" ? "/" : parsed.pathname;
+  return `${parsed.origin.toLowerCase()}${path}${parsed.search}`;
+}
+
+export function computeDomHash({ origin, pathname, title, fields, forms, textDigest }) {
+  return createHash("sha256")
+    .update(JSON.stringify({
+      origin: String(origin || "").toLowerCase(),
+      path: String(pathname || "/"),
+      title: String(title || ""),
+      fields: (fields || []).map(f => f.name),
+      forms: (forms || []).map(form => ({
+        selector: form.selector,
+        action: form.action || "",
+        method: String(form.method || "GET").toUpperCase(),
+        submitSelector: form.submitSelector || "",
+        inputs: (form.inputs || []).map(inp => ({
+          name: inp.name || "",
+          type: inp.type || "",
+          selector: inp.selector || "",
+        })),
+      })),
+      textDigest: String(textDigest || ""),
+    }))
+    .digest("hex");
+}
+
+function sanitizeExtractedFields(extractedFields) {
+  return (Array.isArray(extractedFields) ? extractedFields : []).map(f => ({
+    name: redactComputerUseText(f.name, 80),
+    value: SENSITIVE_FORM_FIELD_RE.test(String(f.name || ""))
+      ? "[REDACTED]"
+      : redactComputerUseText(f.value, MAX_FIELD_LEN),
+  }));
+}
+
+function sanitizeExtractedForms(extractedForms) {
+  return (Array.isArray(extractedForms) ? extractedForms : []).slice(0, MAX_FORM_COUNT).map(form => ({
+    selector: redactComputerUseText(form.selector, 160),
+    method: String(form.method || "GET").toUpperCase().slice(0, 12),
+    ...(form.action ? { action: redactComputerUseURL(form.action, 256) } : {}),
+    ...(form.submitSelector ? { submitSelector: redactComputerUseText(form.submitSelector, 160) } : {}),
+    inputs: (Array.isArray(form.inputs) ? form.inputs : []).slice(0, MAX_FORM_INPUTS).map(inp => ({
+      name: redactComputerUseText(inp.name, 80),
+      type: String(inp.type || "text").toLowerCase().slice(0, 32),
+      selector: redactComputerUseText(inp.selector, 160),
+      ...(inp.label ? { label: redactComputerUseText(inp.label, 80) } : {}),
+    })),
+  }));
+}
+
+async function installContextHardening(context, recordBlock) {
+  // Block WebSockets before any document script can run (init script + routeWebSocket defense-in-depth).
+  await context.addInitScript(() => {
+    const BlockedWebSocket = function () {
+      throw new DOMException("WebSockets are blocked in isolated browser mode", "SecurityError");
+    };
+    BlockedWebSocket.CONNECTING = 0;
+    BlockedWebSocket.OPEN = 1;
+    BlockedWebSocket.CLOSING = 2;
+    BlockedWebSocket.CLOSED = 3;
+    try {
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: BlockedWebSocket,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      globalThis.WebSocket = BlockedWebSocket;
+    }
+  });
+  if (typeof context.routeWebSocket === "function") {
+    await context.routeWebSocket("**/*", ws => {
+      recordBlock("websocket_blocked");
+      ws.close({ code: 1008, reason: "WebSockets blocked" });
+    });
+  }
+  context.on("page", extra => {
+    recordBlock("popup_blocked");
+    void extra.close().catch(() => {});
+  });
+}
+
+async function extractPageSnapshot(page) {
+  const extracted = await page.evaluate(({ maxText, maxFields, maxFieldLen, maxTitle, maxForms, maxInputs }) => {
+    const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+    const captchaFrame = Array.from(document.querySelectorAll("iframe[src], div[class], form[action]")).some(el => {
+      const hay = [
+        el.getAttribute("src") || "",
+        el.getAttribute("class") || "",
+        el.getAttribute("id") || "",
+        el.getAttribute("title") || "",
+      ].join(" ").toLowerCase();
+      return /recaptcha|hcaptcha|turnstile|cf-challenge|captcha/.test(hay);
+    });
+    const mfaInput = Array.from(document.querySelectorAll("input")).some(el => {
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (type === "hidden" || type === "submit" || type === "button") return false;
+      const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+      const hay = [
+        el.getAttribute("name") || "",
+        el.getAttribute("id") || "",
+        el.getAttribute("placeholder") || "",
+        el.getAttribute("aria-label") || "",
+      ].join(" ").toLowerCase();
+      return auto === "one-time-code" || /\b(otp|mfa|2fa|totp|verification.?code|auth.?code|passcode)\b/.test(hay);
+    });
+    const paymentInput = Array.from(document.querySelectorAll("input")).some(el => {
+      const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+      if (/^cc-/.test(auto)) return true;
+      const hay = [
+        el.getAttribute("name") || "",
+        el.getAttribute("id") || "",
+        el.getAttribute("placeholder") || "",
+        el.getAttribute("aria-label") || "",
+      ].join(" ").toLowerCase();
+      return /\b(card.?number|credit.?card|cvv|cvc|expiry|expiration|routing.?number|account.?number)\b/.test(hay);
+    });
+
+    const title = (document.title || "").replace(/\s+/g, " ").trim().slice(0, maxTitle);
+
+    // Evaluate takeover gates and return BEFORE reading body text, structured fields, or form metadata.
+    const takeoverReason = hasPasswordInput
+      ? "login_form"
+      : captchaFrame
+        ? "captcha_gate"
+        : mfaInput
+          ? "mfa_gate"
+          : paymentInput
+            ? "checkout_gate"
+            : "";
+    if (takeoverReason) {
+      return {
+        title,
+        takeoverReason,
+        hasPasswordInput,
+        hasCaptcha: captchaFrame,
+        hasMfaInput: mfaInput,
+        hasPaymentInput: paymentInput,
+      };
+    }
+
+    const secretKeyRE = /(?:password|passwd|secret|token|cookie|otp|mfa|passcode|cvv|cvc|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i;
+    const fields = [];
+    const pushField = (name, value) => {
+      if (fields.length >= maxFields) return;
+      const cleanName = String(name || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      const cleanValue = String(value || "").replace(/\s+/g, " ").trim().slice(0, maxFieldLen);
+      if (!cleanName || !cleanValue) return;
+      fields.push({ name: cleanName, value: cleanValue });
+    };
+
+    const bodyClone = document.body ? document.body.cloneNode(true) : null;
+    if (bodyClone) {
+      for (const el of bodyClone.querySelectorAll("script,style,noscript,template,svg,input[type='password'],input[type='hidden']")) {
+        el.remove();
+      }
+      for (const dt of bodyClone.querySelectorAll("dl dt")) {
+        const dd = dt.nextElementSibling;
+        if (dd && dd.tagName === "DD" && secretKeyRE.test(dt.textContent || "")) {
+          dd.textContent = "[REDACTED]";
+        }
+        dt.appendChild(document.createTextNode(": "));
+        if (dd) dd.appendChild(document.createTextNode("\n"));
+      }
+      for (const row of bodyClone.querySelectorAll("tr")) {
+        const cells = row.querySelectorAll("th,td");
+        if (cells.length === 2) {
+          if (secretKeyRE.test(cells[0].textContent || "")) {
+            cells[1].textContent = "[REDACTED]";
+          }
+          cells[0].appendChild(document.createTextNode(": "));
+        }
+      }
+      for (const el of bodyClone.querySelectorAll("[data-field], [data-key]")) {
+        const k = el.getAttribute("data-field") || el.getAttribute("data-key") || "";
+        if (secretKeyRE.test(k)) {
+          el.textContent = "[REDACTED]";
+        }
+      }
+      for (const block of bodyClone.querySelectorAll("h1,h2,h3,h4,p,li,tr,div")) {
+        block.appendChild(document.createTextNode("\n"));
+      }
+    }
+    const rawText = (bodyClone?.textContent || "")
+      .replace(/\r/g, "")
+      .replace(/[ \t]+/g, " ")
+      .replace(/ *\n */g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, maxText);
+
+    const statusEl = document.querySelector("[data-confirmation], .confirmation, [role='status'], [role='alert']");
+    const statusText = statusEl ? String(statusEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+
+    for (const dt of document.querySelectorAll("dl dt")) {
+      const dd = dt.nextElementSibling;
+      if (dd && dd.tagName === "DD") {
+        pushField(dt.textContent, dd.textContent);
+      }
+    }
+    for (const row of document.querySelectorAll("tr")) {
+      const cells = row.querySelectorAll("th,td");
+      if (cells.length === 2) {
+        pushField(cells[0].textContent, cells[1].textContent);
+      }
+    }
+    for (const el of document.querySelectorAll("[data-field], [data-key]")) {
+      const k = el.getAttribute("data-field") || el.getAttribute("data-key");
+      pushField(k, el.textContent);
+    }
+
+    const cssIdent = (s) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(s) : s.replace(/[^A-Za-z0-9_-]/g, "\\$&"));
+    const labelFor = (el) => {
+      const id = el.getAttribute("id");
+      if (id) {
+        const lbl = document.querySelector(`label[for="${cssIdent(id)}"]`);
+        if (lbl) return String(lbl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      }
+      const parent = el.closest("label");
+      if (parent) return String(parent.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      return String(el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    };
+
+    const forms = [];
+    const formEls = Array.from(document.querySelectorAll("form")).slice(0, maxForms);
+    for (let i = 0; i < formEls.length; i++) {
+      const form = formEls[i];
+      const formId = form.getAttribute("id");
+      const formName = form.getAttribute("name");
+      const selector = formId
+        ? `form#${cssIdent(formId)}`
+        : formName
+          ? `form[name="${formName.replace(/"/g, '\\"')}"]`
+          : `form:nth-of-type(${i + 1})`;
+      const method = (form.getAttribute("method") || "GET").toUpperCase();
+      const rawAction = form.getAttribute("action") || "";
+      let action = "";
+      try {
+        action = rawAction ? new URL(rawAction, window.location.href).toString() : window.location.href;
+      } catch {
+        action = "";
+      }
+      const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+      let submitSelector = "";
+      if (submitBtn) {
+        const bId = submitBtn.getAttribute("id");
+        const bName = submitBtn.getAttribute("name");
+        submitSelector = bId
+          ? `#${cssIdent(bId)}`
+          : bName
+            ? `${selector} [name="${bName.replace(/"/g, '\\"')}"]`
+            : `${selector} ${submitBtn.tagName.toLowerCase()}[type="${submitBtn.getAttribute("type") || "submit"}"]`;
+      }
+      const inputs = [];
+      for (const el of form.querySelectorAll("input, textarea, select")) {
+        if (inputs.length >= maxInputs) break;
+        const tag = el.tagName.toLowerCase();
+        const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+        if (type === "hidden" || type === "submit" || type === "button" || type === "password" || type === "file") {
+          continue;
+        }
+        const name = el.getAttribute("name") || "";
+        const id = el.getAttribute("id") || "";
+        if (!name && !id) continue;
+        const inpSelector = id
+          ? `#${cssIdent(id)}`
+          : `[name="${name.replace(/"/g, '\\"')}"]`;
+        inputs.push({ name, type, selector: inpSelector, label: labelFor(el) });
+      }
+      forms.push({ selector, method, action, submitSelector, inputs });
+    }
+
+    return {
+      title,
+      takeoverReason: "",
+      text: rawText,
+      statusText,
+      fields,
+      forms,
+      hasPasswordInput,
+      hasCaptcha: captchaFrame,
+      hasMfaInput: mfaInput,
+      hasPaymentInput: paymentInput,
+    };
+  }, {
+    maxText: MAX_TEXT_LEN,
+    maxFields: MAX_FIELD_COUNT,
+    maxFieldLen: MAX_FIELD_LEN,
+    maxTitle: MAX_TITLE_LEN,
+    maxForms: MAX_FORM_COUNT,
+    maxInputs: MAX_FORM_INPUTS,
+  });
+
+  const finalURLRaw = page.url();
+  const finalParsed = new URL(finalURLRaw);
+  const safeURL = redactComputerUseURL(finalURLRaw);
+  const safeTitle = redactComputerUseText(extracted.title, MAX_TITLE_LEN);
+  const extractedFields = Array.isArray(extracted.fields) ? extracted.fields : [];
+  const extractedForms = Array.isArray(extracted.forms) ? extracted.forms : [];
+  const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
+  const textDigest = takeoverReason ? "" : createHash("sha256").update(String(extracted.text || "")).digest("hex");
+  const domHash = computeDomHash({
+    origin: finalParsed.origin.toLowerCase(),
+    pathname: finalParsed.pathname,
+    title: safeTitle,
+    fields: takeoverReason ? [] : extractedFields,
+    forms: takeoverReason ? [] : extractedForms,
+    textDigest,
+  });
+
+  return {
+    finalURLRaw,
+    finalParsed,
+    safeURL,
+    safeTitle,
+    takeoverReason,
+    domHash,
+    statusText: takeoverReason ? "" : redactComputerUseText(extracted.statusText || "", 320),
+    safeText: takeoverReason ? "" : redactComputerUseText(extracted.text, MAX_TEXT_LEN),
+    safeFields: takeoverReason ? [] : sanitizeExtractedFields(extractedFields),
+    safeForms: takeoverReason ? [] : sanitizeExtractedForms(extractedForms),
+  };
+}
 
 async function loadPlaywright() {
   const mod = await import("playwright-core");
@@ -249,6 +584,7 @@ export async function inspectPage({
   profileRoot,
   profileId,
   timeoutMs = 15000,
+  deadlineAt = 0,
   executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
   signal,
   onStage,
@@ -257,7 +593,7 @@ export async function inspectPage({
   const { chromium, runtime } = await loadPlaywright();
   const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
   const execPath = await resolveChromiumExecutable(chromium, executablePath);
-  if (signal?.aborted) {
+  if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
     return { status: "cancelled", result: { summary: "Stopped before launching browser." } };
   }
 
@@ -270,8 +606,8 @@ export async function inspectPage({
 
   await onStage?.("launching");
   const exactOriginOnly = [targetOrigin];
-  // Use a fresh ephemeral isolated profile directory per inspection so cookies/localStorage
-  // never persist across owners or across runs in Slice 1's unauthenticated read-only mode.
+  // Use a fresh ephemeral isolated profile directory per run so cookies/localStorage
+  // never persist across owners or across runs in Slice 1/2's unauthenticated loopback mode.
   const runProfileDir = await mkdtemp(join(rootDir, `${safeProfileId}-run-`));
   await chmod(runProfileDir, 0o700).catch(() => {});
   let context;
@@ -283,39 +619,11 @@ export async function inspectPage({
     if (signal) {
       abortListener = () => { void context.close().catch(() => {}); };
       signal.addEventListener("abort", abortListener, { once: true });
-      if (signal.aborted) {
-        return { status: "cancelled", result: { summary: "Browser inspection cancelled during launch." } };
-      }
     }
-    // Block WebSockets before any document script can run (init script + routeWebSocket defense-in-depth).
-    await context.addInitScript(() => {
-      const BlockedWebSocket = function () {
-        throw new DOMException("WebSockets are blocked during read-only inspection", "SecurityError");
-      };
-      BlockedWebSocket.CONNECTING = 0;
-      BlockedWebSocket.OPEN = 1;
-      BlockedWebSocket.CLOSING = 2;
-      BlockedWebSocket.CLOSED = 3;
-      try {
-        Object.defineProperty(globalThis, "WebSocket", {
-          value: BlockedWebSocket,
-          writable: false,
-          configurable: false,
-        });
-      } catch {
-        globalThis.WebSocket = BlockedWebSocket;
-      }
-    });
-    if (typeof context.routeWebSocket === "function") {
-      await context.routeWebSocket("**/*", ws => {
-        recordBlock("websocket_blocked");
-        ws.close({ code: 1008, reason: "WebSockets blocked" });
-      });
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+      return { status: "cancelled", result: { summary: "Browser inspection cancelled during launch." } };
     }
-    context.on("page", extra => {
-      recordBlock("popup_blocked");
-      void extra.close().catch(() => {});
-    });
+    await installContextHardening(context, recordBlock);
     await context.route("**/*", async route => {
       const req = route.request();
       const method = String(req.method() ?? "GET").toUpperCase();
@@ -427,7 +735,7 @@ export async function inspectPage({
         }
       }
     } catch (navErr) {
-      if (signal?.aborted) {
+      if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
         return { status: "cancelled", result: { summary: "Browser inspection cancelled." } };
       }
       if (blockedRequests > 0) {
@@ -445,7 +753,7 @@ export async function inspectPage({
       throw navErr;
     }
 
-    if (signal?.aborted) {
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
       return { status: "cancelled", result: { summary: "Browser inspection cancelled." } };
     }
 
@@ -465,211 +773,49 @@ export async function inspectPage({
     }
 
     const httpStatus = response ? response.status() : 0;
-    const extracted = await page.evaluate(({ maxText, maxFields, maxFieldLen, maxTitle }) => {
-      const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
-      const captchaFrame = Array.from(document.querySelectorAll("iframe[src], div[class], form[action]")).some(el => {
-        const hay = [
-          el.getAttribute("src") || "",
-          el.getAttribute("class") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("title") || "",
-        ].join(" ").toLowerCase();
-        return /recaptcha|hcaptcha|turnstile|cf-challenge|captcha/.test(hay);
-      });
-      const mfaInput = Array.from(document.querySelectorAll("input")).some(el => {
-        const type = (el.getAttribute("type") || "").toLowerCase();
-        if (type === "hidden" || type === "submit" || type === "button") return false;
-        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
-        const hay = [
-          el.getAttribute("name") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("placeholder") || "",
-          el.getAttribute("aria-label") || "",
-        ].join(" ").toLowerCase();
-        return auto === "one-time-code" || /\b(otp|mfa|2fa|totp|verification.?code|auth.?code|passcode)\b/.test(hay);
-      });
-      const paymentInput = Array.from(document.querySelectorAll("input")).some(el => {
-        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
-        if (/^cc-/.test(auto)) return true;
-        const hay = [
-          el.getAttribute("name") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("placeholder") || "",
-          el.getAttribute("aria-label") || "",
-        ].join(" ").toLowerCase();
-        return /\b(card.?number|credit.?card|cvv|cvc|expiry|expiration|routing.?number|account.?number)\b/.test(hay);
-      });
-
-      const title = (document.title || "").replace(/\s+/g, " ").trim().slice(0, maxTitle);
-
-      // Evaluate takeover gates and return BEFORE reading body text or structured fields.
-      const takeoverReason = hasPasswordInput
-        ? "login_form"
-        : captchaFrame
-          ? "captcha_gate"
-          : mfaInput
-            ? "mfa_gate"
-            : paymentInput
-              ? "checkout_gate"
-              : "";
-      if (takeoverReason) {
-        return {
-          title,
-          takeoverReason,
-          hasPasswordInput,
-          hasCaptcha: captchaFrame,
-          hasMfaInput: mfaInput,
-          hasPaymentInput: paymentInput,
-        };
-      }
-
-      const secretKeyRE = /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i;
-      const fields = [];
-      const pushField = (name, value) => {
-        if (fields.length >= maxFields) return;
-        const cleanName = String(name || "").replace(/\s+/g, " ").trim().slice(0, 80);
-        const cleanValue = String(value || "").replace(/\s+/g, " ").trim().slice(0, maxFieldLen);
-        if (!cleanName || !cleanValue) return;
-        fields.push({ name: cleanName, value: cleanValue });
-      };
-
-      const bodyClone = document.body ? document.body.cloneNode(true) : null;
-      if (bodyClone) {
-        for (const el of bodyClone.querySelectorAll("script,style,noscript,template,svg,input[type='password'],input[type='hidden']")) {
-          el.remove();
-        }
-        for (const dt of bodyClone.querySelectorAll("dl dt")) {
-          const dd = dt.nextElementSibling;
-          if (dd && dd.tagName === "DD" && secretKeyRE.test(dt.textContent || "")) {
-            dd.textContent = "[REDACTED]";
-          }
-          dt.appendChild(document.createTextNode(": "));
-          if (dd) dd.appendChild(document.createTextNode("\n"));
-        }
-        for (const row of bodyClone.querySelectorAll("tr")) {
-          const cells = row.querySelectorAll("th,td");
-          if (cells.length === 2) {
-            if (secretKeyRE.test(cells[0].textContent || "")) {
-              cells[1].textContent = "[REDACTED]";
-            }
-            cells[0].appendChild(document.createTextNode(": "));
-          }
-        }
-        for (const el of bodyClone.querySelectorAll("[data-field], [data-key]")) {
-          const k = el.getAttribute("data-field") || el.getAttribute("data-key") || "";
-          if (secretKeyRE.test(k)) {
-            el.textContent = "[REDACTED]";
-          }
-        }
-        for (const block of bodyClone.querySelectorAll("h1,h2,h3,h4,p,li,tr,div")) {
-          block.appendChild(document.createTextNode("\n"));
-        }
-      }
-      const rawText = (bodyClone?.textContent || "")
-        .replace(/\r/g, "")
-        .replace(/[ \t]+/g, " ")
-        .replace(/ *\n */g, "\n")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim()
-        .slice(0, maxText);
-
-      for (const dt of document.querySelectorAll("dl dt")) {
-        const dd = dt.nextElementSibling;
-        if (dd && dd.tagName === "DD") {
-          pushField(dt.textContent, dd.textContent);
-        }
-      }
-      for (const row of document.querySelectorAll("tr")) {
-        const cells = row.querySelectorAll("th,td");
-        if (cells.length === 2) {
-          pushField(cells[0].textContent, cells[1].textContent);
-        }
-      }
-      for (const el of document.querySelectorAll("[data-field], [data-key]")) {
-        const k = el.getAttribute("data-field") || el.getAttribute("data-key");
-        pushField(k, el.textContent);
-      }
-
+    const snap = await extractPageSnapshot(page);
+    if (snap.takeoverReason) {
       return {
-        title,
-        takeoverReason: "",
-        text: rawText,
-        fields,
-        hasPasswordInput,
-        hasCaptcha: captchaFrame,
-        hasMfaInput: mfaInput,
-        hasPaymentInput: paymentInput,
-      };
-    }, {
-      maxText: MAX_TEXT_LEN,
-      maxFields: MAX_FIELD_COUNT,
-      maxFieldLen: MAX_FIELD_LEN,
-      maxTitle: MAX_TITLE_LEN,
-    });
-
-    const safeURL = redactComputerUseURL(finalURLRaw);
-    const safeTitle = redactComputerUseText(extracted.title, MAX_TITLE_LEN);
-    const finalParsed = new URL(finalURLRaw);
-    const extractedFields = Array.isArray(extracted.fields) ? extracted.fields : [];
-    const domHash = createHash("sha256")
-      .update(JSON.stringify({
-        origin: finalParsed.origin.toLowerCase(),
-        path: finalParsed.pathname,
-        title: safeTitle,
-        fields: extractedFields.map(f => f.name),
-      }))
-      .digest("hex");
-
-    const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
-    if (takeoverReason) {
-      return {
-        status: "observed",
+        status: "owner_takeover_required",
         result: {
-          origin: finalParsed.origin.toLowerCase(),
-          url: safeURL,
-          title: safeTitle,
+          origin: snap.finalParsed.origin.toLowerCase(),
+          url: snap.safeURL,
+          title: snap.safeTitle,
           httpStatus,
-          domHash,
+          domHash: snap.domHash,
           profileId: safeProfileId,
           runtime,
           takeoverRequired: true,
-          takeoverReason,
+          takeoverReason: snap.takeoverReason,
           text: "",
           fields: [],
           blockedRequests,
           blockedReasons: [...blockedReasons],
-          summary: `Stopped safely at ${takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+          summary: `Stopped safely at ${snap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
           verification: "Stopped safely before reading sensitive authentication, verification, or checkout content.",
         },
       };
     }
 
-    const safeFields = extractedFields.map(f => ({
-      name: redactComputerUseText(f.name, 80),
-      value: /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i.test(f.name)
-        ? "[REDACTED]"
-        : redactComputerUseText(f.value, MAX_FIELD_LEN),
-    }));
-    const safeText = redactComputerUseText(extracted.text, MAX_TEXT_LEN);
-
     return {
       status: "observed",
       result: {
-        origin: finalParsed.origin.toLowerCase(),
-        url: safeURL,
-        title: safeTitle,
+        origin: snap.finalParsed.origin.toLowerCase(),
+        url: snap.safeURL,
+        title: snap.safeTitle,
         httpStatus,
-        domHash,
+        domHash: snap.domHash,
         profileId: safeProfileId,
         runtime,
         takeoverRequired: false,
-        text: safeText,
-        fields: safeFields,
+        text: snap.safeText,
+        fields: snap.safeFields,
+        forms: snap.safeForms,
         blockedRequests,
         blockedReasons: [...blockedReasons],
-        summary: safeTitle
-          ? `Inspected ${safeTitle} (${finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
-          : `Inspected ${finalParsed.origin.toLowerCase()} in isolated read-only mode.`,
+        summary: snap.safeTitle
+          ? `Inspected ${snap.safeTitle} (${snap.finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
+          : `Inspected ${snap.finalParsed.origin.toLowerCase()} in isolated read-only mode.`,
         verification: "Read-only page inspection completed in isolated Continuum browser profile.",
       },
     };
@@ -680,6 +826,776 @@ export async function inspectPage({
     if (context) {
       await context.close().catch(() => {});
     }
-    await rm(runProfileDir, { recursive: true, force: true }).catch(() => {});
+    await rm(runProfileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+  }
+}
+
+export async function submitForm({
+  url,
+  allowedOrigins,
+  profileRoot,
+  profileId,
+  observationRunId = "",
+  expectedDomHash,
+  targetSelector,
+  formValues = {},
+  timeoutMs = 20000,
+  deadlineAt = 0,
+  executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
+  signal,
+  onStage,
+}) {
+  const { parsed: targetURL, origin: targetOrigin } = parseAuthorizedLoopbackURL(url, allowedOrigins);
+  const wantHash = String(expectedDomHash ?? "").trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(wantHash)) {
+    throw new Error("A valid 64-character expectedDomHash is required for browser.submit");
+  }
+  const selector = String(targetSelector ?? "").trim();
+  if (!selector || selector.length > 240) {
+    throw new Error("A target form or submit control selector is required for browser.submit");
+  }
+  if (!formValues || typeof formValues !== "object" || Array.isArray(formValues)) {
+    throw new Error("formValues must be a key/value object");
+  }
+  const fieldEntries = Object.entries(formValues);
+  if (fieldEntries.length > 20) {
+    throw new Error("At most 20 form fields may be submitted");
+  }
+  for (const [k, v] of fieldEntries) {
+    if (!String(k).trim() || String(k).length > 120 || typeof v !== "string" || v.length > 2000) {
+      throw new Error("Invalid form field name or value");
+    }
+    if (SENSITIVE_FORM_FIELD_RE.test(k)) {
+      throw new Error("Sensitive credential or payment fields cannot be submitted automatically");
+    }
+  }
+
+  const { chromium, runtime } = await loadPlaywright();
+  const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
+  const execPath = await resolveChromiumExecutable(chromium, executablePath);
+  if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+    return { status: "cancelled", result: { submitted: false, summary: "Stopped before launching browser." } };
+  }
+
+  let blockedRequests = 0;
+  const blockedReasons = new Set();
+  const recordBlock = reason => {
+    blockedRequests++;
+    if (blockedReasons.size < 6) blockedReasons.add(reason);
+  };
+  let allowSingleSubmit = false;
+  let submitRequestFired = false;
+  let submitRedirectBlocked = false;
+  let submitHttpStatus = 0;
+  let submitResponseDone = false;
+  let pendingMainRedirect = "";
+  let mainPage = null;
+
+  await onStage?.("launching");
+  const exactOriginOnly = [targetOrigin];
+  const runProfileDir = await mkdtemp(join(rootDir, `${safeProfileId}-submit-`));
+  await chmod(runProfileDir, 0o700).catch(() => {});
+  let context;
+  let abortListener;
+  const redactedSubmitted = Object.fromEntries(
+    fieldEntries.map(([k, v]) => [redactComputerUseText(k, 120), SENSITIVE_FORM_FIELD_RE.test(k) ? "[REDACTED]" : redactComputerUseText(v, 400)]),
+  );
+
+  try {
+    context = await chromium.launchPersistentContext(runProfileDir, launchOptions(execPath));
+    if (signal) {
+      abortListener = () => { void context.close().catch(() => {}); };
+      signal.addEventListener("abort", abortListener, { once: true });
+    }
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+      return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled during launch." } };
+    }
+    await installContextHardening(context, recordBlock);
+    await context.route("**/*", async route => {
+      const req = route.request();
+      const method = String(req.method() ?? "GET").toUpperCase();
+      const reqURL = req.url();
+      if (reqURL === "about:blank") {
+        await route.continue();
+        return;
+      }
+      if (!isRequestOriginAllowed(reqURL, exactOriginOnly)) {
+        recordBlock("cross_origin_blocked");
+        await route.abort("blockedbyclient");
+        return;
+      }
+      try {
+        parseAuthorizedLoopbackURL(reqURL, exactOriginOnly);
+      } catch {
+        recordBlock("credential_url_blocked");
+        await route.abort("blockedbyclient");
+        return;
+      }
+      const isMutation = method !== "GET" && method !== "HEAD";
+      if (isMutation) {
+        if (method !== "POST" || !allowSingleSubmit || submitRequestFired) {
+          recordBlock("mutation_blocked");
+          await route.abort("blockedbyclient");
+          return;
+        }
+        submitRequestFired = true;
+        allowSingleSubmit = false;
+      }
+      const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && mainPage && req.frame() === mainPage.mainFrame();
+      try {
+        let currentURL = reqURL;
+        let currentMethod = method;
+        let postData = isMutation ? req.postDataBuffer() : undefined;
+        let headers = isMutation ? req.headers() : undefined;
+        for (let hop = 0; hop < 5; hop++) {
+          const fetchOpts = { url: currentURL, method: currentMethod, maxRedirects: 0 };
+          if (currentMethod === "POST" && postData) {
+            fetchOpts.data = postData;
+            if (headers) {
+              const safeHeaders = {};
+              for (const [hk, hv] of Object.entries(headers)) {
+                const lower = hk.toLowerCase();
+                if (lower === "content-type" || lower === "accept") {
+                  safeHeaders[hk] = hv;
+                }
+              }
+              fetchOpts.headers = safeHeaders;
+            }
+          }
+          const resp = await route.fetch(fetchOpts);
+          const status = resp.status();
+          if (isMutation && hop === 0) {
+            submitHttpStatus = status;
+          }
+          if (status >= 300 && status < 400) {
+            const loc = resp.headers()["location"];
+            if (!loc) {
+              recordBlock("redirect_blocked");
+              if (isMutation) submitRedirectBlocked = true;
+              await route.abort("blockedbyclient");
+              return;
+            }
+            let nextURL;
+            try {
+              nextURL = new URL(loc, currentURL).toString();
+            } catch {
+              recordBlock("redirect_blocked");
+              if (isMutation) submitRedirectBlocked = true;
+              await route.abort("blockedbyclient");
+              return;
+            }
+            if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+              recordBlock("redirect_blocked");
+              if (isMutation) submitRedirectBlocked = true;
+              await route.abort("blockedbyclient");
+              return;
+            }
+            if (isMainNav) {
+              pendingMainRedirect = nextURL;
+              if (isMutation) submitResponseDone = true;
+              await route.abort("aborted");
+              return;
+            }
+            currentURL = nextURL;
+            if (currentMethod === "POST" && (status === 301 || status === 302 || status === 303)) {
+              currentMethod = "GET";
+              postData = undefined;
+              headers = undefined;
+            }
+            continue;
+          }
+          if (isMutation) submitResponseDone = true;
+          await route.fulfill({ response: resp });
+          return;
+        }
+        recordBlock("redirect_blocked");
+        if (isMutation) submitRedirectBlocked = true;
+        await route.abort("blockedbyclient");
+      } catch {
+        await route.abort("failed");
+      }
+    });
+
+    const page = context.pages()[0] ?? await context.newPage();
+    mainPage = page;
+    page.on("download", download => {
+      recordBlock("download_blocked");
+      void download.cancel().catch(() => {});
+    });
+    const clampedTimeout = Math.max(1000, Math.min(timeoutMs, 25000));
+    page.setDefaultTimeout(clampedTimeout);
+
+    const navigateLoop = async (startURL) => {
+      let resp;
+      let navURL = startURL;
+      const visited = new Set([navURL]);
+      for (let hop = 0; hop <= 5; hop++) {
+        pendingMainRedirect = "";
+        try {
+          resp = await page.goto(navURL, { waitUntil: "domcontentloaded", timeout: clampedTimeout });
+          return resp;
+        } catch (navErr) {
+          if (pendingMainRedirect) {
+            const nextURL = pendingMainRedirect;
+            pendingMainRedirect = "";
+            if (hop >= 5 || visited.has(nextURL) || !isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+              recordBlock("redirect_blocked");
+              return null;
+            }
+            visited.add(nextURL);
+            navURL = nextURL;
+            continue;
+          }
+          throw navErr;
+        }
+      }
+      return resp;
+    };
+
+    await onStage?.("verifying_prestate");
+    let preResp;
+    try {
+      preResp = await navigateLoop(targetURL.toString());
+    } catch (navErr) {
+      if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+        return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled before load." } };
+      }
+      throw navErr;
+    }
+    if (!preResp) {
+      return {
+        status: "failed",
+        result: {
+          error: "Pre-submit navigation redirect left the authorized loopback origin",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+      return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled before verification." } };
+    }
+
+    const preURL = page.url();
+    if (!isRequestOriginAllowed(preURL, exactOriginOnly) ||
+        normalizedComparableURL(preURL) !== normalizedComparableURL(targetURL.toString())) {
+      return {
+        status: "failed",
+        result: {
+          error: "Live page URL no longer matches the approved destination; refusing to submit",
+          origin: targetOrigin,
+          url: redactComputerUseURL(preURL),
+          profileId: safeProfileId,
+          observationRunId,
+          preDomHash: wantHash,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    const preSnap = await extractPageSnapshot(page);
+    if (preSnap.takeoverReason) {
+      return {
+        status: "owner_takeover_required",
+        result: {
+          origin: preSnap.finalParsed.origin.toLowerCase(),
+          url: preSnap.safeURL,
+          title: preSnap.safeTitle,
+          httpStatus: preResp.status(),
+          domHash: preSnap.domHash,
+          preDomHash: wantHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          takeoverRequired: true,
+          takeoverReason: preSnap.takeoverReason,
+          submitted: false,
+          readBackVerified: false,
+          text: "",
+          fields: [],
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+          summary: `Stopped safely before submission at ${preSnap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+          verification: "No form fields were filled or submitted.",
+        },
+      };
+    }
+
+    if (preSnap.domHash !== wantHash) {
+      return {
+        status: "failed",
+        result: {
+          error: "Page DOM drifted since inspection; refusing to submit stale form",
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          domHash: preSnap.domHash,
+          targetSelector: selector,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    // Check target control/form uniqueness, visibility, enabled state, origin safety, and field bindings.
+    const planCheck = await page.evaluate(({ targetSel, entries, expectedOrigin }) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const isEnabled = (el) => !el.disabled && !el.closest("fieldset[disabled]") && el.getAttribute("aria-disabled") !== "true";
+
+      let matches;
+      try {
+        matches = Array.from(document.querySelectorAll(targetSel));
+      } catch {
+        return { ok: false, error: "Invalid target selector syntax" };
+      }
+      if (matches.length !== 1) {
+        return { ok: false, error: `Target control matched ${matches.length} elements (expected exactly 1)` };
+      }
+      const matched = matches[0];
+      if (!isVisible(matched) || !isEnabled(matched)) {
+        return { ok: false, error: "Target form or submit control is hidden or disabled" };
+      }
+
+      let form = null;
+      let submitEl = null;
+      if (matched.tagName === "FORM") {
+        form = matched;
+        const submitCandidates = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])'))
+          .filter(el => isVisible(el) && isEnabled(el));
+        if (submitCandidates.length !== 1) {
+          return { ok: false, error: `Target form has ${submitCandidates.length} visible enabled submit controls (expected exactly 1)` };
+        }
+        submitEl = submitCandidates[0];
+      } else {
+        submitEl = matched;
+        form = matched.closest("form");
+        if (!form) {
+          return { ok: false, error: "Target submit control is not inside a form element" };
+        }
+      }
+
+      const rawAction = form.getAttribute("action") || "";
+      let actionURL;
+      try {
+        actionURL = new URL(rawAction || window.location.href, window.location.href);
+      } catch {
+        return { ok: false, error: "Form action URL is invalid" };
+      }
+      if (actionURL.username || actionURL.password || (actionURL.protocol !== "http:" && actionURL.protocol !== "https:")) {
+        return { ok: false, error: "Form action uses an unsafe scheme or embedded credentials" };
+      }
+      if (actionURL.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
+        return { ok: false, error: "Form action targets a different origin than authorized" };
+      }
+      const method = (form.getAttribute("method") || "GET").toUpperCase();
+      if (method !== "POST") {
+        return { ok: false, error: `Unsupported form method ${method}; Slice 2 supports POST forms only` };
+      }
+
+      if (form.querySelector('input[type="file"]')) {
+        return { ok: false, error: "File upload inputs are blocked in Slice 2" };
+      }
+      if (form.querySelector('input[type="password"]')) {
+        return { ok: false, takeover: "login_form", error: "Form contains a password field" };
+      }
+
+      const resolvedFields = [];
+      for (const [key, value] of entries) {
+        let candidates = [];
+        if (key.startsWith("#")) {
+          try {
+            candidates = Array.from(form.querySelectorAll(key));
+          } catch {
+            return { ok: false, error: `Invalid field selector ${key}` };
+          }
+        } else {
+          const esc = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+          candidates = Array.from(form.querySelectorAll(`[name="${esc}"]`));
+        }
+        if (candidates.length !== 1) {
+          return { ok: false, error: `Field "${key}" matched ${candidates.length} controls (expected exactly 1)` };
+        }
+        const el = candidates[0];
+        const tag = el.tagName.toLowerCase();
+        const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+        if (!isVisible(el) || !isEnabled(el) || el.readOnly) {
+          return { ok: false, error: `Field "${key}" is hidden, disabled, or read-only` };
+        }
+        if (type === "password" || type === "hidden" || type === "file" || type === "submit" || type === "button") {
+          return { ok: false, error: `Field "${key}" has unsupported or sensitive input type "${type}"` };
+        }
+        const marker = `continuum-field-${resolvedFields.length}`;
+        el.setAttribute("data-continuum-fill-id", marker);
+        resolvedFields.push({ key, value, type, tag, marker });
+      }
+      submitEl.setAttribute("data-continuum-submit-id", "continuum-submit-target");
+      return { ok: true, method, action: actionURL.toString(), fields: resolvedFields };
+    }, { targetSel: selector, entries: fieldEntries, expectedOrigin: targetOrigin });
+
+    if (!planCheck.ok) {
+      if (planCheck.takeover) {
+        return {
+          status: "owner_takeover_required",
+          result: {
+            origin: targetOrigin,
+            url: preSnap.safeURL,
+            title: preSnap.safeTitle,
+            domHash: preSnap.domHash,
+            preDomHash: wantHash,
+            observationRunId,
+            targetSelector: selector,
+            profileId: safeProfileId,
+            runtime,
+            takeoverRequired: true,
+            takeoverReason: planCheck.takeover,
+            submitted: false,
+            readBackVerified: false,
+            text: "",
+            fields: [],
+            blockedRequests,
+            blockedReasons: [...blockedReasons],
+          },
+        };
+      }
+      return {
+        status: "failed",
+        result: {
+          error: planCheck.error || "Target form or controls failed validation",
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    await onStage?.("filling");
+    for (const f of planCheck.fields) {
+      if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+        return { status: "cancelled", result: { submitted: false, summary: "Cancelled before filling form." } };
+      }
+      const loc = page.locator(`[data-continuum-fill-id="${f.marker}"]`);
+      if (f.tag === "select") {
+        await loc.selectOption(f.value);
+      } else if (f.type === "checkbox" || f.type === "radio") {
+        const wantChecked = ["true", "on", "yes", "1", "checked"].includes(f.value.toLowerCase());
+        await loc.setChecked(wantChecked);
+      } else {
+        await loc.fill(f.value);
+      }
+    }
+
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+      return { status: "cancelled", result: { submitted: false, summary: "Cancelled before clicking submit." } };
+    }
+
+    // Re-check origin and takeover gate right before allowing the single submission POST.
+    const justBeforeURL = page.url();
+    if (!isRequestOriginAllowed(justBeforeURL, exactOriginOnly)) {
+      return {
+        status: "failed",
+        result: {
+          error: "Page origin changed before submit click; aborted without submitting",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    await onStage?.("submitting");
+    allowSingleSubmit = true;
+    const submitLocator = page.locator('[data-continuum-submit-id="continuum-submit-target"]');
+    let navResp = null;
+    try {
+      const waitNav = page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: Math.min(clampedTimeout, 10000) })
+        .catch(() => null);
+      await submitLocator.click({ timeout: Math.min(clampedTimeout, 5000) });
+      navResp = await waitNav;
+      if (pendingMainRedirect) {
+        const nextURL = pendingMainRedirect;
+        pendingMainRedirect = "";
+        if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+          recordBlock("redirect_blocked");
+          submitRedirectBlocked = true;
+        } else {
+          navResp = await navigateLoop(nextURL);
+        }
+      }
+      // Wait briefly for XHR/fetch DOM update if submit didn't perform a full document navigation.
+      if (!navResp && submitRequestFired && !submitResponseDone) {
+        await page.waitForTimeout(300).catch(() => {});
+      }
+    } catch (submitErr) {
+      if (submitRequestFired) {
+        return {
+          status: "uncertain",
+          result: {
+            error: "Submission request was dispatched, but waiting for the response failed or was interrupted. Verify the target page before retrying.",
+            origin: targetOrigin,
+            profileId: safeProfileId,
+            runtime,
+            observationRunId,
+            preDomHash: wantHash,
+            targetSelector: selector,
+            submitted: true,
+            readBackVerified: false,
+            httpStatus: submitHttpStatus || undefined,
+            submittedFields: redactedSubmitted,
+            blockedRequests,
+            blockedReasons: [...blockedReasons],
+          },
+        };
+      }
+      if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+        return { status: "cancelled", result: { submitted: false, summary: "Cancelled before submission request left the browser." } };
+      }
+      throw submitErr;
+    }
+
+    if (submitRedirectBlocked) {
+      return {
+        status: "uncertain",
+        result: {
+          error: "Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: true,
+          readBackVerified: false,
+          httpStatus: submitHttpStatus || undefined,
+          submittedFields: redactedSubmitted,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    if (!submitRequestFired) {
+      return {
+        status: "failed",
+        result: {
+          error: "Clicking submit did not dispatch a POST request to the authorized origin.",
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+      return {
+        status: "uncertain",
+        result: {
+          error: "Submission was sent, then cancelled or timed out before read-back verification completed. Verify the target page before retrying.",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: true,
+          readBackVerified: false,
+          httpStatus: submitHttpStatus || undefined,
+          submittedFields: redactedSubmitted,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    await onStage?.("verifying");
+    const postURL = page.url();
+    if (!isRequestOriginAllowed(postURL, exactOriginOnly)) {
+      recordBlock("redirect_blocked");
+      return {
+        status: "uncertain",
+        result: {
+          error: "Post-submit page left the authorized loopback origin; verify target state before retrying.",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: true,
+          readBackVerified: false,
+          httpStatus: submitHttpStatus || undefined,
+          submittedFields: redactedSubmitted,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    const postSnap = await extractPageSnapshot(page);
+    const finalStatus = navResp ? navResp.status() : submitHttpStatus;
+    if (postSnap.takeoverReason) {
+      return {
+        status: "owner_takeover_required",
+        result: {
+          origin: postSnap.finalParsed.origin.toLowerCase(),
+          url: postSnap.safeURL,
+          resultUrl: postSnap.safeURL,
+          title: postSnap.safeTitle,
+          httpStatus: finalStatus || submitHttpStatus || 0,
+          domHash: postSnap.domHash,
+          preDomHash: wantHash,
+          postDomHash: postSnap.domHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          takeoverRequired: true,
+          takeoverReason: postSnap.takeoverReason,
+          submitted: true,
+          readBackVerified: false,
+          text: "",
+          fields: [],
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+          summary: `Submission triggered a ${postSnap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+          verification: "Stopped safely before reading sensitive post-submit gate content.",
+        },
+      };
+    }
+
+    if (submitHttpStatus >= 400 || finalStatus >= 400) {
+      return {
+        status: "failed",
+        result: {
+          error: `Submission returned HTTP ${finalStatus || submitHttpStatus}`,
+          origin: postSnap.finalParsed.origin.toLowerCase(),
+          url: postSnap.safeURL,
+          resultUrl: postSnap.safeURL,
+          title: postSnap.safeTitle,
+          httpStatus: finalStatus || submitHttpStatus,
+          domHash: postSnap.domHash,
+          preDomHash: wantHash,
+          postDomHash: postSnap.domHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          submitted: true,
+          readBackVerified: false,
+          statusText: postSnap.statusText || undefined,
+          submittedFields: redactedSubmitted,
+          text: postSnap.safeText,
+          fields: postSnap.safeFields,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    const confirmationText = postSnap.statusText || (postSnap.safeText.split("\n")[0] || "").slice(0, 240);
+    const hasReadBackEvidence = Boolean(
+      (submitHttpStatus >= 200 && submitHttpStatus < 400) &&
+      (postSnap.domHash !== wantHash || postSnap.statusText || postSnap.safeText.length > 0),
+    );
+    if (!hasReadBackEvidence) {
+      return {
+        status: "uncertain",
+        result: {
+          error: "Submission request fired, but no post-submit read-back evidence could be confirmed.",
+          origin: postSnap.finalParsed.origin.toLowerCase(),
+          url: postSnap.safeURL,
+          resultUrl: postSnap.safeURL,
+          httpStatus: finalStatus || submitHttpStatus,
+          preDomHash: wantHash,
+          postDomHash: postSnap.domHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          submitted: true,
+          readBackVerified: false,
+          submittedFields: redactedSubmitted,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
+
+    return {
+      status: "verified",
+      result: {
+        origin: postSnap.finalParsed.origin.toLowerCase(),
+        url: postSnap.safeURL,
+        resultUrl: postSnap.safeURL,
+        title: postSnap.safeTitle,
+        httpStatus: finalStatus || submitHttpStatus,
+        domHash: postSnap.domHash,
+        preDomHash: wantHash,
+        postDomHash: postSnap.domHash,
+        observationRunId,
+        targetSelector: selector,
+        profileId: safeProfileId,
+        runtime,
+        takeoverRequired: false,
+        submitted: true,
+        readBackVerified: true,
+        statusText: postSnap.statusText || confirmationText,
+        confirmation: confirmationText,
+        submittedFields: redactedSubmitted,
+        text: postSnap.safeText,
+        fields: postSnap.safeFields,
+        blockedRequests,
+        blockedReasons: [...blockedReasons],
+        summary: confirmationText
+          ? `Submitted form on ${postSnap.finalParsed.origin.toLowerCase()} and verified: ${confirmationText}`
+          : `Submitted form on ${postSnap.finalParsed.origin.toLowerCase()} and verified updated page state.`,
+        verification: "Post-submit page state was read back and verified in the isolated Continuum browser profile.",
+      },
+    };
+  } finally {
+    if (abortListener && signal) {
+      signal.removeEventListener("abort", abortListener);
+    }
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    await rm(runProfileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   }
 }

@@ -40,8 +40,58 @@ func (s *Service) PlanRunHTTP(w http.ResponseWriter, r *http.Request, owner stri
 // PlanRun previews or prepares a single run proposal, sealing provider/repository/artifact snapshots and checking auto-approval policy.
 func (s *Service) PlanRun(ctx context.Context, owner string, req tools.RunInput) (tools.PlanRunResult, *core.ServiceError) {
 	if core.IsComputerUseTool(req.Tool) {
-		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked un-gated computer-use run proposal: "+s.deps.RedactComputerUseText(req.Tool))
-		return tools.PlanRunResult{}, core.SvcFail(403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+		if req.Tool != "browser.submit" || s.deps.ValidateBrowserSubmitProp == nil {
+			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked un-gated computer-use run proposal: "+s.deps.RedactComputerUseText(req.Tool))
+			return tools.PlanRunResult{}, core.SvcFail(403, "Browser and desktop automation tools are disabled by the computer-use security gate")
+		}
+		if req.Preview || req.Task != "" || req.Connection != "" || req.ParentRun != "" {
+			return tools.PlanRunResult{}, core.SvcFail(400, "Browser submission must be a standalone sealed proposal")
+		}
+		p := req.Payload
+		if status, reason := s.deps.ValidateBrowserSubmitProp(ctx, owner, &p); status != 200 {
+			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked browser.submit proposal: "+s.deps.RedactComputerUseText(reason))
+			return tools.PlanRunResult{}, core.SvcFail(status, reason)
+		}
+		canonical, _ := json.Marshal(p)
+		hash := core.Digest(canonical)
+		tx, err := s.deps.DB.Begin(ctx)
+		if err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		defer tx.Rollback(ctx)
+		if err = core.LockOwner(ctx, tx, owner); err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		approvalPolicy, err := core.CurrentApprovalPolicy(ctx, tx, owner)
+		if err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		var runID string
+		if err = tx.QueryRow(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state,execute_until)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'approval',now()+interval '10 minutes') RETURNING id`, owner, canonical, hash).Scan(&runID); err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		if err = core.RecordRunEvent(ctx, tx, owner, runID, "approval", map[string]string{
+			"description":      tools.Registry["browser.submit"].Description,
+			"observationRunId": p.ObservationRunID,
+			"domHash":          p.DOMHash,
+			"targetSelector":   p.TargetSelector,
+			"profileId":        p.ProfileID,
+		}); err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return tools.PlanRunResult{}, core.SvcInternal(err)
+		}
+		return tools.PlanRunResult{
+			Prepared: core.PreparedRecordResult{
+				ID:             runID,
+				Hash:           hash,
+				State:          "approval",
+				AutoApproved:   false,
+				ApprovalPolicy: approvalPolicy,
+			},
+		}, nil
 	}
 	if tools.FileActionKind(req.Tool) || req.Payload.File != nil {
 		return tools.PlanRunResult{}, core.SvcFail(400, "Propose file actions in Personal Actions")
@@ -592,7 +642,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
  FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
  CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
  WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool IN('coding.run','coding.apply') AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
- WHEN r.state='uncertain' THEN 'attention'
+ WHEN r.state IN('uncertain','owner_takeover_required') THEN 'attention'
  ELSE 'history' END AS activity_group,
  CASE WHEN r.tool IN('coding.run','coding.apply') AND (r.state IN('queued','executing')
  OR (r.state='cancelled' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb))
@@ -603,7 +653,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
  WHERE r.owner=$1 AND r.workflow IS NULL
- ORDER BY (r.state IN('queued','executing','uncertain') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner)
+ ORDER BY (r.state IN('queued','executing','uncertain','owner_takeover_required') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner)
 }
 
 // RunDetailHTTP serves GET /api/runs/{id}.
@@ -629,11 +679,12 @@ func (s *Service) GetRun(ctx context.Context, owner, id string) (tools.RunDetail
 	err := s.deps.DB.QueryRow(ctx, `SELECT (to_jsonb(r)-'owner'-'reviewed_account')||jsonb_build_object('provider',c.provider,
  'account',coalesce(nullif(r.reviewed_account,''),c.account),'events',coalesce(
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]')),
- coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.approved_at IS NOT NULL AND r.workflow_retries<2
+ coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.workflow_retries<2
  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE (j.owner,j.target)=(r.owner,r.id) AND j.kind='run' AND j.active)
  AND (
-   (r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
-   OR (r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
+   (r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
+   OR (r.approved_at IS NOT NULL AND r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
+   OR (r.connection IS NULL AND r.tool IN('browser.inspect','browser.submit'))
  ),false),
  coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.state,r.payload
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, owner, id).
@@ -647,6 +698,8 @@ func (s *Service) GetRun(ctx context.Context, owner, id string) (tools.RunDetail
 	var eligible bool
 	if tool == "coding.run" || tool == "coding.apply" {
 		eligible = c.Provider == "" && s.deps.CodingRecoveryAllowed(owner, payload)
+	} else if tool == "browser.inspect" || tool == "browser.submit" {
+		eligible = c.Provider == "" && s.deps.BrowserSpoolConfigured != nil && s.deps.BrowserSpoolConfigured()
 	} else {
 		eligible = ProviderRunAllowed(tool, c, payload)
 		if c.Provider == "github" {
@@ -698,7 +751,7 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 	stage := ""
 	switch decision {
 	case "approve":
-		if core.IsComputerUseTool(tool) {
+		if core.IsComputerUseTool(tool) && tool != "browser.submit" {
 			_ = tx.Rollback(ctx)
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked computer-use run approval: "+s.deps.RedactComputerUseText(tool))
 			core.Fail(w, 403, "Browser and desktop automation tools are disabled by the computer-use security gate")
@@ -709,6 +762,19 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Rejected "+tool+" approval "+id+": hash mismatch, expired, or invalid state")
 			core.Fail(w, 409, "Approval changed, expired, or was already decided")
 			return
+		}
+		if tool == "browser.submit" {
+			if s.deps.ValidateBrowserSubmitApprov == nil {
+				_ = tx.Rollback(ctx)
+				core.Fail(w, 403, "Browser submission approval validation is unavailable")
+				return
+			}
+			if status, reason := s.deps.ValidateBrowserSubmitApprov(ctx, tx, owner, id, payload); status != 200 {
+				_ = tx.Rollback(ctx)
+				core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Rejected browser.submit approval "+id+": "+s.deps.RedactComputerUseText(reason))
+				core.Fail(w, status, reason)
+				return
+			}
 		}
 		if tool == "coding.run" && !demo {
 			if !s.deps.SealedCodingSnapshot(base, agent, model, wireModel) {
@@ -755,6 +821,15 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 				core.Fail(w, 409, "The configured runner or repository is unavailable")
 				return
 			}
+		} else if tool == "browser.inspect" || tool == "browser.submit" {
+			if demo || !connectionless {
+				core.Fail(w, 409, "This action has no matching uncertain outcome")
+				return
+			}
+			if s.deps.BrowserSpoolConfigured == nil || !s.deps.BrowserSpoolConfigured() {
+				core.Fail(w, 409, "The browser receipt spool is unavailable")
+				return
+			}
 		} else {
 			allowed, err := s.ProviderRecoveryAllowed(ctx, tx, owner, id, tool)
 			if err != nil {
@@ -776,6 +851,32 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 			return
 		}
 		stage = "executing"
+	case "resume":
+		if state != "owner_takeover_required" || (tool != "browser.inspect" && tool != "browser.submit") || hash != input.Hash {
+			core.Fail(w, 409, "Only a matching owner_takeover_required browser run can be resumed")
+			return
+		}
+		if s.deps.ResumeBrowserTakeover == nil {
+			core.Fail(w, 403, "Browser takeover resume is unavailable")
+			return
+		}
+		resState, freshRunID, status, reason := s.deps.ResumeBrowserTakeover(ctx, tx, owner, id, tool, payload, until)
+		if status != 200 {
+			if status == 409 && !until.After(time.Now()) {
+				_ = tx.Commit(ctx)
+			}
+			core.Fail(w, status, reason)
+			return
+		}
+		if err = tx.Commit(ctx); err != nil {
+			core.Internal(w, err)
+			return
+		}
+		core.Encode(w, 200, map[string]string{
+			"state":                 resState,
+			"freshObservationRunId": freshRunID,
+		})
+		return
 	case "reject":
 		if state != "approval" {
 			core.Fail(w, 409, "Approval was already decided")
@@ -783,7 +884,8 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		}
 		stage = "rejected"
 	case "cancel":
-		if state != "approval" && state != "queued" && (state != "executing" || (tool != "coding.run" && tool != "coding.apply")) {
+		if state != "approval" && state != "queued" && state != "owner_takeover_required" &&
+			(state != "executing" || (tool != "coding.run" && tool != "coding.apply" && tool != "browser.inspect" && tool != "browser.submit")) {
 			core.Fail(w, 409, "This state cannot be cancelled")
 			return
 		}

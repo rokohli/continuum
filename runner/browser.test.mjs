@@ -8,6 +8,7 @@ import {
   ensureIsolatedProfileDir,
   inspectPage,
   parseAuthorizedLoopbackURL,
+  submitForm,
   verifyIsolatedBrowserRuntime,
 } from "./browser.mjs";
 import { validateComputerUseDispatch } from "./computer-gate.mjs";
@@ -360,7 +361,7 @@ test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket blo
       profileRoot,
       profileId: "continuum-local",
     });
-    assert.equal(gated.status, "observed");
+    assert.equal(gated.status, "owner_takeover_required");
     assert.equal(gated.result.takeoverRequired, true);
     assert.equal(gated.result.takeoverReason, reason);
     assert.equal(gated.result.text, "");
@@ -393,5 +394,284 @@ test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket blo
     assert.equal(postAbortHits, 0, "navigation must not run when aborted during launch");
   } finally {
     await abortTarget.close();
+  }
+});
+
+test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambiguous control, takeover, cross-origin redirect, abort", async () => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-profile-"));
+  let secondHits = 0;
+  let postHits = 0;
+  let lastPostedBody = "";
+  let formVersion = "v1";
+  let showLoginGate = false;
+  let redirectCrossOrigin = false;
+  let slowSubmitMs = 0;
+  let extraSubmitBtn = false;
+  let crossOriginAction = false;
+
+  const second = await startServer((_req, res) => {
+    secondHits++;
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html><body>NEVER_REACH_SECOND</body></html>");
+  });
+
+  const fixture = await startServer((req, res) => {
+    const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/submit") {
+      postHits++;
+      const chunks = [];
+      req.on("data", c => chunks.push(c));
+      req.on("end", () => {
+        lastPostedBody = Buffer.concat(chunks).toString("utf8");
+        const finish = () => {
+          if (redirectCrossOrigin) {
+            res.writeHead(302, { Location: `${second.origin}/leak` });
+            res.end();
+            return;
+          }
+          res.writeHead(302, { Location: `/done?status=saved` });
+          res.end();
+        };
+        if (slowSubmitMs > 0) setTimeout(finish, slowSubmitMs);
+        else finish();
+      });
+      return;
+    }
+    if (reqURL.pathname === "/done") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<html><head><title>Submitted</title></head><body><h1>Feedback Saved</h1><p data-confirmation="true">Confirmation: RECORD-OK-91</p><dl><dt>Last payload</dt><dd>${lastPostedBody}</dd></dl></body></html>`);
+      return;
+    }
+    if (reqURL.pathname === "/form") {
+      res.writeHead(200, { "content-type": "text/html" });
+      if (showLoginGate) {
+        res.end(`<html><head><title>Sign In</title></head><body><p>PRIVATE_BODY_TEXT</p><form method="post" action="/submit"><input type="password" name="pw"><button type="submit">Log in</button></form></body></html>`);
+        return;
+      }
+      const actionAttr = crossOriginAction ? `${second.origin}/submit` : "/submit";
+      const secondBtn = extraSubmitBtn ? `<button id="submit-btn-2" type="submit">Duplicate Submit</button>` : "";
+      res.end(`<html><head><title>Feedback Form</title></head><body>
+        <h1>Fixture Feedback (${formVersion})</h1>
+        <form id="feedback-form" method="post" action="${actionAttr}">
+          <label for="name">Name</label>
+          <input id="name" name="name" type="text" />
+          <label for="note">Note</label>
+          <textarea id="note" name="note"></textarea>
+          <button id="submit-btn" type="submit">Send feedback</button>
+          ${secondBtn}
+        </form>
+      </body></html>`);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    // 1. Inspect page to obtain observation domHash and form metadata.
+    const inspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(inspected.status, "observed");
+    assert.match(inspected.result.domHash, /^[0-9a-f]{64}$/);
+    assert.equal(inspected.result.forms.length, 1);
+    assert.equal(inspected.result.forms[0].selector, "form#feedback-form");
+
+    // 2. Credential-bearing URL and sensitive form fields rejected with 0 POST hits.
+    await assert.rejects(() => submitForm({
+      url: `${fixture.origin}/form?token=secret`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada" },
+    }));
+    await assert.rejects(() => submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { password: "pw" },
+    }));
+    assert.equal(postHits, 0);
+
+    // 3. Expired deadline before launch cancels with 0 POST hits.
+    const expired = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada" },
+      deadlineAt: Date.now() - 1000,
+    });
+    assert.equal(expired.status, "cancelled");
+    assert.equal(postHits, 0);
+
+    // 4. Stale domHash rejects without submitting.
+    formVersion = "v2";
+    const stale = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Release check" },
+    });
+    assert.equal(stale.status, "failed");
+    assert.equal(stale.result.submitted, false);
+    assert.match(stale.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 5. Missing / ambiguous submit controls reject with 0 POST hits.
+    formVersion = "v1";
+    const missing = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "#nonexistent-btn",
+      formValues: { name: "Ada" },
+    });
+    assert.equal(missing.status, "failed");
+    assert.equal(missing.result.submitted, false);
+    assert.equal(postHits, 0);
+
+    extraSubmitBtn = true;
+    const ambInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const ambiguous = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: ambInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada" },
+    });
+    assert.equal(ambiguous.status, "failed");
+    assert.equal(ambiguous.result.submitted, false);
+    assert.match(ambiguous.result.error, /2 visible enabled submit controls/);
+    assert.equal(postHits, 0);
+    extraSubmitBtn = false;
+
+    // 6. Cross-origin form action rejects with 0 POST hits and 0 hits on second listener.
+    crossOriginAction = true;
+    const xOriginInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    const xOriginSubmit = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: xOriginInspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada" },
+    });
+    assert.equal(xOriginSubmit.status, "failed");
+    assert.equal(xOriginSubmit.result.submitted, false);
+    assert.equal(postHits, 0);
+    assert.equal(secondHits, 0);
+    crossOriginAction = false;
+
+    // 7. Takeover gate appearing before submit pauses as owner_takeover_required with 0 POST hits.
+    showLoginGate = true;
+    const gatedSubmit = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada" },
+    });
+    assert.equal(gatedSubmit.status, "owner_takeover_required");
+    assert.equal(gatedSubmit.result.takeoverRequired, true);
+    assert.equal(gatedSubmit.result.submitted, false);
+    assert.equal(gatedSubmit.result.text, "");
+    assert.equal(postHits, 0);
+    showLoginGate = false;
+
+    // 8. Valid submit succeeds once with Post/Redirect/Get read-back receipt.
+    const ok = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      observationRunId: "33333333-3333-4333-8333-333333333333",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada Lovelace", note: "Release check passed" },
+    });
+    assert.equal(ok.status, "verified");
+    assert.equal(ok.result.submitted, true);
+    assert.equal(ok.result.readBackVerified, true);
+    assert.equal(ok.result.preDomHash, inspected.result.domHash);
+    assert.notEqual(ok.result.postDomHash, inspected.result.domHash);
+    assert.match(ok.result.statusText, /RECORD-OK-91/);
+    assert.match(ok.result.resultUrl, /\/done\?status=saved/);
+    assert.equal(ok.result.submittedFields.name, "Ada Lovelace");
+    assert.equal(postHits, 1);
+
+    // 9. Cross-origin 302 redirect after POST is blocked and marked uncertain (never silently retried).
+    redirectCrossOrigin = true;
+    const xRedirect = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Redirect check" },
+    });
+    assert.equal(xRedirect.status, "uncertain");
+    assert.equal(xRedirect.result.submitted, true);
+    assert.equal(xRedirect.result.readBackVerified, false);
+    assert.equal(secondHits, 0, "cross-origin redirect after POST must never reach second listener");
+    assert.equal(postHits, 2);
+    redirectCrossOrigin = false;
+
+    // 10. Abort after POST leaves marks uncertain (never cancelled, never retried).
+    slowSubmitMs = 1500;
+    const controller = new AbortController();
+    const slowRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: inspected.result.domHash,
+      targetSelector: "form#feedback-form",
+      formValues: { name: "Ada", note: "Slow check" },
+      signal: controller.signal,
+      onStage: stage => {
+        if (stage === "submitting") {
+          setTimeout(() => controller.abort(), 150);
+        }
+      },
+    });
+    assert.equal(slowRes.status, "uncertain");
+    assert.equal(slowRes.result.submitted, true);
+    assert.equal(postHits, 3);
+  } finally {
+    await fixture.close();
+    await second.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });

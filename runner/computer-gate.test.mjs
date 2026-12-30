@@ -121,4 +121,58 @@ test("computer-use env sanitizer and receipt redactor strip secrets, cookies, an
   assert.equal(scrubbed.result.password, "[REDACTED]");
   assert.equal(scrubbed.result.screenshot, "[REDACTED]");
   assert.doesNotMatch(scrubbed.result.error, /hunter2|abc123|def456|session=xyz/);
+
+  const submitScrubbed = redactComputerUseReceipt({
+    status: "verified",
+    result: {
+      resultUrl: "http://127.0.0.1:43210/done?token=secret-url-tok&ok=1",
+      submittedFields: { name: "Ada", api_key: "sk-hidden-value", note: "Email ada@example.test ok" },
+    },
+  });
+  assert.doesNotMatch(submitScrubbed.result.resultUrl, /secret-url-tok/);
+  assert.match(submitScrubbed.result.resultUrl, /ok=1/);
+  assert.equal(submitScrubbed.result.submittedFields.name, "Ada");
+  assert.equal(submitScrubbed.result.submittedFields.api_key, "[REDACTED]");
+  assert.doesNotMatch(submitScrubbed.result.submittedFields.note, /ada@example\.test/);
+});
+
+test("computer-use gate enforces Slice 2 browser.submit allowWrites, loopback, seal, and observation binding", () => {
+  const fp = "a".repeat(64);
+  const obsId = "22222222-2222-4222-8222-222222222222";
+  const runtime = {
+    available: true,
+    loopbackOnly: true,
+    hosts: [{ profileId: "continuum-work", fingerprint: fp, runtime: "playwright-core/1.65.1", loopbackOnly: true }],
+  };
+  const loopbackPolicy = {
+    ...basePolicy,
+    allowedOrigins: ["http://127.0.0.1:43210", "https://app.example.test"],
+  };
+  const validReq = {
+    kind: "browser-submit",
+    action: {
+      tool: "browser.submit",
+      mode: "browser",
+      actionKind: "write",
+      operation: "submit",
+      destination: "http://127.0.0.1:43210/form",
+      targetSelector: "form#feedback",
+      observationRunId: obsId,
+      domHash: "c".repeat(64),
+      approvalHash: "d".repeat(64),
+      sealedPolicyVersion: 3,
+      hostId: basePolicy.host.id,
+      profileId: "continuum-work",
+    },
+    policy: loopbackPolicy,
+  };
+  assert.deepEqual(validateComputerUseDispatch(validReq, null, runtime), { allowed: true, runtimeEnabled: true, reason: "" });
+  assert.equal(validateComputerUseDispatch({ ...validReq, policy: { ...loopbackPolicy, allowWrites: false } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, destination: "https://app.example.test/form" } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, destination: "http://127.0.0.1:43210/form?token=abc" } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, domHash: "" } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, observationRunId: "not-a-uuid" } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, targetSelector: "" } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch({ ...validReq, action: { ...validReq.action, sealedPolicyVersion: 2 } }, null, runtime).allowed, false);
+  assert.equal(validateComputerUseDispatch(validReq, null, { available: false, hosts: [] }).runtimeEnabled, false);
 });

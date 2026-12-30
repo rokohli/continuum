@@ -366,7 +366,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if started != nil {
 		r.Started = *started
 	}
-	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && (r.Tool == "coding.run" || r.Tool == "coding.apply")) {
+	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && (r.Tool == "coding.run" || r.Tool == "coding.apply" || r.Tool == "browser.inspect" || r.Tool == "browser.submit")) {
 		return nil
 	}
 	recovering := r.State == "executing" || r.State == "cancelled"
@@ -402,7 +402,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	if !recovering {
-		if isComputerUseTool(r.Tool) && r.Tool != "browser.inspect" {
+		if isComputerUseTool(r.Tool) && r.Tool != "browser.inspect" && r.Tool != "browser.submit" {
 			const reason = "Browser and desktop automation tools are disabled by the computer-use security gate"
 			if _, err = tx.Exec(ctx, `UPDATE runs SET state='failed',outcome=jsonb_build_object('error',$3::text,'retryable',false) WHERE owner=$1 AND id=$2`, r.Owner, r.ID, reason); err != nil {
 				return err
@@ -465,6 +465,12 @@ func (a *app) execute(ctx context.Context, j job) error {
 			return a.reconcileBrowserInspect(ctx, j, r)
 		}
 		return a.executeBrowserInspect(ctx, j, r)
+	}
+	if r.Tool == "browser.submit" {
+		if recovering {
+			return a.reconcileBrowserSubmit(ctx, j, r)
+		}
+		return a.executeBrowserSubmit(ctx, j, r)
 	}
 	if fileActionKind(r.Tool) {
 		return a.executeFileRun(ctx, j, r)

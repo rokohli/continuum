@@ -29,7 +29,7 @@ func (a *app) finishBrowserInspectReceipt(ctx context.Context, j job, r runRecor
 	redacted := execengine.RedactBrowserInspectReceipt(receipt.Result)
 	state := receipt.Status
 	switch state {
-	case "observed", "failed", "cancelled", "uncertain":
+	case "observed", "owner_takeover_required", "failed", "cancelled", "uncertain":
 	default:
 		state = "failed"
 		if _, hasErr := redacted["error"]; !hasErr {
@@ -53,7 +53,12 @@ func (a *app) reconcileBrowserInspect(ctx context.Context, j job, r runRecord) e
 	if b, err := os.ReadFile(filepath.Join(dir, "result.json")); err == nil {
 		return a.finishBrowserInspectReceipt(ctx, j, r, b)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "request.json")); errors.Is(err, os.ErrNotExist) {
+	_, reqErr := os.Stat(filepath.Join(dir, "request.json"))
+	_, startedErr := os.Stat(filepath.Join(dir, "started"))
+	if errors.Is(reqErr, os.ErrNotExist) && errors.Is(startedErr, os.ErrNotExist) {
+		if r.State == "cancelled" {
+			return nil
+		}
 		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
 			"error":     "Browser inspection did not start before worker recovery",
 			"retryable": false,
@@ -225,7 +230,7 @@ func (a *app) executeBrowserInspect(ctx context.Context, j job, r runRecord) err
 			}
 			return fail("Browser runner did not pick up the inspection before timeout", false)
 		}
-		if time.Since(lastPolicyCheck) >= time.Second {
+		if time.Since(lastPolicyCheck) >= 250*time.Millisecond {
 			lastPolicyCheck = time.Now()
 			var runState string
 			if qErr := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&runState); qErr == nil && runState == "cancelled" {

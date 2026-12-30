@@ -49,7 +49,7 @@ func TestDocsContractsAndDependencyPins(t *testing.T) {
 		case "/api/auth/{mode}":
 			targets = []string{"/auth/register", "/auth/login"}
 		case "/api/runs/{id}/{decision}":
-			targets = []string{"/runs/{id}/approve", "/runs/{id}/reject", "/runs/{id}/cancel", "/runs/{id}/reconcile"}
+			targets = []string{"/runs/{id}/approve", "/runs/{id}/reject", "/runs/{id}/cancel", "/runs/{id}/reconcile", "/runs/{id}/resume"}
 		default:
 			targets = []string{strings.TrimPrefix(path, "/api")}
 		}

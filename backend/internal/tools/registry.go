@@ -427,9 +427,15 @@ var Specs = []ToolSpec{
 		Description: "Inspect one authorized loopback web page (read-only)",
 		UILabel:     "Inspect web page",
 	},
+	{
+		Name:        "browser.submit",
+		Category:    CategoryPersonal,
+		Description: "Submit one approved form on an authorized loopback web page",
+		UILabel:     "Submit web form",
+	},
 }
 
-// Registry indexes all 20 canonical ToolSpecs by name.
+// Registry indexes all 21 canonical ToolSpecs by name.
 var Registry = func() map[string]ToolSpec {
 	m := make(map[string]ToolSpec, len(Specs))
 	for _, spec := range Specs {

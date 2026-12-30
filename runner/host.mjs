@@ -1,4 +1,4 @@
-import { inspectPage, verifyIsolatedBrowserRuntime } from "./browser.mjs";
+import { inspectPage, submitForm, verifyIsolatedBrowserRuntime } from "./browser.mjs";
 import { isComputerUseTool, redactComputerUseReceipt, validateComputerUseDispatch } from "./computer-gate.mjs";
 import { codingMilestone } from "./milestones.mjs";
 import { applyVerifiedPatch, artifactManifest, assertSafeSymlinkTarget, maxPatchBytes, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
@@ -334,13 +334,14 @@ async function run(dir, id) {
     await applyPatch(dir, id, request);
     return;
   }
-  if (request.kind === "browser-inspect") {
+  if (request.kind === "browser-inspect" || request.kind === "browser-submit") {
     await refreshing.catch(() => {});
+    const isSubmit = request.kind === "browser-submit";
     const check = validateComputerUseDispatch(request, null, cachedBrowserStatus);
     if (!check.allowed || !check.runtimeEnabled) {
       await publish(dir, redactComputerUseReceipt({
         status: "failed",
-        result: { error: check.reason || "Browser inspection is disabled or runtime is unavailable" },
+        result: { error: check.reason || (isSubmit ? "Browser submission is disabled or runtime is unavailable" : "Browser inspection is disabled or runtime is unavailable") },
       }));
       return;
     }
@@ -348,7 +349,7 @@ async function run(dir, id) {
     if (stopping || await exists(join(dir, "cancel")) || (Number.isFinite(deadlineMs) && deadlineMs <= 0)) {
       await publish(dir, redactComputerUseReceipt({
         status: "cancelled",
-        result: { error: "Browser inspection expired or was cancelled before launch" },
+        result: { error: isSubmit ? "Browser submission expired or was cancelled before launch" : "Browser inspection expired or was cancelled before launch" },
       }));
       return;
     }
@@ -357,22 +358,37 @@ async function run(dir, id) {
       if (stopping || await exists(join(dir, "cancel")) || Date.now() >= Date.parse(request.deadline || "")) {
         controller.abort();
       }
-    }, 250);
+    }, 200);
     try {
-      const timeoutMs = Number.isFinite(deadlineMs) ? Math.max(1000, Math.min(deadlineMs, 20000)) : 15000;
-      const output = await inspectPage({
-        url: request.action?.destination || request.action?.url,
-        allowedOrigins: request.policy?.allowedOrigins || [],
-        profileRoot: browserProfileRoot,
-        profileId: request.action?.profileId || browserProfileId,
-        timeoutMs,
-        signal: controller.signal,
-      });
+      const timeoutMs = Number.isFinite(deadlineMs) ? Math.max(1000, Math.min(deadlineMs, 25000)) : 15000;
+      const output = isSubmit
+        ? await submitForm({
+            url: request.action?.destination || request.action?.url,
+            allowedOrigins: request.policy?.allowedOrigins || [],
+            profileRoot: browserProfileRoot,
+            profileId: request.action?.profileId || browserProfileId,
+            observationRunId: request.action?.observationRunId || "",
+            expectedDomHash: request.action?.domHash || "",
+            targetSelector: request.action?.targetSelector || request.action?.target || "",
+            formValues: request.action?.formValues || {},
+            timeoutMs,
+            deadlineAt: Date.parse(request.deadline || ""),
+            signal: controller.signal,
+          })
+        : await inspectPage({
+            url: request.action?.destination || request.action?.url,
+            allowedOrigins: request.policy?.allowedOrigins || [],
+            profileRoot: browserProfileRoot,
+            profileId: request.action?.profileId || browserProfileId,
+            timeoutMs,
+            deadlineAt: Date.parse(request.deadline || ""),
+            signal: controller.signal,
+          });
       await publish(dir, redactComputerUseReceipt(output));
     } catch (error) {
       await publish(dir, redactComputerUseReceipt({
-        status: "failed",
-        result: { error: error instanceof Error ? error.message : "Browser inspection failed" },
+        status: isSubmit ? "uncertain" : "failed",
+        result: { error: error instanceof Error ? error.message : (isSubmit ? "Browser submission failed" : "Browser inspection failed") },
       }));
     } finally {
       clearInterval(cancelWatch);
@@ -623,7 +639,7 @@ try {
       const dir = join(spool,id);
       if (!uuid.test(id) || active.has(id) || !await exists(join(dir,"request.json")) || await exists(join(dir,"result.json"))) continue;
       const reqMeta = await readFile(join(dir,"request.json"),"utf8").then(raw=>JSON.parse(raw)).catch(()=>null);
-      const repo = reqMeta?.kind === "browser-inspect"
+      const repo = (reqMeta?.kind === "browser-inspect" || reqMeta?.kind === "browser-submit")
         ? "browser:" + String(reqMeta?.action?.profileId || browserProfileId).toLowerCase()
         : (Object.hasOwn(allowlist,reqMeta?.action?.repository) ? await realpath(allowlist[reqMeta?.action?.repository]).catch(()=>reqMeta?.action?.repository) : reqMeta?.action?.repository);
       if ([...active.values()].some(entry=>entry.repo===repo)) continue;

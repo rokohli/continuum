@@ -21,8 +21,11 @@ const BLOCKED_TRANSFER_EXTS = new Set([
 ]);
 
 const SLICE1_INSPECT_TOOL = "browser.inspect";
+const SLICE2_SUBMIT_TOOL = "browser.submit";
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
+export const SENSITIVE_FORM_FIELD_RE = /(?:password|passwd|secret|token|cookie|otp|mfa|passcode|cvv|cvc|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization|screenshot)/i;
 
 export function canonicalOrigin(raw) {
   const s = String(raw ?? "").trim();
@@ -152,10 +155,10 @@ export function redactComputerUseReceipt(receipt) {
   const clone = structuredClone(receipt);
   const scrub = (node, keyName = "") => {
     if (typeof node === "string") {
-      if (/(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|screenshot)/i.test(keyName)) {
+      if (SENSITIVE_FORM_FIELD_RE.test(keyName)) {
         return "[REDACTED]";
       }
-      if (keyName === "url") {
+      if (keyName === "url" || keyName === "resultUrl") {
         return redactComputerUseURL(node);
       }
       const limit = keyName === "text" || keyName === "excerpt" ? 4000 : 400;
@@ -218,6 +221,16 @@ export function validateComputerUseDispatch(request, policy = null, runtime = nu
     if (parsed.username || parsed.password) {
       return { allowed: false, reason: "Embedded URL credentials are blocked" };
     }
+    if (request.kind === "browser-inspect" || request.kind === "browser-submit") {
+      for (const key of parsed.searchParams.keys()) {
+        if (SENSITIVE_URL_PARAM_RE.test(key.trim())) {
+          return { allowed: false, reason: "Credential-bearing URL query parameters are blocked" };
+        }
+      }
+      if (hasSensitiveFragment(parsed.hash)) {
+        return { allowed: false, reason: "Credential-bearing URL fragment parameters are blocked" };
+      }
+    }
     const isLoopback = isLoopbackHostname(parsed.hostname);
     if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
       return { allowed: false, reason: "Browser destination scheme is blocked" };
@@ -226,8 +239,8 @@ export function validateComputerUseDispatch(request, policy = null, runtime = nu
     if (!origins.includes(parsed.origin.toLowerCase())) {
       return { allowed: false, reason: `Origin ${parsed.origin} is outside the approved site allowlist` };
     }
-    if (request.kind === "browser-inspect" && !isLoopback) {
-      return { allowed: false, reason: "Slice 1 browser inspection supports loopback fixture origins only" };
+    if ((request.kind === "browser-inspect" || request.kind === "browser-submit") && !isLoopback) {
+      return { allowed: false, reason: "Loopback browser automation supports loopback fixture origins only" };
     }
   } else if (mode === "desktop") {
     if (!gate.desktopEnabled || !host.desktopAllowed) {
@@ -267,14 +280,27 @@ export function validateComputerUseDispatch(request, policy = null, runtime = nu
       return { allowed: false, reason: "Download is disabled or unsafe file type" };
     }
   }
-  if (tool.toLowerCase() === SLICE1_INSPECT_TOOL && mode === "browser" && !isWrite && !action.uploadPath && !action.downloadName) {
+  const matchedRuntime = () => {
     const hosts = Array.isArray(runtime?.hosts) ? runtime.hosts : [];
     const matchedHost = hosts.find(h =>
       String(h.profileId ?? "").toLowerCase() === String(host.profileId ?? "").toLowerCase() &&
       String(h.fingerprint ?? "").toLowerCase() === String(host.fingerprint ?? "").toLowerCase() &&
       h.loopbackOnly === true
     );
-    if (runtime?.available === true && matchedHost) {
+    return runtime?.available === true && Boolean(matchedHost);
+  };
+  if (tool.toLowerCase() === SLICE1_INSPECT_TOOL && mode === "browser" && !isWrite && !action.uploadPath && !action.downloadName) {
+    if (matchedRuntime()) {
+      return { allowed: true, runtimeEnabled: true, reason: "" };
+    }
+  }
+  if (tool.toLowerCase() === SLICE2_SUBMIT_TOOL && mode === "browser" && isWrite && !action.uploadPath && !action.downloadName) {
+    if (!UUID_RE.test(String(action.observationRunId ?? "")) ||
+        !SHA256_HEX_RE.test(String(action.domHash ?? "")) ||
+        !String(action.targetSelector ?? action.target ?? "").trim()) {
+      return { allowed: false, reason: "Observation-bound receipt, domHash, and target selector are required for browser.submit" };
+    }
+    if (matchedRuntime()) {
       return { allowed: true, runtimeEnabled: true, reason: "" };
     }
   }
