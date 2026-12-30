@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Choices, Disclosure } from "../components/choices";
 import { Button, Input } from "../components/ui";
@@ -321,6 +321,8 @@ export function ProactiveSettings({embedded=false}:{embedded?:boolean}) {
 export function AdvancedMonitoring() {
   const {config:p,busy,error,saved,update}=useMonitoringSettings();
   const [metricsOpen,setMetricsOpen]=useState(false);
+  const minutesId=useId();
+  const minutesHelpId=useId();
   const metrics=useQuery({queryKey:["proactive-metrics"],queryFn:()=>api<Record<string,number>>("proactive/metrics"),enabled:metricsOpen});
   function saveSchedule(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -341,7 +343,11 @@ export function AdvancedMonitoring() {
       <label className="check"><input type="checkbox" checked={!!p.observationTrial} disabled={busy}
         onChange={event=>void update({...p,observationTrial:event.target.checked,mode:event.target.checked?"observe":p.mode,prepare:event.target.checked?false:p.prepare})}/> Run the observation trial</label>
       <form className="stack" onSubmit={saveSchedule}><div className="form-grid">
-        <label className="field"><span>Scan interval (minutes)</span><Input type="number" name="minutes" min={5} max={1440} defaultValue={p.minutes} required/></label>
+        <div className="field">
+          <label htmlFor={minutesId}>Proactive check interval (minutes)</label>
+          <Input id={minutesId} type="number" name="minutes" min={5} max={1440} defaultValue={p.minutes} aria-describedby={minutesHelpId} required/>
+          <small id={minutesHelpId} className="muted">Only affects proactive monitoring checks, not background source sync.</small>
+        </div>
         <label className="field"><span>Maximum new suggestions per day</span><Input type="number" name="dailyLimit" min={1} max={20} defaultValue={p.dailyLimit} required/></label>
         <label className="field"><span>Maximum proposals per day</span><Input type="number" name="proposalLimit" min={1} max={5} defaultValue={p.proposalLimit} required/></label>
         <label className="field"><span>Maximum source revisions per trial scan</span><Input type="number" name="observationBatch" min={10} max={200} defaultValue={p.observationBatch??100} required/></label>

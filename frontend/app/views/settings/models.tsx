@@ -214,9 +214,6 @@ export function SettingsView({ logout, notify, models = false }: { logout: () =>
                     <Field label="Daily cloud budget (cents)">
                       <Input type="number" name="dailyCents" min={0} max={100000} defaultValue={settings.dailyCents} />
                     </Field>
-                    <Field label="Sync interval (minutes)">
-                      <Input type="number" name="syncMinutes" min={5} max={1440} defaultValue={settings.syncMinutes} />
-                    </Field>
                   </div>
                   {lifecycle && (
                     <>
