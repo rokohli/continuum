@@ -399,6 +399,58 @@ async function extractPageSnapshot(page) {
     }
 
     const cssIdent = (s) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(s) : s.replace(/[^A-Za-z0-9_-]/g, "\\$&"));
+    const cssAttr = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const isUniqueSelector = (sel, el) => {
+      if (!sel || sel.length > 160) return false;
+      try {
+        const matches = document.querySelectorAll(sel);
+        return matches.length === 1 && matches[0] === el;
+      } catch {
+        return false;
+      }
+    };
+    const siblingStep = (el) => {
+      const tag = el.tagName.toLowerCase();
+      const parent = el.parentElement;
+      if (!parent) return tag;
+      const sameTag = Array.from(parent.children).filter(child => child.tagName === el.tagName);
+      return sameTag.length === 1 ? tag : `${tag}:nth-of-type(${sameTag.indexOf(el) + 1})`;
+    };
+    const buildUniqueSelector = (el, scopeSel = "") => {
+      if (!el) return "";
+      const tag = el.tagName.toLowerCase();
+      const id = el.getAttribute("id");
+      const name = el.getAttribute("name");
+      const type = el.getAttribute("type");
+      const candidates = [];
+      if (id) {
+        candidates.push(tag === "form" ? `form#${cssIdent(id)}` : `#${cssIdent(id)}`);
+        candidates.push(`${tag}#${cssIdent(id)}`);
+      }
+      if (scopeSel) {
+        if (name) candidates.push(`${scopeSel} [name="${cssAttr(name)}"]`);
+        candidates.push(type !== null ? `${scopeSel} ${tag}[type="${cssAttr(type)}"]` : `${scopeSel} ${tag}:not([type])`);
+      } else if (name) {
+        candidates.push(`${tag}[name="${cssAttr(name)}"]`);
+      }
+      for (const candidate of candidates) {
+        if (isUniqueSelector(candidate, el)) return candidate;
+      }
+      const parts = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+        const curId = cur.getAttribute("id");
+        if (curId) {
+          const anchored = `${cur.tagName.toLowerCase()}#${cssIdent(curId)}${parts.length ? ` > ${parts.join(" > ")}` : ""}`;
+          if (isUniqueSelector(anchored, el)) return anchored;
+        }
+        parts.unshift(siblingStep(cur));
+        const pathSel = parts.join(" > ");
+        if (isUniqueSelector(pathSel, el)) return pathSel;
+        cur = cur.parentElement;
+      }
+      return "";
+    };
     const labelFor = (el) => {
       const id = el.getAttribute("id");
       if (id) {
@@ -414,13 +466,7 @@ async function extractPageSnapshot(page) {
     const formEls = Array.from(document.querySelectorAll("form")).slice(0, maxForms);
     for (let i = 0; i < formEls.length; i++) {
       const form = formEls[i];
-      const formId = form.getAttribute("id");
-      const formName = form.getAttribute("name");
-      const selector = formId
-        ? `form#${cssIdent(formId)}`
-        : formName
-          ? `form[name="${formName.replace(/"/g, '\\"')}"]`
-          : `form:nth-of-type(${i + 1})`;
+      const selector = buildUniqueSelector(form);
       const method = (form.getAttribute("method") || "GET").toUpperCase();
       const rawAction = form.getAttribute("action") || "";
       let action = "";
@@ -430,20 +476,7 @@ async function extractPageSnapshot(page) {
         action = "";
       }
       const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
-      let submitSelector = "";
-      if (submitBtn) {
-        const bId = submitBtn.getAttribute("id");
-        const bName = submitBtn.getAttribute("name");
-        const bType = submitBtn.getAttribute("type");
-        const bTag = submitBtn.tagName.toLowerCase();
-        submitSelector = bId
-          ? `#${cssIdent(bId)}`
-          : bName
-            ? `${selector} [name="${bName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
-            : bType !== null
-              ? `${selector} ${bTag}[type="${bType.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
-              : `${selector} ${bTag}:not([type])`;
-      }
+      const submitSelector = submitBtn ? buildUniqueSelector(submitBtn, selector) : "";
       const inputs = [];
       for (const el of form.querySelectorAll("input, textarea, select")) {
         if (inputs.length >= maxInputs) break;
@@ -457,7 +490,7 @@ async function extractPageSnapshot(page) {
         if (!name && !id) continue;
         const inpSelector = id
           ? `#${cssIdent(id)}`
-          : `[name="${name.replace(/"/g, '\\"')}"]`;
+          : `[name="${cssAttr(name)}"]`;
         inputs.push({ name, type, selector: inpSelector, label: labelFor(el) });
       }
       forms.push({ selector, method, action, submitSelector, inputs });

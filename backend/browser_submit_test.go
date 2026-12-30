@@ -713,4 +713,129 @@ func TestBrowserSubmitCancelPreservesReceiptAndUncertainty(t *testing.T) {
 	if detail4["state"] != "uncertain" || detail4["can_reconcile"] != true {
 		t.Fatalf("expected cancelled-without-receipt timeout after started to be uncertain with can_reconcile=true, got %+v", detail4)
 	}
+
+	// Case 5: Host revocation while executing preserves job lease and collects uncertain receipt.
+	revokeID, _ := makeApprovedSubmit()
+	done5 := make(chan error, 1)
+	go func() { done5 <- a.workOne(t.Context()) }()
+	dir5 := filepath.Join(spool, revokeID)
+	waitForFile(filepath.Join(dir5, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir5, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user.call("DELETE", "computer-use/hosts/"+hostID, nil, 200, nil)
+	waitForFile(filepath.Join(dir5, "cancel"))
+	res5, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"submitted":        true,
+			"readBackVerified": false,
+			"error":            "Host revoked after submission left the browser.",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir5, "result.json"), res5, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done5; err != nil {
+		t.Fatal(err)
+	}
+	var detail5 map[string]any
+	user.call("GET", "runs/"+revokeID, nil, 200, &detail5)
+	out5, _ := detail5["outcome"].(map[string]any)
+	if detail5["state"] != "uncertain" || detail5["can_reconcile"] != true || out5["submitted"] != true {
+		t.Fatalf("expected host-revoked executing submit to preserve uncertain receipt, got %+v", detail5)
+	}
+
+	// Case 6: Emergency stop while executing preserves job lease and collects uncertain receipt (while queued run cancels immediately).
+	fp2 := strings.Repeat("b", 64)
+	writeBrowserRegistry(t, spool, "continuum-stop", fp2, true)
+	var host2 struct {
+		Host computerUseHost `json:"host"`
+	}
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label":          "stop-host",
+		"fingerprint":    fp2,
+		"profileId":      "continuum-stop",
+		"browserAllowed": true,
+	}, 201, &host2)
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	obs2 := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", host2.Host.ID, "continuum-stop", policy.PolicyVersion, domHash)
+	sealStop := execengine.SealComputerUseAction(core.ComputerUseActionRequest{
+		Tool:                "browser.submit",
+		Mode:                "browser",
+		ActionKind:          "write",
+		Operation:           "submit",
+		Destination:         "http://127.0.0.1:43210/form",
+		Target:              "form#feedback-form",
+		Payload:             map[string]string{"name": "Ada"},
+		HostID:              host2.Host.ID,
+		ProfileID:           "continuum-stop",
+		ObservationRunID:    obs2,
+		DOMHash:             domHash,
+		SealedPolicyVersion: policy.PolicyVersion,
+	}, "http://127.0.0.1:43210/form", "continuum-stop", policy.PolicyVersion)
+	var stopRun struct {
+		ID   string `json:"id"`
+		Hash string `json:"hash"`
+	}
+	user.call("POST", "runs", map[string]any{
+		"tool": "browser.submit",
+		"payload": map[string]any{
+			"url":              "http://127.0.0.1:43210/form",
+			"hostId":           host2.Host.ID,
+			"profileId":        "continuum-stop",
+			"expected":         strconv.Itoa(policy.PolicyVersion),
+			"observationRunId": obs2,
+			"domHash":          domHash,
+			"targetSelector":   "form#feedback-form",
+			"formValues":       map[string]string{"name": "Ada"},
+			"actionHash":       sealStop,
+		},
+	}, 201, &stopRun)
+	user.call("POST", "runs/"+stopRun.ID+"/approve", map[string]string{"hash": stopRun.Hash}, 200, nil)
+	done6 := make(chan error, 1)
+	go func() { done6 <- a.workOne(t.Context()) }()
+	dir6 := filepath.Join(spool, stopRun.ID)
+	waitForFile(filepath.Join(dir6, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir6, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var queuedInspect string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state)
+ VALUES($1,'browser.inspect',$2::jsonb,'q1','queued') RETURNING id`,
+		user.owner, `{"hostId":"`+host2.Host.ID+`"}`).Scan(&queuedInspect); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "computer-use/stop", map[string]string{"reason": "Owner stop test"}, 200, nil)
+	var qState string
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, queuedInspect).Scan(&qState); err != nil || qState != "cancelled" {
+		t.Fatalf("expected queued inspect run cancelled immediately on stop, got state=%q err=%v", qState, err)
+	}
+	var stopJobActive bool
+	if err := a.db.QueryRow(t.Context(), `SELECT active FROM jobs WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, stopRun.ID).Scan(&stopJobActive); err != nil || !stopJobActive {
+		t.Fatalf("expected executing browser.submit job lease preserved on emergency stop, active=%v err=%v", stopJobActive, err)
+	}
+	waitForFile(filepath.Join(dir6, "cancel"))
+	res6, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"submitted":        true,
+			"readBackVerified": false,
+			"error":            "Emergency stop after submission left the browser.",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir6, "result.json"), res6, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done6; err != nil {
+		t.Fatal(err)
+	}
+	var detail6 map[string]any
+	user.call("GET", "runs/"+stopRun.ID, nil, 200, &detail6)
+	out6, _ := detail6["outcome"].(map[string]any)
+	if detail6["state"] != "uncertain" || detail6["can_reconcile"] != true || out6["submitted"] != true {
+		t.Fatalf("expected emergency-stopped executing submit to preserve uncertain receipt, got %+v", detail6)
+	}
 }

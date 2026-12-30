@@ -503,6 +503,7 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 	defer ticker.Stop()
 	lastPolicyCheck := time.Now()
 	cancelRequested := false
+	cancelReason := "Cancelled before browser runner started."
 	for {
 		if b, readErr := os.ReadFile(resPath); readErr == nil {
 			return a.finishBrowserSubmitReceipt(ctx, j, r, b)
@@ -516,7 +517,7 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 			}
 			if cancelRequested {
 				return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
-					"summary":   "Cancelled before browser runner started.",
+					"summary":   cancelReason,
 					"submitted": false,
 				}})
 			}
@@ -524,26 +525,21 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 		}
 		if !cancelRequested && time.Since(lastPolicyCheck) >= 250*time.Millisecond {
 			lastPolicyCheck = time.Now()
+			cancelled := false
 			if qErr := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&runState); qErr == nil && runState == "cancelled" {
+				cancelled = true
+			}
+			if !cancelled {
+				curPolicy, pErr := a.loadComputerUsePolicyTx(ctx, a.db, r.Owner)
+				if pErr == nil && (curPolicy.EmergencyStop || !curPolicy.BrowserEnabled || !curPolicy.AllowWrites || curPolicy.PolicyVersion != validated.policy.PolicyVersion) {
+					cancelled = true
+					cancelReason = "Cancelled because browser access or policy changed."
+				}
+			}
+			if cancelled {
 				_ = execengine.AtomicFile(cancelPath, nil)
 				cancelRequested = true
 				continue
-			}
-			curPolicy, pErr := a.loadComputerUsePolicyTx(ctx, a.db, r.Owner)
-			if pErr == nil && (curPolicy.EmergencyStop || !curPolicy.BrowserEnabled || !curPolicy.AllowWrites || curPolicy.PolicyVersion != validated.policy.PolicyVersion) {
-				_ = execengine.AtomicFile(cancelPath, nil)
-				if b, readErr := os.ReadFile(resPath); readErr == nil {
-					return a.finishBrowserSubmitReceipt(ctx, j, r, b)
-				}
-				if _, startedErr := os.Stat(startedPath); startedErr == nil {
-					return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{
-						"error": "Stopped while submission was running; verify the target page before retrying.",
-					}})
-				}
-				return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
-					"error":     "Cancelled because browser access or policy changed",
-					"submitted": false,
-				}})
 			}
 		}
 		select {

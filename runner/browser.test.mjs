@@ -412,7 +412,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
   let slowSubmitMs = 0;
   let extraSubmitBtn = false;
   let crossOriginAction = false;
-  let formMode = "native"; // "native" | "default_btn" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
+  let formMode = "native"; // "native" | "default_btn" | "wrapped_forms" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
   let preStatusBanner = false;
 
   const second = await startServer((_req, res) => {
@@ -534,6 +534,24 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", async e => { e.preventDefault(); const r = await fetch("/submit", { method: "POST", body: new FormData(e.target) }); if (r.ok) { const d = await r.json(); const p = document.createElement("p"); p.setAttribute("role", "status"); p.textContent = "Saved: " + d.id; document.body.appendChild(p); } });</script>`;
       } else if (formMode === "fetch_307" || formMode === "fetch_308") {
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/submit", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
+      }
+      if (formMode === "wrapped_forms") {
+        res.end(`<html><head><title>Wrapped Forms</title></head><body>
+          <div>
+            <form method="post" action="/submit">
+              <input name="name" type="text" />
+              <button>First submit</button>
+            </form>
+          </div>
+          <div>
+            <form method="post" action="/submit">
+              <input name="name" type="text" />
+              <textarea name="note"></textarea>
+              <button>Second submit</button>
+            </form>
+          </div>
+        </body></html>`);
+        return;
       }
       const submitControl = formMode === "default_btn"
         ? `<button>Submit</button>`
@@ -979,6 +997,36 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     assert.equal(defaultBtnRes.result.submitted, true);
     assert.equal(defaultBtnRes.result.readBackVerified, true);
     assert.equal(postHits, 10);
+    formMode = "native";
+
+    // 19. Unnamed forms in separate wrapper divs produce unique sibling-relative ancestor selectors.
+    formMode = "wrapped_forms";
+    const wrappedInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(wrappedInspected.status, "observed");
+    assert.equal(wrappedInspected.result.forms.length, 2);
+    const [firstForm, secondForm] = wrappedInspected.result.forms;
+    assert.notEqual(firstForm.selector, secondForm.selector);
+    assert.notEqual(firstForm.submitSelector, secondForm.submitSelector);
+    assert.match(secondForm.selector, /div:nth-of-type\(2\) > form$/);
+    assert.match(secondForm.submitSelector, /div:nth-of-type\(2\) > form button:not\(\[type\]\)$/);
+    const wrappedRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: wrappedInspected.result.domHash,
+      targetSelector: secondForm.submitSelector,
+      formValues: { name: "Ada", note: "Wrapped form check" },
+    });
+    assert.equal(wrappedRes.status, "verified");
+    assert.equal(wrappedRes.result.submitted, true);
+    assert.equal(wrappedRes.result.readBackVerified, true);
+    assert.equal(postHits, 11);
     formMode = "native";
   } finally {
     await fixture.close();

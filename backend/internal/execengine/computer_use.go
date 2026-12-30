@@ -944,20 +944,30 @@ func (s *Service) ComputerUsePolicyHandler(w http.ResponseWriter, r *http.Reques
 }
 
 // CancelComputerUseRunsTx cancels in-flight computer-use runs and their active jobs when emergency stop or host revocation occurs.
+// Executing browser.submit runs keep their active job lease and empty outcome so the worker can collect the runner receipt or mark them uncertain.
 func CancelComputerUseRunsTx(ctx context.Context, tx pgx.Tx, owner, hostID, reason string) error {
-	_, err := tx.Exec(ctx, `WITH cancelled_runs AS (
- UPDATE runs SET state='cancelled',outcome=jsonb_build_object('error',$3::text)
+	_, err := tx.Exec(ctx, `WITH target_runs AS (
+ SELECT id, (tool='browser.submit' AND state='executing') AS await_receipt
+ FROM runs
  WHERE owner=$1 AND (tool LIKE 'browser.%' OR tool LIKE 'desktop.%' OR tool LIKE 'computer.%')
    AND state IN('approval','queued','executing','owner_takeover_required')
    AND ($2='' OR payload->>'hostId'=$2)
- RETURNING id
+ FOR UPDATE
+),
+cancelled_runs AS (
+ UPDATE runs r SET state='cancelled',
+   outcome=CASE WHEN t.await_receipt THEN r.outcome ELSE jsonb_build_object('error',$3::text) END
+ FROM target_runs t
+ WHERE r.owner=$1 AND r.id=t.id
+ RETURNING r.id, t.await_receipt
 ),
 stopped_jobs AS (
  UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL
- WHERE owner=$1 AND kind='run' AND target IN (SELECT id FROM cancelled_runs)
+ WHERE owner=$1 AND kind='run' AND target IN (SELECT id FROM cancelled_runs WHERE NOT await_receipt)
 )
 INSERT INTO run_events(owner,run,stage,data)
-SELECT $1,id,'cancelled',jsonb_build_object('reason',$3::text) FROM cancelled_runs`,
+SELECT $1,id,CASE WHEN await_receipt THEN 'cancelling' ELSE 'cancelled' END,jsonb_build_object('reason',$3::text)
+FROM cancelled_runs`,
 		owner, hostID, reason)
 	return err
 }
