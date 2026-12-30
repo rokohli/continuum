@@ -90,10 +90,9 @@ def pick_mac_folder(prompt="Choose a folder for Continuum"):
     return chosen or None
 
 
-def scan_host_folders(folders, cursor=None):
+def _normalize_host_folders(folders):
     if not isinstance(folders, list) or not (1 <= len(folders) <= 32):
         raise ValueError("Choose 1 to 32 folders.")
-    cursor = cursor if isinstance(cursor, dict) else {}
     normalized = []
     for raw in folders:
         if not isinstance(raw, str) or not raw.strip():
@@ -107,12 +106,12 @@ def scan_host_folders(folders, cursor=None):
         if any(s == prev or s.startswith(prev + "/") or prev.startswith(s + "/") for prev in normalized):
             raise ValueError("Selected folders cannot overlap.")
         normalized.append(s)
+    return normalized
 
-    changed = []
-    keep_paths = []
+
+def _iter_host_files(normalized):
+    """Yield (path_str, full_path, ext, stat_result) for eligible regular files without reading bytes."""
     entries = 0
-    scanned = 0
-    skipped = 0
     for folder in normalized:
         for root, dirs, files in os.walk(folder, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not Path(root, d).is_symlink())
@@ -126,7 +125,7 @@ def scan_host_folders(folders, cursor=None):
                 try:
                     st = os.lstat(full)
                 except OSError:
-                    skipped += 1
+                    yield None, full, "", None
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
@@ -137,56 +136,151 @@ def scan_host_folders(folders, cursor=None):
                 try:
                     path_str.encode("utf-8")
                 except UnicodeEncodeError:
-                    skipped += 1
+                    yield None, full, ext, None
                     continue
-                if st.st_size > MAX_FILE_BYTES or (ext != ".pdf" and st.st_size > MAX_TEXT_BYTES):
-                    skipped += 1
-                    continue
-                mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
-                prior = cursor.get(path_str, "")
-                _, prev_mtime, prev_size, has_size, old_count = _parse_cursor_stats(prior)
-                if has_size and old_count != 0 and st.st_size == prev_size and mtime_ns == prev_mtime:
-                    scanned += st.st_size
-                    if scanned > MAX_SCAN_BYTES:
-                        raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
-                    keep_paths.append(path_str)
-                    if old_count < 0:
-                        skipped += 1
-                    continue
-                scanned += st.st_size
-                if scanned > MAX_SCAN_BYTES:
-                    raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
+                yield path_str, full, ext, st
+
+
+def snapshot_host_folders(folders):
+    """Build a lightweight {path: (mtime_ns, size)} snapshot without reading or hashing files."""
+    normalized = _normalize_host_folders(folders)
+    snapshot = {}
+    for path_str, _, ext, st in _iter_host_files(normalized):
+        if path_str is None or st is None:
+            continue
+        if st.st_size > MAX_FILE_BYTES or (ext != ".pdf" and st.st_size > MAX_TEXT_BYTES):
+            continue
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+        snapshot[path_str] = (mtime_ns, st.st_size)
+    return normalized, snapshot
+
+
+def scan_host_folders(folders, cursor=None):
+    cursor = cursor if isinstance(cursor, dict) else {}
+    normalized = _normalize_host_folders(folders)
+
+    changed = []
+    keep_paths = []
+    scanned = 0
+    skipped = 0
+    for path_str, full, ext, st in _iter_host_files(normalized):
+        if path_str is None or st is None:
+            skipped += 1
+            continue
+        if st.st_size > MAX_FILE_BYTES or (ext != ".pdf" and st.st_size > MAX_TEXT_BYTES):
+            skipped += 1
+            continue
+        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+        prior = cursor.get(path_str, "")
+        _, prev_mtime, prev_size, has_size, old_count = _parse_cursor_stats(prior)
+        if has_size and old_count != 0 and st.st_size == prev_size and mtime_ns == prev_mtime:
+            scanned += st.st_size
+            if scanned > MAX_SCAN_BYTES:
+                raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
+            keep_paths.append(path_str)
+            if old_count < 0:
+                skipped += 1
+            continue
+        scanned += st.st_size
+        if scanned > MAX_SCAN_BYTES:
+            raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
+        try:
+            raw = full.read_bytes()
+        except OSError:
+            skipped += 1
+            continue
+        if ext != ".pdf":
+            if b"\x00" in raw or not raw.strip():
+                skipped += 1
+                continue
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped += 1
+                continue
+            if ext == ".json":
                 try:
-                    raw = full.read_bytes()
-                except OSError:
+                    json.loads(decoded)
+                except ValueError:
                     skipped += 1
                     continue
-                if ext != ".pdf":
-                    if b"\x00" in raw or not raw.strip():
-                        skipped += 1
-                        continue
-                    try:
-                        decoded = raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        skipped += 1
-                        continue
-                    if ext == ".json":
-                        try:
-                            json.loads(decoded)
-                        except ValueError:
-                            skipped += 1
-                            continue
-                keep_paths.append(path_str)
-                digest_hex = hashlib.sha256(raw).hexdigest()
-                checkpoint = f"v2-{digest_hex}:{mtime_ns}"
-                if prior.startswith(checkpoint + ":"):
-                    continue
-                changed.append({
-                    "path": path_str,
-                    "modifiedNanos": mtime_ns,
-                    "contentBase64": base64.b64encode(raw).decode("ascii"),
-                })
+        keep_paths.append(path_str)
+        digest_hex = hashlib.sha256(raw).hexdigest()
+        checkpoint = f"v2-{digest_hex}:{mtime_ns}"
+        if prior.startswith(checkpoint + ":"):
+            continue
+        changed.append({
+            "path": path_str,
+            "modifiedNanos": mtime_ns,
+            "contentBase64": base64.b64encode(raw).decode("ascii"),
+        })
     return {"folders": normalized, "files": changed, "keepPaths": keep_paths, "skipped": skipped}
+
+
+def sync_watched_folders(folders, web_port, cookie, origin=None, batch_size=25, http_request=None):
+    """Fetch current host-state cursor and push debounced folder changes to /api/connections/files/host-sync."""
+    if not cookie:
+        raise ValueError("Set CONTINUUM_SESSION_COOKIE to watch and sync host folders.")
+    http_request = http_request or request
+    origin = origin or f"http://localhost:{web_port}"
+    headers = {"Cookie": f"continuum_session={cookie}", "Origin": origin}
+    status, state = http_request(web_port, "GET", "/api/connections/files/host-state", headers)
+    if status != 200 or not isinstance(state, dict):
+        raise RuntimeError(f"Could not read host-state (HTTP {status}).")
+    cursor = state.get("cursor") if isinstance(state.get("cursor"), dict) else {}
+    scan = scan_host_folders(folders, cursor=cursor)
+    files = scan["files"]
+    batch_size = max(1, min(batch_size, 500))
+    post_headers = dict(headers, **{"Content-Type": "application/json"})
+    sent = 0
+    for i in range(0, len(files) or 1, batch_size):
+        chunk = files[i:i + batch_size]
+        last = (i + batch_size) >= len(files)
+        payload = {
+            "folders": scan["folders"],
+            "prune": last,
+            "files": chunk,
+        }
+        if last:
+            payload["keepPaths"] = scan["keepPaths"]
+        status, reply = http_request(
+            web_port, "POST", "/api/connections/files/host-sync", post_headers, json.dumps(payload)
+        )
+        if status != 200:
+            raise RuntimeError(f"host-sync failed (HTTP {status}): {reply}")
+        sent += len(chunk)
+        if last:
+            break
+    return {"folders": scan["folders"], "uploaded": sent, "keepPaths": len(scan["keepPaths"]), "skipped": scan["skipped"]}
+
+
+def watch_host_folders(folders, on_change, interval=1.0, debounce=0.5, stop_event=None, max_cycles=None, sleep_fn=time.sleep, clock_fn=time.monotonic):
+    """Watch approved folders via lightweight stat snapshots and invoke on_change after changes settle."""
+    if interval <= 0 or debounce < 0:
+        raise ValueError("interval must be > 0 and debounce must be >= 0.")
+    normalized, last_snapshot = snapshot_host_folders(folders)
+    pending_snapshot = None
+    last_change_at = 0.0
+    cycles = 0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return cycles
+        if max_cycles is not None and cycles >= max_cycles:
+            return cycles
+        sleep_fn(interval)
+        cycles += 1
+        _, current = snapshot_host_folders(normalized)
+        now = clock_fn()
+        if current != last_snapshot:
+            if current != pending_snapshot:
+                pending_snapshot = current
+                last_change_at = now
+            if (now - last_change_at) >= debounce:
+                on_change(normalized)
+                last_snapshot = pending_snapshot
+                pending_snapshot = None
+        else:
+            pending_snapshot = None
 
 
 def run_runner_cli(args):
@@ -437,11 +531,31 @@ def main():
     runner = commands.add_parser("run")
     runner.add_argument("directory", type=Path)
     runner.add_argument("executable")
+    watcher = commands.add_parser("watch")
+    watcher.add_argument("--folder", action="append", required=True, dest="folders")
+    watcher.add_argument("--web-port", type=int, default=local_port("CONTINUUM_WEB_PORT", "3000"))
+    watcher.add_argument("--origin", default=None)
+    watcher.add_argument("--interval", type=float, default=1.0)
+    watcher.add_argument("--debounce", type=float, default=0.5)
+    watcher.add_argument("--once", action="store_true")
     args = parser.parse_args()
     if args.command == "install":
         install(local_port("CONTINUUM_WEB_PORT", "3000"))
     elif args.command == "serve":
         serve(args.web_port, {"codex": args.codex, "claude-code": args.claude_code, "cursor": args.cursor})
+    elif args.command == "watch":
+        cookie = os.environ.get("CONTINUUM_SESSION_COOKIE", "")
+        if args.once:
+            summary = sync_watched_folders(args.folders, args.web_port, cookie, origin=args.origin)
+            print(json.dumps(summary))
+            return
+        sync_watched_folders(args.folders, args.web_port, cookie, origin=args.origin)
+        watch_host_folders(
+            args.folders,
+            lambda folders: print(json.dumps(sync_watched_folders(folders, args.web_port, cookie, origin=args.origin)), flush=True),
+            interval=args.interval,
+            debounce=args.debounce,
+        )
     else:
         sys.exit(run(args.directory, args.executable))
 

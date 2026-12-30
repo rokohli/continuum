@@ -4,6 +4,21 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   const email=process.env.CONTINUUM_TEST_FILES_EMAIL;
   const password=process.env.CONTINUUM_TEST_FILES_PASSWORD;
   test.skip(!email||!password,"Requires a synthetic account with the read-only fixture mount");
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const unexpectedHttp: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      const isPreAuthMe = msg.location().url.endsWith("/api/me") && msg.text().includes("401");
+      if (!isPreAuthMe) consoleErrors.push(msg.text());
+    }
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+  page.on("response", (res) => {
+    if (res.status() >= 400 && !(res.status() === 401 && res.url().endsWith("/api/me"))) {
+      unexpectedHttp.push(`${res.status()} ${res.url()}`);
+    }
+  });
 
   await page.goto("/");
   await page.getByRole("button",{name:"Already have an account? Sign in"}).click();
@@ -19,8 +34,8 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByRole("button",{name:"Change folders",exact:true}).click();
   const folders=page.getByRole("dialog",{name:"Local folders"});
   await folders.getByText("Searchable files",{exact:true}).click();
-  await expect(page.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
-  const note=page.getByRole("link",{name:"approved/notes.md"});
+  await expect(folders.getByRole("link",{name:"approved/architecture.pdf"})).toBeVisible({timeout:15000});
+  const note=folders.getByRole("link",{name:"approved/notes.md"});
   await expect(note).toBeVisible();
   const noteURL=(await note.getAttribute("href"))!;
   await expect(page.getByRole("link",{name:/private\//})).toHaveCount(0);
@@ -44,7 +59,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await expect(page.getByText("calibration, fixture",{exact:true})).toBeVisible();
   await expect(page.getByText("attachments/reference.png",{exact:true})).toBeVisible();
   await page.getByRole("navigation",{name:"Projects",exact:true}).getByRole("button").first().click();
-  await page.getByRole("button",{name:"Work and agents",exact:true}).click();
+  await page.getByRole("button",{name:"Work",exact:true}).click();
   await expect(page.getByRole("region",{name:"Project memory"}).getByText("Verify the calibration before instrument review.")).toBeVisible();
   await page.screenshot({path:test.info().outputPath("vault-evidence.png")});
   await page.getByRole("region",{name:"Project memory"}).getByRole("link",{name:"approved/notes.md",exact:true}).click();
@@ -65,4 +80,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByLabel("Ask your memory").fill("sapphire calibration reference");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await expect(page.getByText("I couldn’t find matching evidence in your connected sources.")).toBeVisible();
+  expect(consoleErrors, "unexpected console errors").toEqual([]);
+  expect(pageErrors, "unexpected page errors").toEqual([]);
+  expect(unexpectedHttp, "unexpected HTTP >= 400 responses").toEqual([]);
 });
