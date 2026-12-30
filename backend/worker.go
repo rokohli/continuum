@@ -226,10 +226,11 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
 	if j.kind == "run" && !retry && cause != nil {
 		var state, reason, workflowID string
 		err = tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'uncertain' END,
- outcome=jsonb_build_object('error',CASE WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
+ outcome=jsonb_build_object('error',CASE WHEN state='cancelled' AND tool='browser.submit' THEN 'Runner did not confirm whether the form submission completed before cancellation; verify the target page before retrying.'
+ WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
  ELSE 'Worker could not finalize the execution' END)
  WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
- OR state='cancelled' AND tool='coding.run' AND started_at IS NOT NULL AND outcome='{}'::jsonb)
+ OR state='cancelled' AND tool IN('coding.run','browser.submit') AND started_at IS NOT NULL AND outcome='{}'::jsonb)
  RETURNING state,outcome->>'error',coalesce(workflow::text,'')`, j.owner, j.target).Scan(&state, &reason, &workflowID)
 		if err == nil {
 			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})

@@ -499,3 +499,218 @@ func TestBrowserTakeoverResumeAndCrashReconciliation(t *testing.T) {
 		t.Fatalf("expected verified redacted ingested receipt, got state=%q outcome=%s", state, string(outcomeRaw))
 	}
 }
+
+func TestBrowserSubmitCancelPreservesReceiptAndUncertainty(t *testing.T) {
+	a, user, spool, hostID, _ := setupBrowserSlice2(t, true)
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	domHash := strings.Repeat("a", 64)
+	postHash := strings.Repeat("b", 64)
+	obsID := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, domHash)
+
+	makeApprovedSubmit := func() (string, string) {
+		t.Helper()
+		seal := execengine.SealComputerUseAction(core.ComputerUseActionRequest{
+			Tool:                "browser.submit",
+			Mode:                "browser",
+			ActionKind:          "write",
+			Operation:           "submit",
+			Destination:         "http://127.0.0.1:43210/form",
+			Target:              "form#feedback-form",
+			Payload:             map[string]string{"name": "Ada"},
+			HostID:              hostID,
+			ProfileID:           "continuum-local",
+			ObservationRunID:    obsID,
+			DOMHash:             domHash,
+			SealedPolicyVersion: policy.PolicyVersion,
+		}, "http://127.0.0.1:43210/form", "continuum-local", policy.PolicyVersion)
+		var created struct {
+			ID   string `json:"id"`
+			Hash string `json:"hash"`
+		}
+		user.call("POST", "runs", map[string]any{
+			"tool": "browser.submit",
+			"payload": map[string]any{
+				"url":              "http://127.0.0.1:43210/form",
+				"hostId":           hostID,
+				"profileId":        "continuum-local",
+				"expected":         strconv.Itoa(policy.PolicyVersion),
+				"observationRunId": obsID,
+				"domHash":          domHash,
+				"targetSelector":   "form#feedback-form",
+				"formValues":       map[string]string{"name": "Ada"},
+				"actionHash":       seal,
+			},
+		}, 201, &created)
+		user.call("POST", "runs/"+created.ID+"/approve", map[string]string{"hash": created.Hash}, 200, nil)
+		return created.ID, created.Hash
+	}
+
+	waitForFile := func(path string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", path)
+	}
+
+	// Case 1: Cancel while executing, runner writes uncertain receipt after POST left.
+	uncertainID, uncertainHash := makeApprovedSubmit()
+	done1 := make(chan error, 1)
+	go func() { done1 <- a.workOne(t.Context()) }()
+	dir1 := filepath.Join(spool, uncertainID)
+	waitForFile(filepath.Join(dir1, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir1, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var cancelResp struct {
+		State string `json:"state"`
+	}
+	user.call("POST", "runs/"+uncertainID+"/cancel", map[string]string{"hash": uncertainHash}, 200, &cancelResp)
+	if cancelResp.State != "cancelling" {
+		t.Fatalf("expected cancelling state, got %+v", cancelResp)
+	}
+	// While awaiting the receipt, the run must remain in the running activity group.
+	var runsList []struct {
+		ID            string `json:"id"`
+		ActivityGroup string `json:"activity_group"`
+	}
+	user.call("GET", "runs", nil, 200, &runsList)
+	foundRunning := false
+	for _, item := range runsList {
+		if item.ID == uncertainID && item.ActivityGroup == "running" {
+			foundRunning = true
+		}
+	}
+	if !foundRunning {
+		t.Fatalf("expected cancelling browser.submit %s in running group, got %+v", uncertainID, runsList)
+	}
+	waitForFile(filepath.Join(dir1, "cancel"))
+	res1, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"submitted":        true,
+			"readBackVerified": false,
+			"error":            "Submission was sent, then cancelled before read-back completed.",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir1, "result.json"), res1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done1; err != nil {
+		t.Fatal(err)
+	}
+	var detail1 map[string]any
+	user.call("GET", "runs/"+uncertainID, nil, 200, &detail1)
+	if detail1["state"] != "uncertain" || detail1["can_reconcile"] != true {
+		t.Fatalf("expected cancelled-after-POST run to become uncertain with can_reconcile=true, got %+v", detail1)
+	}
+	out1, _ := detail1["outcome"].(map[string]any)
+	if out1["submitted"] != true {
+		t.Fatalf("expected submitted=true preserved in outcome, got %+v", out1)
+	}
+
+	// Case 2: Cancel while executing, runner confirms POST never left -> stays cancelled with outcome in history.
+	cancelledID, cancelledHash := makeApprovedSubmit()
+	done2 := make(chan error, 1)
+	go func() { done2 <- a.workOne(t.Context()) }()
+	dir2 := filepath.Join(spool, cancelledID)
+	waitForFile(filepath.Join(dir2, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir2, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs/"+cancelledID+"/cancel", map[string]string{"hash": cancelledHash}, 200, nil)
+	waitForFile(filepath.Join(dir2, "cancel"))
+	res2, _ := json.Marshal(map[string]any{
+		"status": "cancelled",
+		"result": map[string]any{
+			"submitted": false,
+			"summary":   "Cancelled before submission request left the browser.",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir2, "result.json"), res2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+	var detail2 map[string]any
+	user.call("GET", "runs/"+cancelledID, nil, 200, &detail2)
+	if detail2["state"] != "cancelled" {
+		t.Fatalf("expected clean cancelled state, got %+v", detail2)
+	}
+	out2, _ := detail2["outcome"].(map[string]any)
+	if out2["submitted"] != false {
+		t.Fatalf("expected submitted=false outcome recorded, got %+v", out2)
+	}
+	user.call("GET", "runs", nil, 200, &runsList)
+	for _, item := range runsList {
+		if item.ID == cancelledID && item.ActivityGroup != "history" {
+			t.Fatalf("expected settled cancelled browser.submit in history group, got %+v", item)
+		}
+	}
+
+	// Case 3: Cancel while executing, runner already completed and wrote verified receipt -> keeps cancelled state and preserves receipt outcome.
+	verifiedID, verifiedHash := makeApprovedSubmit()
+	done3 := make(chan error, 1)
+	go func() { done3 <- a.workOne(t.Context()) }()
+	dir3 := filepath.Join(spool, verifiedID)
+	waitForFile(filepath.Join(dir3, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir3, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs/"+verifiedID+"/cancel", map[string]string{"hash": verifiedHash}, 200, nil)
+	waitForFile(filepath.Join(dir3, "cancel"))
+	res3, _ := json.Marshal(map[string]any{
+		"status": "verified",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"resultUrl":        "http://127.0.0.1:43210/done",
+			"preDomHash":       domHash,
+			"postDomHash":      postHash,
+			"submitted":        true,
+			"readBackVerified": true,
+			"statusText":       "Saved OK",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir3, "result.json"), res3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done3; err != nil {
+		t.Fatal(err)
+	}
+	var detail3 map[string]any
+	user.call("GET", "runs/"+verifiedID, nil, 200, &detail3)
+	out3, _ := detail3["outcome"].(map[string]any)
+	if detail3["state"] != "cancelled" || out3["submitted"] != true || out3["readBackVerified"] != true {
+		t.Fatalf("expected cancelled state with preserved verified receipt outcome, got %+v", detail3)
+	}
+
+	// Case 4: Cancel while executing, runner wrote started and never writes result.json before deadline -> uncertain.
+	timeoutID, timeoutHash := makeApprovedSubmit()
+	if _, err := a.db.Exec(t.Context(), `UPDATE runs SET execute_until=now()+interval '600 milliseconds' WHERE owner=$1 AND id=$2`, user.owner, timeoutID); err != nil {
+		t.Fatal(err)
+	}
+	done4 := make(chan error, 1)
+	go func() { done4 <- a.workOne(t.Context()) }()
+	dir4 := filepath.Join(spool, timeoutID)
+	waitForFile(filepath.Join(dir4, "request.json"))
+	if err := os.WriteFile(filepath.Join(dir4, "started"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs/"+timeoutID+"/cancel", map[string]string{"hash": timeoutHash}, 200, nil)
+	waitForFile(filepath.Join(dir4, "cancel"))
+	if err := <-done4; err != nil {
+		t.Fatal(err)
+	}
+	var detail4 map[string]any
+	user.call("GET", "runs/"+timeoutID, nil, 200, &detail4)
+	if detail4["state"] != "uncertain" || detail4["can_reconcile"] != true {
+		t.Fatalf("expected cancelled-without-receipt timeout after started to be uncertain with can_reconcile=true, got %+v", detail4)
+	}
+}

@@ -368,7 +368,10 @@ func (a *app) reconcileBrowserSubmit(ctx context.Context, j job, r runRecord) er
 	_, startedErr := os.Stat(filepath.Join(dir, "started"))
 	if errors.Is(reqErr, os.ErrNotExist) && errors.Is(startedErr, os.ErrNotExist) {
 		if r.State == "cancelled" {
-			return nil
+			return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
+				"summary":   "Cancelled before browser submission was dispatched.",
+				"submitted": false,
+			}})
 		}
 		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
 			"error":     "Browser submission did not start before worker recovery",
@@ -403,7 +406,10 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 	}
 	var runState string
 	if qErr := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&runState); qErr == nil && runState == "cancelled" {
-		return nil
+		return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
+			"summary":   "Cancelled before browser submission was dispatched.",
+			"submitted": false,
+		}})
 	}
 
 	validated, status, reason := a.validateBrowserSubmit(ctx, a.db, r.Owner, r.Payload, true)
@@ -435,7 +441,10 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 
 	if _, statErr := os.Stat(reqPath); errors.Is(statErr, os.ErrNotExist) {
 		if qErr := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&runState); qErr == nil && runState == "cancelled" {
-			return nil
+			return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
+				"summary":   "Cancelled before browser submission was dispatched.",
+				"submitted": false,
+			}})
 		}
 		envelope := map[string]any{
 			"id":       r.ID,
@@ -493,6 +502,7 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	lastPolicyCheck := time.Now()
+	cancelRequested := false
 	for {
 		if b, readErr := os.ReadFile(resPath); readErr == nil {
 			return a.finishBrowserSubmitReceipt(ctx, j, r, b)
@@ -504,13 +514,20 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 					"error": "Browser submission timed out after runner start. Verify the target page before retrying.",
 				}})
 			}
+			if cancelRequested {
+				return a.finishRun(ctx, j, r, "cancelled", effect{result: map[string]any{
+					"summary":   "Cancelled before browser runner started.",
+					"submitted": false,
+				}})
+			}
 			return fail("Browser runner did not pick up the submission before timeout", false)
 		}
-		if time.Since(lastPolicyCheck) >= 250*time.Millisecond {
+		if !cancelRequested && time.Since(lastPolicyCheck) >= 250*time.Millisecond {
 			lastPolicyCheck = time.Now()
 			if qErr := a.db.QueryRow(ctx, `SELECT state FROM runs WHERE owner=$1 AND id=$2`, r.Owner, r.ID).Scan(&runState); qErr == nil && runState == "cancelled" {
 				_ = execengine.AtomicFile(cancelPath, nil)
-				return nil
+				cancelRequested = true
+				continue
 			}
 			curPolicy, pErr := a.loadComputerUsePolicyTx(ctx, a.db, r.Owner)
 			if pErr == nil && (curPolicy.EmergencyStop || !curPolicy.BrowserEnabled || !curPolicy.AllowWrites || curPolicy.PolicyVersion != validated.policy.PolicyVersion) {

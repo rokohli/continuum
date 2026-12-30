@@ -641,7 +641,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
 	core.QueryJSON(r.Context(), s.deps.DB, w, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
  FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
  CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
- WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool IN('coding.run','coding.apply') AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
+ WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool IN('coding.run','coding.apply','browser.submit') AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
  WHEN r.state IN('uncertain','owner_takeover_required') THEN 'attention'
  ELSE 'history' END AS activity_group,
  CASE WHEN r.tool IN('coding.run','coding.apply') AND (r.state IN('queued','executing')
@@ -1303,7 +1303,7 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 	raw, _ := json.Marshal(result.Result)
 	err := tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' AND $3<>'uncertain' THEN state ELSE $3 END,
  provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
- WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool IN('coding.run','coding.apply'))
+ WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool IN('coding.run','coding.apply','browser.submit'))
  AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)
  RETURNING state`, r.Owner, r.ID, state, result.Ref, raw, j.ID, j.Lease).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {

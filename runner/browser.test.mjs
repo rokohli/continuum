@@ -412,7 +412,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
   let slowSubmitMs = 0;
   let extraSubmitBtn = false;
   let crossOriginAction = false;
-  let formMode = "native"; // "native" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
+  let formMode = "native"; // "native" | "default_btn" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
   let preStatusBanner = false;
 
   const second = await startServer((_req, res) => {
@@ -535,6 +535,9 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
       } else if (formMode === "fetch_307" || formMode === "fetch_308") {
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/submit", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
       }
+      const submitControl = formMode === "default_btn"
+        ? `<button>Submit</button>`
+        : `<button id="submit-btn" type="submit">Send feedback</button>`;
       res.end(`<html><head><title>Feedback Form</title></head><body>
         <h1>Fixture Feedback (${formVersion})</h1>
         ${statusHtml}
@@ -543,7 +546,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
           <input id="name" name="name" type="text" />
           <label for="note">Note</label>
           <textarea id="note" name="note"></textarea>
-          <button id="submit-btn" type="submit">Send feedback</button>
+          ${submitControl}
           ${secondBtn}
         </form>
         ${handlerScript}
@@ -952,6 +955,31 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     assert.match(redir308Res.result.error, /308/);
     assert.equal(postHits, 9, "308 redirect must never replay POST");
     redirect308 = false;
+
+    // 18. Default <button> without id, name, or type attribute produces a matching submitSelector.
+    formMode = "default_btn";
+    const defaultBtnInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(defaultBtnInspected.status, "observed");
+    assert.equal(defaultBtnInspected.result.forms[0].submitSelector, "form#feedback-form button:not([type])");
+    const defaultBtnRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: defaultBtnInspected.result.domHash,
+      targetSelector: defaultBtnInspected.result.forms[0].submitSelector,
+      formValues: { name: "Ada", note: "Default button check" },
+    });
+    assert.equal(defaultBtnRes.status, "verified");
+    assert.equal(defaultBtnRes.result.submitted, true);
+    assert.equal(defaultBtnRes.result.readBackVerified, true);
+    assert.equal(postHits, 10);
+    formMode = "native";
   } finally {
     await fixture.close();
     await second.close();

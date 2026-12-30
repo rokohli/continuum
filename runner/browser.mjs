@@ -434,11 +434,15 @@ async function extractPageSnapshot(page) {
       if (submitBtn) {
         const bId = submitBtn.getAttribute("id");
         const bName = submitBtn.getAttribute("name");
+        const bType = submitBtn.getAttribute("type");
+        const bTag = submitBtn.tagName.toLowerCase();
         submitSelector = bId
           ? `#${cssIdent(bId)}`
           : bName
-            ? `${selector} [name="${bName.replace(/"/g, '\\"')}"]`
-            : `${selector} ${submitBtn.tagName.toLowerCase()}[type="${submitBtn.getAttribute("type") || "submit"}"]`;
+            ? `${selector} [name="${bName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
+            : bType !== null
+              ? `${selector} ${bTag}[type="${bType.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
+              : `${selector} ${bTag}:not([type])`;
       }
       const inputs = [];
       for (const el of form.querySelectorAll("input, textarea, select")) {
