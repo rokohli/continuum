@@ -157,19 +157,21 @@ func hasSensitiveQueryString(rawQuery string) bool {
 		return false
 	}
 	vals, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		// Fail closed if query is unparseable and resembles key=value secret assignment.
-		lower := strings.ToLower(rawQuery)
-		for _, k := range []string{"token=", "password=", "passwd=", "secret=", "api_key=", "apikey=", "session=", "cookie=", "authorization=", "otp=", "mfa="} {
-			if strings.Contains(lower, k) {
-				return true
-			}
-		}
-		return false
-	}
 	for k := range vals {
 		if sensitiveURLParamRE.MatchString(strings.TrimSpace(k)) {
 			return true
+		}
+	}
+	if err != nil {
+		// Split across '&' and ';' so an invalid sibling parameter cannot mask a credential key.
+		for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			k, _, _ := strings.Cut(part, "=")
+			if dk, uErr := url.QueryUnescape(k); uErr == nil {
+				k = dk
+			}
+			if sensitiveURLParamRE.MatchString(strings.TrimSpace(k)) {
+				return true
+			}
 		}
 	}
 	return false

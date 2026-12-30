@@ -412,6 +412,13 @@ func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
 	if got := execengine.PreserveSafeURLFragment("http://127.0.0.1:43210/#/releases/42", "http://127.0.0.1:43210/"); got != "http://127.0.0.1:43210/#/releases/42" {
 		t.Fatalf("expected plain hash route preserved, got %q", got)
 	}
+	// Semicolon-bearing sibling parameters must not hide parsed credential keys.
+	if !execengine.HasCredentialBearingURL("http://127.0.0.1:43210/#/callback?code=violet-17&state=a;b") {
+		t.Fatalf("expected code secret detected despite semicolon in sibling param")
+	}
+	if scrubbed := execengine.ScrubSensitiveURLsInText("Inspect http://127.0.0.1:43210/#/callback?code=violet-17&state=a;b"); strings.Contains(scrubbed, "violet-17") {
+		t.Fatalf("expected code secret scrubbed despite semicolon in sibling param, got %q", scrubbed)
+	}
 }
 
 func TestBrowserInspectRecoveryIngestsRunnerReceipt(t *testing.T) {
