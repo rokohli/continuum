@@ -112,6 +112,60 @@ func IsComputerUseTool(tool string) bool {
 		strings.HasPrefix(lower, "computer.")
 }
 
+var (
+	browserTools              = []string{"browser.inspect", "browser.submit"}
+	spoolBackedTools          = []string{"coding.run", "coding.apply", "browser.inspect", "browser.submit"}
+	awaitsReceiptOnCancelList = []string{"coding.run", "coding.apply", "browser.submit"}
+)
+
+// IsBrowserTool reports whether tool is one of the implemented loopback browser tools.
+func IsBrowserTool(tool string) bool {
+	return tool == "browser.inspect" || tool == "browser.submit"
+}
+
+// BrowserTools returns a fresh slice of implemented loopback browser tool names for SQL ANY($n) predicates.
+func BrowserTools() []string {
+	out := make([]string, len(browserTools))
+	copy(out, browserTools)
+	return out
+}
+
+// IsSpoolBackedTool reports whether tool executes through the isolated runner spool
+// and retains uncertain receipts across the recovery window.
+func IsSpoolBackedTool(tool string) bool {
+	for _, candidate := range spoolBackedTools {
+		if tool == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// SpoolBackedTools returns a fresh slice of spool-backed tool names for SQL ANY($n) predicates.
+func SpoolBackedTools() []string {
+	out := make([]string, len(spoolBackedTools))
+	copy(out, spoolBackedTools)
+	return out
+}
+
+// AwaitsReceiptOnCancel reports whether executing runs of tool keep their job lease
+// and empty outcome after cancellation so the worker can settle the final receipt or uncertainty.
+func AwaitsReceiptOnCancel(tool string) bool {
+	for _, candidate := range awaitsReceiptOnCancelList {
+		if tool == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+// AwaitsReceiptOnCancelTools returns a fresh slice of tools that await runner receipts on cancel for SQL ANY($n) predicates.
+func AwaitsReceiptOnCancelTools() []string {
+	out := make([]string, len(awaitsReceiptOnCancelList))
+	copy(out, awaitsReceiptOnCancelList)
+	return out
+}
+
 // WeekdayHours defines a daily HH:MM–HH:MM scheduling window.
 type WeekdayHours struct {
 	Start string `json:"start"`

@@ -944,10 +944,10 @@ func (s *Service) ComputerUsePolicyHandler(w http.ResponseWriter, r *http.Reques
 }
 
 // CancelComputerUseRunsTx cancels in-flight computer-use runs and their active jobs when emergency stop or host revocation occurs.
-// Executing browser.submit runs keep their active job lease and empty outcome so the worker can collect the runner receipt or mark them uncertain.
+// Executing spool-backed write runs (e.g. browser.submit) keep their active job lease and empty outcome so the worker can collect the runner receipt or mark them uncertain.
 func CancelComputerUseRunsTx(ctx context.Context, tx pgx.Tx, owner, hostID, reason string) error {
 	_, err := tx.Exec(ctx, `WITH target_runs AS (
- SELECT id, (tool='browser.submit' AND state='executing') AS await_receipt
+ SELECT id, (tool = ANY($4) AND state='executing') AS await_receipt
  FROM runs
  WHERE owner=$1 AND (tool LIKE 'browser.%' OR tool LIKE 'desktop.%' OR tool LIKE 'computer.%')
    AND state IN('approval','queued','executing','owner_takeover_required')
@@ -968,7 +968,7 @@ stopped_jobs AS (
 INSERT INTO run_events(owner,run,stage,data)
 SELECT $1,id,CASE WHEN await_receipt THEN 'cancelling' ELSE 'cancelled' END,jsonb_build_object('reason',$3::text)
 FROM cancelled_runs`,
-		owner, hostID, reason)
+		owner, hostID, reason, core.AwaitsReceiptOnCancelTools())
 	return err
 }
 

@@ -641,7 +641,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
 	core.QueryJSON(r.Context(), s.deps.DB, w, `SELECT coalesce(jsonb_agg(to_jsonb(x)-'owner'-'reviewed_account'-'outcome' ORDER BY x.created_at DESC),'[]')
  FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
  CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
- WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool IN('coding.run','coding.apply','browser.submit') AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
+ WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool = ANY($2) AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
  WHEN r.state IN('uncertain','owner_takeover_required') THEN 'attention'
  ELSE 'history' END AS activity_group,
  CASE WHEN r.tool IN('coding.run','coding.apply') AND (r.state IN('queued','executing')
@@ -653,7 +653,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
  WHERE r.owner=$1 AND r.workflow IS NULL
- ORDER BY (r.state IN('queued','executing','uncertain','owner_takeover_required') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner)
+ ORDER BY (r.state IN('queued','executing','uncertain','owner_takeover_required') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner, core.AwaitsReceiptOnCancelTools())
 }
 
 // RunDetailHTTP serves GET /api/runs/{id}.
@@ -684,10 +684,10 @@ func (s *Service) GetRun(ctx context.Context, owner, id string) (tools.RunDetail
  AND (
    (r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
    OR (r.approved_at IS NOT NULL AND r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
-   OR (r.connection IS NULL AND r.tool IN('browser.inspect','browser.submit'))
+   OR (r.connection IS NULL AND r.tool = ANY($3))
  ),false),
  coalesce(c.provider,''),coalesce(c.status,''),coalesce(c.scopes,''),coalesce(c.config,'{}'::jsonb),r.tool,r.state,r.payload
- FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, owner, id).
+ FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection) WHERE r.owner=$1 AND r.id=$2`, owner, id, core.BrowserTools()).
 		Scan(&result, &canReconcile, &c.Provider, &c.Status, &c.Scopes, &c.Config, &tool, &state, &payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tools.RunDetailView{}, core.SvcFail(404, "Record not found")
@@ -698,7 +698,7 @@ func (s *Service) GetRun(ctx context.Context, owner, id string) (tools.RunDetail
 	var eligible bool
 	if tool == "coding.run" || tool == "coding.apply" {
 		eligible = c.Provider == "" && s.deps.CodingRecoveryAllowed(owner, payload)
-	} else if tool == "browser.inspect" || tool == "browser.submit" {
+	} else if core.IsBrowserTool(tool) {
 		eligible = c.Provider == "" && s.deps.BrowserSpoolConfigured != nil && s.deps.BrowserSpoolConfigured()
 	} else {
 		eligible = ProviderRunAllowed(tool, c, payload)
@@ -821,7 +821,7 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 				core.Fail(w, 409, "The configured runner or repository is unavailable")
 				return
 			}
-		} else if tool == "browser.inspect" || tool == "browser.submit" {
+		} else if core.IsBrowserTool(tool) {
 			if demo || !connectionless {
 				core.Fail(w, 409, "This action has no matching uncertain outcome")
 				return
@@ -852,7 +852,7 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		}
 		stage = "executing"
 	case "resume":
-		if state != "owner_takeover_required" || (tool != "browser.inspect" && tool != "browser.submit") || hash != input.Hash {
+		if state != "owner_takeover_required" || !core.IsBrowserTool(tool) || hash != input.Hash {
 			core.Fail(w, 409, "Only a matching owner_takeover_required browser run can be resumed")
 			return
 		}
@@ -885,7 +885,7 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		stage = "rejected"
 	case "cancel":
 		if state != "approval" && state != "queued" && state != "owner_takeover_required" &&
-			(state != "executing" || (tool != "coding.run" && tool != "coding.apply" && tool != "browser.inspect" && tool != "browser.submit")) {
+			(state != "executing" || !core.IsSpoolBackedTool(tool)) {
 			core.Fail(w, 409, "This state cannot be cancelled")
 			return
 		}
@@ -1303,9 +1303,9 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 	raw, _ := json.Marshal(result.Result)
 	err := tx.QueryRow(ctx, `UPDATE runs SET state=CASE WHEN state='cancelled' AND $3<>'uncertain' THEN state ELSE $3 END,
  provider_ref=CASE WHEN $4='' THEN provider_ref ELSE $4 END,outcome=$5
- WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool IN('coding.run','coding.apply','browser.submit'))
+ WHERE owner=$1 AND id=$2 AND (state='executing' OR state='cancelled' AND tool = ANY($8))
  AND EXISTS(SELECT 1 FROM jobs WHERE id=$6 AND lease_token=$7 AND active)
- RETURNING state`, r.Owner, r.ID, state, result.Ref, raw, j.ID, j.Lease).Scan(&state)
+ RETURNING state`, r.Owner, r.ID, state, result.Ref, raw, j.ID, j.Lease, core.AwaitsReceiptOnCancelTools()).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

@@ -230,8 +230,8 @@ func (a *app) finishJob(ctx context.Context, j job, cause error) error {
  WHEN state='cancelled' THEN 'Runner did not confirm that the sandbox stopped'
  ELSE 'Worker could not finalize the execution' END)
  WHERE owner=$1 AND id=$2 AND (state IN('executing','queued')
- OR state='cancelled' AND tool IN('coding.run','browser.submit') AND started_at IS NOT NULL AND outcome='{}'::jsonb)
- RETURNING state,outcome->>'error',coalesce(workflow::text,'')`, j.owner, j.target).Scan(&state, &reason, &workflowID)
+ OR state='cancelled' AND tool = ANY($3) AND started_at IS NOT NULL AND outcome='{}'::jsonb)
+ RETURNING state,outcome->>'error',coalesce(workflow::text,'')`, j.owner, j.target, core.AwaitsReceiptOnCancelTools()).Scan(&state, &reason, &workflowID)
 		if err == nil {
 			err = event(ctx, tx, j.owner, j.target, state, map[string]string{"reason": reason})
 		}
@@ -367,7 +367,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if started != nil {
 		r.Started = *started
 	}
-	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && (r.Tool == "coding.run" || r.Tool == "coding.apply" || r.Tool == "browser.inspect" || r.Tool == "browser.submit")) {
+	if r.State != "queued" && r.State != "executing" && !(r.State == "cancelled" && core.IsSpoolBackedTool(r.Tool)) {
 		return nil
 	}
 	recovering := r.State == "executing" || r.State == "cancelled"
@@ -403,7 +403,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	if !recovering {
-		if isComputerUseTool(r.Tool) && r.Tool != "browser.inspect" && r.Tool != "browser.submit" {
+		if isComputerUseTool(r.Tool) && !core.IsBrowserTool(r.Tool) {
 			const reason = "Browser and desktop automation tools are disabled by the computer-use security gate"
 			if _, err = tx.Exec(ctx, `UPDATE runs SET state='failed',outcome=jsonb_build_object('error',$3::text,'retryable',false) WHERE owner=$1 AND id=$2`, r.Owner, r.ID, reason); err != nil {
 				return err
