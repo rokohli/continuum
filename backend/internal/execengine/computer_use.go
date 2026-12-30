@@ -126,6 +126,7 @@ func RedactComputerUseTextBounded(raw string, maxLen int) string {
 		return ""
 	}
 	s = core.SanitizeUntrustedText(s, true)
+	s = ScrubSensitiveURLsInText(s)
 	return core.RedactDiagnosticsTextBounded(s, maxLen)
 }
 

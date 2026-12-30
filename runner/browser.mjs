@@ -281,6 +281,9 @@ export async function inspectPage({
     if (signal) {
       abortListener = () => { void context.close().catch(() => {}); };
       signal.addEventListener("abort", abortListener, { once: true });
+      if (signal.aborted) {
+        return { status: "cancelled", result: { summary: "Browser inspection cancelled during launch." } };
+      }
     }
     // Block WebSockets before any document script can run (init script + routeWebSocket defense-in-depth).
     await context.addInitScript(() => {

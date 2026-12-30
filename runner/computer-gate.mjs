@@ -65,9 +65,22 @@ export function sanitizeComputerUseEnv(env = process.env) {
   return clean;
 }
 
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>]+/gi;
+
 export function redactComputerUseText(raw, maxLen = 400) {
   let s = String(raw ?? "").trim();
   if (!s) return "";
+  // Parse embedded URLs first so percent-encoded query keys and fragment secrets are redacted.
+  s = s.replace(URL_IN_TEXT_RE, match => {
+    let trimmed = match;
+    let suffix = "";
+    while (trimmed.length > 0 && ".,);!?".includes(trimmed[trimmed.length - 1])) {
+      suffix = trimmed[trimmed.length - 1] + suffix;
+      trimmed = trimmed.slice(0, -1);
+    }
+    const scrubbed = redactComputerUseURL(trimmed, 2048);
+    return scrubbed ? scrubbed + suffix : match;
+  });
   s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi, "[REDACTED_IMAGE]");
   s = s.replace(/\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
   s = s.replace(/\b(authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
@@ -80,7 +93,7 @@ export function redactComputerUseText(raw, maxLen = 400) {
   return s.slice(0, limit);
 }
 
-export function redactComputerUseURL(raw) {
+export function redactComputerUseURL(raw, maxLen = 512) {
   let parsed;
   try {
     parsed = new URL(String(raw ?? "").trim());
@@ -96,8 +109,21 @@ export function redactComputerUseURL(raw) {
       parsed.searchParams.set(key, "[REDACTED]");
     }
   }
-  parsed.hash = "";
-  return parsed.toString().slice(0, 512);
+  if (parsed.hash) {
+    const rawFrag = parsed.hash.slice(1);
+    const fragParams = new URLSearchParams(rawFrag);
+    let fragSensitive = false;
+    for (const k of fragParams.keys()) {
+      if (SENSITIVE_URL_PARAM_RE.test(k.trim())) {
+        fragSensitive = true;
+        break;
+      }
+    }
+    if (fragSensitive || rawFrag === "") {
+      parsed.hash = "";
+    }
+  }
+  return parsed.toString().slice(0, maxLen);
 }
 
 export function redactComputerUseReceipt(receipt) {

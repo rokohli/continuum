@@ -349,4 +349,31 @@ test("browser.mjs live Chromium inspection: sandbox, exact origin, WebSocket blo
     assert.deepEqual(gated.result.fields, []);
   }
   assert.equal(extractEnteredHits, 0, "extraction path must never run on takeover-gated pages");
+
+  // 8. Abort firing during Chromium launch cancels cleanly before navigating to the fixture.
+  let postAbortHits = 0;
+  const abortTarget = await startServer((_req, res) => {
+    postAbortHits++;
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<p>Should not load</p>");
+  });
+  try {
+    const controller = new AbortController();
+    const res = await inspectPage({
+      url: `${abortTarget.origin}/`,
+      allowedOrigins: [abortTarget.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      signal: controller.signal,
+      onStage: async stage => {
+        if (stage === "launching") {
+          setTimeout(() => controller.abort(), 5);
+        }
+      },
+    });
+    assert.equal(res.status, "cancelled");
+    assert.equal(postAbortHits, 0, "navigation must not run when aborted during launch");
+  } finally {
+    await abortTarget.close();
+  }
 });

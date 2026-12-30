@@ -377,7 +377,7 @@ func TestBrowserInspectRejectsCredentialBearingURLsAndScrubsTitles(t *testing.T)
 
 func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
 	filler := strings.Repeat("ordinary page context ", 25) // ~550 bytes on one line
-	longLine := "Intro " + filler + "password=abcsecret123 owner@example.test TAIL_FACT_8841"
+	longLine := "Intro " + filler + "password=abcsecret123 owner@example.test http://127.0.0.1/cb?client%5Fsecret=enc-secret-1 http://127.0.0.1/cb#client_secret=frag-secret-2 TAIL_FACT_8841"
 	receipt := execengine.RedactBrowserInspectReceipt(map[string]any{
 		"origin":           "http://127.0.0.1:43210",
 		"url":              "http://127.0.0.1:43210/long",
@@ -389,7 +389,7 @@ func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
 	if !strings.Contains(text, "TAIL_FACT_8841") {
 		t.Fatalf("expected long line preserved past 240 bytes, got len=%d tail=%q", len(text), text[max(0, len(text)-80):])
 	}
-	if strings.Contains(text, "abcsecret123") || strings.Contains(text, "owner@example.test") {
+	if strings.Contains(text, "abcsecret123") || strings.Contains(text, "owner@example.test") || strings.Contains(text, "enc-secret-1") || strings.Contains(text, "frag-secret-2") {
 		t.Fatalf("expected secrets redacted from long line, got %q", text)
 	}
 	if receipt["domHash"] != strings.Repeat("e", 64) {
