@@ -163,6 +163,54 @@ class LauncherTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scan_host_folders([str(notes), str(notes / "sub")])
 
+    def test_scan_host_folders_fast_stat_binary_oversized_and_keep_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            notes = root / "notes"
+            notes.mkdir()
+            good = notes / "guide.md"
+            good.write_text("# Guide\nHello world.")
+            binary_txt = notes / "binary.txt"
+            binary_txt.write_bytes(b"hello\x00world")
+            empty_md = notes / "empty.md"
+            empty_md.write_text("   \n\t  ")
+            bad_json = notes / "broken.json"
+            bad_json.write_text("{not valid json")
+            oversized_txt = notes / "huge.txt"
+            oversized_txt.write_text("x" * ((256 << 10) + 10))
+            outside = root / "outside.md"
+            outside.write_text("secret")
+            (notes / "sym.md").symlink_to(outside)
+
+            first = scan_host_folders([str(notes)])
+            self.assertEqual(first["keepPaths"], [str(good)])
+            self.assertEqual([f["path"] for f in first["files"]], [str(good)])
+            self.assertEqual(first["skipped"], 4)
+
+            st = good.stat()
+            digest_hex = hashlib.sha256(good.read_bytes()).hexdigest()
+            cursor = {str(good): f"v2-{digest_hex}:{st.st_mtime_ns}:{st.st_size}:1"}
+            orig_read_bytes = Path.read_bytes
+            reads = []
+
+            def tracking_read_bytes(self):
+                reads.append(self)
+                return orig_read_bytes(self)
+
+            with patch.object(Path, "read_bytes", tracking_read_bytes):
+                second = scan_host_folders([str(notes)], cursor=cursor)
+            self.assertNotIn(good, reads)
+            self.assertEqual(second["files"], [])
+            self.assertEqual(second["keepPaths"], [str(good)])
+
+            good.unlink()
+            after_delete = scan_host_folders([str(notes)], cursor=cursor)
+            self.assertEqual(after_delete["keepPaths"], [])
+            self.assertEqual(after_delete["files"], [])
+
+            with self.assertRaises(ValueError):
+                scan_host_folders(["/"])
+
     def test_cursor_mcp_registration_preserves_existing_servers_and_launches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

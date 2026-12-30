@@ -12,6 +12,7 @@ import plistlib
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,8 +40,38 @@ LOCAL_FILE_EXTS = {
     ".kt", ".swift", ".c", ".h", ".cpp", ".cs", ".rb", ".php", ".sql", ".sh",
 }
 MAX_FILE_BYTES = 8 << 20
+MAX_TEXT_BYTES = 256 << 10
 MAX_SCAN_BYTES = 128 << 20
 MAX_ENTRIES = 10000
+
+
+def _parse_cursor_stats(checkpoint):
+    """Return (prefix, mtime_ns, size, has_size, count) matching Go FileCheckpointStats."""
+    if not isinstance(checkpoint, str) or ":" not in checkpoint:
+        return "", 0, 0, False, 0
+    prefix, raw_count = checkpoint.rsplit(":", 1)
+    try:
+        count = int(raw_count)
+    except ValueError:
+        count = 0
+    if not prefix.startswith("v2-"):
+        return prefix, 0, 0, False, count
+    parts = prefix.split(":")
+    if len(parts) == 2:
+        try:
+            return parts[0], int(parts[1]), 0, False, count
+        except ValueError:
+            return prefix, 0, 0, False, count
+    if len(parts) == 3:
+        try:
+            mtime_ns = int(parts[1])
+            size = int(parts[2])
+        except ValueError:
+            return prefix, 0, 0, False, count
+        if size < 0:
+            return prefix, 0, 0, False, count
+        return parts[0], mtime_ns, size, True, count
+    return prefix, 0, 0, False, count
 
 
 def pick_mac_folder(prompt="Choose a folder for Continuum"):
@@ -71,6 +102,8 @@ def scan_host_folders(folders, cursor=None):
         if not p.is_dir():
             raise ValueError(f"Folder not found: {raw}")
         s = str(p).rstrip("/")
+        if not s:
+            raise ValueError("Choose a narrower folder.")
         if any(s == prev or s.startswith(prev + "/") or prev.startswith(s + "/") for prev in normalized):
             raise ValueError("Selected folders cannot overlap.")
         normalized.append(s)
@@ -90,17 +123,35 @@ def scan_host_folders(folders, cursor=None):
                 if entries > MAX_ENTRIES:
                     raise ValueError("The selected folders exceed 10,000 entries. Select a narrower folder.")
                 full = Path(root, name)
-                if full.is_symlink() or not full.is_file():
-                    continue
-                if full.suffix.lower() not in LOCAL_FILE_EXTS:
-                    continue
                 try:
-                    st = full.stat()
+                    st = os.lstat(full)
                 except OSError:
                     skipped += 1
                     continue
-                if st.st_size > MAX_FILE_BYTES:
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                ext = full.suffix.lower()
+                if ext not in LOCAL_FILE_EXTS:
+                    continue
+                path_str = str(full)
+                try:
+                    path_str.encode("utf-8")
+                except UnicodeEncodeError:
                     skipped += 1
+                    continue
+                if st.st_size > MAX_FILE_BYTES or (ext != ".pdf" and st.st_size > MAX_TEXT_BYTES):
+                    skipped += 1
+                    continue
+                mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+                prior = cursor.get(path_str, "")
+                _, prev_mtime, prev_size, has_size, old_count = _parse_cursor_stats(prior)
+                if has_size and old_count != 0 and st.st_size == prev_size and mtime_ns == prev_mtime:
+                    scanned += st.st_size
+                    if scanned > MAX_SCAN_BYTES:
+                        raise ValueError("Supported files exceed 128 MiB. Select a narrower folder.")
+                    keep_paths.append(path_str)
+                    if old_count < 0:
+                        skipped += 1
                     continue
                 scanned += st.st_size
                 if scanned > MAX_SCAN_BYTES:
@@ -110,12 +161,24 @@ def scan_host_folders(folders, cursor=None):
                 except OSError:
                     skipped += 1
                     continue
-                path_str = str(full)
+                if ext != ".pdf":
+                    if b"\x00" in raw or not raw.strip():
+                        skipped += 1
+                        continue
+                    try:
+                        decoded = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        skipped += 1
+                        continue
+                    if ext == ".json":
+                        try:
+                            json.loads(decoded)
+                        except ValueError:
+                            skipped += 1
+                            continue
                 keep_paths.append(path_str)
                 digest_hex = hashlib.sha256(raw).hexdigest()
-                mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
                 checkpoint = f"v2-{digest_hex}:{mtime_ns}"
-                prior = cursor.get(path_str, "")
                 if prior.startswith(checkpoint + ":"):
                     continue
                 changed.append({

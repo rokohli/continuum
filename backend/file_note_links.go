@@ -25,13 +25,33 @@ func (a *app) sourceNote(w http.ResponseWriter, r *http.Request) {
  ), vault AS (
  SELECT current.*,coalesce((SELECT folder FROM jsonb_array_elements_text(folders) folder
  WHERE folder<>'.' AND strpos(path,folder||'/')=1 LIMIT 1),'') AS root FROM current
- ) SELECT vault.path,vault.folders,s.id,s.metadata->>'FilePath',
- CASE WHEN s.metadata->>'FilePath'=vault.path THEN coalesce(s.metadata->'FileNote','{}')
- WHEN s.metadata->'FileNote'->'links' ?| ARRAY[vault.path,regexp_replace(vault.path,'^.*/',''),substr(vault.path,length(vault.root)+2)]
+ ), candidates AS (
+ SELECT connection,path,folders,root,
+ lower(path) AS lpath,
+ lower(regexp_replace(path,'^.*/','')) AS lbase,
+ lower(CASE WHEN root='' THEN path ELSE substr(path,length(root)+2) END) AS lrel
+ FROM vault
+ ) SELECT c.path,c.folders,s.id,s.metadata->>'FilePath',
+ CASE WHEN s.metadata->>'FilePath'=c.path THEN coalesce(s.metadata->'FileNote','{}')
+ WHEN EXISTS (
+  SELECT 1 FROM jsonb_array_elements_text(
+   CASE WHEN jsonb_typeof(s.metadata->'FileNote'->'links')='array' THEN s.metadata->'FileNote'->'links' ELSE '[]'::jsonb END
+  ) AS lnk
+  WHERE lower(lnk) IN (
+   c.lpath, c.lbase, c.lrel,
+   regexp_replace(c.lpath,'\.markdown$','.md'),
+   regexp_replace(c.lbase,'\.markdown$','.md'),
+   regexp_replace(c.lrel,'\.markdown$','.md')
+  )
+ )
  THEN jsonb_build_object('links',s.metadata->'FileNote'->'links') ELSE '{}'::jsonb END
- FROM vault JOIN sources s ON s.owner=$1 AND s.connection=vault.connection
+ FROM candidates c JOIN sources s ON s.owner=$1 AND s.connection=c.connection
  WHERE s.kind='local_file' AND NOT s.suppressed AND s.metadata->>'FileType'='markdown' AND s.metadata->>'FileSection'='1'
- ORDER BY s.metadata->>'FilePath',s.id LIMIT 2500`, uid(r), sqlID(r))
+ AND (
+  (c.root<>'' AND strpos(s.metadata->>'FilePath',c.root||'/')=1)
+  OR (c.root='' AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(c.folders) f WHERE f<>'.' AND strpos(s.metadata->>'FilePath',f||'/')=1))
+ )
+ ORDER BY (s.metadata->>'FilePath'=c.path) DESC, s.metadata->>'FilePath', s.id LIMIT 2500`, uid(r), sqlID(r))
 	if err != nil {
 		internal(w, err)
 		return
@@ -48,10 +68,23 @@ func (a *app) sourceNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	byPath, byName := map[string]indexedNote{}, map[string][]indexedNote{}
+	byLowerPath, byLowerName := map[string][]indexedNote{}, map[string][]indexedNote{}
+	byStemPath, byStemName := map[string][]indexedNote{}, map[string][]indexedNote{}
 	for _, item := range notes {
 		byPath[item.Path] = item
 		name := path.Base(item.Path)
 		byName[name] = append(byName[name], item)
+
+		lp := strings.ToLower(item.Path)
+		ln := strings.ToLower(name)
+		byLowerPath[lp] = append(byLowerPath[lp], item)
+		byLowerName[ln] = append(byLowerName[ln], item)
+
+		if strings.HasSuffix(lp, ".markdown") {
+			stem := lp[:len(lp)-len(".markdown")] + ".md"
+			byStemPath[stem] = append(byStemPath[stem], item)
+			byStemName[path.Base(stem)] = append(byStemName[path.Base(stem)], item)
+		}
 	}
 	current, ok := byPath[currentPath]
 	if !ok {
@@ -66,29 +99,70 @@ func (a *app) sourceNote(w http.ResponseWriter, r *http.Request) {
 		}
 		return "."
 	}
+	uniqueInRoot := func(root string, groups ...[]indexedNote) (indexedNote, bool, int) {
+		var match indexedNote
+		seen := map[string]bool{}
+		count := 0
+		for _, items := range groups {
+			for _, item := range items {
+				if vaultRoot(item.Path) != root || seen[item.ID] {
+					continue
+				}
+				seen[item.ID] = true
+				count++
+				match = item
+			}
+		}
+		if count != 1 {
+			return indexedNote{}, false, count
+		}
+		return match, true, 1
+	}
 	resolve := func(from, target string) (indexedNote, bool) {
 		root := vaultRoot(from)
+		lowerTarget := strings.ToLower(target)
+		allowMarkdownStem := strings.HasSuffix(lowerTarget, ".md")
 		if strings.Contains(target, "/") {
-			if item, found := byPath[path.Join(root, target)]; found {
+			joined := path.Join(root, target)
+			if item, found := byPath[joined]; found && vaultRoot(item.Path) == root {
 				return item, true
 			}
-			item, found := byPath[target]
-			return item, found && vaultRoot(item.Path) == root
+			if item, found := byPath[target]; found && vaultRoot(item.Path) == root {
+				return item, true
+			}
+			lowerJoined := strings.ToLower(joined)
+			groups := [][]indexedNote{byLowerPath[lowerJoined], byLowerPath[lowerTarget]}
+			if allowMarkdownStem {
+				groups = append(groups, byStemPath[lowerJoined], byStemPath[lowerTarget])
+			}
+			item, found, _ := uniqueInRoot(root, groups...)
+			return item, found
 		}
-		if sameFolder, ok := byPath[path.Join(path.Dir(from), target)]; ok {
+		sameDir := path.Join(path.Dir(from), target)
+		if sameFolder, ok := byPath[sameDir]; ok && vaultRoot(sameFolder.Path) == root {
 			return sameFolder, true
 		}
-		var match indexedNote
-		for _, item := range byName[target] {
-			if vaultRoot(item.Path) != root {
-				continue
-			}
-			if match.ID != "" {
-				return indexedNote{}, false
-			}
-			match = item
+		lowerSameDir := strings.ToLower(sameDir)
+		sameDirGroups := [][]indexedNote{byLowerPath[lowerSameDir]}
+		if allowMarkdownStem {
+			sameDirGroups = append(sameDirGroups, byStemPath[lowerSameDir])
 		}
-		return match, match.ID != ""
+		if sameFolder, found, count := uniqueInRoot(root, sameDirGroups...); found {
+			return sameFolder, true
+		} else if count > 1 {
+			return indexedNote{}, false
+		}
+		if item, found, count := uniqueInRoot(root, byName[target]); found {
+			return item, true
+		} else if count > 1 {
+			return indexedNote{}, false
+		}
+		nameGroups := [][]indexedNote{byLowerName[lowerTarget]}
+		if allowMarkdownStem {
+			nameGroups = append(nameGroups, byStemName[lowerTarget])
+		}
+		item, found, _ := uniqueInRoot(root, nameGroups...)
+		return item, found
 	}
 	links, backlinks := []indexedNote{}, []indexedNote{}
 	seen := map[string]bool{current.ID: true}
