@@ -22,7 +22,7 @@ type HomeRequest = {message:string;thread:string;project?:string;workflow?:strin
   continuation?:string;cloudApproval?:string};
 const homeDestinations:Record<NonNullable<HomeReply["view"]>,string> = {
   approvals:"Go to review inbox", agent:"Open Agents", threads:"Open Threads", prepare:"Open Prepare", coding:"Open coding sessions",
-  connections:"Open Connections", loops:"Open tasks", memory:"Open Memory", settings:"Open Settings",
+  connections:"Open Sources", loops:"Open Commitments", memory:"Open Memory", settings:"Open Settings",
 };
 export type Turn = {question:string; turnId?:number; text?:string; answer?:Answer; workflow?:string; workflowState?:string; run?:string; clarification?:boolean; action?:{label:string; run:()=>void}};
 
@@ -218,7 +218,7 @@ export function Assistant({children,thread,openTask,navigate,turns,setTurns,onCl
         say({run:result.id});
       }
     } catch (e) {
-      setProblem(e instanceof Error?e.message:"Preparation failed. Check Activity before trying again.");
+      setProblem(e instanceof Error?e.message:"Preparation failed. Check Agents before trying again.");
     } finally {
       preparing.current = false;
       setBusy(false);

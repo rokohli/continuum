@@ -51,7 +51,7 @@ export function SetupChecklist() {
   );
 }
 
-export function ConnectionsAndData({ demo, notify }: { demo: () => void; notify: Notify }) {
+export function ConnectionsAndData({ accountId, demo, notify }: { accountId?: string; demo: () => void; notify: Notify }) {
   const { params } = useAppNavigation();
   const connectAgent = params.has("connectAgent");
   const [agentsOpen, setAgentsOpen] = useState(false);
@@ -60,7 +60,7 @@ export function ConnectionsAndData({ demo, notify }: { demo: () => void; notify:
   }, [connectAgent]);
   return (
     <div className="stack" id="connections">
-      <Connections demo={demo} notify={notify} />
+      <Connections accountId={accountId} demo={demo} notify={notify} />
       <section className="settings-section stack" aria-label="Coding agent memory">
         <div className="settings-row">
           <div>
@@ -80,7 +80,12 @@ export function ConnectionsAndData({ demo, notify }: { demo: () => void; notify:
 
 const connectionProviders = ["gmail", "calendar", "github", "files", "demo"] as const;
 
-export function Connections({ demo, notify, filesOnly = false }: { demo: () => void; notify: Notify; filesOnly?: boolean }) {
+function hasScope(scopes: string | undefined, suffix: string): boolean {
+  if (!scopes) return false;
+  return scopes.split(/[ ,]+/).some((scope) => scope === suffix || scope.endsWith("/" + suffix));
+}
+
+export function Connections({ accountId, demo, notify, filesOnly = false }: { accountId?: string; demo: () => void; notify: Notify; filesOnly?: boolean }) {
   const q = useQuery({ queryKey: qk.connections, queryFn: () => api<Connection[]>("connections"), refetchInterval: 5000 });
   const client = useQueryClient();
   const monitoring = useMonitoringSettings();
@@ -239,7 +244,10 @@ export function Connections({ demo, notify, filesOnly = false }: { demo: () => v
               ? ["syncing", "queued", "retrying"].includes(syncState)
               : activity.data?.jobs.some((job) => job.kind === "sync" && job.active && job.provider === provider);
             const google = provider === "gmail" || provider === "calendar";
-            const canWrite = c?.scopes.includes(provider === "gmail" ? "gmail.compose" : "calendar.events");
+            const canComposeGmail = provider === "gmail" && hasScope(c?.scopes, "gmail.compose");
+            const canSendGmail = provider === "gmail" && hasScope(c?.scopes, "gmail.send");
+            const canWriteCalendar = provider === "calendar" && (hasScope(c?.scopes, "calendar.events") || hasScope(c?.scopes, "calendar"));
+            const canWrite = provider === "gmail" ? canComposeGmail || canSendGmail : canWriteCalendar;
             const proactiveAllowed = active && provider !== "demo" && monitoring.config?.sources.includes(provider);
             const status = paused
               ? "File updates paused"
@@ -315,8 +323,28 @@ export function Connections({ demo, notify, filesOnly = false }: { demo: () => v
                       )
                     )}
                     {active && c.sync_warning && <p className="muted">{c.sync_warning}</p>}
-                    {active && provider === "gmail" && <p className="muted">{canWrite ? "Can read emails and save drafts" : "Can read emails"}</p>}
-                    {active && provider === "calendar" && <p className="muted">{canWrite ? "Can read and create events" : "Can read events"}</p>}
+                    {active && provider === "gmail" && (
+                      <p className="muted">
+                        {canComposeGmail && canSendGmail
+                          ? "Can read emails, save drafts, and send emails"
+                          : canSendGmail
+                            ? "Can read and send emails"
+                            : canComposeGmail
+                              ? "Can read emails and save drafts"
+                              : "Can read emails"}
+                      </p>
+                    )}
+                    {active && provider === "calendar" && (
+                      <p className="muted">
+                        {canWriteCalendar ? "Can read, create, update, and delete events" : "Can read events"}
+                      </p>
+                    )}
+                    {active && google && (
+                      <p className="muted">
+                        Account permissions control what Continuum can access. Actions still follow your{" "}
+                        <a href="#models-privacy">Approval mode</a>.
+                      </p>
+                    )}
                     {active && provider === "github" && chosen.length === 0 && (
                       <p className="muted">Choose at least one repository below to see its issues and pull requests.</p>
                     )}
@@ -362,7 +390,7 @@ export function Connections({ demo, notify, filesOnly = false }: { demo: () => v
                       )}
                       {active && google && !canWrite && (
                         <Button variant="outline" disabled={busy} onClick={() => connect(provider, true)}>
-                          {provider === "gmail" ? "Allow Gmail drafts" : "Allow new events"}
+                          {provider === "gmail" ? "Allow Gmail drafts and send" : "Allow Calendar event changes"}
                         </Button>
                       )}
                       {active && (provider === "calendar" || c.needs_reconnect || (["gmail", "github"].includes(provider) && c.error)) && (
@@ -411,7 +439,14 @@ export function Connections({ demo, notify, filesOnly = false }: { demo: () => v
       </div>
       {filesOnly && fileConnection && <FileIndexing connection={fileConnection} onControl={controlFiles} revoke={() => setDisconnect(fileConnection)} />}
       {monitoring.saved && <p role="status">Source permission updated.</p>}
-      {folders && <LocalFolders connection={q.data?.find((row) => row.provider === "files")} notify={notify} close={() => setFolders(false)} />}
+      {folders && (
+        <LocalFolders
+          accountId={accountId}
+          connection={q.data?.find((row) => row.provider === "files")}
+          notify={notify}
+          close={() => setFolders(false)}
+        />
+      )}
       {editing && <ConnectionEditor connection={editing} notify={notify} close={() => setEditing(undefined)} />}
       {disconnect && (
         <Modal
@@ -446,7 +481,17 @@ export function Connections({ demo, notify, filesOnly = false }: { demo: () => v
   );
 }
 
-function LocalFolders({ connection, notify, close }: { connection?: Connection; notify: Notify; close: () => void }) {
+function LocalFolders({
+  accountId,
+  connection,
+  notify,
+  close,
+}: {
+  accountId?: string;
+  connection?: Connection;
+  notify: Notify;
+  close: () => void;
+}) {
   const client = useQueryClient();
   const available = useQuery({ queryKey: qk.fileFolders, queryFn: () => api<{ folders: string[]; writes: boolean }>("connections/files/folders") });
   const hostState = useQuery({
@@ -457,6 +502,8 @@ function LocalFolders({ connection, notify, close }: { connection?: Connection; 
   const [picked, setPicked] = useState(initial);
   const [edit, setEdit] = useState(Object.keys(connection?.config.writeFolders ?? {}).length > 0);
   const [indexing, setIndexing] = useState(false);
+  const [mountSetupOpen, setMountSetupOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const mountReady = !available.error && (available.data?.folders?.length ?? 0) > 0;
@@ -585,6 +632,36 @@ function LocalFolders({ connection, notify, close }: { connection?: Connection; 
               </a>{" "}
               for container mounts, then reopen this window.
             </p>
+            {accountId && (
+              <Disclosure label="Container mount setup" onOpenChange={setMountSetupOpen}>
+                {mountSetupOpen && (
+                  <div className="stack">
+                    <div className="inline">
+                      <span>
+                        Local account ID: <code>{accountId}</code>
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(accountId);
+                            setCopiedId(true);
+                          } catch {
+                            notify("Copy the account ID shown above.");
+                          }
+                        }}
+                      >
+                        {copiedId ? "Copied" : "Copy ID"}
+                      </Button>
+                    </div>
+                    <small className="muted">
+                      Use this ID as <code>CONTINUUM_FILES_OWNER</code> with <code>compose.files.yaml</code>.
+                    </small>
+                  </div>
+                )}
+              </Disclosure>
+            )}
           </div>
         )}
         {available.isPending ? (

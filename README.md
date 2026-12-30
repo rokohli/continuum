@@ -12,7 +12,7 @@ make dev
 
 The web app defaults to http://localhost:3000 and the API to http://localhost:8080. PostgreSQL and pgvector use a persistent Docker volume without a published database port. First startup generates a private `.env` file with a random database password and AES key. Back up the key with the database if you intend to restore OAuth credentials.
 
-Create an account with a password of at least 12 characters, then choose **Load demo workspace** or connect your accounts. Use `make stop` to stop the stack and retain data. **Settings → Delete account** deletes that account from the local database.
+Create an account with a password of at least 12 characters, then choose **Load demo workspace** or connect your accounts. Use `make stop` to stop the stack and retain data. **Settings → General → Delete account** deletes that account from the local database.
 
 If a port is occupied, set `WEB_PORT` or `API_PORT` and update `WEB_ORIGIN` or `API_ORIGIN` to exactly match in `.env`, then run `make dev` again. Use the same hostname for web and callback URLs. Use `docker compose ps` and `docker compose logs api worker web` to troubleshoot. The API exposes `/health/live`, `/health/ready`, `/api/health/live`, and `/api/health/ready` with `revision`, `build_time`, and `schema` metadata, and the web app includes `<meta name="continuum-revision">` and `X-Continuum-Revision`.
 
@@ -22,7 +22,7 @@ Use local PostgreSQL 17 with pgvector, or temporarily publish the Compose databa
 
 ## Index local folders
 
-1. Start Continuum, sign in, then copy **Local account ID** from **Settings → Advanced → Diagnostics and audit log**.
+1. Start Continuum, sign in, then copy **Local account ID** from **Settings → Local files → Choose folders → Container mount setup** (or **Settings → Advanced → Diagnostics and audit log**).
 2. Choose a dedicated folder containing the folders and documents you may want to index. Run with the optional read-only worker mount.
 
    ```sh
@@ -31,7 +31,7 @@ Use local PostgreSQL 17 with pgvector, or temporarily publish the Compose databa
    docker compose -f compose.yaml -f compose.files.yaml up --build -d
    ```
 
-3. In **Settings → Connections and data → Local files**, select **Choose folders**. Select **This folder** to approve the entire mount. **Manage Local files** lets you change the selection. **Pause file updates** keeps the current index, and **Check for file changes** checks the approved folders immediately. Periodic scans detect additions, edits, and deletions.
+3. In **Settings → Local files**, select **Choose folders**. Select **This folder** to approve the entire mount. **Change folders** lets you update the selection. **Pause file updates** keeps the current index, and **Check for file changes** checks the approved folders immediately. Periodic scans detect additions, edits, and deletions.
 4. Removing a folder from the list removes its indexed excerpts and derived records. **Revoke access → Remove imported data** removes the entire file connection and its derived data. Start the base stack with `make dev` to remove the worker mount as well.
 
 Continuum supports up to 32 non-overlapping folder trees inside the operator-selected mount. It indexes UTF-8 TXT, Markdown, CSV, LOG, JSON, common source code, and PDFs with embedded text. It skips hidden entries, symlinks, and files without supported text. Scans are bounded to 10,000 entries, 128 MiB of supported input, and 2,500 sections. Individual files are limited to 8 MiB with 256 KiB of extracted text. Citations retain the relative path and text section or PDF page. File memory is exempt from the provider retention window. Configure a trusted local Ollama server for semantic search. Cloud answers require consent on each search.
@@ -48,7 +48,7 @@ Continuum supports up to 32 non-overlapping folder trees inside the operator-sel
 
 External apps in Testing that request these scopes typically receive refresh tokens that expire after seven days. Reconnect after expiry. Gmail read and compose access are restricted and Gmail send is sensitive. Public distribution can require Google verification and, for restricted data stored or transmitted on servers, a security assessment. [Google OAuth web-server guide](https://developers.google.com/identity/protocols/oauth2/web-server) · [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) · [Calendar scopes](https://developers.google.com/workspace/calendar/api/auth)
 
-After authorizing Gmail writes, open a communication task and choose **Prepare action**, or choose **Activity → Prepare a single action** and select **Create Gmail draft**, **Send email**, **Create Calendar event**, **Update Calendar event**, **Delete Calendar event**, **Create GitHub issue**, **Update GitHub issue**, **Comment on GitHub**, or **Update task**. Review the exact payload before approval. Under the default `ask` policy (`PUT /api/settings/approval`), every proposal requires manual confirmation; `local` auto-approves local file/task/draft tools, and `full` additionally auto-approves up to 25 external actions per rolling 24-hour window (`settings.update` and `coding.apply` remain manual). Continuum verifies saved drafts (`Message-ID`), sent messages (`SENT` label), created/updated/deleted Calendar events (`continuum` private property or cancellation tombstone), and GitHub issues/comments on read-back, keeping receipts in run history. Gmail synchronization excludes draft content from Memory. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
+After authorizing Gmail writes, open a communication task and choose **Prepare action**, or choose **Agents → Prepare a single action** and select **Create Gmail draft**, **Send email**, **Create Calendar event**, **Update Calendar event**, **Delete Calendar event**, **Create GitHub issue**, **Update GitHub issue**, **Comment on GitHub**, or **Update task**. Review the exact payload before approval. Under the default `ask` policy (`PUT /api/settings/approval`), every proposal requires manual confirmation; `local` auto-approves local file/task/draft tools, and `full` additionally auto-approves up to 25 external actions per rolling 24-hour window (`settings.update` and `coding.apply` remain manual). Continuum verifies saved drafts (`Message-ID`), sent messages (`SENT` label), created/updated/deleted Calendar events (`continuum` private property or cancellation tombstone), and GitHub issues/comments on read-back, keeping receipts in run history. Gmail synchronization excludes draft content from Memory. [Gmail draft API](https://developers.google.com/workspace/gmail/api/guides/drafts)
 
 ## GitHub
 
@@ -75,24 +75,24 @@ Demo tasks exercise the same approval and progress UI with synthetic results for
    - `ANTHROPIC_API_KEY`, `CONTINUUM_CLAUDE_MODEL`, and optional `CONTINUUM_CLAUDE_BUDGET` for Claude Code. Claude defaults to $2 per session.
    - Optional `CODING_EXPERIMENTAL_PROVIDERS=grok,antigravity` with `XAI_API_KEY` / `CONTINUUM_GROK_MODEL` or `GEMINI_API_KEY` / `CONTINUUM_ANTIGRAVITY_MODEL` / `CONTINUUM_GEMINI_MODEL` when using a SHA-256-pinned derived image.
 4. Start `node runner/host.mjs` from this directory (or manage it via `node runner/host.mjs install|status|uninstall`). Docker mode needs Docker access and a daemon that supports isolated IPv4 bridge gateway mode. Keep coding keys in that terminal’s environment, outside the app’s `.env`.
-5. Prepare a technical task or choose **Activity → Coding sessions → New coding run** (or **Plan coding workflow** for 2–6 ordered steps). Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** (`auto`) can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff, or prepare a manual-approval `coding.apply` run to verify and apply the SHA-256-sealed patch artifact to the clean base checkout (or run `git apply --check -p2 patch-file` manually). [Routing and experimental providers](docs/execution/PHASE_9.md)
+5. Prepare a technical task or choose **Agents → Coding sessions → New coding run** (or **Plan coding workflow** for 2–6 ordered steps). Start the runner first so it can publish the repository commit and configured models. Review the provider, model, commit, prompt, project handoffs, and run limit before approving. **Automatic with approved fallback** (`auto`) can propose a backup provider for pre-start configuration failures. Inspect or download the resulting diff, or prepare a manual-approval `coding.apply` run to verify and apply the SHA-256-sealed patch artifact to the clean base checkout (or run `git apply --check -p2 patch-file` manually). [Routing and experimental providers](docs/execution/PHASE_9.md)
 
 The inference gateway limits requests and allowed endpoints. Use provider-side project spending limits, especially for Codex. The runner attempts to stop interrupted sessions and records an uncertain outcome when shutdown cannot be confirmed. If a crash leaves `.continuum/coding/.runner-lock`, verify the old runner has stopped, remove the lock, and restart the runner to reconcile. [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) · [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/typescript)
 
 ## Import AI history
 
-Open **Settings → Imports** to bring in ChatGPT or Claude conversations and memory summaries. Review cited memories, explore project timelines, or promote a historical suggestion from Commitments. [Supported files, processing options, and privacy](docs/imports.md)
+Open **Settings → Sources → Imported data** to bring in ChatGPT or Claude conversations and memory summaries. Review cited memories, explore project timelines, or promote a historical suggestion from Commitments. [Supported files, processing options, and privacy](docs/imports.md)
 
 Run a private, reviewed evaluation on selected conversations or a project. [Phase 3C results and local evaluation workflow](docs/phase-3c-evaluation.md)
 
 ## Personal Actions
 
-Open **Activity → Plan a workflow** to prepare a workflow that can coordinate local documents, Gmail drafts, Calendar events, and GitHub issues. Review and approve it in Activity or Home. Confirmed commitments can also start workflows. The writable file overlay is opt-in. [Setup, recovery, and Phase 4 evaluation](docs/phase-4-personal-actions.md)
+Open **Agents → Plan a workflow** to prepare a workflow that can coordinate local documents, Gmail drafts, Calendar events, and GitHub issues. Review and approve it in Agents or Home. Confirmed commitments can also start workflows. The writable file overlay is opt-in. [Setup, recovery, and Phase 4 evaluation](docs/phase-4-personal-actions.md)
 
 
 ## Daily briefing
 
-**Home** brings together conversation, scoped persistent threads (`thread`, `new`, `project`, `title`), the daily briefing, and the review inbox. Describe the result you want: Home can gather context, save or forget user notes (`remember` / `forget` into `user_note` memory), update tasks (`task.update`) or safe preferences (`settings.update`), coordinate local files, Gmail drafts, Calendar creates/updates/deletions (`calendar.create`, `calendar.update`, `calendar.delete`), GitHub issues/updates (`github.issue`, `github.issue.update`), and launch coding workflows (`coding.run`). Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home (or automatically under `local`/`full` policies), and verified outcomes appear in Activity. When cloud inference is configured in **Settings**, Home asks you to review the exact data and destination before each hosted request. A follow-up that includes newly retrieved context requires fresh consent. **Activity** shows progress, receipts, and recovery. Open **Settings → Proactive monitoring** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
+**Home** brings together conversation, scoped persistent threads (`thread`, `new`, `project`, `title`), the daily briefing, and the review inbox. Describe the result you want: Home can gather context, save or forget user notes (`remember` / `forget` into `user_note` memory), update tasks (`task.update`) or safe preferences (`settings.update`), coordinate local files, Gmail drafts, Calendar creates/updates/deletions (`calendar.create`, `calendar.update`, `calendar.delete`), GitHub issues/updates (`github.issue`, `github.issue.update`), and launch coding workflows (`coding.run`). Corrections to an unapproved workflow require a fresh review. Exact changes are approved in Home (or automatically under `local`/`full` policies), and verified outcomes appear in Activity. When cloud inference is configured in **Settings**, Home asks you to review the exact data and destination before each hosted request. A follow-up that includes newly retrieved context requires fresh consent. **Activity** shows progress, receipts, and recovery. Open **Settings → Assistance** to choose sources and opt into Observe or Prepare. Preparation stays private until you approve the exact workflow. [Phase 6 assistant and autonomy guide](docs/phase-6-assistant.md) · [Phase 5 source rules and live validation fixtures](docs/phase-5-proactive.md)
 
 ## Operations, backup, upgrade, and key rotation
 
@@ -128,7 +128,7 @@ For a quiesced pre-upgrade snapshot, run `python3 scripts/backup_ops.py backup -
 
 ## Tests and documentation
 
-See the [execution status](docs/execution/STATUS.md), [development backlog](CONTINUUM_BACKLOG.md), [live verification guide](docs/testing/LIVE_VERIFICATION.md), [demo scenarios](docs/demo.md), [architecture](docs/architecture.md), [API](docs/api.md), [OpenAPI contract](docs/openapi.yaml), and [privacy and security](docs/privacy.md). Schema migrations live under `backend/migrations/` (`001.sql`–`031.sql`).
+See the [execution status](docs/execution/STATUS.md), [development backlog](CONTINUUM_BACKLOG.md), [live verification guide](docs/testing/LIVE_VERIFICATION.md), [demo scenarios](docs/demo.md), [architecture](docs/architecture.md), [API](docs/api.md), [OpenAPI contract](docs/openapi.yaml), and [privacy and security](docs/privacy.md). Schema migrations live under `backend/migrations/` (`001.sql`–`036.sql`).
 
 ```sh
 (cd backend && go test ./...)

@@ -463,8 +463,11 @@ function Shell() {
         {view === "home" ? (
           <Brand />
         ) : (
-          <button className="mobile-back" onClick={() => navigate(agentAction ? "agent" : "home")}>
-            ← {agentAction ? "Agents" : "Home"}
+          <button
+            className="mobile-back"
+            onClick={() => navigate(agentAction ? "agent" : view === "memory" && projectId ? "memory" : "home")}
+          >
+            ← {agentAction ? "Agents" : view === "memory" && projectId ? "Memory" : "Home"}
           </button>
         )}
         {view === "threads" && <h1 className="mobile-thread-title">Threads</h1>}
@@ -606,7 +609,7 @@ function Shell() {
               )}
               {briefing.data && !briefing.data.enabled && (
                 <div className="inline prepare-settings">
-                  <p className="muted">Proactive monitoring is off.</p>
+                  <p className="muted">Proactive assistance is off.</p>
                   <Button variant="outline" onClick={() => navigate("settings", undefined, undefined, "monitoring")}>
                     Set up assistance
                   </Button>
@@ -719,7 +722,7 @@ function Shell() {
               </>
             ))}
           {view === "coding" && <Runs coding open={setRun} openWorkflow={reviewWorkflow} />}
-          {view === "connections" && <ConnectionsAndData demo={demo} notify={setNotice} />}
+          {view === "connections" && <ConnectionsAndData accountId={me.data.id} demo={demo} notify={setNotice} />}
           {view === "settings" && (
             <SettingsSections
               accountId={me.data.id}
@@ -740,7 +743,7 @@ function Shell() {
       )}
       {command && (
         <Modal title="Search or jump to" minimal close={() => setCommand(false)}>
-          <CommandMenu projects={projects.data ?? []} navigate={navigate} />
+          <CommandMenu projects={projects.data ?? []} navigate={navigate} newThreadDraft={newDraft} />
         </Modal>
       )}
       {selection && (
@@ -884,7 +887,15 @@ function HomeGreeting({
   );
 }
 
-function CommandMenu({ projects, navigate }: { projects: { id: string; name: string }[]; navigate: (view: View, project?: string, query?: string) => void }) {
+function CommandMenu({
+  projects,
+  navigate,
+  newThreadDraft,
+}: {
+  projects: { id: string; name: string }[];
+  navigate: (view: View, project?: string, query?: string, anchor?: string, threadSelection?: string) => void;
+  newThreadDraft: () => string;
+}) {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const search = useRef<HTMLInputElement>(null);
@@ -893,20 +904,33 @@ function CommandMenu({ projects, navigate }: { projects: { id: string; name: str
   }, []);
   const term = query.trim();
   const matches = (name: string) => name.toLocaleLowerCase().includes(term.toLocaleLowerCase());
-  const groups: { label: string; items: { name: string; view: View; project?: string; prompt?: string }[] }[] = [
+  type CommandItem = { name: string; view: View; project?: string; prompt?: string; anchor?: string; threadSelection?: string };
+  const goToItems: CommandItem[] = [
+    ...nav.map((item) => ({ name: item.name, view: item.key as View })),
+    { name: "New thread", view: "threads", threadSelection: "new" },
+    { name: "Prepare", view: "prepare" },
+    { name: "Commitments", view: "loops" },
+    { name: "Coding sessions", view: "coding" },
+    { name: "Settings", view: "settings" },
+    { name: "Sources", view: "settings", anchor: "connections" },
+    { name: "Local files", view: "settings", anchor: "folders" },
+    { name: "AI and models", view: "settings", anchor: "models" },
+    { name: "Assistance", view: "settings", anchor: "monitoring" },
+    { name: "Get started", view: "settings", anchor: "setup" },
+  ];
+  const groups: { label: string; items: CommandItem[] }[] = [
     { label: "Ask Continuum", items: term ? [{ name: "Ask Continuum: “" + term + "”", view: "threads", prompt: term }] : [] },
+    { label: "Go to", items: goToItems.filter((item) => matches(item.name)) },
     {
-      label: "Go to",
-      items: [...nav.map((item) => ({ name: item.name, view: item.key })), { name: "Prepare", view: "prepare" }, { name: "Settings", view: "settings" }].filter(
-        (item) => matches(item.name),
-      ) as { name: string; view: View }[],
+      label: "Projects",
+      items: projects.filter((project) => matches(project.name)).slice(0, 8).map((project) => ({ name: project.name, view: "memory", project: project.id })),
     },
-    { label: "Projects", items: projects.filter((project) => matches(project.name)).slice(0, 8).map((project) => ({ name: project.name, view: "memory", project: project.id })) },
     { label: "Memory", items: term ? [{ name: "Search Memory for “" + term + "”", view: "memory", prompt: term }] : [] },
   ];
   const choices = groups.flatMap((group) => group.items);
-  function choose(item: (typeof choices)[number] | undefined) {
-    if (item) navigate(item.view, item.project, item.prompt);
+  function choose(item: CommandItem | undefined) {
+    if (!item) return;
+    navigate(item.view, item.project, item.prompt, item.anchor, item.threadSelection === "new" ? newThreadDraft() : item.threadSelection);
   }
   return (
     <form
@@ -956,7 +980,7 @@ function CommandMenu({ projects, navigate }: { projects: { id: string; name: str
                 return (
                   <button
                     className="nav"
-                    key={item.project ?? item.view}
+                    key={group.label + ":" + (item.project ?? item.anchor ?? item.threadSelection ?? item.view)}
                     type="button"
                     role="option"
                     tabIndex={-1}

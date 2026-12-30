@@ -71,3 +71,84 @@ test("everyday screens show results and source content without internal records"
   await expect(page.getByText("The Atlas review is on Monday.")).toBeVisible();
   await expect(page.getByText(/fixture-(node|parent)|Message details/)).toHaveCount(0);
 });
+
+test("Command menu, accurate OAuth scope wording, and disclosed Local account ID", async ({ page }) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    switch (path) {
+      case "/api/me":
+        return route.fulfill({ json: { id: "fixture-account-uuid", email: "reviewer@example.test" } });
+      case "/api/overview":
+        return route.fulfill({ json: { approval: 0, hasSources: true } });
+      case "/api/settings":
+        return route.fulfill({ json: { inference: "off", approvalPolicy: "ask" } });
+      case "/api/proactive/briefing":
+        return route.fulfill({ json: { enabled: false, suggestions: [] } });
+      case "/api/proactive/settings":
+        return route.fulfill({ json: { enabled: false, sources: [], mode: "observe" } });
+      case "/api/connections/files/folders":
+        return route.fulfill({ status: 403, json: { error: "File root not configured" } });
+      case "/api/diagnostics":
+        return route.fulfill({ json: { jobs: [] } });
+      case "/api/connections":
+        return route.fulfill({
+          json: [
+            {
+              id: "gmail-1",
+              provider: "gmail",
+              account: "reviewer@example.test",
+              scopes: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.send",
+              status: "connected",
+              error: "",
+              config: {},
+            },
+            {
+              id: "cal-1",
+              provider: "calendar",
+              account: "reviewer@example.test",
+              scopes: "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events",
+              status: "connected",
+              error: "",
+              config: {},
+            },
+          ],
+        });
+      default:
+        return route.fulfill({ json: [] });
+    }
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /Search or jump to/ }).first().click();
+  const cmd = page.getByRole("combobox", { name: "Search commands and projects" });
+  await cmd.fill("threads");
+  await expect(page.getByRole("option", { name: /Ask Continuum: “threads”/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: "Threads", exact: true })).toBeVisible();
+  await cmd.fill("Local files");
+  await page.getByRole("option", { name: "Local files", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Local files", exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "Choose folders", exact: true }).click();
+  const folders = page.getByRole("dialog", { name: "Local folders" });
+  await expect(folders.getByText("fixture-account-uuid")).toHaveCount(0);
+  await folders.getByRole("button", { name: /Container mount setup/ }).click();
+  await expect(folders.getByText("fixture-account-uuid")).toBeVisible();
+  await expect(folders.getByRole("button", { name: "Copy ID", exact: true })).toBeVisible();
+  await folders.getByRole("button", { name: "Close", exact: true }).click();
+
+  await page.getByRole("link", { name: "Sources", exact: true }).click();
+  await page.getByRole("button", { name: "Manage Gmail", exact: true }).click();
+  const gmail = page.getByRole("region", { name: "Gmail details" });
+  await expect(gmail.getByText("Can read emails, save drafts, and send emails")).toBeVisible();
+  await expect(gmail.getByRole("link", { name: "Approval mode" })).toHaveAttribute("href", "#models-privacy");
+
+  await page.getByRole("button", { name: "Manage Google Calendar", exact: true }).click();
+  const calendar = page.getByRole("region", { name: "Google Calendar details" });
+  await expect(calendar.getByText("Can read, create, update, and delete events")).toBeVisible();
+
+  expect(consoleErrors.filter((err) => /duplicate key|same key/i.test(err))).toEqual([]);
+});
