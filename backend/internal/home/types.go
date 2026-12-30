@@ -46,6 +46,7 @@ type Deps struct {
 	ReadApprovedDocument      func(ctx context.Context, owner, name string) (core.FileSnapshot, int, error)
 	FileWritable              func(c core.Connection, name string, destructive bool) bool
 	LoadComputerUsePolicy     func(ctx context.Context, owner string) (core.ComputerUsePolicy, error)
+	EvaluateComputerUseGate   func(ctx context.Context, owner string, req core.ComputerUseActionRequest) (int, core.ComputerUseGateResult, error)
 	CodingOwner               func(owner string) bool
 	CodingSpool               func() string
 	CodingRepos               func() []string
@@ -181,6 +182,7 @@ type Choice struct {
 	Title, Category                                         string
 	Checklist, CalendarTiming                               string
 	Operation, Left, Right                                  string
+	URL, HostID                                             string
 	Sources                                                 []string
 	Steps                                                   []tools.WorkflowStepInput
 	Result                                                  int

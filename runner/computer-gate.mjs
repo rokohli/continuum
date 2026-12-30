@@ -20,6 +20,39 @@ const BLOCKED_TRANSFER_EXTS = new Set([
   ".py", ".rb", ".scr", ".sh", ".vbe", ".vbs", ".wsf", ".zsh", ".bash",
 ]);
 
+const SLICE1_INSPECT_TOOL = "browser.inspect";
+
+export const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
+
+export function canonicalOrigin(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.includes("*")) return "";
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return "";
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+  if (parsed.pathname && parsed.pathname !== "/") return "";
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  return parsed.origin.toLowerCase();
+}
+
+export function hasSensitiveFragment(rawHash) {
+  const raw = String(rawHash ?? "").replace(/^#/, "");
+  if (!raw) return false;
+  const qIdx = raw.indexOf("?");
+  const candidates = qIdx >= 0 ? [raw, raw.slice(qIdx + 1)] : [raw];
+  for (const candidate of candidates) {
+    const params = new URLSearchParams(candidate);
+    for (const key of params.keys()) {
+      if (SENSITIVE_URL_PARAM_RE.test(key.trim())) return true;
+    }
+  }
+  return false;
+}
+
 const STRIPPED_ENV_KEYS = new Set([
   "CONTINUUM_KEY", "POSTGRES_PASSWORD", "DATABASE_URL", "CLOUD_MODEL_KEY",
   "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
@@ -33,6 +66,11 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 export function isComputerUseTool(tool) {
   const lower = String(tool ?? "").trim().toLowerCase();
   return lower.startsWith("browser.") || lower.startsWith("desktop.") || lower.startsWith("computer.");
+}
+
+export function isLoopbackHostname(hostname) {
+  const h = String(hostname ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
 }
 
 export function isIsolatedProfileId(profileId) {
@@ -56,16 +94,57 @@ export function sanitizeComputerUseEnv(env = process.env) {
   return clean;
 }
 
-export function redactComputerUseText(raw) {
+const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>]+/gi;
+
+export function redactComputerUseText(raw, maxLen = 400) {
   let s = String(raw ?? "").trim();
   if (!s) return "";
+  // Parse embedded URLs first so percent-encoded query keys and fragment secrets are redacted.
+  s = s.replace(URL_IN_TEXT_RE, match => {
+    let trimmed = match;
+    let suffix = "";
+    while (trimmed.length > 0 && ".,);!?".includes(trimmed[trimmed.length - 1])) {
+      suffix = trimmed[trimmed.length - 1] + suffix;
+      trimmed = trimmed.slice(0, -1);
+    }
+    const scrubbed = redactComputerUseURL(trimmed, 2048);
+    return scrubbed ? scrubbed + suffix : match;
+  });
   s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi, "[REDACTED_IMAGE]");
   s = s.replace(/\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
   s = s.replace(/\b(authorization|x-api-key|x-auth-token)\s*[:=]\s*[^\r\n]+/gim, "$1: [REDACTED]");
   s = s.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
+  s = s.replace(/\b(sk|ghp|gho|ghu|ghs|ghr|github_pat|xai|ctm|ya29|AIza|cu)[A-Za-z0-9_-]{8,}/g, "[REDACTED_TOKEN]");
   s = s.replace(/\b(password|passwd|passcode|otp|mfa_code|pin|cvv|cvc|ssn|session_id|sessionid|cookie|secret|api_key|token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]");
-  s = s.replace(/([?&](?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization|session|session_id|cookie)=)[^&\s"']+/gi, "$1[REDACTED]");
-  return s.slice(0, 400);
+  s = s.replace(/([?&](?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)=)[^&\s"']+/gi, "$1[REDACTED]");
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
+  const limit = Number.isFinite(maxLen) && maxLen > 0 ? Math.min(maxLen, 8000) : 400;
+  return s.slice(0, limit);
+}
+
+export function redactComputerUseURL(raw, maxLen = 512) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw ?? "").trim());
+  } catch {
+    return "";
+  }
+  if (parsed.username || parsed.password) {
+    parsed.username = "";
+    parsed.password = "";
+  }
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (SENSITIVE_URL_PARAM_RE.test(key.trim())) {
+      parsed.searchParams.set(key, "[REDACTED]");
+    }
+  }
+  if (parsed.hash) {
+    const rawFrag = parsed.hash.slice(1);
+    if (rawFrag === "" || hasSensitiveFragment(parsed.hash)) {
+      parsed.hash = "";
+    }
+  }
+  return parsed.toString().slice(0, maxLen);
 }
 
 export function redactComputerUseReceipt(receipt) {
@@ -76,7 +155,11 @@ export function redactComputerUseReceipt(receipt) {
       if (/(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|screenshot)/i.test(keyName)) {
         return "[REDACTED]";
       }
-      return redactComputerUseText(node);
+      if (keyName === "url") {
+        return redactComputerUseURL(node);
+      }
+      const limit = keyName === "text" || keyName === "excerpt" ? 4000 : 400;
+      return redactComputerUseText(node, limit);
     }
     if (Array.isArray(node)) {
       return node.map(item => scrub(item, keyName));
@@ -93,7 +176,7 @@ export function redactComputerUseReceipt(receipt) {
   return scrub(clone);
 }
 
-export function validateComputerUseDispatch(request, policy = null) {
+export function validateComputerUseDispatch(request, policy = null, runtime = null) {
   if (!request || typeof request !== "object") {
     return { allowed: false, reason: "Invalid computer-use request" };
   }
@@ -135,13 +218,16 @@ export function validateComputerUseDispatch(request, policy = null) {
     if (parsed.username || parsed.password) {
       return { allowed: false, reason: "Embedded URL credentials are blocked" };
     }
-    const isLoopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+    const isLoopback = isLoopbackHostname(parsed.hostname);
     if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
       return { allowed: false, reason: "Browser destination scheme is blocked" };
     }
-    const origins = Array.isArray(gate.allowedOrigins) ? gate.allowedOrigins : [];
+    const origins = Array.isArray(gate.allowedOrigins) ? gate.allowedOrigins.map(canonicalOrigin).filter(Boolean) : [];
     if (!origins.includes(parsed.origin.toLowerCase())) {
       return { allowed: false, reason: `Origin ${parsed.origin} is outside the approved site allowlist` };
+    }
+    if (request.kind === "browser-inspect" && !isLoopback) {
+      return { allowed: false, reason: "Slice 1 browser inspection supports loopback fixture origins only" };
     }
   } else if (mode === "desktop") {
     if (!gate.desktopEnabled || !host.desktopAllowed) {
@@ -179,6 +265,17 @@ export function validateComputerUseDispatch(request, policy = null) {
     const ext = "." + String(action.downloadName).split(".").pop()?.toLowerCase();
     if (!gate.allowDownloads || String(action.downloadName).includes("/") || String(action.downloadName).includes("..") || BLOCKED_TRANSFER_EXTS.has(ext)) {
       return { allowed: false, reason: "Download is disabled or unsafe file type" };
+    }
+  }
+  if (tool.toLowerCase() === SLICE1_INSPECT_TOOL && mode === "browser" && !isWrite && !action.uploadPath && !action.downloadName) {
+    const hosts = Array.isArray(runtime?.hosts) ? runtime.hosts : [];
+    const matchedHost = hosts.find(h =>
+      String(h.profileId ?? "").toLowerCase() === String(host.profileId ?? "").toLowerCase() &&
+      String(h.fingerprint ?? "").toLowerCase() === String(host.fingerprint ?? "").toLowerCase() &&
+      h.loopbackOnly === true
+    );
+    if (runtime?.available === true && matchedHost) {
+      return { allowed: true, runtimeEnabled: true, reason: "" };
     }
   }
   return { allowed: true, runtimeEnabled: false, reason: "Computer-use runtime adapters (P1-22/P2-13) are not enabled on this host" };

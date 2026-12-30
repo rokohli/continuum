@@ -9,8 +9,8 @@ import (
 )
 
 func TestRegistryCompleteness(t *testing.T) {
-	if len(Specs) != 19 || len(Registry) != 19 {
-		t.Fatalf("expected 19 canonical tools, got specs=%d registry=%d", len(Specs), len(Registry))
+	if len(Specs) != 20 || len(Registry) != 20 {
+		t.Fatalf("expected 20 canonical tools, got specs=%d registry=%d", len(Specs), len(Registry))
 	}
 	seen := map[string]bool{}
 	for _, spec := range Specs {

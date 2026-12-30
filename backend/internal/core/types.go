@@ -99,11 +99,29 @@ type CodingRunnerProvider struct {
 	QuotaRemaining *int64   `json:"quotaRemaining"`
 }
 
+// BrowserRunnerHost advertises one isolated Playwright Chromium runtime verified by a live launch.
+type BrowserRunnerHost struct {
+	ProfileID    string `json:"profileId"`
+	Fingerprint  string `json:"fingerprint"`
+	Runtime      string `json:"runtime"`
+	LoopbackOnly bool   `json:"loopbackOnly"`
+}
+
+// BrowserRunnerStatus reports verified browser inspection readiness in status.json.
+type BrowserRunnerStatus struct {
+	Available    bool                `json:"available"`
+	Runtime      string              `json:"runtime,omitempty"`
+	LoopbackOnly bool                `json:"loopbackOnly,omitempty"`
+	Error        string              `json:"error,omitempty"`
+	Hosts        []BrowserRunnerHost `json:"hosts,omitempty"`
+}
+
 // CodingRegistry represents the runner host status file read from CODING_REGISTRY.
 type CodingRegistry struct {
 	UpdatedAt    time.Time              `json:"updatedAt"`
 	Repositories map[string]string      `json:"repositories"`
 	Providers    []CodingRunnerProvider `json:"providers"`
+	Browser      BrowserRunnerStatus    `json:"browser,omitempty"`
 }
 
 // CodingArtifact represents a verified patch artifact manifest produced by coding.run.
@@ -136,8 +154,10 @@ type ComputerUsePolicy struct {
 	StopReason       string     `json:"stopReason,omitempty"`
 	PolicyVersion    int        `json:"policyVersion"`
 	UpdatedAt        *time.Time `json:"updatedAt,omitempty"`
-	PairedHosts      int        `json:"pairedHosts"`
-	RuntimeAvailable bool       `json:"runtimeAvailable"`
+	PairedHosts      int                 `json:"pairedHosts"`
+	RuntimeAvailable bool                `json:"runtimeAvailable"`
+	RuntimeHosts     []BrowserRunnerHost `json:"runtimeHosts,omitempty"`
+	RuntimeError     string              `json:"runtimeError,omitempty"`
 }
 
 // ComputerUseHost describes a paired browser/desktop execution host.

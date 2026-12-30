@@ -1,3 +1,4 @@
+import { inspectPage, verifyIsolatedBrowserRuntime } from "./browser.mjs";
 import { isComputerUseTool, redactComputerUseReceipt, validateComputerUseDispatch } from "./computer-gate.mjs";
 import { codingMilestone } from "./milestones.mjs";
 import { applyVerifiedPatch, artifactManifest, assertSafeSymlinkTarget, maxPatchBytes, parseRawDiffZ, patchSizeMessage } from "./patch.mjs";
@@ -52,6 +53,11 @@ loadRunnerEnv();
 
 const runnerMode = (process.env.CODING_RUNNER_MODE || "local-cli").toLowerCase();
 const spool = resolve(process.env.CODING_SPOOL || ".continuum/coding");
+const browserProfileRoot = resolve(process.env.BROWSER_PROFILES_DIR || join(spool, "..", "browser-profiles"));
+const browserProfileId = (process.env.BROWSER_PROFILE_ID || "continuum-local").trim().toLowerCase();
+const browserHostFingerprint = (process.env.BROWSER_HOST_FINGERPRINT || "").trim().toLowerCase();
+let cachedBrowserStatus = { available: false, loopbackOnly: true, hosts: [] };
+let lastBrowserProbeAt = 0;
 const allowlist = resolveAllowlist();
 const image = process.env.CODING_IMAGE || "continuum-coding:local";
 const uid = process.getuid?.() || 1000;
@@ -293,8 +299,18 @@ async function publishRegistry() {
           [{agent,model:process.env[model],wireModel:process.env[wireModel],intents,experimental:!!binary}] : []);
     } catch { /* The image is not ready. */ }
   }
+  const activeKey = "browser:" + browserProfileId;
+  if ((!lastBrowserProbeAt || Date.now() - lastBrowserProbeAt > 60_000) &&
+      ![...active.values()].some(entry => entry.repo === activeKey)) {
+    cachedBrowserStatus = await verifyIsolatedBrowserRuntime({
+      profileRoot: browserProfileRoot,
+      profileId: browserProfileId,
+      fingerprint: browserHostFingerprint,
+    });
+    lastBrowserProbeAt = Date.now();
+  }
   const tmp = join(registry,".pending");
-  await writeFile(tmp,JSON.stringify({updatedAt:new Date().toISOString(),repositories,providers:configured}),{mode:0o644});
+  await writeFile(tmp,JSON.stringify({updatedAt:new Date().toISOString(),repositories,providers:configured,browser:cachedBrowserStatus}),{mode:0o644});
   await chmod(tmp,0o644);
   await rename(tmp,join(registry,"status.json"));
 }
@@ -316,6 +332,51 @@ async function run(dir, id) {
   }
   if (request.kind === "apply") {
     await applyPatch(dir, id, request);
+    return;
+  }
+  if (request.kind === "browser-inspect") {
+    await refreshing.catch(() => {});
+    const check = validateComputerUseDispatch(request, null, cachedBrowserStatus);
+    if (!check.allowed || !check.runtimeEnabled) {
+      await publish(dir, redactComputerUseReceipt({
+        status: "failed",
+        result: { error: check.reason || "Browser inspection is disabled or runtime is unavailable" },
+      }));
+      return;
+    }
+    const deadlineMs = Date.parse(request.deadline || "") - Date.now();
+    if (stopping || await exists(join(dir, "cancel")) || (Number.isFinite(deadlineMs) && deadlineMs <= 0)) {
+      await publish(dir, redactComputerUseReceipt({
+        status: "cancelled",
+        result: { error: "Browser inspection expired or was cancelled before launch" },
+      }));
+      return;
+    }
+    const controller = new AbortController();
+    const cancelWatch = setInterval(async () => {
+      if (stopping || await exists(join(dir, "cancel")) || Date.now() >= Date.parse(request.deadline || "")) {
+        controller.abort();
+      }
+    }, 250);
+    try {
+      const timeoutMs = Number.isFinite(deadlineMs) ? Math.max(1000, Math.min(deadlineMs, 20000)) : 15000;
+      const output = await inspectPage({
+        url: request.action?.destination || request.action?.url,
+        allowedOrigins: request.policy?.allowedOrigins || [],
+        profileRoot: browserProfileRoot,
+        profileId: request.action?.profileId || browserProfileId,
+        timeoutMs,
+        signal: controller.signal,
+      });
+      await publish(dir, redactComputerUseReceipt(output));
+    } catch (error) {
+      await publish(dir, redactComputerUseReceipt({
+        status: "failed",
+        result: { error: error instanceof Error ? error.message : "Browser inspection failed" },
+      }));
+    } finally {
+      clearInterval(cancelWatch);
+    }
     return;
   }
   if (request.kind === "computer-use" || isComputerUseTool(request?.action?.tool)) {
@@ -561,8 +622,10 @@ try {
       if (active.size >= 2) break;
       const dir = join(spool,id);
       if (!uuid.test(id) || active.has(id) || !await exists(join(dir,"request.json")) || await exists(join(dir,"result.json"))) continue;
-      const name = await readFile(join(dir,"request.json"),"utf8").then(raw=>JSON.parse(raw).action?.repository).catch(()=>undefined);
-      const repo = Object.hasOwn(allowlist,name) ? await realpath(allowlist[name]).catch(()=>name) : name;
+      const reqMeta = await readFile(join(dir,"request.json"),"utf8").then(raw=>JSON.parse(raw)).catch(()=>null);
+      const repo = reqMeta?.kind === "browser-inspect"
+        ? "browser:" + String(reqMeta?.action?.profileId || browserProfileId).toLowerCase()
+        : (Object.hasOwn(allowlist,reqMeta?.action?.repository) ? await realpath(allowlist[reqMeta?.action?.repository]).catch(()=>reqMeta?.action?.repository) : reqMeta?.action?.repository);
       if ([...active.values()].some(entry=>entry.repo===repo)) continue;
       active.set(id,{repo,task:run(dir,id).catch(()=>console.error("Could not finish a coding request")).finally(()=>active.delete(id))});
     }
