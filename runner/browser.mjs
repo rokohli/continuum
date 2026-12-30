@@ -187,22 +187,37 @@ function validateOutgoingSubmitRequest(req, approvedActionURL, expectedSubmitPai
   return { ok: true };
 }
 
-export function computeDomHash({ origin, pathname, title, fields, forms, textDigest }) {
+function digestFormPairs(pairs, hasFile = false) {
+  return createHash("sha256")
+    .update(JSON.stringify({
+      hasFile: Boolean(hasFile),
+      pairs: normalizeFormPairs(pairs),
+    }))
+    .digest("hex");
+}
+
+export function computeDomHash({ origin, pathname, title, fields, forms, formCount, textDigest }) {
   return createHash("sha256")
     .update(JSON.stringify({
       origin: String(origin || "").toLowerCase(),
       path: String(pathname || "/"),
       title: String(title || ""),
       fields: (fields || []).map(f => f.name),
+      ...(Number.isFinite(formCount) ? { formCount } : {}),
       forms: (forms || []).map(form => ({
         selector: form.selector,
         action: form.action || "",
         method: String(form.method || "GET").toUpperCase(),
+        ...(form.enctype ? { enctype: String(form.enctype).toLowerCase() } : {}),
+        ...(form.controlsDigest ? { controlsDigest: form.controlsDigest } : {}),
+        ...(Number.isFinite(form.submitterCount) ? { submitterCount: form.submitterCount } : {}),
         submitSelector: form.submitSelector || "",
         submitters: (form.submitters || []).map(s => ({
           selector: s.selector || "",
           method: String(s.method || "GET").toUpperCase(),
           action: s.action || "",
+          ...(s.enctype ? { enctype: String(s.enctype).toLowerCase() } : {}),
+          ...(s.dataDigest ? { dataDigest: s.dataDigest } : {}),
         })),
         inputs: (form.inputs || []).map(inp => ({
           name: inp.name || "",
@@ -486,21 +501,62 @@ async function extractPageSnapshot(page) {
         return "";
       }
     };
+    const isSubmitterControl = (el) => {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input") return (el.getAttribute("type") || "").toLowerCase() === "submit";
+      if (tag === "button") {
+        const type = el.getAttribute("type");
+        return type === null || type.toLowerCase() === "submit";
+      }
+      return false;
+    };
+    const readFormDataPairs = (formEl, submitEl = null) => {
+      const pairs = [];
+      let hasFile = false;
+      try {
+        const fd = submitEl ? new FormData(formEl, submitEl) : new FormData(formEl);
+        for (const [k, v] of fd.entries()) {
+          if (typeof v !== "string") {
+            hasFile = true;
+            pairs.push([String(k), "__FILE__"]);
+          } else {
+            pairs.push([String(k), v]);
+          }
+        }
+      } catch {
+        return { pairs: [], hasFile: false };
+      }
+      return { pairs, hasFile };
+    };
     const forms = [];
-    const formEls = Array.from(document.querySelectorAll("form")).slice(0, maxForms);
+    const formControlData = [];
+    const allFormEls = Array.from(document.querySelectorAll("form"));
+    const formEls = allFormEls.slice(0, maxForms);
     for (let i = 0; i < formEls.length; i++) {
       const form = formEls[i];
       const selector = buildUniqueSelector(form);
       const method = (form.getAttribute("method") || "GET").toUpperCase();
+      const enctype = (form.getAttribute("enctype") || "application/x-www-form-urlencoded").toLowerCase();
       const action = resolveFormAction(form);
-      const submitEls = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])')).slice(0, 8);
+      const allSubmitEls = Array.from(form.elements).filter(isSubmitterControl);
+      const submitEls = allSubmitEls.slice(0, 8);
       const submitBtn = submitEls[0] || null;
       const submitSelector = submitBtn ? buildUniqueSelector(submitBtn, selector) : "";
       const submitters = submitEls.map(el => ({
         selector: buildUniqueSelector(el, selector),
         method: (el.getAttribute("formmethod") || method).toUpperCase(),
+        enctype: (el.getAttribute("formenctype") || enctype).toLowerCase(),
         action: resolveFormAction(form, el),
       }));
+      const baseFD = readFormDataPairs(form);
+      formControlData.push({
+        basePairs: baseFD.pairs,
+        baseHasFile: baseFD.hasFile,
+        submitters: submitEls.map(el => {
+          const sfd = readFormDataPairs(form, el);
+          return { pairs: sfd.pairs, hasFile: sfd.hasFile };
+        }),
+      });
       const inputs = [];
       for (const el of form.querySelectorAll("input, textarea, select")) {
         if (inputs.length >= maxInputs) break;
@@ -517,7 +573,16 @@ async function extractPageSnapshot(page) {
           : `[name="${cssAttr(name)}"]`;
         inputs.push({ name, type, selector: inpSelector, label: labelFor(el) });
       }
-      forms.push({ selector, method, action, submitSelector, submitters, inputs });
+      forms.push({
+        selector,
+        method,
+        enctype,
+        action,
+        submitterCount: allSubmitEls.length,
+        submitSelector,
+        submitters,
+        inputs,
+      });
     }
 
     return {
@@ -529,6 +594,8 @@ async function extractPageSnapshot(page) {
       alertText,
       fields,
       forms,
+      formCount: allFormEls.length,
+      formControlData,
       hasPasswordInput,
       hasCaptcha: captchaFrame,
       hasMfaInput: mfaInput,
@@ -549,6 +616,21 @@ async function extractPageSnapshot(page) {
   const safeTitle = redactComputerUseText(extracted.title, MAX_TITLE_LEN);
   const extractedFields = Array.isArray(extracted.fields) ? extracted.fields : [];
   const extractedForms = Array.isArray(extracted.forms) ? extracted.forms : [];
+  const rawControlData = Array.isArray(extracted.formControlData) ? extracted.formControlData : [];
+  // Hash raw successful form-control pairs in Node and discard them immediately so
+  // unfilled/hidden/prefilled values are bound to domHash without leaking into receipts.
+  const formsForHash = extractedForms.map((form, idx) => {
+    const cd = rawControlData[idx] || {};
+    const submitterDigests = Array.isArray(cd.submitters) ? cd.submitters : [];
+    return {
+      ...form,
+      controlsDigest: digestFormPairs(cd.basePairs, cd.baseHasFile),
+      submitters: (form.submitters || []).map((s, sIdx) => ({
+        ...s,
+        dataDigest: digestFormPairs(submitterDigests[sIdx]?.pairs, submitterDigests[sIdx]?.hasFile),
+      })),
+    };
+  });
   const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
   const textDigest = takeoverReason ? "" : createHash("sha256").update(String(extracted.text || "")).digest("hex");
   const domHash = computeDomHash({
@@ -556,7 +638,8 @@ async function extractPageSnapshot(page) {
     pathname: finalParsed.pathname,
     title: safeTitle,
     fields: takeoverReason ? [] : extractedFields,
-    forms: takeoverReason ? [] : extractedForms,
+    forms: takeoverReason ? [] : formsForHash,
+    formCount: takeoverReason ? 0 : (Number.isFinite(extracted.formCount) ? extracted.formCount : extractedForms.length),
     textDigest,
   });
 
@@ -1081,15 +1164,47 @@ export async function submitForm({
   };
   let allowSingleSubmit = false;
   let submitRequestFired = false;
+  let submitRequestIsMainNav = false;
+  let submitPlaywrightRequest = null;
   let submitBlockedError = "";
   let approvedActionURL = "";
   let expectedSubmitPairs = [];
   let submitRedirectBlocked = false;
   let submitRedirectReason = "";
   let submitHttpStatus = 0;
-  let submitResponseDone = false;
   let pendingMainRedirect = "";
   let mainPage = null;
+
+  const createDeferred = () => {
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    return { promise, resolve };
+  };
+  const submitDispatched = createDeferred();
+  const submitBlocked = createDeferred();
+  const submitRouteSettled = createDeferred();
+  const submitBrowserSettled = createDeferred();
+  const mainRedirectDeferred = createDeferred();
+  const abortDeferred = createDeferred();
+
+  const clampedTimeout = Math.max(1000, Math.min(timeoutMs, 25000));
+  const runStartedAt = Date.now();
+  const hardDeadlineAt = Number.isFinite(deadlineAt) && deadlineAt > 0
+    ? Math.min(deadlineAt, runStartedAt + clampedTimeout)
+    : runStartedAt + clampedTimeout;
+  const remainingMs = () => Math.max(0, hardDeadlineAt - Date.now());
+  const raceWithAbort = (promise, ms = remainingMs()) => {
+    const waitMs = Math.max(0, ms);
+    let timer;
+    const timeoutPromise = new Promise(resolve => {
+      timer = setTimeout(() => resolve("timeout"), waitMs);
+    });
+    return Promise.race([
+      promise.then(value => ({ kind: "done", value })),
+      abortDeferred.promise.then(() => ({ kind: "aborted" })),
+      timeoutPromise.then(() => ({ kind: "timeout" })),
+    ]).finally(() => clearTimeout(timer));
+  };
 
   await onStage?.("launching");
   const exactOriginOnly = [targetOrigin];
@@ -1097,14 +1212,24 @@ export async function submitForm({
   await chmod(runProfileDir, 0o700).catch(() => {});
   let context;
   let abortListener;
+  let requestFinishedListener;
+  let requestFailedListener;
+  let deadlineTimer;
   const redactedSubmitted = Object.fromEntries(
     fieldEntries.map(([k, v]) => [redactComputerUseText(k, 120), SENSITIVE_FORM_FIELD_RE.test(k) ? "[REDACTED]" : redactComputerUseText(v, 400)]),
   );
 
   try {
     context = await chromium.launchPersistentContext(runProfileDir, launchOptions(execPath));
+    deadlineTimer = setTimeout(() => {
+      abortDeferred.resolve();
+      void context?.close().catch(() => {});
+    }, Math.max(0, remainingMs()));
     if (signal) {
-      abortListener = () => { void context.close().catch(() => {}); };
+      abortListener = () => {
+        abortDeferred.resolve();
+        void context.close().catch(() => {});
+      };
       signal.addEventListener("abort", abortListener, { once: true });
     }
     if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
@@ -1143,6 +1268,7 @@ export async function submitForm({
           recordBlock(check.reason || "submit_mismatch_blocked");
           submitBlockedError = check.error || "Outgoing POST departed from the approved form action or values";
           allowSingleSubmit = false;
+          submitBlocked.resolve();
           await route.abort("blockedbyclient");
           return;
         }
@@ -1150,6 +1276,11 @@ export async function submitForm({
         allowSingleSubmit = false;
       }
       const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && mainPage && req.frame() === mainPage.mainFrame();
+      if (isMutation) {
+        submitRequestIsMainNav = Boolean(isMainNav);
+        submitPlaywrightRequest = req;
+        submitDispatched.resolve();
+      }
       try {
         let currentURL = reqURL;
         let currentMethod = method;
@@ -1163,7 +1294,12 @@ export async function submitForm({
             await route.abort("blockedbyclient");
             return;
           }
-          const fetchOpts = { url: currentURL, method: currentMethod, maxRedirects: 0 };
+          const fetchOpts = {
+            url: currentURL,
+            method: currentMethod,
+            maxRedirects: 0,
+            timeout: Math.max(1000, remainingMs()),
+          };
           if (currentMethod === "POST" && postData) {
             fetchOpts.data = postData;
             if (headers) {
@@ -1218,13 +1354,14 @@ export async function submitForm({
               recordBlock("post_redirect_blocked");
               submitRedirectBlocked = true;
               submitRedirectReason = `Submission response returned HTTP ${status} redirect, which would replay the POST request. Redirect was blocked; verify target state before retrying.`;
-              submitResponseDone = true;
               await route.abort("blockedbyclient");
               return;
             }
             if (isMainNav) {
               pendingMainRedirect = nextURL;
-              if (isMutation) submitResponseDone = true;
+              if (isMutation) {
+                mainRedirectDeferred.resolve();
+              }
               await route.abort("aborted");
               return;
             }
@@ -1236,7 +1373,6 @@ export async function submitForm({
             }
             continue;
           }
-          if (isMutation) submitResponseDone = true;
           await route.fulfill({ response: resp });
           return;
         }
@@ -1245,16 +1381,31 @@ export async function submitForm({
         await route.abort("blockedbyclient");
       } catch {
         await route.abort("failed");
+      } finally {
+        if (isMutation) {
+          submitRouteSettled.resolve();
+        }
       }
     });
 
     const page = context.pages()[0] ?? await context.newPage();
     mainPage = page;
+    requestFinishedListener = req => {
+      if (submitPlaywrightRequest && req === submitPlaywrightRequest) {
+        submitBrowserSettled.resolve();
+      }
+    };
+    requestFailedListener = req => {
+      if (submitPlaywrightRequest && req === submitPlaywrightRequest) {
+        submitBrowserSettled.resolve();
+      }
+    };
+    page.on("requestfinished", requestFinishedListener);
+    page.on("requestfailed", requestFailedListener);
     page.on("download", download => {
       recordBlock("download_blocked");
       void download.cancel().catch(() => {});
     });
-    const clampedTimeout = Math.max(1000, Math.min(timeoutMs, 25000));
     page.setDefaultTimeout(clampedTimeout);
 
     const navigateLoop = async (startURL) => {
@@ -1264,7 +1415,7 @@ export async function submitForm({
       for (let hop = 0; hop <= 5; hop++) {
         pendingMainRedirect = "";
         try {
-          resp = await page.goto(navURL, { waitUntil: "domcontentloaded", timeout: clampedTimeout });
+          resp = await page.goto(navURL, { waitUntil: "domcontentloaded", timeout: Math.max(1000, remainingMs()) });
           return resp;
         } catch (navErr) {
           if (pendingMainRedirect) {
@@ -1460,6 +1611,7 @@ export async function submitForm({
       if (method !== "POST") {
         return { ok: false, error: `Unsupported form method ${method}; Slice 2 supports POST forms only` };
       }
+      const enctype = (submitEl.getAttribute("formenctype") || form.getAttribute("enctype") || "application/x-www-form-urlencoded").toLowerCase();
 
       if (form.querySelector('input[type="file"]')) {
         return { ok: false, error: "File upload inputs are blocked in Slice 2" };
@@ -1468,7 +1620,16 @@ export async function submitForm({
         return { ok: false, takeover: "login_form", error: "Form contains a password field" };
       }
 
+      const baselinePairs = [];
+      for (const [k, v] of new FormData(form, submitEl).entries()) {
+        if (typeof v !== "string") {
+          return { ok: false, error: "File uploads are blocked in Slice 2" };
+        }
+        baselinePairs.push([k, v]);
+      }
+
       const resolvedFields = [];
+      const fieldDeltas = [];
       for (const [key, value] of entries) {
         let candidates = [];
         if (key.startsWith("#")) {
@@ -1510,9 +1671,46 @@ export async function submitForm({
         const marker = `continuum-field-${resolvedFields.length}`;
         el.setAttribute("data-continuum-fill-id", marker);
         resolvedFields.push({ key, value, type, tag, marker });
+
+        const controlName = el.getAttribute("name") || "";
+        if (controlName) {
+          if (type === "checkbox") {
+            const submitVal = el.hasAttribute("value") ? el.getAttribute("value") : "on";
+            const wantChecked = ["true", "on", "yes", "1", "checked"].includes(value.toLowerCase());
+            fieldDeltas.push({
+              name: controlName,
+              removes: el.checked ? [[controlName, submitVal]] : [],
+              adds: wantChecked ? [[controlName, submitVal]] : [],
+            });
+          } else if (type === "radio") {
+            const submitVal = el.hasAttribute("value") ? el.getAttribute("value") : "on";
+            const wantChecked = ["true", "on", "yes", "1", "checked"].includes(value.toLowerCase());
+            const removes = [];
+            if (wantChecked) {
+              for (const sibling of Array.from(form.elements)) {
+                if (sibling.tagName === "INPUT" && sibling.type === "radio" && sibling.name === controlName && sibling.checked) {
+                  removes.push([controlName, sibling.hasAttribute("value") ? sibling.getAttribute("value") : "on"]);
+                }
+              }
+            } else if (el.checked) {
+              removes.push([controlName, submitVal]);
+            }
+            fieldDeltas.push({
+              name: controlName,
+              removes,
+              adds: wantChecked ? [[controlName, submitVal]] : [],
+            });
+          } else {
+            fieldDeltas.push({
+              name: controlName,
+              removes: [[controlName, el.value]],
+              adds: [[controlName, value]],
+            });
+          }
+        }
       }
       submitEl.setAttribute("data-continuum-submit-id", "continuum-submit-target");
-      return { ok: true, method, action: actionURL.toString(), fields: resolvedFields };
+      return { ok: true, method, enctype, action: actionURL.toString(), fields: resolvedFields, baselinePairs, fieldDeltas };
     }, {
       targetSel: selector,
       entries: fieldEntries,
@@ -1603,7 +1801,65 @@ export async function submitForm({
     }
 
     approvedActionURL = normalizedComparableURL(planCheck.action);
+    const computedExpectedPairs = normalizeFormPairs(planCheck.baselinePairs);
+    for (const delta of planCheck.fieldDeltas) {
+      for (const [rk, rv] of normalizeFormPairs(delta.removes)) {
+        const idx = computedExpectedPairs.findIndex(([k, v]) => k === rk && v === rv);
+        if (idx >= 0) computedExpectedPairs.splice(idx, 1);
+      }
+      for (const [ak, av] of normalizeFormPairs(delta.adds)) {
+        computedExpectedPairs.push([ak, av]);
+      }
+    }
+    expectedSubmitPairs = normalizeFormPairs(computedExpectedPairs);
+
     const snapshot = await page.evaluate((expectedFields) => {
+      const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+      const captchaFrame = Array.from(document.querySelectorAll("iframe[src], div[class], form[action]")).some(el => {
+        const hay = [
+          el.getAttribute("src") || "",
+          el.getAttribute("class") || "",
+          el.getAttribute("id") || "",
+          el.getAttribute("title") || "",
+        ].join(" ").toLowerCase();
+        return /recaptcha|hcaptcha|turnstile|cf-challenge|captcha/.test(hay);
+      });
+      const mfaInput = Array.from(document.querySelectorAll("input")).some(el => {
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        if (type === "hidden" || type === "submit" || type === "button") return false;
+        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+        const hay = [
+          el.getAttribute("name") || "",
+          el.getAttribute("id") || "",
+          el.getAttribute("placeholder") || "",
+          el.getAttribute("aria-label") || "",
+        ].join(" ").toLowerCase();
+        return auto === "one-time-code" || /\b(otp|mfa|2fa|totp|verification.?code|auth.?code|passcode)\b/.test(hay);
+      });
+      const paymentInput = Array.from(document.querySelectorAll("input")).some(el => {
+        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+        if (/^cc-/.test(auto)) return true;
+        const hay = [
+          el.getAttribute("name") || "",
+          el.getAttribute("id") || "",
+          el.getAttribute("placeholder") || "",
+          el.getAttribute("aria-label") || "",
+        ].join(" ").toLowerCase();
+        return /\b(card.?number|credit.?card|cvv|cvc|expiry|expiration|routing.?number|account.?number)\b/.test(hay);
+      });
+      const takeover = hasPasswordInput
+        ? "login_form"
+        : captchaFrame
+          ? "captcha_gate"
+          : mfaInput
+            ? "mfa_gate"
+            : paymentInput
+              ? "checkout_gate"
+              : "";
+      if (takeover) {
+        return { ok: false, takeover, error: `Stopped safely before submission at ${takeover.replace(/_/g, " ")}` };
+      }
+
       const submitEl = document.querySelector('[data-continuum-submit-id="continuum-submit-target"]');
       const form = submitEl?.closest("form");
       if (!submitEl || !form) return { ok: false, error: "Target form disappeared before submission" };
@@ -1624,6 +1880,7 @@ export async function submitForm({
       const rawAction = (hasSubmitAction ? submitEl.getAttribute("formaction") : form.getAttribute("action")) || "";
       const propAction = hasSubmitAction ? submitEl.formAction : form.action;
       const rawMethod = (submitEl.getAttribute("formmethod") || form.getAttribute("method") || "GET").toUpperCase();
+      const rawEnctype = (submitEl.getAttribute("formenctype") || form.getAttribute("enctype") || "application/x-www-form-urlencoded").toLowerCase();
       let action = "";
       try {
         action = typeof propAction === "string" && propAction
@@ -1639,13 +1896,54 @@ export async function submitForm({
         }
         pairs.push([k, v]);
       }
-      return { ok: true, action, method: rawMethod, pairs };
+      const confEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
+      const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
+      return {
+        ok: true,
+        action,
+        method: rawMethod,
+        enctype: rawEnctype,
+        pairs,
+        baselineText: String(document.body?.textContent || "").replace(/\s+/g, " ").trim(),
+        baselineConf: confEl ? String(confEl.textContent || "").replace(/\s+/g, " ").trim() : "",
+        baselineAlert: alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim() : "",
+        baselineFormCount: document.querySelectorAll("form").length,
+      };
     }, planCheck.fields);
-    if (!snapshot.ok || snapshot.method !== "POST" || normalizedComparableURL(snapshot.action) !== approvedActionURL) {
+    if (snapshot.takeover) {
+      return {
+        status: "owner_takeover_required",
+        result: {
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          title: preSnap.safeTitle,
+          domHash: preSnap.domHash,
+          preDomHash: wantHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          takeoverRequired: true,
+          takeoverReason: snapshot.takeover,
+          submitted: false,
+          readBackVerified: false,
+          text: "",
+          fields: [],
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+          summary: `Stopped safely before submission at ${snapshot.takeover.replace(/_/g, " ")}. Owner takeover is required.`,
+          verification: "No submission request was dispatched.",
+        },
+      };
+    }
+    if (!snapshot.ok ||
+        snapshot.method !== "POST" ||
+        snapshot.enctype !== planCheck.enctype ||
+        normalizedComparableURL(snapshot.action) !== approvedActionURL) {
       return {
         status: "failed",
         result: {
-          error: snapshot.error || "Form action or method changed before submission; aborted without submitting",
+          error: snapshot.error || "Form action, method, or encoding changed before submission; aborted without submitting",
           origin: targetOrigin,
           url: preSnap.safeURL,
           profileId: safeProfileId,
@@ -1660,30 +1958,131 @@ export async function submitForm({
         },
       };
     }
-    expectedSubmitPairs = normalizeFormPairs(snapshot.pairs);
+    const actualPostFillPairs = normalizeFormPairs(snapshot.pairs);
+    if (!formPairsEqual(actualPostFillPairs, expectedSubmitPairs)) {
+      return {
+        status: "failed",
+        result: {
+          error: "Unfilled or approved form control values changed before submission; aborted without submitting",
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          profileId: safeProfileId,
+          runtime,
+          observationRunId,
+          preDomHash: wantHash,
+          targetSelector: selector,
+          submitted: false,
+          readBackVerified: false,
+          blockedRequests,
+          blockedReasons: [...blockedReasons],
+        },
+      };
+    }
 
     await onStage?.("submitting");
     allowSingleSubmit = true;
     const submitLocator = page.locator('[data-continuum-submit-id="continuum-submit-target"]');
     let navResp = null;
     try {
-      const waitNav = page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: Math.min(clampedTimeout, 10000) })
-        .catch(() => null);
-      await submitLocator.click({ timeout: Math.min(clampedTimeout, 5000) });
-      navResp = await waitNav;
-      if (pendingMainRedirect) {
-        const nextURL = pendingMainRedirect;
-        pendingMainRedirect = "";
-        if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
-          recordBlock("redirect_blocked");
-          submitRedirectBlocked = true;
-        } else {
-          navResp = await navigateLoop(nextURL);
+      const waitNav = page.waitForNavigation({
+        waitUntil: "domcontentloaded",
+        timeout: Math.max(1000, remainingMs()),
+      }).catch(() => null);
+      const clickPromise = submitLocator.click({ timeout: Math.max(1000, Math.min(remainingMs(), 5000)) });
+      const firstEvent = await raceWithAbort(
+        Promise.race([
+          submitDispatched.promise.then(() => "dispatched"),
+          submitBlocked.promise.then(() => "blocked"),
+          clickPromise.then(() => "clicked"),
+        ]),
+        remainingMs(),
+      );
+      await clickPromise.catch(err => {
+        if (!submitRequestFired) throw err;
+      });
+      if (firstEvent.kind === "aborted" || firstEvent.kind === "timeout") {
+        if (submitRequestFired) {
+          throw new Error("Submission wait interrupted after POST dispatch");
         }
+        return {
+          status: "cancelled",
+          result: { submitted: false, summary: "Cancelled before submission request left the browser." },
+        };
       }
-      // Wait briefly for XHR/fetch DOM update if submit didn't perform a full document navigation.
-      if (!navResp && submitRequestFired && !submitResponseDone) {
-        await page.waitForTimeout(300).catch(() => {});
+      if (!submitRequestFired && !submitBlockedError) {
+        // Give async microtask/event-loop submit handlers a bounded chance to dispatch.
+        await raceWithAbort(
+          Promise.race([
+            submitDispatched.promise,
+            submitBlocked.promise,
+          ]),
+          Math.min(remainingMs(), 1500),
+        );
+      }
+      if (submitRequestFired && !submitRequestIsMainNav) {
+        // XHR/fetch submission: wait for the actual POST response and browser delivery
+        // within the remaining deadline instead of blocking on waitForNavigation or a fixed sleep.
+        const settleRes = await raceWithAbort(
+          Promise.all([submitRouteSettled.promise, submitBrowserSettled.promise]),
+          remainingMs(),
+        );
+        if (settleRes.kind !== "done") {
+          throw new Error("Timed out or cancelled waiting for submission response");
+        }
+        if (!submitRedirectBlocked && submitHttpStatus >= 200 && submitHttpStatus < 400 && !signal?.aborted && Date.now() < hardDeadlineAt) {
+          const domWaitMs = Math.min(remainingMs(), 1500);
+          if (domWaitMs > 0) {
+            await page.waitForFunction(
+              ({ prevConf, prevAlert, prevText, prevFormCount }) => {
+                const confEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
+                const conf = confEl ? String(confEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+                if (conf && conf !== prevConf) return true;
+                const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
+                const alert = alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+                if (alert && alert !== prevAlert) return true;
+                if (document.querySelectorAll("form").length !== prevFormCount) return true;
+                const curText = String(document.body?.textContent || "").replace(/\s+/g, " ").trim();
+                return curText !== prevText;
+              },
+              {
+                prevConf: snapshot.baselineConf,
+                prevAlert: snapshot.baselineAlert,
+                prevText: snapshot.baselineText,
+                prevFormCount: snapshot.baselineFormCount,
+              },
+              { timeout: domWaitMs },
+            ).catch(async err => {
+              const msg = String(err instanceof Error ? err.message : err);
+              if (/execution context was destroyed|navigat/i.test(msg)) {
+                await page.waitForLoadState("domcontentloaded", { timeout: Math.max(500, remainingMs()) }).catch(() => {});
+              }
+            });
+          }
+        }
+      } else if (submitRequestFired && submitRequestIsMainNav) {
+        const navWait = await raceWithAbort(
+          Promise.race([
+            waitNav.then(r => ({ nav: r })),
+            mainRedirectDeferred.promise.then(() => ({ redirected: true })),
+          ]),
+          remainingMs(),
+        );
+        if (navWait.kind !== "done") {
+          throw new Error("Timed out or cancelled waiting for submission navigation");
+        }
+        if (navWait.value?.nav) {
+          navResp = navWait.value.nav;
+        }
+        if (pendingMainRedirect) {
+          const nextURL = pendingMainRedirect;
+          pendingMainRedirect = "";
+          if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+            recordBlock("redirect_blocked");
+            submitRedirectBlocked = true;
+          } else {
+            navResp = await navigateLoop(nextURL);
+          }
+        }
       }
     } catch (submitErr) {
       if (submitRequestFired) {
@@ -1753,7 +2152,7 @@ export async function submitForm({
       };
     }
 
-    if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+    if (signal?.aborted || Date.now() >= hardDeadlineAt) {
       return {
         status: "uncertain",
         result: {
@@ -1949,8 +2348,17 @@ export async function submitForm({
       },
     };
   } finally {
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+    }
     if (abortListener && signal) {
       signal.removeEventListener("abort", abortListener);
+    }
+    if (mainPage && requestFinishedListener) {
+      mainPage.off("requestfinished", requestFinishedListener);
+    }
+    if (mainPage && requestFailedListener) {
+      mainPage.off("requestfailed", requestFailedListener);
     }
     if (context) {
       await context.close().catch(() => {});

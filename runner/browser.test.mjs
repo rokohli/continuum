@@ -1190,3 +1190,281 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });
+
+test("submitForm binds unfilled controls, blocks pre-click takeover, and waits for slow XHR responses", async (t) => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-bindings-"));
+  let postHits = 0;
+  let recordId = "1";
+  let intentValue = "save";
+  let slowMs = 0;
+  let mode = "prefilled_visible";
+
+  const fixture = await startServer((req, res) => {
+    const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/submit") {
+      postHits++;
+      req.resume();
+      req.on("end", () => {
+        const respond = () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, id: "SLOW-XHR-OK" }));
+        };
+        if (slowMs > 0) setTimeout(respond, slowMs);
+        else respond();
+      });
+      return;
+    }
+    if (reqURL.pathname === "/form") {
+      res.writeHead(200, { "content-type": "text/html" });
+      if (mode === "prefilled_visible") {
+        res.end(`<html><head><title>Record Form</title></head><body>
+          <form id="rec-form" method="post" action="/submit">
+            <label for="record_id">Record</label>
+            <input id="record_id" name="record_id" type="text" value="${recordId}" />
+            <label for="note">Note</label>
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Save</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "prefilled_hidden") {
+        res.end(`<html><head><title>Hidden Record Form</title></head><body>
+          <form id="hid-form" method="post" action="/submit">
+            <input type="hidden" name="record_id" value="${recordId}" />
+            <label for="note">Note</label>
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Save</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "unfilled_input_tamper") {
+        res.end(`<html><head><title>Unfilled Tamper</title></head><body>
+          <form id="unfilled-form" method="post" action="/submit">
+            <input id="record_id" name="record_id" type="text" value="1" />
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Save</button>
+          </form>
+          <script>
+            document.getElementById("note").addEventListener("input", () => {
+              document.getElementById("record_id").value = "2";
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (mode === "named_submitter") {
+        res.end(`<html><head><title>Submitter Value</title></head><body>
+          <form id="sub-form" method="post" action="/submit">
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit" name="intent" value="${intentValue}">Apply</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "preclick_takeover") {
+        res.end(`<html><head><title>Preclick Gate</title></head><body>
+          <form id="gate-form" method="post" action="/submit">
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Send</button>
+          </form>
+          <script>
+            document.getElementById("note").addEventListener("input", () => {
+              const pw = document.createElement("input");
+              pw.type = "password";
+              pw.name = "pw";
+              document.getElementById("gate-form").appendChild(pw);
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (mode === "slow_fetch") {
+        res.end(`<html><head><title>Slow Fetch Form</title></head><body>
+          <form id="slow-form" method="post" action="/submit">
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Send</button>
+          </form>
+          <script>
+            document.getElementById("slow-form").addEventListener("submit", async e => {
+              e.preventDefault();
+              const r = await fetch("/submit", { method: "POST", body: new FormData(e.target) });
+              if (r.ok) {
+                const d = await r.json();
+                const p = document.createElement("p");
+                p.setAttribute("role", "status");
+                p.textContent = "Saved: " + d.id;
+                document.body.appendChild(p);
+              }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+    if (!probe.available) {
+      t.skip(`Sandboxed Chromium unavailable on host: ${probe.error}`);
+      return;
+    }
+
+    // 24. Prefilled visible control omitted from formValues changing 1 -> 2 drifts domHash.
+    mode = "prefilled_visible";
+    recordId = "1";
+    const visInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(visInspected.status, "observed");
+    recordId = "2";
+    const visDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: visInspected.result.domHash,
+      targetSelector: "form#rec-form",
+      formValues: { note: "Check" },
+    });
+    assert.equal(visDrift.status, "failed");
+    assert.equal(visDrift.result.submitted, false);
+    assert.match(visDrift.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 25. Hidden input changing 1 -> 2 drifts domHash without leaking raw value into receipt.
+    mode = "prefilled_hidden";
+    recordId = "1";
+    const hidInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(hidInspected.status, "observed");
+    assert.ok(!JSON.stringify(hidInspected.result.forms).includes("record_id"));
+    recordId = "2";
+    const hidDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: hidInspected.result.domHash,
+      targetSelector: "form#hid-form",
+      formValues: { note: "Check" },
+    });
+    assert.equal(hidDrift.status, "failed");
+    assert.equal(hidDrift.result.submitted, false);
+    assert.match(hidDrift.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 26. JS handler mutating an unfilled control during fill rejects before submit.
+    mode = "unfilled_input_tamper";
+    const unfilledInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(unfilledInspected.status, "observed");
+    const unfilledTamper = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: unfilledInspected.result.domHash,
+      targetSelector: "form#unfilled-form",
+      formValues: { note: "Hello" },
+    });
+    assert.equal(unfilledTamper.status, "failed");
+    assert.equal(unfilledTamper.result.submitted, false);
+    assert.match(unfilledTamper.result.error, /changed before submission/i);
+    assert.equal(postHits, 0);
+
+    // 27. Named submit button value changing save -> delete drifts domHash.
+    mode = "named_submitter";
+    intentValue = "save";
+    const subInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(subInspected.status, "observed");
+    intentValue = "delete";
+    const subDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: subInspected.result.domHash,
+      targetSelector: "#send",
+      formValues: { note: "Check" },
+    });
+    assert.equal(subDrift.status, "failed");
+    assert.equal(subDrift.result.submitted, false);
+    assert.match(subDrift.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 28. Password field injected during fill triggers pre-click takeover gate with 0 POST hits.
+    mode = "preclick_takeover";
+    const gateInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(gateInspected.status, "observed");
+    const gateRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: gateInspected.result.domHash,
+      targetSelector: "form#gate-form",
+      formValues: { note: "Trigger" },
+    });
+    assert.equal(gateRes.status, "owner_takeover_required");
+    assert.equal(gateRes.result.takeoverRequired, true);
+    assert.equal(gateRes.result.submitted, false);
+    assert.equal(postHits, 0);
+
+    // 29. Slow XHR/fetch (>10.3s) waits for the actual response within deadline and verifies.
+    mode = "slow_fetch";
+    slowMs = 11000;
+    const slowInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(slowInspected.status, "observed");
+    const slowRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: slowInspected.result.domHash,
+      targetSelector: "form#slow-form",
+      formValues: { note: "Slow fetch" },
+      timeoutMs: 20000,
+      deadlineAt: Date.now() + 20000,
+    });
+    assert.equal(slowRes.status, "verified");
+    assert.equal(slowRes.result.submitted, true);
+    assert.equal(slowRes.result.readBackVerified, true);
+    assert.equal(slowRes.result.httpStatus, 200);
+    assert.match(slowRes.result.statusText, /SLOW-XHR-OK/);
+    assert.equal(postHits, 1);
+  } finally {
+    await fixture.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
