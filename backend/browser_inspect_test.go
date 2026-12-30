@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -496,5 +497,43 @@ func TestBrowserInspectRecoveryIngestsRunnerReceipt(t *testing.T) {
 	}
 	if state2 != "uncertain" || strings.Contains(string(outcome2), "Provider permissions changed") {
 		t.Fatalf("expected browser uncertain recovery outcome, got state=%q outcome=%s", state2, string(outcome2))
+	}
+}
+
+func TestBrowserInspectExpiredRunDoesNotDispatch(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	spool := t.TempDir()
+	t.Setenv("CODING_SPOOL", spool)
+
+	hostID := "11111111-1111-1111-1111-111111111111"
+	payload := action{URL: "http://127.0.0.1:43210/page?view=release", HostID: hostID, ProfileID: "continuum-local", Expected: "1"}
+	rawPayload, _ := json.Marshal(payload)
+	hash := digest(rawPayload)
+
+	var runID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,execute_until) VALUES($1,'browser.inspect',$2::jsonb,$3,'queued',now()-interval '1 second') RETURNING id`,
+		user.owner, rawPayload, hash).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, user.owner, runID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var started *time.Time
+	if err := a.db.QueryRow(t.Context(), `SELECT state,started_at FROM runs WHERE owner=$1 AND id=$2`, user.owner, runID).Scan(&state, &started); err != nil {
+		t.Fatal(err)
+	}
+	if state != "expired" {
+		t.Fatalf("expected expired state for overdue browser.inspect run, got %q", state)
+	}
+	if started != nil {
+		t.Fatalf("expected expired browser.inspect run never to transition to executing, got started_at=%v", *started)
+	}
+	if _, err := os.Stat(filepath.Join(spool, runID, "request.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no spool request for expired browser.inspect run, stat err=%v", err)
 	}
 }

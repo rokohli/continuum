@@ -402,19 +402,7 @@ func (a *app) execute(ctx context.Context, j job) error {
 		return err
 	}
 	if !recovering {
-		if r.Tool == "browser.inspect" {
-			if err = tx.QueryRow(ctx, `UPDATE runs SET state='executing',started_at=now() WHERE owner=$1 AND id=$2 RETURNING started_at`, r.Owner, r.ID).Scan(&r.Started); err != nil {
-				return err
-			}
-			if err = event(ctx, tx, r.Owner, r.ID, "executing", map[string]string{"tool": r.Tool}); err != nil {
-				return err
-			}
-			if err = tx.Commit(ctx); err != nil {
-				return err
-			}
-			return a.executeBrowserInspect(ctx, j, r)
-		}
-		if isComputerUseTool(r.Tool) {
+		if isComputerUseTool(r.Tool) && r.Tool != "browser.inspect" {
 			const reason = "Browser and desktop automation tools are disabled by the computer-use security gate"
 			if _, err = tx.Exec(ctx, `UPDATE runs SET state='failed',outcome=jsonb_build_object('error',$3::text,'retryable',false) WHERE owner=$1 AND id=$2`, r.Owner, r.ID, reason); err != nil {
 				return err
@@ -472,8 +460,11 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
-	if r.Tool == "browser.inspect" && recovering {
-		return a.reconcileBrowserInspect(ctx, j, r)
+	if r.Tool == "browser.inspect" {
+		if recovering {
+			return a.reconcileBrowserInspect(ctx, j, r)
+		}
+		return a.executeBrowserInspect(ctx, j, r)
 	}
 	if fileActionKind(r.Tool) {
 		return a.executeFileRun(ctx, j, r)

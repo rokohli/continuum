@@ -344,6 +344,14 @@ async function run(dir, id) {
       }));
       return;
     }
+    const deadlineMs = Date.parse(request.deadline || "") - Date.now();
+    if (stopping || await exists(join(dir, "cancel")) || (Number.isFinite(deadlineMs) && deadlineMs <= 0)) {
+      await publish(dir, redactComputerUseReceipt({
+        status: "cancelled",
+        result: { error: "Browser inspection expired or was cancelled before launch" },
+      }));
+      return;
+    }
     const controller = new AbortController();
     const cancelWatch = setInterval(async () => {
       if (stopping || await exists(join(dir, "cancel")) || Date.now() >= Date.parse(request.deadline || "")) {
@@ -351,7 +359,6 @@ async function run(dir, id) {
       }
     }, 250);
     try {
-      const deadlineMs = Date.parse(request.deadline || "") - Date.now();
       const timeoutMs = Number.isFinite(deadlineMs) ? Math.max(1000, Math.min(deadlineMs, 20000)) : 15000;
       const output = await inspectPage({
         url: request.action?.destination || request.action?.url,

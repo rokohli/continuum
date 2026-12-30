@@ -159,6 +159,9 @@ func (a *app) executeBrowserInspect(ctx context.Context, j job, r runRecord) err
 		deadline = max
 	}
 
+	if !r.Expires.IsZero() && !r.Expires.After(time.Now()) {
+		return fail("Browser inspection execution window expired before dispatch", false)
+	}
 	if _, statErr := os.Stat(reqPath); errors.Is(statErr, os.ErrNotExist) {
 		envelope := map[string]any{
 			"id":       r.ID,
