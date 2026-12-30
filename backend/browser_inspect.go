@@ -15,6 +15,55 @@ import (
 	"continuum/internal/execengine"
 )
 
+func (a *app) finishBrowserInspectReceipt(ctx context.Context, j job, r runRecord, b []byte) error {
+	var receipt struct {
+		Status string         `json:"status"`
+		Result map[string]any `json:"result"`
+	}
+	if jsonErr := json.Unmarshal(b, &receipt); jsonErr != nil {
+		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
+			"error":     "Browser runner returned an unreadable receipt",
+			"retryable": false,
+		}})
+	}
+	redacted := execengine.RedactBrowserInspectReceipt(receipt.Result)
+	state := receipt.Status
+	switch state {
+	case "observed", "failed", "cancelled", "uncertain":
+	default:
+		state = "failed"
+		if _, hasErr := redacted["error"]; !hasErr {
+			redacted["error"] = "Invalid browser runner receipt status"
+		}
+	}
+	return a.finishRun(ctx, j, r, state, effect{
+		ref:    "browser:" + r.ID,
+		result: redacted,
+	})
+}
+
+func (a *app) reconcileBrowserInspect(ctx context.Context, j job, r runRecord) error {
+	spool := codingSpool()
+	if spool == "" {
+		return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{
+			"error": "Browser inspection receipt spool is unavailable after worker recovery",
+		}})
+	}
+	dir := filepath.Join(spool, r.ID)
+	if b, err := os.ReadFile(filepath.Join(dir, "result.json")); err == nil {
+		return a.finishBrowserInspectReceipt(ctx, j, r, b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "request.json")); errors.Is(err, os.ErrNotExist) {
+		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
+			"error":     "Browser inspection did not start before worker recovery",
+			"retryable": false,
+		}})
+	}
+	return a.finishRun(ctx, j, r, "uncertain", effect{result: map[string]any{
+		"error": "Browser inspection outcome is unavailable after worker recovery",
+	}})
+}
+
 func (a *app) executeBrowserInspect(ctx context.Context, j job, r runRecord) error {
 	fail := func(reason string, audit bool) error {
 		clean := execengine.RedactComputerUseText(reason)
@@ -161,27 +210,7 @@ func (a *app) executeBrowserInspect(ctx context.Context, j job, r runRecord) err
 	lastPolicyCheck := time.Now()
 	for {
 		if b, readErr := os.ReadFile(resPath); readErr == nil {
-			var receipt struct {
-				Status string         `json:"status"`
-				Result map[string]any `json:"result"`
-			}
-			if jsonErr := json.Unmarshal(b, &receipt); jsonErr != nil {
-				return fail("Browser runner returned an unreadable receipt", false)
-			}
-			redacted := execengine.RedactBrowserInspectReceipt(receipt.Result)
-			state := receipt.Status
-			switch state {
-			case "observed", "failed", "cancelled", "uncertain":
-			default:
-				state = "failed"
-				if _, hasErr := redacted["error"]; !hasErr {
-					redacted["error"] = "Invalid browser runner receipt status"
-				}
-			}
-			return a.finishRun(ctx, j, r, state, effect{
-				ref:    "browser:" + r.ID,
-				result: redacted,
-			})
+			return a.finishBrowserInspectReceipt(ctx, j, r, b)
 		}
 		if time.Now().After(deadline) {
 			_ = execengine.AtomicFile(cancelPath, nil)

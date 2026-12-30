@@ -13,6 +13,7 @@ import {
   redactComputerUseText,
   redactComputerUseURL,
   sanitizeComputerUseEnv,
+  SENSITIVE_URL_PARAM_RE,
 } from "./computer-gate.mjs";
 
 const BLOCKED_PROFILE_PATH_MARKERS = [
@@ -37,7 +38,6 @@ const LAUNCH_ARGS = [
 ];
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
 const MAX_TEXT_LEN = 4000;
 const MAX_FIELD_COUNT = 20;
 const MAX_FIELD_LEN = 160;

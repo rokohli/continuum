@@ -400,3 +400,81 @@ func TestRedactBrowserInspectReceiptPreservesLongLines(t *testing.T) {
 		t.Fatalf("expected diagnostics text truncated to 240 bytes, got %d", len(diag))
 	}
 }
+
+func TestBrowserInspectRecoveryIngestsRunnerReceipt(t *testing.T) {
+	a := fixtureApp(t)
+	user := register(t, a)
+	spool := t.TempDir()
+	t.Setenv("CODING_SPOOL", spool)
+
+	hostID := "11111111-1111-1111-1111-111111111111"
+	payload := action{URL: "http://127.0.0.1:43210/page?view=release", HostID: hostID, ProfileID: "continuum-local", Expected: "1"}
+	rawPayload, _ := json.Marshal(payload)
+	hash := digest(rawPayload)
+
+	// Case 1: executing run with already-written runner result.json recovers as observed (redacted).
+	var runWithReceipt string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at) VALUES($1,'browser.inspect',$2::jsonb,$3,'executing',now()-interval '1 minute') RETURNING id`,
+		user.owner, rawPayload, hash).Scan(&runWithReceipt); err != nil {
+		t.Fatal(err)
+	}
+	dir1 := filepath.Join(spool, runWithReceipt)
+	if err := os.MkdirAll(dir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	receiptRaw, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"url":              "http://127.0.0.1:43210/callback?client_secret=violet-17&view=release",
+			"domHash":          strings.Repeat("f", 64),
+			"takeoverRequired": false,
+			"text":             "Recovered fixture value OK_9912",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dir1, "result.json"), receiptRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, user.owner, runWithReceipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var state1 string
+	var outcome1 []byte
+	if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, runWithReceipt).Scan(&state1, &outcome1); err != nil {
+		t.Fatal(err)
+	}
+	if state1 != "observed" || !strings.Contains(string(outcome1), "OK_9912") || strings.Contains(string(outcome1), "violet-17") || !strings.Contains(string(outcome1), strings.Repeat("f", 64)) {
+		t.Fatalf("expected recovered observed redacted receipt, got state=%q outcome=%s", state1, string(outcome1))
+	}
+
+	// Case 2: executing run with request.json only (no result.json) recovers as uncertain, not provider-permission failure.
+	var runNoReceipt string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at) VALUES($1,'browser.inspect',$2::jsonb,$3,'executing',now()-interval '1 minute') RETURNING id`,
+		user.owner, rawPayload, hash).Scan(&runNoReceipt); err != nil {
+		t.Fatal(err)
+	}
+	dir2 := filepath.Join(spool, runNoReceipt)
+	if err := os.MkdirAll(dir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "request.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, user.owner, runNoReceipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var state2 string
+	var outcome2 []byte
+	if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, runNoReceipt).Scan(&state2, &outcome2); err != nil {
+		t.Fatal(err)
+	}
+	if state2 != "uncertain" || strings.Contains(string(outcome2), "Provider permissions changed") {
+		t.Fatalf("expected browser uncertain recovery outcome, got state=%q outcome=%s", state2, string(outcome2))
+	}
+}

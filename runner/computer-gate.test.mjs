@@ -106,12 +106,15 @@ test("computer-use env sanitizer and receipt redactor strip secrets, cookies, an
   const scrubbed = redactComputerUseReceipt({
     status: "failed",
     result: {
-      error: "Cookie: session=xyz; password=hunter2; https://x.test/?token=abc123",
+      url: "http://127.0.0.1:43210/callback?client_secret=violet-17&auth_token=amber-99&id_token=rose-11&apikey=k-22&sig=s-33&view=ok",
+      error: "Cookie: session=xyz; password=hunter2; https://x.test/?token=abc123&auth_token=def456",
       screenshot: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
       password: "raw-password",
     },
   });
+  assert.doesNotMatch(scrubbed.result.url, /violet-17|amber-99|rose-11|k-22|s-33/);
+  assert.match(scrubbed.result.url, /view=ok/);
   assert.equal(scrubbed.result.password, "[REDACTED]");
   assert.equal(scrubbed.result.screenshot, "[REDACTED]");
-  assert.doesNotMatch(scrubbed.result.error, /hunter2|abc123|session=xyz/);
+  assert.doesNotMatch(scrubbed.result.error, /hunter2|abc123|def456|session=xyz/);
 });

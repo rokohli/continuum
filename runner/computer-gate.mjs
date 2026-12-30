@@ -22,6 +22,8 @@ const BLOCKED_TRANSFER_EXTS = new Set([
 
 const SLICE1_INSPECT_TOOL = "browser.inspect";
 
+export const SENSITIVE_URL_PARAM_RE = /^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$/i;
+
 const STRIPPED_ENV_KEYS = new Set([
   "CONTINUUM_KEY", "POSTGRES_PASSWORD", "DATABASE_URL", "CLOUD_MODEL_KEY",
   "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY",
@@ -72,7 +74,7 @@ export function redactComputerUseText(raw, maxLen = 400) {
   s = s.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
   s = s.replace(/\b(sk|ghp|gho|ghu|ghs|ghr|github_pat|xai|ctm|ya29|AIza|cu)[A-Za-z0-9_-]{8,}/g, "[REDACTED_TOKEN]");
   s = s.replace(/\b(password|passwd|passcode|otp|mfa_code|pin|cvv|cvc|ssn|session_id|sessionid|cookie|secret|api_key|token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]");
-  s = s.replace(/([?&](?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization|session|session_id|cookie)=)[^&\s"']+/gi, "$1[REDACTED]");
+  s = s.replace(/([?&](?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)=)[^&\s"']+/gi, "$1[REDACTED]");
   s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
   const limit = Number.isFinite(maxLen) && maxLen > 0 ? Math.min(maxLen, 8000) : 400;
   return s.slice(0, limit);
@@ -89,9 +91,8 @@ export function redactComputerUseURL(raw) {
     parsed.username = "";
     parsed.password = "";
   }
-  const secretKeys = /^(?:token|access_token|refresh_token|code|key|api_key|secret|password|authorization|session|session_id|cookie|otp|mfa)$/i;
   for (const key of [...parsed.searchParams.keys()]) {
-    if (secretKeys.test(key)) {
+    if (SENSITIVE_URL_PARAM_RE.test(key.trim())) {
       parsed.searchParams.set(key, "[REDACTED]");
     }
   }

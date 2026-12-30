@@ -472,6 +472,9 @@ func (a *app) execute(ctx context.Context, j job) error {
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
+	if r.Tool == "browser.inspect" && recovering {
+		return a.reconcileBrowserInspect(ctx, j, r)
+	}
 	if fileActionKind(r.Tool) {
 		return a.executeFileRun(ctx, j, r)
 	}
