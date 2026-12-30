@@ -471,7 +471,9 @@ async function extractPageSnapshot(page) {
       const rawAction = form.getAttribute("action") || "";
       let action = "";
       try {
-        action = rawAction ? new URL(rawAction, window.location.href).toString() : window.location.href;
+        action = typeof form.action === "string" && form.action
+          ? form.action
+          : (rawAction ? new URL(rawAction, document.baseURI).toString() : window.location.href);
       } catch {
         action = "";
       }
@@ -1359,7 +1361,20 @@ export async function submitForm({
     }
 
     // Check target control/form uniqueness, visibility, enabled state, origin safety, and field bindings.
-    const planCheck = await page.evaluate(({ targetSel, entries, expectedOrigin }) => {
+    const planCheck = await page.evaluate(({ targetSel, entries, expectedOrigin, sensitivePattern, sensitiveFlags }) => {
+      const sensitiveFieldRe = new RegExp(sensitivePattern, sensitiveFlags);
+      const labelFor = (el) => {
+        const id = el.getAttribute("id");
+        if (id) {
+          const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(id)
+            : id.replace(/[^A-Za-z0-9_-]/g, "\\$&");
+          const lbl = document.querySelector(`label[for="${escId}"]`);
+          if (lbl) return String(lbl.textContent || "");
+        }
+        const parent = el.closest("label");
+        return parent ? String(parent.textContent || "") : "";
+      };
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
@@ -1401,10 +1416,15 @@ export async function submitForm({
         }
       }
 
-      const rawAction = submitEl.getAttribute("formaction") || form.getAttribute("action") || "";
+      const hasSubmitAction = submitEl.hasAttribute("formaction");
+      const rawAction = (hasSubmitAction ? submitEl.getAttribute("formaction") : form.getAttribute("action")) || "";
+      const propAction = hasSubmitAction ? submitEl.formAction : form.action;
       let actionURL;
       try {
-        actionURL = new URL(rawAction || window.location.href, window.location.href);
+        const resolved = typeof propAction === "string" && propAction
+          ? propAction
+          : (rawAction ? new URL(rawAction, document.baseURI).toString() : window.location.href);
+        actionURL = new URL(resolved);
       } catch {
         return { ok: false, error: "Form action URL is invalid" };
       }
@@ -1451,13 +1471,33 @@ export async function submitForm({
         if (type === "password" || type === "hidden" || type === "file" || type === "submit" || type === "button") {
           return { ok: false, error: `Field "${key}" has unsupported or sensitive input type "${type}"` };
         }
+        const autoTokens = String(el.getAttribute("autocomplete") || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const isSensitiveAuto = autoTokens.some(tok =>
+          tok === "current-password" || tok === "new-password" || tok === "one-time-code" || tok.startsWith("cc-"),
+        );
+        const controlMeta = [
+          el.getAttribute("name") || "",
+          el.getAttribute("id") || "",
+          el.getAttribute("aria-label") || "",
+          el.getAttribute("placeholder") || "",
+          labelFor(el),
+        ].join(" ");
+        if (isSensitiveAuto || sensitiveFieldRe.test(controlMeta)) {
+          return { ok: false, error: `Field "${key}" resolves to a sensitive credential or payment control and cannot be submitted automatically` };
+        }
         const marker = `continuum-field-${resolvedFields.length}`;
         el.setAttribute("data-continuum-fill-id", marker);
         resolvedFields.push({ key, value, type, tag, marker });
       }
       submitEl.setAttribute("data-continuum-submit-id", "continuum-submit-target");
       return { ok: true, method, action: actionURL.toString(), fields: resolvedFields };
-    }, { targetSel: selector, entries: fieldEntries, expectedOrigin: targetOrigin });
+    }, {
+      targetSel: selector,
+      entries: fieldEntries,
+      expectedOrigin: targetOrigin,
+      sensitivePattern: SENSITIVE_FORM_FIELD_RE.source,
+      sensitiveFlags: SENSITIVE_FORM_FIELD_RE.flags,
+    });
 
     if (!planCheck.ok) {
       if (planCheck.takeover) {
@@ -1545,11 +1585,15 @@ export async function submitForm({
       const submitEl = document.querySelector('[data-continuum-submit-id="continuum-submit-target"]');
       const form = submitEl?.closest("form");
       if (!submitEl || !form) return { ok: false, error: "Target form disappeared before submission" };
-      const rawAction = submitEl.getAttribute("formaction") || form.getAttribute("action") || "";
+      const hasSubmitAction = submitEl.hasAttribute("formaction");
+      const rawAction = (hasSubmitAction ? submitEl.getAttribute("formaction") : form.getAttribute("action")) || "";
+      const propAction = hasSubmitAction ? submitEl.formAction : form.action;
       const rawMethod = (submitEl.getAttribute("formmethod") || form.getAttribute("method") || "GET").toUpperCase();
       let action = "";
       try {
-        action = new URL(rawAction || window.location.href, window.location.href).toString();
+        action = typeof propAction === "string" && propAction
+          ? propAction
+          : (rawAction ? new URL(rawAction, document.baseURI).toString() : window.location.href);
       } catch {
         return { ok: false, error: "Form action URL became invalid before submission" };
       }

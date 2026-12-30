@@ -412,7 +412,8 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
   let slowSubmitMs = 0;
   let extraSubmitBtn = false;
   let crossOriginAction = false;
-  let formMode = "native"; // "native" | "default_btn" | "wrapped_forms" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
+  let baseApiHits = 0;
+  let formMode = "native"; // "native" | "default_btn" | "wrapped_forms" | "sensitive_alias" | "base_href" | "fetch_ok" | "fetch_wrong_url" | "fetch_tamper" | "fetch_307" | "fetch_308" | "rerender_unchanged" | "rerender_alert" | "rerender_plain_error"
   let preStatusBanner = false;
 
   const second = await startServer((_req, res) => {
@@ -423,6 +424,12 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
 
   const fixture = await startServer((req, res) => {
     const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/api/save") {
+      baseApiHits++;
+      res.writeHead(302, { Location: `/done?status=saved` });
+      res.end();
+      return;
+    }
     if (req.method === "POST" && reqURL.pathname === "/wrong-endpoint") {
       wrongHits++;
       res.writeHead(200, { "content-type": "text/plain" });
@@ -534,6 +541,28 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", async e => { e.preventDefault(); const r = await fetch("/submit", { method: "POST", body: new FormData(e.target) }); if (r.ok) { const d = await r.json(); const p = document.createElement("p"); p.setAttribute("role", "status"); p.textContent = "Saved: " + d.id; document.body.appendChild(p); } });</script>`;
       } else if (formMode === "fetch_307" || formMode === "fetch_308") {
         handlerScript = `<script>document.getElementById("feedback-form").addEventListener("submit", e => { e.preventDefault(); fetch("/submit", { method: "POST", body: new FormData(e.target) }).catch(() => {}); });</script>`;
+      }
+      if (formMode === "sensitive_alias") {
+        res.end(`<html><head><title>Alias Form</title></head><body>
+          <form id="alias-form" method="post" action="/submit">
+            <label for="contact">Contact</label>
+            <input id="contact" name="api_token" type="text" />
+            <label for="note">Note</label>
+            <input id="note" name="note" type="text" />
+            <button id="alias-submit" type="submit">Send</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (formMode === "base_href") {
+        res.end(`<html><head><title>Base Href Form</title><base href="/api/"></head><body>
+          <form id="base-form" method="post" action="save">
+            <label for="note">Note</label>
+            <input id="note" name="note" type="text" />
+            <button id="base-submit" type="submit">Save</button>
+          </form>
+        </body></html>`);
+        return;
       }
       if (formMode === "wrapped_forms") {
         res.end(`<html><head><title>Wrapped Forms</title></head><body>
@@ -1026,6 +1055,56 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
     assert.equal(wrappedRes.status, "verified");
     assert.equal(wrappedRes.result.submitted, true);
     assert.equal(wrappedRes.result.readBackVerified, true);
+    assert.equal(postHits, 11);
+    formMode = "native";
+
+    // 20. Sensitive field addressed via innocuous #id selector alias is rejected before fill/submit.
+    formMode = "sensitive_alias";
+    const aliasInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(aliasInspected.status, "observed");
+    const aliasRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: aliasInspected.result.domHash,
+      targetSelector: "form#alias-form",
+      formValues: { "#contact": "should-never-submit" },
+    });
+    assert.equal(aliasRes.status, "failed");
+    assert.equal(aliasRes.result.submitted, false);
+    assert.match(aliasRes.result.error, /sensitive credential or payment control/i);
+    assert.equal(postHits, 11);
+    formMode = "native";
+
+    // 21. Relative form action respects <base href="/api/"> across inspection and submission validation.
+    formMode = "base_href";
+    const baseInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(baseInspected.status, "observed");
+    assert.equal(baseInspected.result.forms[0].action, `${fixture.origin}/api/save`);
+    const baseRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: baseInspected.result.domHash,
+      targetSelector: "form#base-form",
+      formValues: { note: "Base href check" },
+    });
+    assert.equal(baseRes.status, "verified");
+    assert.equal(baseRes.result.submitted, true);
+    assert.equal(baseRes.result.readBackVerified, true);
+    assert.equal(baseApiHits, 1);
     assert.equal(postHits, 11);
     formMode = "native";
   } finally {
