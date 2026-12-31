@@ -202,7 +202,9 @@ func newRestoreUUID() string {
 }
 
 func normalizedFactKey(statement string) string {
-	norm := strings.TrimSpace(factKeyNormRE.ReplaceAllString(strings.ToLower(strings.TrimSpace(statement)), " "))
+	// Match SQL writers: md5(regexp_replace(lower(btrim(statement)),'[[:space:][:punct:]]+',' ','g')).
+	// Do not re-trim after replacement, since trailing punctuation becomes a trailing space.
+	norm := factKeyNormRE.ReplaceAllString(strings.ToLower(strings.TrimSpace(statement)), " ")
 	sum := md5.Sum([]byte(norm))
 	return hex.EncodeToString(sum[:])
 }

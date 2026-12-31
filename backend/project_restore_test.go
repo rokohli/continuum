@@ -772,3 +772,44 @@ func TestProjectRestoreSupersessionDistinctionAndNonUserLexicalSearch(t *testing
 		t.Fatalf("expected restored observed_statement keyword 'cobalt-sharding' to be searchable, got %+v", searchResp.Results)
 	}
 }
+
+func TestProjectRestorePunctuatedFactKeyMatchesSuppression(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	projectID, convSrc, _, _, _, _, _, _ := seedExportableProject(t, a, owner.owner)
+
+	// Insert a memory ending in punctuation using the exact SQL writer normalization (trailing space preserved).
+	const stmt = "Use PostgreSQL."
+	var punctMemID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,content_hash)
+ VALUES($1,$2::uuid,'semantic',$3,'observed_statement',0.9,'import',md5(regexp_replace(lower(btrim($3)),'[[:space:][:punct:]]+',' ','g')),'mem-punct-1') RETURNING id::text`, owner.owner, convSrc, stmt).Scan(&punctMemID); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	tx, err := a.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgetMemoryTx(t.Context(), tx, owner.owner, punctMemID); err != nil {
+		_ = tx.Rollback(t.Context())
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	var skipRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+
+	var recreated int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM memories WHERE owner=$1 AND source=$2::uuid AND statement=$3 AND invalidated_at IS NULL`, owner.owner, convSrc, stmt).Scan(&recreated); err != nil || recreated != 0 {
+		t.Fatalf("skip restore recreated forgotten punctuated memory: count=%d err=%v", recreated, err)
+	}
+}
