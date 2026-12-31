@@ -639,9 +639,24 @@ paths:
         "200": {description: Contribution updated}
   /connections:
     get:
-      summary: List provider connections with sync health and status
+      summary: List provider connections with sync health, indexing progress, and status
       responses:
         "200": {description: Connections list}
+  /connections/providers:
+    get:
+      summary: Check boolean-only OAuth server configuration readiness for each provider
+      responses:
+        "200":
+          description: Provider configuration booleans (never leaks credentials or client IDs)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gmail, calendar, github]
+                properties:
+                  gmail: {type: boolean}
+                  calendar: {type: boolean}
+                  github: {type: boolean}
   /connections/{provider}/start:
     parameters:
       - {name: provider, in: path, required: true, schema: {enum: [gmail, calendar, github]}}

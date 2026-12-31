@@ -108,7 +108,7 @@ func (a *app) routes() http.Handler {
 		"GET /api/connections/files/indexed":            a.indexedFiles,
 		"PUT /api/connections/files/permissions":        a.filePermissions,
 		"GET /api/connections/files/document":           a.fileRead,
-		"GET /api/connections":                          a.connections, "POST /api/connections/{provider}/start": a.oauthStart,
+		"GET /api/connections":                          a.connections, "GET /api/connections/providers": a.connectionProviders, "POST /api/connections/{provider}/start": a.oauthStart,
 		"GET /api/connections/{id}/options": a.connectionOptions, "PATCH /api/connections/{id}": a.configureConnection,
 		"POST /api/connections/{id}/sync": a.syncNow, "POST /api/connections/{id}/cancel-sync": a.cancelSync, "DELETE /api/connections/{id}": a.disconnect,
 		"GET /api/runs": a.runs, "GET /api/runs/{id}": a.runDetail, "POST /api/runs": a.planRun,

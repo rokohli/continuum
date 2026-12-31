@@ -913,7 +913,7 @@ function CommandMenu({
     { name: "Coding sessions", view: "coding" },
     { name: "Settings", view: "settings" },
     { name: "Sources", view: "settings", anchor: "connections" },
-    { name: "Local files", view: "settings", anchor: "folders" },
+    { name: "Local files", view: "settings", anchor: "connections" },
     { name: "AI and models", view: "settings", anchor: "models" },
     { name: "Assistance", view: "settings", anchor: "monitoring" },
     { name: "Get started", view: "settings", anchor: "setup" },

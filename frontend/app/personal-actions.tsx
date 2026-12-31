@@ -137,7 +137,7 @@ export function PersonalActions({initialTask="",initialWorkflow="",codingOnly=fa
     {id&&details.isPending&&<p role="status">Loading proposal…</p>}
     {error&&<p role="alert" className="form-error">{error}</p>}
     {/^(?:Connect |Authorize |Select the (?:calendar|repository))|originally reviewed account/i.test(error)&&<Button variant="outline" onClick={openConnections}>Open Connections</Button>}
-    {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#folders">Review folder permissions</a>}
+    {/file.+permissions|authorized folder|folder access/i.test(error)&&<a href="/?view=settings#connections">Review folder permissions</a>}
     {review&&<ActionReview standalone={standalone} title={review.goal} state={review.state} version={review.version} steps={review.steps.map(step=>step.tool==="coding.run"&&step.state==="cancelled"?{...step,state:runState(step)}:step)}
       expires={review.expires_at} unavailable={review.unavailable} chat={chat}
       body={<>

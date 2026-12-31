@@ -82,7 +82,7 @@ test("the project workspace hands grounded work to Home and exposes settings by 
     await expect(page.locator("#main-content").locator("details, select")).toHaveCount(0);
     await settings.getByRole("link",{name:"Sources",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Sources",exact:true})).toBeVisible();
-    await settings.getByRole("link",{name:"Local files",exact:true}).click();
+    await expect(settings.getByRole("link",{name:"Local files",exact:true})).toHaveCount(0);
     await expect(page.getByRole("heading",{name:"Local files",exact:true})).toBeVisible();
     await settings.getByRole("link",{name:"AI and models",exact:true}).click();
     await expect(page.getByRole("heading",{name:"Usage today"})).toBeVisible();

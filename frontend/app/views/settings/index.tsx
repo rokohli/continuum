@@ -1,12 +1,13 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { Choices } from "../../../components/choices";
 import type { Notify } from "../../components/shared";
 import { settingsSections, useAppNavigation } from "../../navigation";
 import { AdvancedMonitoring, ProactiveSettings } from "../../proactive";
 import { RetrievalLog } from "../agent-connections";
 import { ComputerUseGate } from "./computer-use";
-import { Connections, ConnectionsAndData, SetupChecklist } from "./connections";
+import { ConnectionsAndData, SetupChecklist } from "./connections";
 import { SettingsDiagnostics, SystemHealth } from "./diagnostics";
 import { SettingsView } from "./models";
 
@@ -29,7 +30,14 @@ export function SettingsSections({
   appearance: "system" | "dark" | "light";
   updateAppearance: (value: "system" | "dark" | "light") => void;
 }) {
-  const { settingsSection: section } = useAppNavigation();
+  const { settingsSection: section, location, replaceUrl } = useAppNavigation();
+  const [focusFilesTick, setFocusFilesTick] = useState(0);
+  useEffect(() => {
+    if (location.hash === "#folders") {
+      setFocusFilesTick((tick) => tick + 1);
+      replaceUrl(location.pathname + location.search + "#connections");
+    }
+  }, [location.hash, location.pathname, location.search, replaceUrl]);
   const current = settingsSections.find((item) => item.id === section)!;
   return (
     <div className="settings-layout">
@@ -52,8 +60,7 @@ export function SettingsSections({
           <p>{current.description}</p>
         </header>
         {section === "monitoring" && <ProactiveSettings />}
-        {section === "connections" && <ConnectionsAndData accountId={accountId} demo={demo} notify={notify} />}
-        {section === "folders" && <Connections key="folders" accountId={accountId} demo={demo} notify={notify} filesOnly />}
+        {section === "connections" && <ConnectionsAndData accountId={accountId} demo={demo} notify={notify} focusFilesTick={focusFilesTick} />}
         {section === "models" && <SettingsView logout={logout} notify={notify} models />}
         {section === "models-privacy" && (
           <>

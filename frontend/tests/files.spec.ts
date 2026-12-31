@@ -30,7 +30,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
   await page.getByRole("button",{name:"Choose folders",exact:true}).click();
   await page.getByRole("checkbox",{name:"approved",exact:true}).check();
   await page.getByRole("button",{name:"Save folders",exact:true}).click();
-  await page.getByRole("link",{name:"Manage Local files",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Change folders",exact:true}).click();
   const folders=page.getByRole("dialog",{name:"Local folders"});
   await folders.getByText("Searchable files",{exact:true}).click();
@@ -72,7 +72,7 @@ test("indexes approved files, cites PDF pages, and revokes access", async ({page
 
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Sources",exact:true}).click();
-  await page.getByRole("link",{name:"Manage Local files",exact:true}).click();
+  await page.getByRole("button",{name:"Manage Local files",exact:true}).click();
   await page.getByRole("button",{name:"Revoke access"}).click();
   await page.getByRole("button",{name:"Remove imported data"}).click();
   await expect(page.getByRole("button",{name:"Choose folders"})).toBeVisible();

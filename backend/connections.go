@@ -29,6 +29,8 @@ var errProviderReconnect = core.ErrProviderReconnect
 
 type oauthSpec struct{ id, secret, authorize, token, scopes string }
 
+func (s oauthSpec) configured() bool { return s.id != "" && s.secret != "" }
+
 func spec(p string, write bool) oauthSpec {
 	if p == "github" {
 		return oauthSpec{os.Getenv("GITHUB_CLIENT_ID"), os.Getenv("GITHUB_CLIENT_SECRET"), "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", ""}
@@ -87,7 +89,7 @@ func (a *app) oauthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := spec(provider, body.Write)
-	if cfg.id == "" || cfg.secret == "" {
+	if !cfg.configured() {
 		fail(w, 409, "Configure this provider’s OAuth application in .env")
 		return
 	}
@@ -333,12 +335,25 @@ func (a *app) conditionalGet(ctx context.Context, token, endpoint, etag string, 
 	return nextETag, changed, wrapProviderError(err)
 }
 
+func (a *app) connectionProviders(w http.ResponseWriter, r *http.Request) {
+	encode(w, 200, map[string]bool{
+		"gmail":    spec("gmail", false).configured(),
+		"calendar": spec("calendar", false).configured(),
+		"github":   spec("github", false).configured(),
+	})
+}
+
 func (a *app) connections(w http.ResponseWriter, r *http.Request) {
 	a.query(w, r, `SELECT coalesce(jsonb_agg((to_jsonb(c)-'owner'-'credential'-'cursor') || jsonb_build_object(
  'sync_state',CASE WHEN c.provider='demo' OR c.status<>'connected' THEN NULL
  WHEN j.lease_until>now() THEN 'syncing' WHEN j.available_at>now() THEN 'retrying'
  WHEN j.id IS NOT NULL OR c.next_sync<=now() THEN 'queued' ELSE 'scheduled' END,
  'sync_at',coalesce(j.available_at,c.next_sync),
+ 'sync_attempts',CASE WHEN j.id IS NOT NULL THEN j.attempts ELSE 0 END,
+ 'backfill_pending',c.provider='gmail' AND coalesce(c.cursor->>'backfillPage','')<>'',
+ 'indexed_count',CASE WHEN c.provider='files' THEN
+  (SELECT count(DISTINCT s.metadata->>'FilePath') FROM sources s WHERE s.owner=c.owner AND s.connection=c.id AND NOT s.suppressed AND coalesce(s.metadata->>'FilePath','')<>'')
+  ELSE (SELECT count(*) FROM sources s WHERE s.owner=c.owner AND s.connection=c.id AND NOT s.suppressed) END,
  'initial_indexing',c.last_sync IS NULL OR c.provider='gmail' AND coalesce(c.cursor->>'backfillPage','')<>'',
  'needs_reconnect',c.error='reconnect required' OR c.error LIKE 'provider returned HTTP 401%')
  ORDER BY c.provider),'[]')

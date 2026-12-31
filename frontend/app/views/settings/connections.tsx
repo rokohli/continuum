@@ -13,6 +13,46 @@ import { invalidateConnections, qk } from "../../query-keys";
 import { AgentConnections, macLauncher } from "../agent-connections";
 import { ImportSettings } from "../imports-wizard";
 
+function formatIndexedCount(provider: string, count: number): string {
+  const unit =
+    provider === "files"
+      ? count === 1
+        ? "file"
+        : "files"
+      : provider === "gmail"
+        ? count === 1
+          ? "message"
+          : "messages"
+        : provider === "calendar"
+          ? count === 1
+            ? "event"
+            : "events"
+          : count === 1
+            ? "item"
+            : "items";
+  return `${count} ${unit} indexed`;
+}
+
+function initialIndexingText(c: Connection): string {
+  const count = c.indexed_count ?? 0;
+  const countLabel = count > 0 ? formatIndexedCount(c.provider, count) : "";
+  if (c.sync_state === "syncing") {
+    if (c.backfill_pending) {
+      return countLabel ? `Importing older messages · ${countLabel}` : "Importing older messages…";
+    }
+    return countLabel ? `First sync in progress · ${countLabel}` : "First sync in progress…";
+  }
+  if (c.sync_state === "retrying" && (c.sync_attempts ?? 0) > 0) {
+    return countLabel
+      ? `Getting your sources ready · Retry attempt ${c.sync_attempts} · ${countLabel}`
+      : `Getting your sources ready · Retry attempt ${c.sync_attempts}`;
+  }
+  if (c.backfill_pending) {
+    return countLabel ? `Importing older messages · ${countLabel}` : "Importing older messages";
+  }
+  return countLabel ? `Getting your sources ready · ${countLabel}` : "Getting your sources ready";
+}
+
 export function SetupChecklist() {
   const sources = useQuery({ queryKey: qk.connections, queryFn: () => api<Connection[]>("connections") });
   const monitoring = useQuery({ queryKey: qk.proactiveSettings, queryFn: () => api<MonitoringConfig>("proactive/settings") });
@@ -44,16 +84,20 @@ export function SetupChecklist() {
       text: sources.isPending
         ? "Checking folders…"
         : filesActive
-          ? folderCount
-            ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} indexed`
-            : "Local files connected"
+          ? filesConn.initial_indexing
+            ? folderCount
+              ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} · ${initialIndexingText(filesConn)}`
+              : initialIndexingText(filesConn)
+            : folderCount
+              ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} indexed`
+              : "Local files connected"
           : filesPaused
             ? folderCount
               ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"} · Paused`
               : "File updates paused"
             : "Choose files that can provide context for your work.",
-      href: "#folders",
-      link: "Local files →",
+      href: "#connections",
+      link: "Manage files →",
     },
     {
       title: "Decide what Continuum can do",
@@ -106,7 +150,17 @@ export function SetupChecklist() {
   );
 }
 
-export function ConnectionsAndData({ accountId, demo, notify }: { accountId?: string; demo: () => void; notify: Notify }) {
+export function ConnectionsAndData({
+  accountId,
+  demo,
+  notify,
+  focusFilesTick = 0,
+}: {
+  accountId?: string;
+  demo: () => void;
+  notify: Notify;
+  focusFilesTick?: number;
+}) {
   const { params } = useAppNavigation();
   const connectAgent = params.has("connectAgent");
   const [agentsOpen, setAgentsOpen] = useState(false);
@@ -115,7 +169,7 @@ export function ConnectionsAndData({ accountId, demo, notify }: { accountId?: st
   }, [connectAgent]);
   return (
     <div className="stack" id="connections">
-      <Connections accountId={accountId} demo={demo} notify={notify} />
+      <Connections accountId={accountId} demo={demo} notify={notify} focusFilesTick={focusFilesTick} />
       <section className="settings-section stack" aria-label="Coding agent memory">
         <div className="settings-row">
           <div>
@@ -140,17 +194,38 @@ function hasScope(scopes: string | undefined, suffix: string): boolean {
   return scopes.split(/[ ,]+/).some((scope) => scope === suffix || scope.endsWith("/" + suffix));
 }
 
-export function Connections({ accountId, demo, notify, filesOnly = false }: { accountId?: string; demo: () => void; notify: Notify; filesOnly?: boolean }) {
+export function Connections({
+  accountId,
+  demo,
+  notify,
+  focusFilesTick = 0,
+}: {
+  accountId?: string;
+  demo: () => void;
+  notify: Notify;
+  focusFilesTick?: number;
+}) {
   const q = useQuery({ queryKey: qk.connections, queryFn: () => api<Connection[]>("connections"), refetchInterval: 5000 });
+  const providerReadiness = useQuery({
+    queryKey: qk.connectionProviders,
+    queryFn: () => api<Record<string, boolean>>("connections/providers"),
+    retry: false,
+  });
   const client = useQueryClient();
   const monitoring = useMonitoringSettings();
-  const [selected, setSelected] = useState<string>(() => (filesOnly ? "files" : ""));
+  const [selected, setSelected] = useState<string>(() => (focusFilesTick > 0 ? "files" : ""));
+  useEffect(() => {
+    if (focusFilesTick > 0) {
+      setSelected("files");
+      document.getElementById("connection-row-files")?.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusFilesTick]);
   const [editing, setEditing] = useState<Connection>(),
     [disconnect, setDisconnect] = useState<Connection>(),
     [busy, setBusy] = useState(false);
   const [folders, setFolders] = useState(false);
-  const audit = useQuery({ queryKey: qk.audit, queryFn: () => api<{ id: number; event: string; created_at: string }[]>("audit"), enabled: !filesOnly });
-  const recentRuns = useQuery({ queryKey: qk.runs, queryFn: () => api<Run[]>("runs"), enabled: !filesOnly });
+  const audit = useQuery({ queryKey: qk.audit, queryFn: () => api<{ id: number; event: string; created_at: string }[]>("audit") });
+  const recentRuns = useQuery({ queryKey: qk.runs, queryFn: () => api<Run[]>("runs") });
   const activity = useQuery({
     queryKey: [...qk.diagnostics, "sync"],
     queryFn: () => api<{ jobs: { provider?: string; active: boolean; kind: string }[] }>("diagnostics"),
@@ -263,14 +338,13 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
   ]
     .sort((a, b) => b.at.localeCompare(a.at))
     .slice(0, 8);
-  const fileConnection = q.data?.find((row) => row.provider === "files");
   return (
-    <section className="settings-section stack" aria-label={filesOnly ? "Local file connections" : "Source connections"}>
+    <section className="settings-section stack" aria-label="Source connections">
       <ErrorLine error={q.error || monitoring.error} />
       {q.isPending && <p role="status">Loading connections…</p>}
-      <div className={filesOnly ? "" : "source-settings-grid"}>
+      <div className="source-settings-grid">
         <ul className="settings-list">
-          {(filesOnly ? (["files"] as const) : connectionProviders).map((provider) => {
+          {connectionProviders.map((provider) => {
             const c = q.data?.find((row) => row.provider === provider);
             const active = c?.status === "connected";
             const paused = provider === "files" && c?.status === "paused";
@@ -292,19 +366,26 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                         demo: "Sample sources and simulated actions",
                       } as const
                     )[provider];
-            const name = provider === "demo" ? "Sample data" : filesOnly ? "Indexed folders" : providerNames[provider];
-            const linkFiles = provider === "files" && !filesOnly;
-            const shown = !linkFiles && selected === provider;
+            const name = provider === "demo" ? "Sample data" : providerNames[provider];
+            const shown = selected === provider;
             const syncState = c?.sync_state;
             const syncing = syncState
               ? ["syncing", "queued", "retrying"].includes(syncState)
               : activity.data?.jobs.some((job) => job.kind === "sync" && job.active && job.provider === provider);
             const google = provider === "gmail" || provider === "calendar";
+            const isOAuth = google || provider === "github";
+            const oauthUnconfigured =
+              isOAuth &&
+              providerReadiness.data !== undefined &&
+              !Array.isArray(providerReadiness.data) &&
+              providerReadiness.data[provider] === false;
             const canComposeGmail = provider === "gmail" && hasScope(c?.scopes, "gmail.compose");
             const canSendGmail = provider === "gmail" && hasScope(c?.scopes, "gmail.send");
             const canWriteCalendar = provider === "calendar" && (hasScope(c?.scopes, "calendar.events") || hasScope(c?.scopes, "calendar"));
             const canWrite = provider === "gmail" ? canComposeGmail || canSendGmail : canWriteCalendar;
             const proactiveAllowed = active && provider !== "demo" && monitoring.config?.sources.includes(provider);
+            const indexedLabel =
+              active && provider !== "demo" && (c?.indexed_count ?? 0) > 0 ? formatIndexedCount(provider, c!.indexed_count!) : "";
             const status = paused
               ? "File updates paused"
               : c && !active
@@ -313,13 +394,21 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                   ? "Needs attention"
                   : active && provider === "github" && chosen.length === 0
                     ? "Connected · Choose repositories to get started"
-                    : active
-                      ? proactiveAllowed
-                        ? "Connected · Assistance enabled"
-                        : "Connected"
-                      : "";
+                    : active && provider !== "demo" && c?.initial_indexing
+                      ? initialIndexingText(c)
+                      : active
+                        ? [
+                            "Connected",
+                            indexedLabel,
+                            proactiveAllowed ? "Assistance enabled" : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : oauthUnconfigured
+                          ? "OAuth not configured on this server"
+                          : "";
             return (
-              <li key={provider}>
+              <li key={provider} id={"connection-row-" + provider}>
                 <div className="settings-row">
                   <div className="connection-title">
                     <span className="tile source-tile">
@@ -329,13 +418,18 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                       <h3>{name}</h3>
                       <p>{summary}</p>
                       {status && <small>{status}</small>}
+                      {oauthUnconfigured && !active && !c && (
+                        <p className="muted">
+                          Add {name} OAuth credentials to <code>.env</code> and restart Continuum before connecting.
+                        </p>
+                      )}
                     </div>
                   </div>
                   {!active && provider === "files" && !c && !shown && <Button onClick={() => setFolders(true)}>Choose folders</Button>}
                   {!active && provider !== "files" && !c && (
                     <Button
                       variant="outline"
-                      disabled={busy}
+                      disabled={busy || oauthUnconfigured}
                       aria-label={provider === "demo" ? "Load demo workspace" : "Connect " + name}
                       onClick={() => (provider === "demo" ? demo() : connect(provider, google))}
                     >
@@ -345,21 +439,15 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                   {(active || c) && (
                     <div className="inline">
                       {active && provider === "github" && chosen.length === 0 && !shown && <Button onClick={() => setEditing(c)}>Choose repositories</Button>}
-                      {linkFiles ? (
-                        <a className="button button-outline" href="#folders">
-                          Manage {name}
-                        </a>
-                      ) : (
-                        <Button
-                          variant="outline"
-                          aria-label={shown ? "Close " + name + " details" : undefined}
-                          aria-expanded={shown}
-                          aria-controls={shown ? "connection-" + provider : undefined}
-                          onClick={() => setSelected(shown ? "" : provider)}
-                        >
-                          {shown ? "Close" : "Manage " + name}
-                        </Button>
-                      )}
+                      <Button
+                        variant="outline"
+                        aria-label={shown ? "Close " + name + " details" : undefined}
+                        aria-expanded={shown}
+                        aria-controls={shown ? "connection-" + provider : undefined}
+                        onClick={() => setSelected(shown ? "" : provider)}
+                      >
+                        {shown ? "Close" : "Manage " + name}
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -372,7 +460,19 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                         {c?.sync_at ? " · " + date(c.sync_at, true) : ""}
                       </p>
                     )}
-                    {active && c.initial_indexing && <p className="muted">Getting your sources ready</p>}
+                    {active && c.initial_indexing && (
+                      <p className="muted" role="status">
+                        {initialIndexingText(c)}
+                      </p>
+                    )}
+                    {active && !c.initial_indexing && provider !== "demo" && (c.indexed_count ?? 0) > 0 && (
+                      <p className="muted">{formatIndexedCount(provider, c.indexed_count!)}</p>
+                    )}
+                    {oauthUnconfigured && (
+                      <p className="muted">
+                        Add {name} OAuth credentials to <code>.env</code> and restart Continuum to connect or reconnect.
+                      </p>
+                    )}
                     {c?.needs_reconnect ? (
                       <p role="alert" className="form-error">
                         Reconnect {name} to resume updates.
@@ -413,7 +513,7 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                     {provider !== "demo" && c && (active || monitoring.config?.sources.includes(provider)) && permission(provider, "Allow proactive assistance for " + name)}
                     <div className="inline">
                       {!active && provider !== "files" && (
-                        <Button disabled={busy} onClick={() => (provider === "demo" ? demo() : connect(provider, google))}>
+                        <Button disabled={busy || oauthUnconfigured} onClick={() => (provider === "demo" ? demo() : connect(provider, google))}>
                           {provider === "demo" ? "Load demo workspace" : "Connect"}
                         </Button>
                       )}
@@ -434,55 +534,53 @@ export function Connections({ accountId, demo, notify, filesOnly = false }: { ac
                         </Button>
                       )}
                       {active && google && !canWrite && (
-                        <Button variant="outline" disabled={busy} onClick={() => connect(provider, true)}>
+                        <Button variant="outline" disabled={busy || oauthUnconfigured} onClick={() => connect(provider, true)}>
                           {provider === "gmail" ? "Allow Gmail drafts and send" : "Allow Calendar event changes"}
                         </Button>
                       )}
                       {active && (provider === "calendar" || c.needs_reconnect || (["gmail", "github"].includes(provider) && c.error)) && (
-                        <Button variant="outline" disabled={busy} onClick={() => connect(provider, google && canWrite)}>
+                        <Button variant="outline" disabled={busy || oauthUnconfigured} onClick={() => connect(provider, google && canWrite)}>
                           Reconnect {name}
                         </Button>
                       )}
-                      {c && !(filesOnly && provider === "files") && (
+                      {c && provider !== "files" && (
                         <Button variant="ghost" onClick={() => setDisconnect(c)}>
-                          {provider === "files" ? "Revoke access" : active ? "Disconnect" : "Manage data"}
+                          {active ? "Disconnect" : "Manage data"}
                         </Button>
                       )}
                     </div>
+                    {provider === "files" && c && (
+                      <FileIndexing connection={c} onControl={controlFiles} revoke={() => setDisconnect(c)} />
+                    )}
                   </div>
                 )}
               </li>
             );
           })}
-          {!filesOnly && (
-            <li className="settings-row">
-              <div>
-                <h3>Confirmed commitments</h3>
-                <p className="muted">Tasks you’ve confirmed in Continuum.</p>
-              </div>
-              {permission("tasks", "Allow proactive assistance for confirmed commitments")}
-            </li>
-          )}
+          <li className="settings-row">
+            <div>
+              <h3>Confirmed commitments</h3>
+              <p className="muted">Tasks you’ve confirmed in Continuum.</p>
+            </div>
+            {permission("tasks", "Allow proactive assistance for confirmed commitments")}
+          </li>
         </ul>
-        {!filesOnly && (
-          <aside className="settings-inspector" aria-label="Source activity">
-            <h2>Activity log</h2>
-            <ErrorLine error={audit.error || recentRuns.error} />
-            {!audit.isPending && !recentRuns.isPending && events.length === 0 && <p className="muted">No recent source activity.</p>}
-            <ul className="source-activity">
-              {events.map((event) => (
-                <li key={event.id}>
-                  <small>
-                    <time dateTime={event.at}>{date(event.at, true)}</time>
-                  </small>
-                  <strong>{event.text}</strong>
-                </li>
-              ))}
-            </ul>
-          </aside>
-        )}
+        <aside className="settings-inspector" aria-label="Source activity">
+          <h2>Activity log</h2>
+          <ErrorLine error={audit.error || recentRuns.error} />
+          {!audit.isPending && !recentRuns.isPending && events.length === 0 && <p className="muted">No recent source activity.</p>}
+          <ul className="source-activity">
+            {events.map((event) => (
+              <li key={event.id}>
+                <small>
+                  <time dateTime={event.at}>{date(event.at, true)}</time>
+                </small>
+                <strong>{event.text}</strong>
+              </li>
+            ))}
+          </ul>
+        </aside>
       </div>
-      {filesOnly && fileConnection && <FileIndexing connection={fileConnection} onControl={controlFiles} revoke={() => setDisconnect(fileConnection)} />}
       {monitoring.saved && <p role="status">Source permission updated.</p>}
       {folders && (
         <LocalFolders
@@ -780,13 +878,31 @@ function FileIndexing({
       setBusy(false);
     }
   }
-  const flag = paused ? "Paused" : connection.sync_state === "syncing" ? "Indexing" : "Configured";
+  const flag = paused
+    ? "Paused"
+    : connection.sync_state === "syncing"
+      ? connection.initial_indexing
+        ? "First index"
+        : "Indexing"
+      : connection.sync_state === "retrying"
+        ? "Retrying"
+        : connection.sync_state === "queued"
+          ? "Queued"
+          : connection.initial_indexing
+            ? "Setting up"
+            : "Indexed";
   const folders = connection.config.selected ?? [];
   const latestChange = files.data?.reduce((latest, file) => (file.modified_at > latest ? file.modified_at : latest), "");
+  const totalIndexed = connection.indexed_count ?? files.data?.length;
   return (
     <section className="source-settings-grid" aria-label="Searchable files">
       <div className="stack">
         <ErrorLine error={error || files.error} />
+        {connection.initial_indexing && !paused && (
+          <p className="muted" role="status">
+            {initialIndexingText(connection)}
+          </p>
+        )}
         {!!folders.length && (
           <section className="stack">
             <h3>Configured folders</h3>
@@ -838,9 +954,15 @@ function FileIndexing({
         <h3>Index summary</h3>
         <dl className="model-usage">
           <div>
-            <dt>Indexed files on this page</dt>
-            <dd>{files.data?.length ?? "—"}</dd>
+            <dt>Total indexed files</dt>
+            <dd>{totalIndexed ?? "—"}</dd>
           </div>
+          {files.data && connection.indexed_count !== undefined && files.data.length !== connection.indexed_count && (
+            <div>
+              <dt>Showing on this page</dt>
+              <dd>{files.data.length}</dd>
+            </div>
+          )}
           <div>
             <dt>Last sync</dt>
             <dd>{connection.last_sync ? date(connection.last_sync, true) : "No sync recorded"}</dd>
