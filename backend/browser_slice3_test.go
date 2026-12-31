@@ -558,4 +558,89 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 	if submitCountAfter != submitCountBefore {
 		t.Fatalf("reconciliation must never create another browser.submit run: before=%d after=%d", submitCountBefore, submitCountAfter)
 	}
+
+	// Case 5c: Matching postDomHash from an uncertain validation-error receipt MUST NOT promote to verified without affirmative evidence.
+	rValErr, jValErr := insertExecSubmit()
+	valErrRaw, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"submitted": true, "readBackVerified": false, "postDomHash": postHash,
+			"error": "validation alert returned",
+		},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jValErr, rValErr, valErrRaw); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jValErr.id)
+	var valErrHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rValErr.ID).Scan(&valErrHash)
+	user.call("POST", "runs/"+rValErr.ID+"/reconcile", map[string]string{"hash": valErrHash}, 200, &recResp)
+	dirValErr := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirValErr, 0o700)
+	valErrInspect, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"domHash": postHash, "profileId": "continuum-local",
+			"text":  "Validation error: please review fields",
+			"forms": []map[string]any{{"selector": "form#feedback", "method": "POST"}},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirValErr, "result.json"), valErrInspect, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rValErr.ID).Scan(&runState); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "uncertain" {
+		t.Fatalf("expected matching postDomHash on validation-error page to remain uncertain, got %q", runState)
+	}
+
+	// Case 5d: Submit-button TargetSelector still present inside form submitters MUST keep parent uncertain.
+	obsBtn := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, preHash)
+	btnPayload := tools.Action{
+		URL: "http://127.0.0.1:43210/form", HostID: hostID, ProfileID: "continuum-local",
+		Expected: strconv.Itoa(policy.PolicyVersion), ObservationRunID: obsBtn, DOMHash: preHash,
+		TargetSelector: "#alt-submit", FormValues: map[string]string{"name": "Ada", "note": "Verified note"},
+		ActionHash: sealSubmit("http://127.0.0.1:43210/form", hostID, "continuum-local", obsBtn, preHash, "#alt-submit", map[string]string{"name": "Ada", "note": "Verified note"}, policy.PolicyVersion),
+	}
+	btnRaw, _ := json.Marshal(btnPayload)
+	var btnRunID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome,started_at)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'uncertain','{"submitted":true,"readBackVerified":false}'::jsonb,now()) RETURNING id`, user.owner, btnRaw, digest(btnRaw)).Scan(&btnRunID); err != nil {
+		t.Fatal(err)
+	}
+	var btnHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, btnRunID).Scan(&btnHash)
+	user.call("POST", "runs/"+btnRunID+"/reconcile", map[string]string{"hash": btnHash}, 200, &recResp)
+	dirBtn := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirBtn, 0o700)
+	btnInspect, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"domHash": postHash, "profileId": "continuum-local",
+			"text": "Not saved yet: Ada — Verified note",
+			"forms": []map[string]any{{
+				"selector":       "form#feedback",
+				"method":         "POST",
+				"submitSelector": "#primary-submit",
+				"submitters": []map[string]any{
+					{"selector": "#primary-submit", "method": "POST"},
+					{"selector": "#alt-submit", "method": "POST"},
+				},
+			}},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirBtn, "result.json"), btnInspect, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, btnRunID).Scan(&runState); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "uncertain" {
+		t.Fatalf("expected submit-button target still present in form submitters to remain uncertain, got %q", runState)
+	}
 }

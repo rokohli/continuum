@@ -416,6 +416,37 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 				if strings.TrimSpace(submitSel) != "" {
 					cleanForm["submitSelector"] = RedactComputerUseText(submitSel)
 				}
+				if submittersRaw, ok := fm["submitters"].([]any); ok {
+					submitters := make([]map[string]string, 0, min(len(submittersRaw), 8))
+					for _, subItem := range submittersRaw {
+						if len(submitters) >= 8 {
+							break
+						}
+						sm, ok := subItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						subSel, _ := sm["selector"].(string)
+						if strings.TrimSpace(subSel) == "" {
+							continue
+						}
+						subMethod, _ := sm["method"].(string)
+						subAction, _ := sm["action"].(string)
+						cleanSub := map[string]string{
+							"selector": RedactComputerUseText(subSel),
+						}
+						if strings.TrimSpace(subMethod) != "" {
+							cleanSub["method"] = strings.ToUpper(core.Truncate(strings.TrimSpace(subMethod), 12))
+						}
+						if strings.TrimSpace(subAction) != "" {
+							cleanSub["action"] = RedactComputerUseURL(subAction)
+						}
+						submitters = append(submitters, cleanSub)
+					}
+					if len(submitters) > 0 {
+						cleanForm["submitters"] = submitters
+					}
+				}
 				if inputsRaw, ok := fm["inputs"].([]any); ok {
 					inputs := make([]map[string]string, 0, min(len(inputsRaw), 16))
 					for _, inpItem := range inputsRaw {

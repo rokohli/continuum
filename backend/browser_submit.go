@@ -512,6 +512,58 @@ func (a *app) reconcileBrowserRun(ctx context.Context, tx pgx.Tx, owner, id, too
 	return "uncertain", freshRunID, 200, ""
 }
 
+func inspectOutcomeContainsTarget(inspectOutcome map[string]any, targetSel string) bool {
+	if targetSel == "" {
+		return false
+	}
+	matchesTarget := func(fm map[string]any) bool {
+		if sel, _ := fm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+			return true
+		}
+		if subSel, _ := fm["submitSelector"].(string); strings.EqualFold(strings.TrimSpace(subSel), targetSel) {
+			return true
+		}
+		switch subs := fm["submitters"].(type) {
+		case []map[string]string:
+			for _, sm := range subs {
+				if strings.EqualFold(strings.TrimSpace(sm["selector"]), targetSel) {
+					return true
+				}
+			}
+		case []map[string]any:
+			for _, sm := range subs {
+				if sel, _ := sm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+					return true
+				}
+			}
+		case []any:
+			for _, subItem := range subs {
+				if sm, ok := subItem.(map[string]any); ok {
+					if sel, _ := sm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	switch forms := inspectOutcome["forms"].(type) {
+	case []map[string]any:
+		for _, fm := range forms {
+			if matchesTarget(fm) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range forms {
+			if fm, ok := item.(map[string]any); ok && matchesTarget(fm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, parentID, inspectRunID string, inspectPayload tools.Action, inspectOutcome map[string]any, inspectState string) error {
 	var parentTool, parentState string
 	var parentPayloadRaw, parentOutcomeRaw []byte
@@ -541,90 +593,68 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 		inspectOrigin, _, iOK := execengine.NormalizeComputerUseDestinationURL(inspectPayload.URL)
 		preDOM := strings.ToLower(strings.TrimSpace(parentPayload.DOMHash))
 		if !takeover && pOK && iOK && parentOrigin == inspectOrigin && inspectDOMHash != preDOM {
-			parentPostDOM, _ := parentOutcome["postDomHash"].(string)
-			parentPostDOM = strings.ToLower(strings.TrimSpace(parentPostDOM))
-			if tools.SHA256RE.MatchString(parentPostDOM) && inspectDOMHash == parentPostDOM {
-				verified = true
-			} else {
-				// Without a matching prior postDomHash, require: original target form absent,
-				// explicit confirmation signal present, and every non-sensitive submitted value reflected.
-				targetAbsent := true
-				targetSel := strings.TrimSpace(parentPayload.TargetSelector)
-				if targetSel != "" {
-					switch forms := inspectOutcome["forms"].(type) {
-					case []map[string]any:
-						for _, fm := range forms {
-							if sel, _ := fm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
-								targetAbsent = false
-								break
-							}
-						}
-					case []any:
-						for _, item := range forms {
-							if fm, ok := item.(map[string]any); ok {
-								if sel, _ := fm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
-									targetAbsent = false
-									break
-								}
-							}
-						}
-					}
+			// Require affirmative outcome evidence independently of any prior uncertain postDomHash:
+			// original target form/submit control absent, explicit confirmation signal present,
+			// and every non-sensitive submitted value reflected.
+			targetAbsent := true
+			targetSel := strings.TrimSpace(parentPayload.TargetSelector)
+			if targetSel != "" {
+				targetAbsent = !inspectOutcomeContainsTarget(inspectOutcome, targetSel)
+			}
+			inspectText, _ := inspectOutcome["text"].(string)
+			textLower := strings.ToLower(inspectText)
+			hasConfirm := false
+			for _, hintKey := range []string{"confirmation", "statusText"} {
+				if hint, _ := parentOutcome[hintKey].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
+					hasConfirm = true
+					break
 				}
-				inspectText, _ := inspectOutcome["text"].(string)
-				textLower := strings.ToLower(inspectText)
-				hasConfirm := false
-				for _, hintKey := range []string{"confirmation", "statusText"} {
-					if hint, _ := parentOutcome[hintKey].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
+			}
+			if !hasConfirm {
+				for _, marker := range []string{"confirmation", "confirmed", "saved", "received", "submitted"} {
+					if strings.Contains(textLower, marker) {
 						hasConfirm = true
 						break
 					}
 				}
-				if !hasConfirm {
-					for _, marker := range []string{"confirmation", "confirmed", "saved", "received", "submitted"} {
-						if strings.Contains(textLower, marker) {
-							hasConfirm = true
-							break
-						}
-					}
+			}
+			allValuesPresent := len(parentPayload.FormValues) > 0
+			for k, v := range parentPayload.FormValues {
+				if execengine.IsSensitiveFormField(k) {
+					continue
 				}
-				allValuesPresent := len(parentPayload.FormValues) > 0
-				for k, v := range parentPayload.FormValues {
-					if execengine.IsSensitiveFormField(k) {
-						continue
-					}
-					val := strings.ToLower(strings.TrimSpace(v))
-					if val == "" {
-						continue
-					}
-					found := strings.Contains(textLower, val)
-					if !found {
-						switch fields := inspectOutcome["fields"].(type) {
-						case []map[string]string:
-							for _, f := range fields {
-								if strings.Contains(strings.ToLower(f["value"]), val) {
+				val := strings.ToLower(strings.TrimSpace(v))
+				if val == "" {
+					continue
+				}
+				found := strings.Contains(textLower, val)
+				if !found {
+					switch fields := inspectOutcome["fields"].(type) {
+					case []map[string]string:
+						for _, f := range fields {
+							if strings.Contains(strings.ToLower(f["value"]), val) {
+								found = true
+								break
+							}
+						}
+					case []any:
+						for _, item := range fields {
+							if fm, ok := item.(map[string]any); ok {
+								if fv, _ := fm["value"].(string); strings.Contains(strings.ToLower(fv), val) {
 									found = true
 									break
 								}
 							}
-						case []any:
-							for _, item := range fields {
-								if fm, ok := item.(map[string]any); ok {
-									if fv, _ := fm["value"].(string); strings.Contains(strings.ToLower(fv), val) {
-										found = true
-										break
-									}
-								}
-							}
 						}
 					}
-					if !found {
-						allValuesPresent = false
-						break
-					}
 				}
-				if targetAbsent && hasConfirm && allValuesPresent {
-					verified = true
+				if !found {
+					allValuesPresent = false
+					break
 				}
+			}
+			if targetAbsent && hasConfirm && allValuesPresent {
+				verified = true
 			}
 		}
 	}
