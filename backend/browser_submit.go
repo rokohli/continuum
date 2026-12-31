@@ -592,10 +592,22 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 		parentOrigin, _, pOK := execengine.NormalizeComputerUseDestinationURL(parentPayload.URL)
 		inspectOrigin, _, iOK := execengine.NormalizeComputerUseDestinationURL(inspectPayload.URL)
 		preDOM := strings.ToLower(strings.TrimSpace(parentPayload.DOMHash))
-		if !takeover && pOK && iOK && parentOrigin == inspectOrigin && inspectDOMHash != preDOM {
+		httpStatus := 0
+		switch v := inspectOutcome["httpStatus"].(type) {
+		case int:
+			httpStatus = v
+		case int64:
+			httpStatus = int(v)
+		case float64:
+			httpStatus = int(v)
+		}
+		httpOK := httpStatus == 0 || (httpStatus >= 200 && httpStatus < 400)
+		inspectAlert, _ := inspectOutcome["alertText"].(string)
+		hasAlert := strings.TrimSpace(inspectAlert) != ""
+		if !takeover && httpOK && !hasAlert && pOK && iOK && parentOrigin == inspectOrigin && inspectDOMHash != preDOM {
 			// Require affirmative outcome evidence independently of any prior uncertain postDomHash:
-			// original target form/submit control absent, explicit confirmation signal present,
-			// and every non-sensitive submitted value reflected.
+			// HTTP OK, no page alert, original target form/submit control absent, explicit confirmation
+			// signal present, and every non-sensitive submitted value reflected.
 			targetAbsent := true
 			targetSel := strings.TrimSpace(parentPayload.TargetSelector)
 			if targetSel != "" {
@@ -612,11 +624,18 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 			inspectStatus, _ := inspectOutcome["statusText"].(string)
 			inspectStatusLower := strings.ToLower(strings.TrimSpace(inspectStatus))
 			matchesPriorAlert := len(priorAlert) >= 4 && (strings.Contains(textLower, priorAlert) || (inspectStatusLower != "" && strings.Contains(inspectStatusLower, priorAlert)))
-			hasConfirm := false
-			if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
-				hasConfirm = true
+			inspectConfirm, _ := inspectOutcome["confirmationText"].(string)
+			hasConfirm := strings.TrimSpace(inspectConfirm) != ""
+			if !hasConfirm {
+				if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
+					hasConfirm = true
+				}
 			}
-			if !hasConfirm && !matchesPriorAlert {
+			if !hasConfirm && !matchesPriorAlert &&
+				!strings.Contains(textLower, "not saved") &&
+				!strings.Contains(textLower, "not submitted") &&
+				!strings.Contains(textLower, "not received") &&
+				!strings.Contains(textLower, "not confirmed") {
 				for _, marker := range []string{"confirmation", "confirmed", "saved", "received", "submitted"} {
 					if strings.Contains(textLower, marker) {
 						hasConfirm = true

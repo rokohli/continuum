@@ -361,6 +361,9 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 		}
 	}
 	if takeover, _ := out["takeoverRequired"].(bool); !takeover {
+		copyStr("confirmationText", 320)
+		copyStr("alertText", 320)
+		copyStr("statusText", 320)
 		copyStr("text", 4000)
 		if fieldsRaw, ok := raw["fields"].([]any); ok {
 			fields := make([]map[string]string, 0, min(len(fieldsRaw), 20))

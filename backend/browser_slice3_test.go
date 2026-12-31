@@ -682,4 +682,54 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 	if runState != "uncertain" {
 		t.Fatalf("expected prior validation alert statusText to keep parent uncertain, got %q", runState)
 	}
+
+	// Case 5f: HTTP 4xx/5xx error page or structured alertText MUST keep parent uncertain even without prior statusText.
+	for _, tc := range []struct {
+		name   string
+		result map[string]any
+	}{
+		{
+			name: "http_404_error_page",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 404, "domHash": postHash, "profileId": "continuum-local",
+				"text": "Submission not saved: Ada — Verified note",
+			},
+		},
+		{
+			name: "structured_alert_text",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"alertText": "Invalid field value",
+				"text":      "Invalid field value — Ada — Verified note",
+			},
+		},
+	} {
+		rErr, jErr := insertExecSubmit()
+		errRaw, _ := json.Marshal(map[string]any{
+			"status": "uncertain",
+			"result": map[string]any{"submitted": true, "readBackVerified": false, "error": "timeout"},
+		})
+		if err := a.finishBrowserSubmitReceipt(t.Context(), jErr, rErr, errRaw); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jErr.id)
+		var errHash string
+		_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rErr.ID).Scan(&errHash)
+		user.call("POST", "runs/"+rErr.ID+"/reconcile", map[string]string{"hash": errHash}, 200, &recResp)
+		dirErr := filepath.Join(spool, recResp.ReconciliationRunID)
+		_ = os.MkdirAll(dirErr, 0o700)
+		inspectBytes, _ := json.Marshal(map[string]any{"status": "observed", "result": tc.result})
+		_ = os.WriteFile(filepath.Join(dirErr, "result.json"), inspectBytes, 0o600)
+		if err := a.workOne(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rErr.ID).Scan(&runState); err != nil {
+			t.Fatal(err)
+		}
+		if runState != "uncertain" {
+			t.Fatalf("case %s: expected uncertain state, got %q", tc.name, runState)
+		}
+	}
 }
