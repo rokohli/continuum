@@ -512,3 +512,54 @@ func TestProjectRestoreOwnerIsolation(t *testing.T) {
 		t.Fatalf("owner B restore mutated owner A records")
 	}
 }
+
+func TestProjectRestoreDoubleNewCopyPreservesNoteLinks(t *testing.T) {
+	a := fixtureApp(t)
+	srcOwner, destOwner := register(t, a), register(t, a)
+	projectID, _, _, _, _, _, _, _ := seedExportableProject(t, a, srcOwner.owner)
+
+	var rawSnap json.RawMessage
+	srcOwner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// Create an empty destination project for Owner B.
+	var targetProjectID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','shared-target','Shared Target') RETURNING id::text`, destOwner.owner).Scan(&targetProjectID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore the same snapshot twice into the SAME target project using new-copy.
+	var copy1, copy2 memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":        rawSnap,
+		"targetProjectId": targetProjectID,
+		"conflictMode":    "new-copy",
+		"dryRun":          false,
+	}, 200, &copy1)
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":        rawSnap,
+		"targetProjectId": targetProjectID,
+		"conflictMode":    "new-copy",
+		"dryRun":          false,
+	}, 200, &copy2)
+
+	var reexport memory.PortableProjectSnapshot
+	destOwner.call("GET", "projects/"+targetProjectID+"/export", nil, 200, &reexport)
+	// Exactly 1 note link per restored copy (2 total), never 4 cross-linked edges.
+	if len(reexport.NoteLinks) != 2 {
+		t.Fatalf("expected exactly 2 remapped note links (no cross-copy duplication), got %d: %+v", len(reexport.NoteLinks), reexport.NoteLinks)
+	}
+	copy1Set := map[string]bool{}
+	for _, id := range copy1.IDMap.Sources {
+		copy1Set[id] = true
+	}
+	copy2Set := map[string]bool{}
+	for _, id := range copy2.IDMap.Sources {
+		copy2Set[id] = true
+	}
+	for _, nl := range reexport.NoteLinks {
+		sameCopy := (copy1Set[nl.Source] && copy1Set[nl.RelatedSource]) || (copy2Set[nl.Source] && copy2Set[nl.RelatedSource])
+		if !sameCopy {
+			t.Fatalf("note link crossed between restored copies: %+v", nl)
+		}
+	}
+}

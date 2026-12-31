@@ -34,7 +34,9 @@ const ProjectExportQuery = `WITH project AS (
  CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata#>>'{Handoff,summary}' END AS agent_summary,
  CASE s.kind WHEN 'agent_handoff' THEN 'agent_reported' WHEN 'agent_decision' THEN 'proposed' END AS agent_state,
  CASE WHEN s.kind='local_file' AND jsonb_typeof(s.metadata#>'{FileNote,links}')='array'
- THEN s.metadata#>'{FileNote,links}' ELSE '[]'::jsonb END AS note_targets
+ THEN s.metadata#>'{FileNote,links}' ELSE '[]'::jsonb END AS note_targets,
+ CASE WHEN jsonb_typeof(s.metadata->'RestoredNoteLinks')='array'
+ THEN s.metadata->'RestoredNoteLinks' END AS restored_note_targets
  FROM project p JOIN sources s ON s.owner=$1 JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE NOT s.suppressed AND EXISTS (SELECT 1 FROM source_entities x
  WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,p.id) AND ` + core.ActiveRelationship + `)
@@ -59,6 +61,11 @@ const ProjectExportQuery = `WITH project AS (
  CROSS JOIN LATERAL jsonb_array_elements_text(s.note_targets) t(path)
  JOIN source_rows target ON target.file_section='1' AND target.connection=s.connection AND target.id<>s.id
  AND target.file_path=CASE WHEN strpos(t.path,'/')>0 THEN t.path ELSE regexp_replace(s.file_path,'[^/]+$','')||t.path END
+ WHERE s.restored_note_targets IS NULL
+ UNION
+ SELECT DISTINCT s.id AS source, target.id AS related_source FROM source_rows s
+ CROSS JOIN LATERAL jsonb_array_elements_text(s.restored_note_targets) t(id)
+ JOIN source_rows target ON target.id::text=t.id AND target.id<>s.id
  ORDER BY 1,2 LIMIT ($3::int+1)
  ), document AS MATERIALIZED (
  SELECT CASE WHEN (SELECT count(*) FROM source_rows)+(SELECT count(*) FROM memory_rows)+

@@ -541,7 +541,7 @@ func (s *Service) ProjectRestore(w http.ResponseWriter, r *http.Request, owner s
 	core.Encode(w, 200, res)
 }
 
-func disambiguateName(base string, maxLen int, exists func(candidate string) bool) string {
+func disambiguateName(base string, maxLen int, exists func(candidate string) (bool, error)) (string, error) {
 	for n := 1; ; n++ {
 		suffix := " (copy)"
 		if n > 1 {
@@ -549,8 +549,12 @@ func disambiguateName(base string, maxLen int, exists func(candidate string) boo
 		}
 		stem := core.Truncate(base, maxLen-len(suffix))
 		candidate := strings.TrimSpace(stem) + suffix
-		if !exists(candidate) {
-			return candidate
+		taken, err := exists(candidate)
+		if err != nil {
+			return "", err
+		}
+		if !taken {
+			return candidate, nil
 		}
 	}
 }
@@ -625,19 +629,9 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 	}
 
 	pickFreeName := func(kind, base string, maxLen int) (string, error) {
-		var lookupErr error
-		chosen := disambiguateName(base, maxLen, func(candidate string) bool {
-			if lookupErr != nil {
-				return true
-			}
-			exists, err := entityExistsForOwner(kind, candidate)
-			if err != nil {
-				lookupErr = err
-				return true
-			}
-			return exists
+		return disambiguateName(base, maxLen, func(candidate string) (bool, error) {
+			return entityExistsForOwner(kind, candidate)
 		})
-		return chosen, lookupErr
 	}
 
 	// 1. Plan Project
