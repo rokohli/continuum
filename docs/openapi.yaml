@@ -498,6 +498,28 @@ paths:
       responses:
         "200": {description: Reference export}
         "413": {description: Export exceeds 1,000 records or 1 MiB}
+  /projects/restore:
+    post:
+      summary: Preview or additively restore a portable v1 project snapshot
+      description: Strictly validates a v1 snapshot (<= 1,000 records, <= 1 MiB, disallowing unknown or credential fields). Defaults to dryRun=true and conflictMode=report. Restored sources are stored as metadata stubs under the owner's internal continuum connection without fabricating raw bodies or promoting unverified agent contributions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [snapshot]
+              properties:
+                snapshot: {type: object}
+                conflictMode: {type: string, enum: [report, skip, new-copy], default: report}
+                dryRun: {type: boolean, default: true}
+                targetProjectId: {type: string, format: uuid}
+      responses:
+        "200": {description: Dry-run preview or completed additive restore receipt}
+        "400": {description: Invalid snapshot, disallowed fields, oversized payload, invalid references, or replacement cycle}
+        "404": {description: Target project not found for owner}
+        "409": {description: Conflicts detected in report mode with dryRun=false (zero writes)}
   /imports:
     get:
       summary: List import batches

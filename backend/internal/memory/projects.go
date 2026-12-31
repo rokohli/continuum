@@ -20,7 +20,7 @@ import (
 const (
 	ProjectExportRecords = 1000
 	ProjectExportBytes   = 1 << 20
-	ProjectExportLimits  = "This is a reference snapshot. Continuum cannot import it to restore a workspace. It omits original source bodies, session and connection data, workflow state, note attachments, and links outside this project. Titles and statements retain their authored text."
+	ProjectExportLimits  = "This is a portable reference snapshot (version 1). Continuum can preview and additively restore its structured project metadata, source stubs, memories, entities, relationships, and note links via POST /api/projects/restore. It omits original source bodies, credentials, session and connection data, workflow state, approvals, execution history, note attachments, and links outside this project. Titles and statements retain their authored text."
 )
 
 // ProjectExportQuery selects portable project fields without raw provider credentials.

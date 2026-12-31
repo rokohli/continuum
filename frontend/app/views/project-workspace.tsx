@@ -9,6 +9,7 @@ import { Pages, Problem, memoryAgents } from "../components/shared";
 import { invalidateMemory, qk } from "../query-keys";
 import { RetrievalLog } from "./agent-connections";
 import { RelatedEntities, type GraphNode } from "./entity-graph";
+import { RestoreSnapshotModal } from "./project-restore";
 
 type ImportedSource = Source & {
   conversation_id: string;
@@ -464,7 +465,8 @@ export function ProjectTimelines({
   const [panel, setPanel] = useState(initialPanel);
   const [showGraph, setShowGraph] = useState(false);
   const [choose, setChoose] = useState(false),
-    [showExport, setShowExport] = useState(false);
+    [showExport, setShowExport] = useState(false),
+    [showRestore, setShowRestore] = useState(false);
   const [entry, setEntry] = useState("");
   const [evidence, setEvidence] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false),
@@ -548,7 +550,16 @@ export function ProjectTimelines({
     <section id="project-memory" className="stack memory-project" aria-label="Project memory">
       <Problem error={projects.error || timeline.error || reviewError} />
       {(projects.isPending || (selected && timeline.isPending)) && <p role="status">Loading project…</p>}
-      {!selected && projects.data?.length === 0 && <p className="muted">No projects have linked evidence yet.</p>}
+      {!selected && projects.data?.length === 0 && (
+        <div className="stack">
+          <p className="muted">No projects have linked evidence yet.</p>
+          <div className="inline">
+            <Button variant="outline" onClick={() => setShowRestore(true)}>
+              Restore snapshot
+            </Button>
+          </div>
+        </div>
+      )}
       {selected && (
         <header className="project-title">
           <div className="memory-project-heading">
@@ -612,9 +623,14 @@ export function ProjectTimelines({
                 <option value="sources">Sources</option>
               </select>
             </label>
-            <Button variant="ghost" aria-expanded={showExport} onClick={() => setShowExport(!showExport)}>
-              Export project memory
-            </Button>
+            <div className="inline">
+              <Button variant="ghost" aria-expanded={showExport} onClick={() => setShowExport(!showExport)}>
+                Export project memory
+              </Button>
+              <Button variant="ghost" onClick={() => setShowRestore(true)}>
+                Restore snapshot
+              </Button>
+            </div>
           </div>
           {showExport && (
             <div className="inline">
@@ -649,6 +665,13 @@ export function ProjectTimelines({
         />
       )}
       {p && view === "Graph" && <RelatedEntities key={selected} project={{ id: selected, name: p.name, kind: "project" }} ask={ask} />}
+      {showRestore && (
+        <RestoreSnapshotModal
+          targetProject={selected ? { id: selected, name: p?.name ?? projects.data?.find((item) => item.id === selected)?.name ?? "Project" } : undefined}
+          onClose={() => setShowRestore(false)}
+          onRestored={(projectId) => select(projectId)}
+        />
+      )}
       {p && view === "Timeline" && panel === "overview" && (
         <nav className="inline project-jumps" aria-label="Project overview sections">
           <a href="#project-decisions">Current decisions</a>

@@ -1,0 +1,514 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"continuum/internal/memory"
+)
+
+func seedExportableProject(t *testing.T, a *app, owner string) (project, draftNote, nextNote, person, oldDecision, replacementDecision, agentHandoff, agentDecision string) {
+	t.Helper()
+	err := a.db.QueryRow(t.Context(), `WITH p AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas','Atlas') RETURNING id
+ ), person AS (
+ INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'person','ada','Ada') RETURNING id
+ ), c AS (
+ INSERT INTO connections(owner,provider,credential,account) VALUES($1,'files','fixture-credential','fixture-account') RETURNING id
+ ), ac AS (
+ INSERT INTO connections(owner,provider,account,status) VALUES($1,'codex','Codex','paused') RETURNING id
+ ), s AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,c.id,v.key,'local_file',v.title,'private raw body fixture','https://example.test/signed',now(),v.meta::jsonb,'h-'||v.key
+ FROM c CROSS JOIN (VALUES
+  ('draft','Draft Note','{"FilePath":"Atlas/Draft.md","FileSection":1,"FileNote":{"links":["Next.md"],"attachments":["secret.pdf"]}}'),
+  ('next','Next Note','{"FilePath":"Atlas/Next.md","FileSection":1}')
+ ) v(key,title,meta) RETURNING id,remote_id
+ ), ag AS (
+ INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ SELECT $1,ac.id,v.key,v.kind,v.title,v.summary,'',now(),v.meta::jsonb,'h-'||v.key
+ FROM ac CROSS JOIN (VALUES
+  ('handoff-1','agent_handoff','Codex handoff','Unverified agent summary','{"Role":"assistant","State":"agent_reported","Handoff":{"summary":"Unverified agent summary"}}'),
+  ('decision-1','agent_decision','Codex proposal','Proposed decision summary','{"Role":"assistant","State":"proposed","Handoff":{"summary":"Proposed decision summary"}}')
+ ) v(key,kind,title,summary,meta) RETURNING id,remote_id
+ ), links AS (
+ INSERT INTO source_entities(owner,source,entity,relationship)
+ SELECT $1,s.id,p.id,'confirmed' FROM s CROSS JOIN p
+ UNION ALL SELECT $1,s.id,person.id,'references' FROM s CROSS JOIN person WHERE s.remote_id='draft'
+ UNION ALL SELECT $1,ag.id,p.id,'agent_reported' FROM ag CROSS JOIN p
+ ), m AS (
+ INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_project,fact_topic,fact_type,decision_state,fact_at)
+ SELECT $1,s.id,'semantic',v.statement,v.prov,v.conf,'fixture',v.key,'atlas','storage','decision',v.state,now()+v.age::interval
+ FROM s JOIN (VALUES
+  ('draft','Use SQLite initially','observed_statement',0.75,'approved','-2 days'),
+  ('next','Use PostgreSQL 17','user',1.0,'replacement','-1 day')
+ ) v(key,statement,prov,conf,state,age) ON v.key=s.remote_id
+ RETURNING id,fact_key
+ ) SELECT p.id,
+  (SELECT id FROM s WHERE remote_id='draft'),
+  (SELECT id FROM s WHERE remote_id='next'),
+  person.id,
+  (SELECT id FROM m WHERE fact_key='draft'),
+  (SELECT id FROM m WHERE fact_key='next'),
+  (SELECT id FROM ag WHERE remote_id='handoff-1'),
+  (SELECT id FROM ag WHERE remote_id='decision-1')
+ FROM p CROSS JOIN person`, owner).
+		Scan(&project, &draftNote, &nextNote, &person, &oldDecision, &replacementDecision, &agentHandoff, &agentDecision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func postRestoreRaw(t *testing.T, u *testClient, payload []byte) (int, []byte) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/projects/restore", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://localhost:3000")
+	req.AddCookie(&http.Cookie{Name: "continuum_session", Value: u.cookie})
+	rec := httptest.NewRecorder()
+	u.handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func countOwnerRows(t *testing.T, a *app, owner string) (entities, sources, memories, rels, connections int) {
+	t.Helper()
+	err := a.db.QueryRow(t.Context(), `SELECT
+ (SELECT count(*) FROM entities WHERE owner=$1),
+ (SELECT count(*) FROM sources WHERE owner=$1),
+ (SELECT count(*) FROM memories WHERE owner=$1),
+ (SELECT count(*) FROM source_entities WHERE owner=$1),
+ (SELECT count(*) FROM connections WHERE owner=$1)`, owner).
+		Scan(&entities, &sources, &memories, &rels, &connections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestProjectRestoreRoundTripAndIdempotency(t *testing.T) {
+	a := fixtureApp(t)
+	srcOwner, destOwner := register(t, a), register(t, a)
+	projectID, _, _, _, _, _, _, _ := seedExportableProject(t, a, srcOwner.owner)
+
+	var rawSnap json.RawMessage
+	srcOwner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// 1. Dry-run preview (default dryRun=true) performs ZERO writes.
+	var dryRes memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot": rawSnap,
+	}, 200, &dryRes)
+	if !dryRes.Valid || !dryRes.DryRun || dryRes.ConflictMode != "report" {
+		t.Fatalf("unexpected dry-run flags: %+v", dryRes)
+	}
+	if dryRes.Project.Action != "create" || dryRes.Counts.Sources.Create != 4 || dryRes.Counts.Memories.Create != 2 ||
+		dryRes.Counts.Entities.Create != 2 || dryRes.Counts.Relationships.Create != 5 || dryRes.Counts.NoteLinks.Create != 1 {
+		t.Fatalf("unexpected dry-run counts: %+v", dryRes)
+	}
+	if len(dryRes.Excluded) == 0 || len(dryRes.Conflicts) != 0 {
+		t.Fatalf("expected excluded list and zero conflicts: %+v", dryRes)
+	}
+	ent, src, mem, rel, conn := countOwnerRows(t, a, destOwner.owner)
+	if ent != 0 || src != 0 || mem != 0 || rel != 0 || conn != 0 {
+		t.Fatalf("dry-run wrote rows: entities=%d sources=%d memories=%d rels=%d connections=%d", ent, src, mem, rel, conn)
+	}
+
+	// 2. Execute restore in report mode (no conflicts for fresh owner).
+	var restored memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "report",
+		"dryRun":       false,
+	}, 200, &restored)
+	if restored.DryRun || restored.Project.Action != "create" {
+		t.Fatalf("unexpected restore receipt: %+v", restored)
+	}
+
+	// Verify restored sources are bound strictly to internal continuum connection, no external OAuth created.
+	var providers []string
+	rows, err := a.db.Query(t.Context(), `SELECT provider FROM connections WHERE owner=$1 ORDER BY provider`, destOwner.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			t.Fatal(err)
+		}
+		providers = append(providers, p)
+	}
+	rows.Close()
+	if len(providers) != 1 || providers[0] != "continuum" {
+		t.Fatalf("expected only internal continuum connection, got %v", providers)
+	}
+
+	// Verify raw private bodies were NOT fabricated and agent contributions remain unverified/proposed.
+	var nonAgentBodies int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM sources WHERE owner=$1 AND kind NOT IN('agent_handoff','agent_decision') AND body<>''`, destOwner.owner).Scan(&nonAgentBodies); err != nil {
+		t.Fatal(err)
+	}
+	if nonAgentBodies != 0 {
+		t.Fatalf("expected empty stub bodies for non-agent sources, got %d non-empty", nonAgentBodies)
+	}
+	var handoffState, decisionState string
+	if err := a.db.QueryRow(t.Context(), `SELECT metadata->>'State' FROM sources WHERE owner=$1 AND kind='agent_handoff'`, destOwner.owner).Scan(&handoffState); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT metadata->>'State' FROM sources WHERE owner=$1 AND kind='agent_decision'`, destOwner.owner).Scan(&decisionState); err != nil {
+		t.Fatal(err)
+	}
+	if handoffState != "agent_reported" || decisionState != "proposed" {
+		t.Fatalf("agent states were promoted: handoff=%q decision=%q", handoffState, decisionState)
+	}
+
+	// Verify agent_reported relationship was NOT promoted to confirmed.
+	var agentRels int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM source_entities WHERE owner=$1 AND relationship='agent_reported'`, destOwner.owner).Scan(&agentRels); err != nil {
+		t.Fatal(err)
+	}
+	if agentRels != 2 {
+		t.Fatalf("expected 2 agent_reported relationships preserved, got %d", agentRels)
+	}
+
+	// Verify re-export preserves links, provenance, decisions, and replacement chain with remapped IDs.
+	var reexport memory.PortableProjectSnapshot
+	destOwner.call("GET", "projects/"+restored.Project.TargetID+"/export", nil, 200, &reexport)
+	if len(reexport.Sources) != 4 || len(reexport.Memories) != 2 || len(reexport.Entities) != 2 ||
+		len(reexport.Relationships) != 5 || len(reexport.NoteLinks) != 1 {
+		t.Fatalf("round-trip export lost records: %+v", reexport)
+	}
+	var seenSuperseded, seenReplacement bool
+	for _, m := range reexport.Memories {
+		if m.Statement == "Use SQLite initially" {
+			seenSuperseded = m.Resolution != nil && *m.Resolution == "superseded" && m.Replacement != nil && *m.Replacement != "" && m.Provenance == "observed_statement"
+		}
+		if m.Statement == "Use PostgreSQL 17" {
+			seenReplacement = m.Provenance == "user" && m.DecisionState == "replacement"
+		}
+	}
+	if !seenSuperseded || !seenReplacement {
+		t.Fatalf("round-trip lost decision/provenance/replacement fidelity: %+v", reexport.Memories)
+	}
+
+	// 3. Re-importing the exact same snapshot in skip mode is 100% idempotent (0 creates, 0 duplicates).
+	beforeEnt, beforeSrc, beforeMem, beforeRel, beforeConn := countOwnerRows(t, a, destOwner.owner)
+	var skipRes memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+	if skipRes.Counts.Sources.Create != 0 || skipRes.Counts.Memories.Create != 0 ||
+		skipRes.Counts.Entities.Create != 0 || skipRes.Counts.Relationships.Create != 0 ||
+		skipRes.Counts.NoteLinks.Create != 0 {
+		t.Fatalf("skip re-import was not idempotent: %+v", skipRes.Counts)
+	}
+	afterEnt, afterSrc, afterMem, afterRel, afterConn := countOwnerRows(t, a, destOwner.owner)
+	if beforeEnt != afterEnt || beforeSrc != afterSrc || beforeMem != afterMem || beforeRel != afterRel || beforeConn != afterConn {
+		t.Fatalf("row counts changed on idempotent skip re-import: before=(%d,%d,%d,%d,%d) after=(%d,%d,%d,%d,%d)",
+			beforeEnt, beforeSrc, beforeMem, beforeRel, beforeConn, afterEnt, afterSrc, afterMem, afterRel, afterConn)
+	}
+}
+
+func TestProjectRestoreConflictModes(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	projectID, _, _, _, oldDecision, _, _, _ := seedExportableProject(t, a, owner.owner)
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// Mutate local decision after export to verify skip mode preserves newer local decisions untouched.
+	if _, err := a.db.Exec(t.Context(), `UPDATE memories SET statement='Local newer decision', decision_state='replacement' WHERE owner=$1 AND id=$2`, owner.owner, oldDecision); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeEnt, beforeSrc, beforeMem, beforeRel, beforeConn := countOwnerRows(t, a, owner.owner)
+
+	// 1. report mode returns 409 with conflict report and ZERO writes.
+	var conflictRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "report",
+		"dryRun":       false,
+	}, 409, &conflictRes)
+	if len(conflictRes.Conflicts) == 0 {
+		t.Fatalf("expected conflicts in report 409 response: %+v", conflictRes)
+	}
+	var seenProjConflict, seenSrcConflict, seenMemConflict, seenEntConflict bool
+	for _, c := range conflictRes.Conflicts {
+		switch c.Type {
+		case "project_exists":
+			seenProjConflict = true
+		case "source_exists":
+			seenSrcConflict = true
+		case "memory_exists":
+			seenMemConflict = true
+		case "entity_exists":
+			seenEntConflict = true
+		}
+	}
+	if !seenProjConflict || !seenSrcConflict || !seenMemConflict || !seenEntConflict {
+		t.Fatalf("missing conflict types: %+v", conflictRes.Conflicts)
+	}
+	afterEnt, afterSrc, afterMem, afterRel, afterConn := countOwnerRows(t, a, owner.owner)
+	if beforeEnt != afterEnt || beforeSrc != afterSrc || beforeMem != afterMem || beforeRel != afterRel || beforeConn != afterConn {
+		t.Fatalf("report 409 mutated database")
+	}
+
+	// 2. skip mode preserves local modified decision untouched.
+	var skipRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+	var stmt, state string
+	if err := a.db.QueryRow(t.Context(), `SELECT statement, decision_state FROM memories WHERE owner=$1 AND id=$2`, owner.owner, oldDecision).Scan(&stmt, &state); err != nil {
+		t.Fatal(err)
+	}
+	if stmt != "Local newer decision" || state != "replacement" {
+		t.Fatalf("skip mode overwrote local memory: stmt=%q state=%q", stmt, state)
+	}
+
+	// 3. new-copy mode mints fresh UUIDs, disambiguates project name, and remaps all FKs cleanly.
+	var copyRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "new-copy",
+		"dryRun":       false,
+	}, 200, &copyRes)
+	if copyRes.Project.TargetID == projectID || copyRes.Project.Name != "Atlas (copy)" {
+		t.Fatalf("new-copy did not disambiguate project: %+v", copyRes.Project)
+	}
+	if copyRes.Counts.Sources.Create != 4 || copyRes.Counts.Memories.Create != 2 ||
+		copyRes.Counts.Entities.Create != 2 || copyRes.Counts.Relationships.Create != 5 ||
+		copyRes.Counts.NoteLinks.Create != 1 {
+		t.Fatalf("unexpected new-copy counts: %+v", copyRes.Counts)
+	}
+	for oldID, newID := range copyRes.IDMap.Sources {
+		if oldID == newID {
+			t.Fatalf("expected fresh source UUID in new-copy mode for %s", oldID)
+		}
+	}
+	for oldID, newID := range copyRes.IDMap.Memories {
+		if oldID == newID {
+			t.Fatalf("expected fresh memory UUID in new-copy mode for %s", oldID)
+		}
+	}
+	var copiedExport memory.PortableProjectSnapshot
+	owner.call("GET", "projects/"+copyRes.Project.TargetID+"/export", nil, 200, &copiedExport)
+	if len(copiedExport.Sources) != 4 || len(copiedExport.Memories) != 2 || len(copiedExport.NoteLinks) != 1 {
+		t.Fatalf("copied project export incomplete: %+v", copiedExport)
+	}
+	// Ensure copied memory replacement points to copied memory ID, never original owner memory ID.
+	copiedMemIDs := map[string]bool{}
+	for _, m := range copiedExport.Memories {
+		copiedMemIDs[m.ID] = true
+	}
+	for _, m := range copiedExport.Memories {
+		if m.Replacement != nil && *m.Replacement != "" && !copiedMemIDs[*m.Replacement] {
+			t.Fatalf("copied memory replacement leaked to non-copied ID %s", *m.Replacement)
+		}
+	}
+}
+
+func TestProjectRestoreValidationAndForbiddenFields(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+
+	validSnap := func() map[string]any {
+		return map[string]any{
+			"version":            1,
+			"restoration_limits": "v1",
+			"project":            map[string]any{"id": "11111111-1111-4111-8111-111111111111", "kind": "project", "name": "Atlas"},
+			"sources": []any{
+				map[string]any{"id": "22222222-2222-4222-8222-222222222222", "kind": "local_file", "title": "Note A", "provider": "files", "occurred_at": "2026-01-01T00:00:00Z"},
+				map[string]any{"id": "33333333-3333-4333-8333-333333333333", "kind": "agent_handoff", "title": "Handoff", "provider": "codex", "agent_state": "agent_reported", "agent_summary": "Summary"},
+			},
+			"memories": []any{
+				map[string]any{"id": "44444444-4444-4444-8444-444444444444", "source": "22222222-2222-4222-8222-222222222222", "category": "semantic", "statement": "Fact A", "provenance": "observed_statement", "confidence": 0.8, "extractor": "test", "created_at": "2026-01-01T00:00:00Z", "fact_type": "decision", "fact_topic": "db", "decision_state": "approved"},
+				map[string]any{"id": "55555555-5555-4555-8555-555555555555", "source": "22222222-2222-4222-8222-222222222222", "category": "semantic", "statement": "Fact B", "provenance": "user", "confidence": 1.0, "extractor": "test", "created_at": "2026-01-02T00:00:00Z", "fact_type": "decision", "fact_topic": "db", "decision_state": "replacement"},
+			},
+			"entities": []any{
+				map[string]any{"id": "11111111-1111-4111-8111-111111111111", "kind": "project", "name": "Atlas"},
+			},
+			"relationships": []any{
+				map[string]any{"source": "22222222-2222-4222-8222-222222222222", "entity": "11111111-1111-4111-8111-111111111111", "relationship": "confirmed"},
+			},
+			"note_links": []any{},
+		}
+	}
+
+	forbiddenCases := []struct {
+		name  string
+		field string
+		value any
+	}{
+		{"credential field", "credential", "secret"},
+		{"token field", "token", "oauth-tok"},
+		{"connections field", "connections", []any{}},
+		{"workflows field", "workflows", []any{}},
+		{"approvals field", "approvals", []any{}},
+		{"execution_history field", "execution_history", []any{}},
+		{"raw body field", "body", "raw text"},
+	}
+	for _, tc := range forbiddenCases {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			s := validSnap()
+			s[tc.field] = tc.value
+			owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+		})
+	}
+
+	t.Run("reject forbidden source body", func(t *testing.T) {
+		s := validSnap()
+		s["sources"].([]any)[0].(map[string]any)["body"] = "leaked raw body"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject forged verified agent_state", func(t *testing.T) {
+		s := validSnap()
+		s["sources"].([]any)[1].(map[string]any)["agent_state"] = "verified"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject invalid UUID", func(t *testing.T) {
+		s := validSnap()
+		s["project"].(map[string]any)["id"] = "not-a-uuid"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject dangling memory source ref", func(t *testing.T) {
+		s := validSnap()
+		s["memories"].([]any)[0].(map[string]any)["source"] = "99999999-9999-4999-8999-999999999999"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject dangling relationship entity ref", func(t *testing.T) {
+		s := validSnap()
+		s["relationships"].([]any)[0].(map[string]any)["entity"] = "99999999-9999-4999-8999-999999999999"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject dangling note_link ref", func(t *testing.T) {
+		s := validSnap()
+		s["note_links"] = []any{map[string]any{"source": "22222222-2222-4222-8222-222222222222", "related_source": "99999999-9999-4999-8999-999999999999"}}
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject replacement self-cycle", func(t *testing.T) {
+		s := validSnap()
+		s["memories"].([]any)[0].(map[string]any)["replacement"] = "44444444-4444-4444-8444-444444444444"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject replacement 2-cycle", func(t *testing.T) {
+		s := validSnap()
+		s["memories"].([]any)[0].(map[string]any)["replacement"] = "55555555-5555-4555-8555-555555555555"
+		s["memories"].([]any)[1].(map[string]any)["replacement"] = "44444444-4444-4444-8444-444444444444"
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject over 1000 records", func(t *testing.T) {
+		s := validSnap()
+		many := make([]any, 0, 1001)
+		for i := range 1001 {
+			many = append(many, map[string]any{
+				"id":       fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", i),
+				"kind":     "person",
+				"name":     fmt.Sprintf("Person %d", i),
+			})
+		}
+		s["entities"] = many
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s}, 400, nil)
+	})
+
+	t.Run("reject over 1 MiB snapshot", func(t *testing.T) {
+		s := validSnap()
+		s["restoration_limits"] = strings.Repeat("a", (1<<20)+100)
+		raw, _ := json.Marshal(map[string]any{"snapshot": s})
+		code, _ := postRestoreRaw(t, owner, raw)
+		if code != 400 {
+			t.Fatalf("expected 400 for oversized snapshot, got %d", code)
+		}
+	})
+
+	t.Run("keep agent_reported and proposed unconfirmed", func(t *testing.T) {
+		s := validSnap()
+		s["memories"] = []any{
+			map[string]any{
+				"id":             "66666666-6666-4666-8666-666666666666",
+				"source":         "33333333-3333-4333-8333-333333333333",
+				"category":       "semantic",
+				"statement":      "Agent reported finding",
+				"provenance":     "agent_reported",
+				"confidence":     0.6,
+				"extractor":      "codex",
+				"created_at":     "2026-01-01T00:00:00Z",
+				"fact_type":      "decision",
+				"fact_topic":     "cache",
+				"decision_state": "proposal",
+				"resolution":     "proposal",
+			},
+		}
+		var res memory.ProjectRestoreResult
+		owner.call("POST", "projects/restore", map[string]any{"snapshot": s, "dryRun": false}, 200, &res)
+		var prov, ds, resState string
+		if err := a.db.QueryRow(t.Context(), `SELECT m.provenance, m.decision_state, coalesce(d.resolution,'')
+ FROM memories m LEFT JOIN memory_decisions d ON (d.owner,d.id)=(m.owner,m.id)
+ WHERE m.owner=$1 AND m.id='66666666-6666-4666-8666-666666666666'`, owner.owner).Scan(&prov, &ds, &resState); err != nil {
+			t.Fatal(err)
+		}
+		if prov != "agent_reported" || ds != "proposal" || resState != "proposal" {
+			t.Fatalf("expected unconfirmed agent_reported/proposal, got prov=%q ds=%q res=%q", prov, ds, resState)
+		}
+	})
+}
+
+func TestProjectRestoreOwnerIsolation(t *testing.T) {
+	a := fixtureApp(t)
+	ownerA, ownerB := register(t, a), register(t, a)
+	projectA, _, _, _, _, _, _, _ := seedExportableProject(t, a, ownerA.owner)
+
+	var snapA json.RawMessage
+	ownerA.call("GET", "projects/"+projectA+"/export", nil, 200, &snapA)
+
+	beforeEnt, beforeSrc, beforeMem, beforeRel, beforeConn := countOwnerRows(t, a, ownerA.owner)
+
+	// Owner B cannot target Owner A's project.
+	ownerB.call("POST", "projects/restore", map[string]any{
+		"snapshot":        snapA,
+		"targetProjectId": projectA,
+		"dryRun":          true,
+	}, 404, nil)
+	ownerB.call("POST", "projects/restore", map[string]any{
+		"snapshot":        snapA,
+		"targetProjectId": projectA,
+		"dryRun":          false,
+	}, 404, nil)
+
+	// Owner B restoring Owner A's snapshot sees zero conflicts (no leakage of Owner A existence)
+	// and never mutates Owner A's rows.
+	var dryB memory.ProjectRestoreResult
+	ownerB.call("POST", "projects/restore", map[string]any{"snapshot": snapA, "dryRun": true}, 200, &dryB)
+	if len(dryB.Conflicts) != 0 {
+		t.Fatalf("owner B dry-run leaked owner A conflicts: %+v", dryB.Conflicts)
+	}
+	var resB memory.ProjectRestoreResult
+	ownerB.call("POST", "projects/restore", map[string]any{"snapshot": snapA, "dryRun": false}, 200, &resB)
+	if resB.Project.TargetID == projectA {
+		t.Fatalf("owner B collided with owner A project ID")
+	}
+
+	afterEnt, afterSrc, afterMem, afterRel, afterConn := countOwnerRows(t, a, ownerA.owner)
+	if beforeEnt != afterEnt || beforeSrc != afterSrc || beforeMem != afterMem || beforeRel != afterRel || beforeConn != afterConn {
+		t.Fatalf("owner B restore mutated owner A records")
+	}
+}
