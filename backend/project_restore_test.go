@@ -606,3 +606,74 @@ func TestProjectRestoreAcceptsOrganizationAndPreservesExclusions(t *testing.T) {
 		t.Fatalf("skip restore re-added excluded confirmed project link: count=%d err=%v", activeConfirmed, err)
 	}
 }
+
+func TestProjectRestoreRespectsSuppressionsAndSearchableRestoredUserNote(t *testing.T) {
+	a := fixtureApp(t)
+	owner, dest := register(t, a), register(t, a)
+	projectID, convSrc, _, _, _, newDecision, _, _ := seedExportableProject(t, a, owner.owner)
+
+	// Add a normal user_note whose unique keyword exists only in its memory statement (not title).
+	var noteSrcID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,(SELECT connection FROM sources WHERE owner=$1 AND id=$2::uuid),'note-unique-1','user_note','Project scratchpad','zephyr-body','/?view=memory',now(),'{}','hash-note-1') RETURNING id::text`, owner.owner, convSrc).Scan(&noteSrcID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2::uuid,$3::uuid,'confirmed')`, owner.owner, noteSrcID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,content_hash)
+ VALUES($1,$2::uuid,'semantic','Coordinate the quasar-cutover checklist with SRE','user',1,'manual','quasar-cutover','mem-note-1')`, owner.owner, noteSrcID); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// 1. Forget one memory on an existing unsuppressed source, then skip-restore -> must stay suppressed.
+	tx, err := a.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgetMemoryTx(t.Context(), tx, owner.owner, newDecision); err != nil {
+		_ = tx.Rollback(t.Context())
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var skipRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+	var recreated int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM memories WHERE owner=$1 AND source=$2::uuid AND statement='Use PostgreSQL 17' AND invalidated_at IS NULL`, owner.owner, convSrc).Scan(&recreated); err != nil || recreated != 0 {
+		t.Fatalf("skip restore recreated suppressed memory: count=%d err=%v", recreated, err)
+	}
+
+	// 2. Restore into fresh owner -> restored user_note statement (absent from title) is retrievable via SearchMemory.
+	var restored memory.ProjectRestoreResult
+	dest.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &restored)
+	var searchResp struct {
+		Results []struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		} `json:"results"`
+	}
+	dest.call("POST", "memory/search", map[string]any{"question": "quasar-cutover"}, 200, &searchResp)
+	found := false
+	for _, r := range searchResp.Results {
+		if r.Title == "Project scratchpad" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected restored user_note statement keyword 'quasar-cutover' to be searchable, got %+v", searchResp.Results)
+	}
+}

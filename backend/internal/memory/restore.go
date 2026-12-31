@@ -884,6 +884,17 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 			continue
 		}
 		fk := normalizedFactKey(mem.Statement)
+		if existingSourceIDs[targetSource] && conflictMode == "skip" {
+			var suppressed bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE owner=$1 AND source=$2::uuid AND fact_key=$3)`,
+				owner, targetSource, fk).Scan(&suppressed); err != nil {
+				return res, 500, err
+			}
+			if suppressed {
+				res.Counts.Memories.Skip++
+				continue
+			}
+		}
 		var existingID string
 		if existingSourceIDs[targetSource] {
 			err = tx.QueryRow(ctx, `SELECT id::text FROM memories

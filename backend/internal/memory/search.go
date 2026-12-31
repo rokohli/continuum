@@ -268,7 +268,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
    SELECT DISTINCT ON (m.source) m.source AS src_id, m.statement
    FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
    WHERE NOT $14 AND cardinality($2::text[])>0 AND m.owner=$1 AND m.invalidated_at IS NULL AND m.provenance='user' AND NOT s.suppressed
-    AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+    AND (s.kind<>'user_note' OR coalesce((s.metadata->>'Restored')::boolean,false) OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
    ORDER BY m.source,m.created_at DESC,m.id
   ) latest CROSS JOIN q
   WHERE to_tsvector('english',statement) @@ q.terms
@@ -389,7 +389,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text) FILTER (WHERE ent.kind IN('project','repository')),'{}') project_ids
   FROM source_entities x LEFT JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity) WHERE NOT t.is_preference AND (x.owner,x.source)=($1,t.id) AND `+core.ActiveRelationship+`) linked ON true
  LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id) AND m.invalidated_at IS NULL AND provenance='user'
-  AND (t.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+  AND (t.kind<>'user_note' OR coalesce((s.metadata->>'Restored')::boolean,false) OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
   ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
  LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,
   jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
