@@ -43,7 +43,7 @@ const ProjectExportQuery = `WITH project AS (
  ORDER BY s.id LIMIT ($3::int+1)
  ), memory_rows AS MATERIALIZED (
  SELECT m.id,m.source,m.category,m.statement,m.provenance,m.confidence,m.extractor,m.created_at,
- m.fact_type,m.fact_topic,m.fact_at,m.decision_state,m.superseded_by
+ m.fact_type,m.fact_topic,m.fact_at,m.decision_state,m.superseded_by,m.owner_superseded_by
  FROM source_rows s JOIN memories m ON m.owner=$1 AND m.source=s.id
  WHERE m.invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM memory_suppressions x
  WHERE (x.owner,x.source,x.fact_key)=(m.owner,m.source,m.fact_key))
@@ -73,7 +73,7 @@ const ProjectExportQuery = `WITH project AS (
  THEN jsonb_build_object('version',1,'restoration_limits',$5::text,'project',to_jsonb(p),
  'sources',coalesce((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM (
  SELECT id,kind,title,provider,occurred_at,file_path,file_section,agent_summary,agent_state FROM source_rows)s),'[]'),
- 'memories',coalesce((SELECT jsonb_agg((to_jsonb(m)-'superseded_by') || jsonb_build_object('resolution',d.resolution,'replacement',replacement.id) ORDER BY m.id)
+ 'memories',coalesce((SELECT jsonb_agg((to_jsonb(m)-'superseded_by'-'owner_superseded_by') || jsonb_build_object('resolution',d.resolution,'replacement',replacement.id,'owner_superseded',(m.owner_superseded_by IS NOT NULL AND replacement.id IS NOT NULL AND m.owner_superseded_by=replacement.id)) ORDER BY m.id)
  FROM memory_rows m LEFT JOIN memory_decisions d ON d.owner=$1 AND d.id=m.id
  LEFT JOIN memory_rows replacement ON replacement.id=coalesce(d.replacement,m.superseded_by)),'[]'),
  'entities',coalesce((SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM related_entities e),'[]'),

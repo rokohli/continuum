@@ -273,6 +273,14 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   ) latest CROSS JOIN q
   WHERE to_tsvector('english',statement) @@ q.terms
  ),
+ restored_memory_hits AS MATERIALIZED (
+  SELECT m.source, max(ts_rank_cd(to_tsvector('english',m.statement),q.terms)*3) AS rank
+  FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) CROSS JOIN q
+  WHERE NOT $14 AND cardinality($2::text[])>0 AND m.owner=$1 AND m.invalidated_at IS NULL AND NOT s.suppressed
+   AND coalesce((s.metadata->>'Restored')::boolean,false)
+   AND to_tsvector('english',m.statement) @@ q.terms
+  GROUP BY m.source
+ ),
  candidate_sources AS (
   SELECT s.id,s.title,s.body,s.url,s.kind,c.provider,
    CASE WHEN ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL) AND s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL
@@ -281,7 +289,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
    (CASE WHEN $14 THEN 0 ELSE
     (CASE WHEN s.search @@ q.terms THEN ts_rank_cd(s.search,q.terms)*2+.12 ELSE 0 END)+
     CASE WHEN $11::boolean AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>'') AND imported_meta.has_imported THEN .18 ELSE 0 END+
-    coalesce(uc.rank,0) END)+
+    greatest(coalesce(uc.rank,0),coalesce(rm.rank,0)) END)+
    CASE WHEN $16 AND s.kind='issue' AND c.provider='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
    CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END AS score,
    CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END AS time_match,
@@ -296,6 +304,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   CROSS JOIN q
   LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
   LEFT JOIN user_correction_hits uc ON uc.source=s.id
+  LEFT JOIN restored_memory_hits rm ON rm.source=s.id
   LEFT JOIN LATERAL (
    SELECT
     count(*)>0 AS has_imported,
@@ -395,7 +404,8 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
   FILTER(WHERE d.resolution IS NOT NULL) decisions
   FROM memories m LEFT JOIN top_decisions d ON d.id=m.id WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id)
-  AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+  AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL)
+   OR (coalesce((s.metadata->>'Restored')::boolean,false) AND m.provenance<>'user'))
   AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  ORDER BY t.relevance-CASE WHEN $13::boolean THEN .08*(t.position-1) ELSE 0 END DESC,t.occurred_at DESC NULLS LAST,t.provider,t.remote_id,t.id`,
 		owner, useful, model, VectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, RequestedFactTypes(question), p.Provider == "" && (sixMonths || SourceComparisonRE.MatchString(question)), mode.NoLexical, scope.IDs(), !mode.NoLexical && OpenIssueQuestion(p.Question), p.Conversations, discussion.Date != "", p.DisclosureVersions != nil || !mode.NoSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.PriorProject, preferredProject)

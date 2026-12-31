@@ -677,3 +677,98 @@ func TestProjectRestoreRespectsSuppressionsAndSearchableRestoredUserNote(t *test
 		t.Fatalf("expected restored user_note statement keyword 'quasar-cutover' to be searchable, got %+v", searchResp.Results)
 	}
 }
+
+func TestProjectRestoreSupersessionDistinctionAndNonUserLexicalSearch(t *testing.T) {
+	a := fixtureApp(t)
+	owner, dest := register(t, a), register(t, a)
+	projectID, convSrc, _, _, oldDecision, newDecision, _, _ := seedExportableProject(t, a, owner.owner)
+
+	// Add a second decision pair where the supersession is inferred (replacement by newer fact_at, owner_superseded_by IS NULL).
+	var inferredOld, inferredNew string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,content_hash)
+ VALUES($1,$2::uuid,'semantic','Use RabbitMQ for jobs','observed_statement',0.9,'import','broker-old','decision','broker',$3,'approved','2026-01-01T00:00:00Z','mem-inf-old') RETURNING id::text`, owner.owner, convSrc, projectID).Scan(&inferredOld); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,fact_at,content_hash)
+ VALUES($1,$2::uuid,'semantic','Use NATS for jobs','observed_statement',0.9,'import','broker-new','decision','broker',$3,'replacement','2026-02-01T00:00:00Z','mem-inf-new') RETURNING id::text`, owner.owner, convSrc, projectID).Scan(&inferredNew); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark the seeded oldDecision -> newDecision pair as explicitly owner-superseded.
+	if _, err := a.db.Exec(t.Context(), `UPDATE memories SET owner_superseded_by=$3::uuid WHERE owner=$1 AND id=$2::uuid`, owner.owner, oldDecision, newDecision); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a non-user observed_statement memory on a local_file whose unique keyword is absent from its title.
+	var fileSrcID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO sources(owner,connection,remote_id,kind,title,body,url,occurred_at,metadata,content_hash)
+ VALUES($1,(SELECT connection FROM sources WHERE owner=$1 AND id=$2::uuid),'file-obs-1','local_file','Architecture overview','hidden-body','/?view=memory',now(),'{"FilePath":"docs/arch.md","FileSection":"1"}','hash-file-obs-1') RETURNING id::text`, owner.owner, convSrc).Scan(&fileSrcID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2::uuid,$3::uuid,'confirmed')`, owner.owner, fileSrcID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,content_hash)
+ VALUES($1,$2::uuid,'semantic','Enable cobalt-sharding across EU nodes','observed_statement',0.9,'import','cobalt-sharding','mem-obs-1')`, owner.owner, fileSrcID); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	var restored memory.ProjectRestoreResult
+	dest.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &restored)
+
+	// 1. Inferred supersession MUST NOT fabricate owner_superseded_by / owner_confirmed.
+	var infOwnerSuperseded bool
+	var infOwnerConfirmed bool
+	if err := a.db.QueryRow(t.Context(), `SELECT m.owner_superseded_by IS NOT NULL, coalesce(d.owner_confirmed,false)
+ FROM memories m LEFT JOIN memory_decisions d ON d.owner=m.owner AND d.id=$3::uuid
+ WHERE m.owner=$1 AND m.id=$2::uuid`, dest.owner, restored.IDMap.Memories[inferredOld], restored.IDMap.Memories[inferredNew]).Scan(&infOwnerSuperseded, &infOwnerConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if infOwnerSuperseded || infOwnerConfirmed {
+		t.Fatalf("inferred supersession fabricated owner approval: owner_superseded_by=%v owner_confirmed=%v", infOwnerSuperseded, infOwnerConfirmed)
+	}
+
+	// 2. Explicit owner supersession MUST remain owner_superseded_by / owner_confirmed.
+	var expOwnerSuperseded bool
+	var expOwnerConfirmed bool
+	if err := a.db.QueryRow(t.Context(), `SELECT m.owner_superseded_by IS NOT NULL, coalesce(d.owner_confirmed,false)
+ FROM memories m LEFT JOIN memory_decisions d ON d.owner=m.owner AND d.id=$3::uuid
+ WHERE m.owner=$1 AND m.id=$2::uuid`, dest.owner, restored.IDMap.Memories[oldDecision], restored.IDMap.Memories[newDecision]).Scan(&expOwnerSuperseded, &expOwnerConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if !expOwnerSuperseded || !expOwnerConfirmed {
+		t.Fatalf("explicit owner supersession was lost: owner_superseded_by=%v owner_confirmed=%v", expOwnerSuperseded, expOwnerConfirmed)
+	}
+
+	// 3. Restored non-user observed_statement keyword absent from title MUST be searchable and not mislabeled as user correction.
+	var searchResp struct {
+		Results []struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+		} `json:"results"`
+	}
+	dest.call("POST", "memory/search", map[string]any{"question": "cobalt-sharding"}, 200, &searchResp)
+	found := false
+	for _, r := range searchResp.Results {
+		if r.Title == "Architecture overview" {
+			found = true
+			if strings.Contains(r.Body, "User correction:") {
+				t.Fatalf("observed_statement was mislabeled as User correction: %q", r.Body)
+			}
+			if !strings.Contains(r.Body, "cobalt-sharding") {
+				t.Fatalf("expected matching observed_statement in returned body, got %q", r.Body)
+			}
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected restored observed_statement keyword 'cobalt-sharding' to be searchable, got %+v", searchResp.Results)
+	}
+}

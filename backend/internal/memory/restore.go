@@ -123,9 +123,10 @@ type PortableMemory struct {
 	FactType      string     `json:"fact_type"`
 	FactTopic     string     `json:"fact_topic"`
 	FactAt        *time.Time `json:"fact_at"`
-	DecisionState string     `json:"decision_state"`
-	Resolution    *string    `json:"resolution"`
-	Replacement   *string    `json:"replacement"`
+	DecisionState   string     `json:"decision_state"`
+	Resolution      *string    `json:"resolution"`
+	Replacement     *string    `json:"replacement"`
+	OwnerSuperseded bool       `json:"owner_superseded,omitempty"`
 }
 
 type PortableEntity struct {
@@ -1209,7 +1210,7 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 			owner, pm.targetID, targetRepID); err != nil {
 			return res, 500, err
 		}
-		if pm.snap.Resolution != nil && *pm.snap.Resolution == "superseded" && pm.snap.FactType == "decision" {
+		if pm.snap.OwnerSuperseded && pm.snap.Resolution != nil && *pm.snap.Resolution == "superseded" && pm.snap.FactType == "decision" {
 			if _, err = tx.Exec(ctx, `UPDATE memories m SET owner_superseded_by=kept.id
  FROM memories kept
  WHERE m.owner=$1::uuid AND m.id=$2::uuid
