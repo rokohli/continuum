@@ -70,6 +70,19 @@ func TestComputeTokenUsageNoDoubleCounting(t *testing.T) {
 	if !ok2 || u2.CacheCreationTokens != 6 || u2.BillableTokens != 63 || u2.TotalTokens != 71 {
 		t.Fatalf("unexpected claude recovered cache creation usage: %+v (ok=%v)", u2, ok2)
 	}
+	// Antigravity receipt with explicit thinkingTokens and legacy receipt recovering extra tokens from totalTokens.
+	u3, _, _, ok3 := core.ExtractOutcomeUsage("antigravity", map[string]any{
+		"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "thinkingTokens": 80, "totalTokens": 200},
+	})
+	if !ok3 || u3.BillableTokens != 200 || u3.TotalTokens != 200 {
+		t.Fatalf("unexpected antigravity thinking usage: %+v (ok=%v)", u3, ok3)
+	}
+	u4, _, _, ok4 := core.ExtractOutcomeUsage("antigravity", map[string]any{
+		"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "totalTokens": 200},
+	})
+	if !ok4 || u4.BillableTokens != 200 || u4.TotalTokens != 200 {
+		t.Fatalf("unexpected antigravity recovered total usage: %+v (ok=%v)", u4, ok4)
+	}
 }
 
 func TestQuotaUnknownVsKnown(t *testing.T) {
@@ -241,6 +254,34 @@ func TestBudgetConcurrentContendersExactlyOneWins(t *testing.T) {
 		wg.Wait()
 		if won.Load() != 1 || rejected.Load() != contenders-1 {
 			t.Fatalf("expected exactly 1 coding slot winner and %d rejected, got won=%d rejected=%d", contenders-1, won.Load(), rejected.Load())
+		}
+	})
+
+	t.Run("coding_dailyTokens_reserves_headroom", func(t *testing.T) {
+		a := fixtureApp(t)
+		u := register(t, a)
+		if _, err := a.db.Exec(t.Context(), `INSERT INTO ai_usage(owner,kind,model,tokens,billable_tokens,reserved_cents,reconciled_at)
+ VALUES($1,'inference','qwen3:4b',4999,4999,0,now())`, u.owner); err != nil {
+			t.Fatal(err)
+		}
+		tx1, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx1.Rollback(t.Context())
+		if _, err := core.ReserveCodingBudget(t.Context(), tx1, u.owner, newTestUUID(), 4, 5000, time.Now().Add(10*time.Minute)); err != nil {
+			t.Fatalf("expected first coding run to claim last token headroom, got %v", err)
+		}
+		if err := tx1.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback(t.Context())
+		if _, err := core.ReserveCodingBudget(t.Context(), tx2, u.owner, newTestUUID(), 4, 5000, time.Now().Add(10*time.Minute)); !errors.Is(err, core.ErrDailyTokensExceeded) {
+			t.Fatalf("expected second concurrent coding run rejected with ErrDailyTokensExceeded, got %v", err)
 		}
 	})
 }

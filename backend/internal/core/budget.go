@@ -24,6 +24,10 @@ const (
 	QuotaStatusKnown   = "known"
 
 	BudgetWindowHours = 24
+
+	// DefaultCodingReserveTokens is the per-run token allowance reserved while a coding run is active
+	// when dailyTokens is enabled, bounded by the remaining headroom.
+	DefaultCodingReserveTokens = 1000
 )
 
 // TokenAccountingMode specifies whether input_tokens already includes cached input tokens.
@@ -280,6 +284,7 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
 			return "", ErrCodingConcurrencyExceeded
 		}
 	}
+	var reserveTokens int64
 	if dailyTokens > 0 {
 		var tokensUsed, activeTokens int64
 		if err := tx.QueryRow(ctx, `SELECT
@@ -287,16 +292,18 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
  coalesce((SELECT sum(reserved_tokens) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint`, owner).Scan(&tokensUsed, &activeTokens); err != nil {
 			return "", err
 		}
-		if tokensUsed+activeTokens >= int64(dailyTokens) {
+		remaining := int64(dailyTokens) - (tokensUsed + activeTokens)
+		if remaining <= 0 {
 			return "", ErrDailyTokensExceeded
 		}
+		reserveTokens = min(int64(DefaultCodingReserveTokens), remaining)
 	}
 	if expiresAt.IsZero() {
 		expiresAt = time.Now().Add(15 * time.Minute)
 	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO budget_reservations(owner,kind,run_id,reserved_cents,reserved_tokens,status,expires_at)
- VALUES($1,'coding',$2::uuid,0,0,'active',$3) RETURNING id::text`, owner, runID, expiresAt).Scan(&id)
+ VALUES($1,'coding',$2::uuid,0,$4,'active',$3) RETURNING id::text`, owner, runID, expiresAt, reserveTokens).Scan(&id)
 	return id, err
 }
 
@@ -316,17 +323,26 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 	outTok, hasOut := asNonNegInt(rawUsage["outputTokens"])
 	cachedTok, hasCached := asNonNegInt(rawUsage["cachedInputTokens"])
 	cacheCreateTok, hasCreate := asNonNegInt(rawUsage["cacheCreationTokens"])
+	thinkingTok, hasThinking := asNonNegInt(rawUsage["thinkingTokens"])
 	totalTok, hasTotal := asNonNegInt(rawUsage["totalTokens"])
 	if costUSD, ok := asNonNegFloat(rawUsage["costUSD"]); ok {
 		cents = int64(math.Round(costUSD * 100))
 		hasUsage = true
 	}
-	if hasIn || hasOut || hasCached || hasCreate {
+	if hasIn || hasOut || hasCached || hasCreate || hasThinking {
 		mode := TokenModeForProvider(provider)
 		if mode == TokenModeExclusive && !hasCreate && hasTotal && totalTok > inTok+cachedTok+outTok {
 			cacheCreateTok = totalTok - (inTok + cachedTok + outTok)
 		}
 		usage = ComputeTokenUsage(mode, inTok, outTok, cachedTok, cacheCreateTok)
+		extra := thinkingTok
+		if !hasThinking && mode != TokenModeExclusive && hasTotal && totalTok > usage.TotalTokens {
+			extra = totalTok - usage.TotalTokens
+		}
+		if extra > 0 {
+			usage.BillableTokens += extra
+			usage.TotalTokens += extra
+		}
 		hasUsage = true
 		return usage, cents, latencyMS, hasUsage
 	}
