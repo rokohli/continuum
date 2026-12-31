@@ -18,17 +18,19 @@ func ContainsFold(values []string, v string) bool {
 
 // Settings holds persisted per-owner workspace, model, and approval preferences.
 type Settings struct {
-	Timezone       string        `json:"timezone"`
-	Inference      string        `json:"inference"`
-	Model          string        `json:"model"`
-	EmbeddingModel string        `json:"embeddingModel"`
-	RetentionDays  int           `json:"retentionDays"`
-	SyncMinutes    int           `json:"syncMinutes"`
-	DailyCents     int           `json:"dailyCents"`
-	CodingProvider string        `json:"codingProvider"`
-	CodingMinutes  int           `json:"codingMinutes"`
-	ApprovalPolicy string        `json:"approvalPolicy"`
-	WeekdayHours   *WeekdayHours `json:"weekdayHours,omitempty"`
+	Timezone            string        `json:"timezone"`
+	Inference           string        `json:"inference"`
+	Model               string        `json:"model"`
+	EmbeddingModel      string        `json:"embeddingModel"`
+	RetentionDays       int           `json:"retentionDays"`
+	SyncMinutes         int           `json:"syncMinutes"`
+	DailyCents          int           `json:"dailyCents"`
+	DailyTokens         int           `json:"dailyTokens,omitempty"`
+	MaxConcurrentCoding int           `json:"maxConcurrentCoding,omitempty"`
+	CodingProvider      string        `json:"codingProvider"`
+	CodingMinutes       int           `json:"codingMinutes"`
+	ApprovalPolicy      string        `json:"approvalPolicy"`
+	WeekdayHours        *WeekdayHours `json:"weekdayHours,omitempty"`
 }
 
 // DefaultSettings returns the canonical baseline user settings.

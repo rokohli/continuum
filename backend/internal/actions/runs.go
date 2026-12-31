@@ -1330,6 +1330,20 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 			return err
 		}
 	}
+	if r.Tool == "coding.run" {
+		model, _ := result.Result["model"].(string)
+		if model == "" {
+			model = r.Payload.Model
+		}
+		provider, _ := result.Result["provider"].(string)
+		if provider == "" {
+			provider = r.Payload.Agent
+		}
+		failed := state == "failed" || state == "uncertain"
+		if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, failed); err != nil {
+			return err
+		}
+	}
 	if r.Tool == "coding.run" && state == "observed" {
 		if err = s.deps.RecordCodingRunHandoff(ctx, tx, r, result.Result); err != nil {
 			return err

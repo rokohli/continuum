@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { test } from "node:test";
-import { createGatewayHandler } from "./gateway.mjs";
+import { createGatewayHandler, extractUsage, parseQuotaHeader } from "./gateway.mjs";
 
 const environment = {
   CONTINUUM_GROK_MODEL:"grok-fixture",XAI_API_KEY:"grok-fixture-secret",
@@ -125,4 +125,88 @@ test("Existing Codex and Claude continue to use their dedicated gateways",async(
   assert.equal(calls[1].options.headers["x-api-key"],"claude-fixture-secret");
   assert.equal(calls[1].payload.max_tokens,12000);
   assert.equal(calls.length,2);
+});
+
+test("extractUsage avoids double-counting cached input for inclusive and exclusive providers", () => {
+  // OpenAI inclusive style: input_tokens (100) includes cached_tokens (40).
+  assert.deepEqual(
+    extractUsage({ usage: { input_tokens: 100, output_tokens: 20, input_tokens_details: { cached_tokens: 40 } } }, "openai"),
+    { mode: "inclusive", inputTokens: 100, outputTokens: 20, cachedInputTokens: 40, cacheCreationTokens: 0, billableTokens: 80 }
+  );
+  // Grok inclusive style with cached > input clamped to 0 uncached.
+  assert.deepEqual(
+    extractUsage({ response: { usage: { input_tokens: 20, output_tokens: 10, input_tokens_details: { cached_tokens: 50 } } } }, "grok"),
+    { mode: "inclusive", inputTokens: 20, outputTokens: 10, cachedInputTokens: 50, cacheCreationTokens: 0, billableTokens: 10 }
+  );
+  // Anthropic exclusive style: input_tokens (45) excludes cache_read (8) and cache_creation (6).
+  assert.deepEqual(
+    extractUsage({ usage: { input_tokens: 45, cache_read_input_tokens: 8, cache_creation_input_tokens: 6, output_tokens: 12 } }, "anthropic"),
+    { mode: "exclusive", inputTokens: 45, outputTokens: 12, cachedInputTokens: 8, cacheCreationTokens: 6, billableTokens: 63 }
+  );
+  // Gemini inclusive style.
+  assert.deepEqual(
+    extractUsage({ usageMetadata: { promptTokenCount: 200, cachedContentTokenCount: 150, candidatesTokenCount: 25 } }, "gemini"),
+    { mode: "inclusive", inputTokens: 200, outputTokens: 25, cachedInputTokens: 150, cacheCreationTokens: 0, billableTokens: 75 }
+  );
+  assert.equal(extractUsage({ not_usage: true }, "openai"), null);
+  assert.equal(parseQuotaHeader(new Headers()).status, "unknown");
+  assert.equal(parseQuotaHeader(new Headers()).remaining, null);
+  assert.equal(parseQuotaHeader(new Headers({ "x-quota-remaining": "not-a-number" })).status, "unknown");
+  assert.deepEqual(parseQuotaHeader(new Headers({ "x-quota-remaining": "2500" })), { status: "known", remaining: 2500 });
+});
+
+test("GET /usage tracks safe counters across JSON and SSE without leaking keys, prompts, or payloads", async () => {
+  const secretPrompt = "SUPER_SECRET_PROMPT_DO_NOT_LEAK";
+  let mode = "openai";
+  const { request } = fixture(() => {
+    if (mode === "openai") {
+      return new Response(JSON.stringify({
+        output: [{ text: "ok" }],
+        usage: { input_tokens: 100, output_tokens: 20, input_tokens_details: { cached_tokens: 40 } },
+      }), { headers: { "content-type": "application/json" } });
+    }
+    if (mode === "anthropic-sse") {
+      const sse = [
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 45, cache_read_input_tokens: 8, cache_creation_input_tokens: 6, output_tokens: 0 } } })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 12 } })}\n\n`,
+      ].join("");
+      return new Response(sse, { headers: { "content-type": "text/event-stream", "x-quota-remaining": "900" } });
+    }
+    return new Response("not valid json {{{", { headers: { "content-type": "application/json" } });
+  });
+
+  assert.equal((await request("/openai/v1/responses", { model: "codex-fixture", input: secretPrompt })).status, 200);
+  const beforeQuota = JSON.parse((await request("/usage", undefined, "GET")).sent);
+  assert.equal(beforeQuota.quotaStatus, "unknown");
+  assert.equal(beforeQuota.quotaRemaining, null);
+  assert.equal(beforeQuota.inputTokens, 100);
+  assert.equal(beforeQuota.cachedInputTokens, 40);
+  assert.equal(beforeQuota.outputTokens, 20);
+  assert.equal(beforeQuota.billableTokens, 80);
+
+  mode = "anthropic-sse";
+  assert.equal((await request("/anthropic/v1/messages", { model: "claude-fixture", messages: [] })).status, 200);
+  mode = "malformed";
+  assert.equal((await request(grokPath, { model: "grok-fixture", input: secretPrompt })).status, 200);
+
+  const rawUsage = (await request("/usage", undefined, "GET")).sent;
+  assert.equal(rawUsage.includes(secretPrompt), false);
+  assert.equal(rawUsage.includes("fixture-secret"), false);
+  assert.equal(rawUsage.includes("https://"), false);
+  const usage = JSON.parse(rawUsage);
+  assert.deepEqual(Object.keys(usage).sort(), [
+    "billableTokens", "cacheCreationTokens", "cachedInputTokens",
+    "inputBytes", "inputTokens", "outputBytes", "outputTokens",
+    "quotaRemaining", "quotaStatus", "requests",
+  ]);
+  assert.equal(usage.requests, 3);
+  assert.ok(usage.inputBytes > 0);
+  assert.ok(usage.outputBytes > 0);
+  assert.equal(usage.inputTokens, 145);
+  assert.equal(usage.outputTokens, 32);
+  assert.equal(usage.cachedInputTokens, 48);
+  assert.equal(usage.cacheCreationTokens, 6);
+  assert.equal(usage.billableTokens, 143);
+  assert.equal(usage.quotaStatus, "known");
+  assert.equal(usage.quotaRemaining, 900);
 });
