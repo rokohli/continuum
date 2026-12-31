@@ -420,15 +420,42 @@ func (a *app) reconcileBrowserRun(ctx context.Context, tx pgx.Tx, owner, id, too
 
 	// Missing or inconclusive receipt: perform bounded read-only reconciliation via a fresh browser.inspect.
 	// NEVER re-dispatch or POST browser.submit again.
-	rawURL := strings.TrimSpace(p.URL)
-	if execengine.HasCredentialBearingURL(rawURL) {
+	origRawURL := strings.TrimSpace(p.URL)
+	if execengine.HasCredentialBearingURL(origRawURL) {
 		return "", "", 409, "Credential-bearing destination URL cannot be reconciled automatically"
 	}
-	origin, cleanURL, ok := execengine.NormalizeComputerUseDestinationURL(rawURL)
+	origOrigin, origCleanURL, ok := execengine.NormalizeComputerUseDestinationURL(origRawURL)
 	if !ok {
 		return "", "", 409, "Destination URL cannot be reconciled under current origin rules"
 	}
-	cleanURL = execengine.PreserveSafeURLFragment(rawURL, cleanURL)
+	origCleanURL = execengine.PreserveSafeURLFragment(origRawURL, origCleanURL)
+	origin, cleanURL := origOrigin, origCleanURL
+	if tool == "browser.submit" {
+		var outcomeRaw []byte
+		if err := tx.QueryRow(ctx, `SELECT coalesce(outcome,'{}'::jsonb) FROM runs WHERE owner=$1 AND id=$2`, owner, id).Scan(&outcomeRaw); err == nil {
+			var outcome map[string]any
+			if json.Unmarshal(outcomeRaw, &outcome) == nil {
+				for _, key := range []string{"resultUrl", "url"} {
+					cand, _ := outcome[key].(string)
+					cand = strings.TrimSpace(cand)
+					if cand == "" || execengine.HasCredentialBearingURL(cand) {
+						continue
+					}
+					candOrigin, candClean, cOK := execengine.NormalizeComputerUseDestinationURL(cand)
+					if !cOK || candOrigin != origOrigin {
+						continue
+					}
+					candParsed, pErr := url.Parse(candOrigin)
+					if pErr != nil || !execengine.IsLoopbackHostname(candParsed.Hostname()) {
+						continue
+					}
+					origin = candOrigin
+					cleanURL = execengine.PreserveSafeURLFragment(cand, candClean)
+					break
+				}
+			}
+		}
+	}
 	parsed, err := url.Parse(origin)
 	if err != nil || !execengine.IsLoopbackHostname(parsed.Hostname()) {
 		return "", "", 409, "Only loopback fixture origins can be reconciled"

@@ -800,4 +800,87 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 			t.Fatalf("case %s: expected %q, got %q", tc.name, tc.wantState, runState)
 		}
 	}
+
+	// Case 5h: Uncertain submit with same-origin resultUrl reconciles against resultUrl (off-origin falls back to form URL),
+	// and an active reconciliation child blocks duplicate reconcile requests and sets can_reconcile=false.
+	rDest, jDest := insertExecSubmit()
+	destRaw, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"submitted": true, "readBackVerified": false,
+			"resultUrl": "http://127.0.0.1:43210/receipt/99",
+			"error":     "timeout before confirmation",
+		},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jDest, rDest, destRaw); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jDest.id)
+	var destHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rDest.ID).Scan(&destHash)
+	user.call("POST", "runs/"+rDest.ID+"/reconcile", map[string]string{"hash": destHash}, 200, &recResp)
+	var childURL string
+	if err := a.db.QueryRow(t.Context(), `SELECT payload->>'url' FROM runs WHERE owner=$1 AND id=$2`, user.owner, recResp.ReconciliationRunID).Scan(&childURL); err != nil {
+		t.Fatal(err)
+	}
+	if childURL != "http://127.0.0.1:43210/receipt/99" {
+		t.Fatalf("expected reconciliation child URL to match recorded resultUrl, got %q", childURL)
+	}
+	// While child job is active, can_reconcile MUST be false and duplicate reconcile MUST return 409 without consuming attempt 2.
+	var detail struct {
+		CanReconcile    bool `json:"can_reconcile"`
+		WorkflowRetries int  `json:"workflow_retries"`
+	}
+	user.call("GET", "runs/"+rDest.ID, nil, 200, &detail)
+	if detail.CanReconcile || detail.WorkflowRetries != 1 {
+		t.Fatalf("expected can_reconcile=false and workflow_retries=1 while child active, got %+v", detail)
+	}
+	user.call("POST", "runs/"+rDest.ID+"/reconcile", map[string]string{"hash": destHash}, 409, nil)
+	user.call("GET", "runs/"+rDest.ID, nil, 200, &detail)
+	if detail.WorkflowRetries != 1 {
+		t.Fatalf("duplicate reconcile while child active must not burn attempt 2, got %+v", detail)
+	}
+	// Complete child as inconclusive -> can_reconcile flips back to true.
+	dirDest := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirDest, 0o700)
+	incDest, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/receipt/99",
+			"domHash": preHash, "profileId": "continuum-local", "text": "Pending",
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirDest, "result.json"), incDest, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	user.call("GET", "runs/"+rDest.ID, nil, 200, &detail)
+	if !detail.CanReconcile {
+		t.Fatalf("expected can_reconcile=true once child completes inconclusively, got %+v", detail)
+	}
+
+	// Off-origin resultUrl must fall back to original form URL.
+	rOff, jOff := insertExecSubmit()
+	offRaw, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"submitted": true, "readBackVerified": false,
+			"resultUrl": "http://127.0.0.1:59999/other",
+			"error":     "redirected off-origin",
+		},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jOff, rOff, offRaw); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jOff.id)
+	var offHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rOff.ID).Scan(&offHash)
+	user.call("POST", "runs/"+rOff.ID+"/reconcile", map[string]string{"hash": offHash}, 200, &recResp)
+	if err := a.db.QueryRow(t.Context(), `SELECT payload->>'url' FROM runs WHERE owner=$1 AND id=$2`, user.owner, recResp.ReconciliationRunID).Scan(&childURL); err != nil {
+		t.Fatal(err)
+	}
+	if childURL != "http://127.0.0.1:43210/form" {
+		t.Fatalf("expected off-origin resultUrl to fall back to form URL, got %q", childURL)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, recResp.ReconciliationRunID)
 }

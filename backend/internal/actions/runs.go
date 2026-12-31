@@ -681,6 +681,8 @@ func (s *Service) GetRun(ctx context.Context, owner, id string) (tools.RunDetail
  (SELECT jsonb_agg(to_jsonb(e)-'owner'-'run' ORDER BY e.id) FROM (SELECT * FROM run_events WHERE owner=r.owner AND run=r.id ORDER BY id DESC LIMIT 200)e),'[]')),
  coalesce(r.state='uncertain' AND r.workflow IS NULL AND r.workflow_retries<2
  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE (j.owner,j.target)=(r.owner,r.id) AND j.kind='run' AND j.active)
+ AND NOT EXISTS(SELECT 1 FROM runs child JOIN jobs cj ON (cj.owner,cj.target)=(child.owner,child.id)
+  WHERE child.owner=r.owner AND child.parent_run=r.id AND cj.kind='run' AND cj.active)
  AND (
    (r.approved_at IS NOT NULL AND r.reviewed_account<>'' AND r.reviewed_account=c.account AND c.provider IN('gmail','calendar','github'))
    OR (r.approved_at IS NOT NULL AND r.connection IS NULL AND r.tool IN('coding.run','coding.apply'))
@@ -977,10 +979,12 @@ func (s *Service) ProviderRecoveryAllowed(ctx context.Context, tx pgx.Tx, owner,
 	return err == nil, nil
 }
 
-// ReserveRunRecovery atomically increments workflow_retries when <2 and no active run job exists.
+// ReserveRunRecovery atomically increments workflow_retries when <2 and neither the run nor any reconciliation child has an active run job.
 func ReserveRunRecovery(ctx context.Context, tx pgx.Tx, owner, id string) (bool, error) {
 	tag, err := tx.Exec(ctx, `UPDATE runs SET workflow_retries=workflow_retries+1 WHERE owner=$1 AND id=$2 AND workflow_retries<2
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE owner=$1 AND kind='run' AND target=$2 AND active)`, owner, id)
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE owner=$1 AND kind='run' AND target=$2 AND active)
+ AND NOT EXISTS(SELECT 1 FROM runs child JOIN jobs cj ON (cj.owner,cj.target)=(child.owner,child.id)
+  WHERE child.owner=$1 AND child.parent_run=$2 AND cj.kind='run' AND cj.active)`, owner, id)
 	return tag.RowsAffected() == 1, err
 }
 
