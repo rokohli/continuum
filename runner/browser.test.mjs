@@ -1665,3 +1665,162 @@ test("repeated field-name ordering is preserved across normalization, hashing, a
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });
+
+test("domHash binds forms beyond display cap and submitForm supports external form= submitters", async (t) => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-codex-round8-"));
+  let postHits = 0;
+  let seventhAction = "/submit";
+  let seventhRecordId = "10";
+  let mode = "seven_forms";
+
+  const fixture = await startServer((req, res) => {
+    const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/submit") {
+      postHits++;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id: "EXT-OK" }));
+      });
+      return;
+    }
+    if (req.method === "POST" && reqURL.pathname === "/delete") {
+      postHits++;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("SHOULD_NOT_DELETE");
+      });
+      return;
+    }
+    if (reqURL.pathname === "/form") {
+      res.writeHead(200, { "content-type": "text/html" });
+      if (mode === "seven_forms") {
+        const fillers = Array.from({ length: 6 }, (_, i) =>
+          `<form id="f${i + 1}" method="post" action="/submit"><input name="x${i + 1}" value="1" /><button type="submit">Go ${i + 1}</button></form>`,
+        ).join("\n");
+        res.end(`<html><head><title>Seven Forms</title></head><body>
+          ${fillers}
+          <form id="f7" method="post" action="${seventhAction}">
+            <input type="hidden" name="record_id" value="${seventhRecordId}" />
+            <input id="note" name="note" type="text" />
+            <button id="send7" type="submit">Submit 7</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "external_submitter") {
+        res.end(`<html><head><title>External Submitter</title></head><body>
+          <form id="feedback" method="post" action="/submit">
+            <input id="note" name="note" type="text" />
+          </form>
+          <button id="ext-send" form="feedback" type="submit">Send externally</button>
+          <script>
+            document.getElementById("feedback").addEventListener("submit", async e => {
+              e.preventDefault();
+              const r = await fetch("/submit", { method: "POST", body: new URLSearchParams(new FormData(e.target)) });
+              if (r.ok) {
+                const p = document.createElement("p");
+                p.setAttribute("role", "status");
+                p.textContent = "External saved";
+                document.body.appendChild(p);
+              }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+    if (!probe.available) {
+      t.skip(`Sandboxed Chromium unavailable on host: ${probe.error}`);
+      return;
+    }
+
+    // 33. Changing action or hidden value on a 7th form (beyond receipt cap of 6) drifts domHash.
+    mode = "seven_forms";
+    seventhAction = "/submit";
+    seventhRecordId = "10";
+    const sevenInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(sevenInspected.status, "observed");
+    assert.equal(sevenInspected.result.forms.length, 6);
+
+    seventhAction = "/delete";
+    const actionDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: sevenInspected.result.domHash,
+      targetSelector: "form#f7",
+      formValues: { note: "Check 7" },
+    });
+    assert.equal(actionDrift.status, "failed");
+    assert.equal(actionDrift.result.submitted, false);
+    assert.match(actionDrift.result.error, /drifted/i);
+
+    seventhAction = "/submit";
+    seventhRecordId = "99";
+    const hiddenDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: sevenInspected.result.domHash,
+      targetSelector: "#send7",
+      formValues: { note: "Check 7" },
+    });
+    assert.equal(hiddenDrift.status, "failed");
+    assert.equal(hiddenDrift.result.submitted, false);
+    assert.match(hiddenDrift.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 34. External <button form="feedback" type="submit"> works whether targeted by button or form.
+    mode = "external_submitter";
+    const extInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(extInspected.status, "observed");
+    assert.equal(extInspected.result.forms[0].submitSelector, "#ext-send");
+
+    const byBtn = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: extInspected.result.domHash,
+      targetSelector: "#ext-send",
+      formValues: { note: "Via button" },
+    });
+    assert.equal(byBtn.status, "verified");
+    assert.equal(postHits, 1);
+
+    const byForm = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: extInspected.result.domHash,
+      targetSelector: "form#feedback",
+      formValues: { note: "Via form" },
+    });
+    assert.equal(byForm.status, "verified");
+    assert.equal(postHits, 2);
+  } finally {
+    await fixture.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});

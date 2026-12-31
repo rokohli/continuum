@@ -834,8 +834,8 @@ export async function submitForm({
     const effectiveStatus = finalStatus || submitHttpStatus;
     const httpOK = (submitHttpStatus >= 200 && submitHttpStatus < 400) && (effectiveStatus >= 200 && effectiveStatus < 400);
     const domChanged = postSnap.domHash !== wantHash;
-    const sameFormStillPresent = postSnap.safeForms.some(pf =>
-      preSnap.safeForms.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
+    const sameFormStillPresent = postSnap.allFormSignatures.some(pf =>
+      preSnap.allFormSignatures.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
     );
     const confirmationText = newConfirmation
       ? postSnap.confirmationText

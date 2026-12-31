@@ -66,6 +66,7 @@ const SHARED_DOM_HELPERS_SOURCE = `
     }
     return false;
   };
+  const resolveFormOwner = (el) => (el && el.form instanceof HTMLFormElement ? el.form : null);
   const readFormDataPairs = (formEl, submitEl = null) => {
     const pairs = [];
     let hasFile = false;
@@ -385,38 +386,67 @@ export async function extractPageSnapshot(page) {
     };
 
     const forms = [];
-    const formControlData = [];
+    const formHashData = [];
     const allFormEls = Array.from(document.querySelectorAll("form"));
-    const formEls = allFormEls.slice(0, maxForms);
-    for (let i = 0; i < formEls.length; i++) {
-      const form = formEls[i];
+    // Hash ALL forms and ALL submitters independently of receipt display caps
+    // so targeting a 7th form or 9th submitter can never bypass stale-DOM binding.
+    for (let i = 0; i < allFormEls.length; i++) {
+      const form = allFormEls[i];
       const selector = buildUniqueSelector(form);
       const method = resolveFormMethod(form);
       const enctype = resolveFormEnctype(form);
       const action = resolveFormAction(form);
       const allSubmitEls = Array.from(form.elements).filter(isSubmitterControl);
-      const submitEls = allSubmitEls.slice(0, 8);
-      const submitBtn = submitEls[0] || null;
-      const submitSelector = submitBtn ? buildUniqueSelector(submitBtn, selector) : "";
-      const submitters = submitEls.map(el => ({
-        selector: buildUniqueSelector(el, selector),
-        method: resolveFormMethod(form, el),
-        enctype: resolveFormEnctype(form, el),
-        action: resolveFormAction(form, el),
-      }));
+      const allSubmitters = allSubmitEls.map(el => {
+        const sfd = readFormDataPairs(form, el);
+        return {
+          selector: buildUniqueSelector(el, selector),
+          method: resolveFormMethod(form, el),
+          enctype: resolveFormEnctype(form, el),
+          action: resolveFormAction(form, el),
+          pairs: sfd.pairs,
+          hasFile: sfd.hasFile,
+        };
+      });
       const baseFD = readFormDataPairs(form);
-      formControlData.push({
+      const hashInputs = [];
+      for (const el of Array.from(form.elements)) {
+        const tag = el.tagName.toLowerCase();
+        const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+        if (type === "hidden" || type === "submit" || type === "button" || type === "password" || type === "file") {
+          continue;
+        }
+        hashInputs.push({
+          name: el.getAttribute("name") || "",
+          type,
+          selector: el.getAttribute("id") ? `#${cssIdent(el.getAttribute("id"))}` : (el.getAttribute("name") ? `[name="${cssAttr(el.getAttribute("name"))}"]` : ""),
+        });
+      }
+      formHashData.push({
+        selector,
+        method,
+        enctype,
+        action,
+        submitterCount: allSubmitEls.length,
+        submitSelector: allSubmitters[0]?.selector || "",
+        submitters: allSubmitters,
+        inputs: hashInputs,
         basePairs: baseFD.pairs,
         baseHasFile: baseFD.hasFile,
-        submitters: submitEls.map(el => {
-          const sfd = readFormDataPairs(form, el);
-          return { pairs: sfd.pairs, hasFile: sfd.hasFile };
-        }),
       });
+
+      if (i >= maxForms) continue;
+      const submitters = allSubmitters.slice(0, 8).map(({ selector: sSel, method: sMethod, enctype: sEnctype, action: sAction }) => ({
+        selector: sSel,
+        method: sMethod,
+        enctype: sEnctype,
+        action: sAction,
+      }));
       const inputs = [];
-      for (const el of form.querySelectorAll("input, textarea, select")) {
+      for (const el of Array.from(form.elements)) {
         if (inputs.length >= maxInputs) break;
         const tag = el.tagName.toLowerCase();
+        if (tag !== "input" && tag !== "textarea" && tag !== "select") continue;
         const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
         if (type === "hidden" || type === "submit" || type === "button" || type === "password" || type === "file") {
           continue;
@@ -433,7 +463,7 @@ export async function extractPageSnapshot(page) {
         enctype,
         action,
         submitterCount: allSubmitEls.length,
-        submitSelector,
+        submitSelector: allSubmitters[0]?.selector || "",
         submitters,
         inputs,
       });
@@ -449,7 +479,7 @@ export async function extractPageSnapshot(page) {
       fields,
       forms,
       formCount: allFormEls.length,
-      formControlData,
+      formHashData,
       hasPasswordInput: gate.hasPasswordInput,
       hasCaptcha: gate.hasCaptcha,
       hasMfaInput: gate.hasMfaInput,
@@ -470,19 +500,29 @@ export async function extractPageSnapshot(page) {
   const safeTitle = redactComputerUseText(extracted.title, MAX_TITLE_LEN);
   const extractedFields = Array.isArray(extracted.fields) ? extracted.fields : [];
   const extractedForms = Array.isArray(extracted.forms) ? extracted.forms : [];
-  const rawControlData = Array.isArray(extracted.formControlData) ? extracted.formControlData : [];
-  const formsForHash = extractedForms.map((form, idx) => {
-    const cd = rawControlData[idx] || {};
-    const submitterDigests = Array.isArray(cd.submitters) ? cd.submitters : [];
-    return {
-      ...form,
-      controlsDigest: digestFormPairs(cd.basePairs, cd.baseHasFile),
-      submitters: (form.submitters || []).map((s, sIdx) => ({
-        ...s,
-        dataDigest: digestFormPairs(submitterDigests[sIdx]?.pairs, submitterDigests[sIdx]?.hasFile),
-      })),
-    };
-  });
+  const rawFormHashData = Array.isArray(extracted.formHashData) ? extracted.formHashData : [];
+  const formsForHash = rawFormHashData.map(form => ({
+    selector: form.selector,
+    method: form.method,
+    enctype: form.enctype,
+    action: form.action,
+    submitterCount: form.submitterCount,
+    submitSelector: form.submitSelector,
+    controlsDigest: digestFormPairs(form.basePairs, form.baseHasFile),
+    submitters: (Array.isArray(form.submitters) ? form.submitters : []).map(s => ({
+      selector: s.selector,
+      method: s.method,
+      enctype: s.enctype,
+      action: s.action,
+      dataDigest: digestFormPairs(s.pairs, s.hasFile),
+    })),
+    inputs: Array.isArray(form.inputs) ? form.inputs : [],
+  }));
+  const allFormSignatures = rawFormHashData.map(form => ({
+    selector: String(form.selector || ""),
+    method: String(form.method || "GET").toUpperCase(),
+    action: redactComputerUseURL(form.action || "", 256),
+  }));
   const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
   const textDigest = takeoverReason ? "" : createHash("sha256").update(String(extracted.text || "")).digest("hex");
   const domHash = computeDomHash({
@@ -491,7 +531,7 @@ export async function extractPageSnapshot(page) {
     title: safeTitle,
     fields: takeoverReason ? [] : extractedFields,
     forms: takeoverReason ? [] : formsForHash,
-    formCount: takeoverReason ? 0 : (Number.isFinite(extracted.formCount) ? extracted.formCount : extractedForms.length),
+    formCount: takeoverReason ? 0 : (Number.isFinite(extracted.formCount) ? extracted.formCount : rawFormHashData.length),
     textDigest,
   });
 
@@ -508,6 +548,7 @@ export async function extractPageSnapshot(page) {
     safeText: takeoverReason ? "" : redactComputerUseText(extracted.text, MAX_TEXT_LEN),
     safeFields: takeoverReason ? [] : sanitizeExtractedFields(extractedFields),
     safeForms: takeoverReason ? [] : sanitizeExtractedForms(extractedForms),
+    allFormSignatures: takeoverReason ? [] : allFormSignatures,
   };
 }
 
@@ -539,9 +580,9 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
       submitEl = submitCandidates[0];
     } else {
       submitEl = matched;
-      form = matched.closest("form");
+      form = resolveFormOwner(matched);
       if (!form) {
-        return { ok: false, error: "Target submit control is not inside a form element" };
+        return { ok: false, error: "Target submit control is not associated with a form element" };
       }
     }
 
@@ -564,10 +605,11 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
     }
     const enctype = resolveFormEnctype(form, submitEl);
 
-    if (form.querySelector('input[type="file"]')) {
+    const formControls = Array.from(form.elements);
+    if (formControls.some(el => el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file")) {
       return { ok: false, error: "File upload inputs are blocked in Slice 2" };
     }
-    if (form.querySelector('input[type="password"]')) {
+    if (formControls.some(el => el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password")) {
       return { ok: false, takeover: "login_form", error: "Form contains a password field" };
     }
 
@@ -695,7 +737,7 @@ export async function verifyPreClickSnapshot(page, expectedFields) {
     }
 
     const submitEl = document.querySelector('[data-continuum-submit-id="continuum-submit-target"]');
-    const form = submitEl?.closest("form");
+    const form = resolveFormOwner(submitEl);
     if (!submitEl || !form) return { ok: false, error: "Target form disappeared before submission" };
 
     for (const f of fields) {
