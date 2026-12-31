@@ -7,7 +7,7 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_launcher import configure_mcp, launcher_server, scan_host_folders
+from agent_launcher import configure_mcp, launcher_server, scan_host_folders, snapshot_host_folders, sync_watched_folders, watch_host_folders
 from agent_memory import register_mcp_server
 from agent_memory import opening_command, register_mcp_server, write_persistent_connection, write_session_context
 
@@ -162,6 +162,114 @@ class LauncherTest(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 scan_host_folders([str(notes), str(notes / "sub")])
+
+    def test_scan_host_folders_fast_stat_binary_oversized_and_keep_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            notes = root / "notes"
+            notes.mkdir()
+            good = notes / "guide.md"
+            good.write_text("# Guide\nHello world.")
+            binary_txt = notes / "binary.txt"
+            binary_txt.write_bytes(b"hello\x00world")
+            empty_md = notes / "empty.md"
+            empty_md.write_text("   \n\t  ")
+            bad_json = notes / "broken.json"
+            bad_json.write_text("{not valid json")
+            oversized_txt = notes / "huge.txt"
+            oversized_txt.write_text("x" * ((256 << 10) + 10))
+            outside = root / "outside.md"
+            outside.write_text("secret")
+            (notes / "sym.md").symlink_to(outside)
+
+            first = scan_host_folders([str(notes)])
+            self.assertEqual(first["keepPaths"], [str(good)])
+            self.assertEqual([f["path"] for f in first["files"]], [str(good)])
+            self.assertEqual(first["skipped"], 4)
+
+            st = good.stat()
+            digest_hex = hashlib.sha256(good.read_bytes()).hexdigest()
+            cursor = {str(good): f"v2-{digest_hex}:{st.st_mtime_ns}:{st.st_size}:1"}
+            orig_read_bytes = Path.read_bytes
+            reads = []
+
+            def tracking_read_bytes(self):
+                reads.append(self)
+                return orig_read_bytes(self)
+
+            with patch.object(Path, "read_bytes", tracking_read_bytes):
+                second = scan_host_folders([str(notes)], cursor=cursor)
+            self.assertNotIn(good, reads)
+            self.assertEqual(second["files"], [])
+            self.assertEqual(second["keepPaths"], [str(good)])
+
+            good.unlink()
+            after_delete = scan_host_folders([str(notes)], cursor=cursor)
+            self.assertEqual(after_delete["keepPaths"], [])
+            self.assertEqual(after_delete["files"], [])
+
+            with self.assertRaises(ValueError):
+                scan_host_folders(["/"])
+
+    def test_watch_host_folders_debounces_and_syncs_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            notes = root / "notes"
+            notes.mkdir()
+            doc = notes / "plan.md"
+            doc.write_text("# Plan\nv1")
+            (notes / ".hidden.md").write_text("ignore")
+            secret = root / "secret.md"
+            secret.write_text("secret")
+            (notes / "link.md").symlink_to(secret)
+
+            # Lightweight snapshot never reads file bytes.
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("snapshot must not read bytes")):
+                norm, snap = snapshot_host_folders([str(notes)])
+            self.assertEqual(norm, [str(notes)])
+            self.assertEqual(list(snap.keys()), [str(doc)])
+
+            now = [0.0]
+            events = []
+
+            def fake_sleep(dt):
+                now[0] += dt
+                # Burst edits across cycles 1 and 2; cycle 3 is quiet past debounce.
+                if now[0] == 1.0:
+                    doc.write_text("# Plan\nv2 updated")
+                elif now[0] == 2.0:
+                    (notes / "renamed.md").write_text("# Renamed")
+                    doc.unlink()
+
+            watch_host_folders(
+                [str(notes)],
+                on_change=lambda folders: events.append((now[0], folders)),
+                interval=1.0,
+                debounce=1.5,
+                max_cycles=5,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: now[0],
+            )
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0], (4.0, [str(notes)]))
+
+            # sync_watched_folders sends host-state cursor and prune + keepPaths.
+            calls = []
+
+            def fake_http(port, method, path, headers, body=None):
+                calls.append((port, method, path, headers.get("Origin"), json.loads(body) if body else None))
+                if method == "GET":
+                    return 200, {"hostSync": True, "cursor": {}}
+                return 200, {"connected": True, "indexed": 1, "skipped": 0}
+
+            summary = sync_watched_folders([str(notes)], 3022, "c" * 43, http_request=fake_http)
+            self.assertEqual(summary["uploaded"], 1)
+            self.assertEqual(summary["keepPaths"], 1)
+            self.assertEqual(calls[0][2], "/api/connections/files/host-state")
+            self.assertEqual(calls[1][2], "/api/connections/files/host-sync")
+            self.assertEqual(calls[1][3], "http://localhost:3022")
+            self.assertTrue(calls[1][4]["prune"])
+            self.assertEqual(calls[1][4]["keepPaths"], [str(notes / "renamed.md")])
 
     def test_cursor_mcp_registration_preserves_existing_servers_and_launches(self):
         with tempfile.TemporaryDirectory() as directory:

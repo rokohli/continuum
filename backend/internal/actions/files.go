@@ -838,15 +838,22 @@ func (s *Service) HostSyncFilesHTTP(w http.ResponseWriter, r *http.Request, owne
 		}
 	}
 	indexed, skipped := 0, 0
+	changed := false
 	for _, f := range input.Files {
 		ext, fileType, valid := ValidHostFilePath(f.Path, folders)
 		if !valid {
 			core.Fail(w, 400, "File path is outside the selected folders or unsupported")
 			return
 		}
-		_, oldCount := FileCheckpoint(cursor[f.Path])
+		priorCursor := cursor[f.Path]
+		priorHash, prevMtime, _, hasSize, oldCount := FileCheckpointStats(priorCursor)
 		if f.Deleted {
+			_, existed := cursor[f.Path]
+			sections -= max(0, oldCount)
 			delete(cursor, f.Path)
+			if existed || oldCount > 0 {
+				changed = true
+			}
 			for part := 0; part < oldCount; part++ {
 				if err = memory.Ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, memory.Source{ID: FileSectionID(f.Path, part), Deleted: true}, s.IngestFileFacts); err != nil {
 					core.Internal(w, err)
@@ -865,9 +872,12 @@ func (s *Service) HostSyncFilesHTTP(w http.ResponseWriter, r *http.Request, owne
 			at = time.Unix(0, f.ModifiedNanos).UTC()
 		}
 		hash := core.Digest(raw)
-		prior, _ := FileCheckpoint(cursor[f.Path])
-		checkpoint := "v2-" + hash + ":" + strconv.FormatInt(at.UnixNano(), 10)
-		if checkpoint == prior {
+		// Preserve the "v2-<hash>:<mtime>:<size>" format for parity with container sync and workflow_execution.go LIKE 'v2-<hash>:%'.
+		checkpoint := "v2-" + hash + ":" + strconv.FormatInt(at.UnixNano(), 10) + ":" + strconv.FormatInt(int64(len(raw)), 10)
+		if "v2-"+hash == priorHash && prevMtime == at.UnixNano() {
+			if !hasSize {
+				cursor[f.Path] = checkpoint + ":" + strconv.Itoa(oldCount)
+			}
 			continue
 		}
 		sections -= max(0, oldCount)
@@ -881,6 +891,7 @@ func (s *Service) HostSyncFilesHTTP(w http.ResponseWriter, r *http.Request, owne
 		} else {
 			indexed++
 		}
+		changed = true
 		cursor[f.Path] = cursorVal
 		for _, item := range items {
 			if err = memory.Ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, item, s.IngestFileFacts); err != nil {
@@ -890,31 +901,32 @@ func (s *Service) HostSyncFilesHTTP(w http.ResponseWriter, r *http.Request, owne
 		}
 	}
 
-	if input.KeepExisting || input.Prune {
-		keepSet := map[string]bool{}
-		if input.Prune && !input.KeepExisting {
-			if len(input.KeepPaths) > 0 {
-				for _, p := range input.KeepPaths {
-					keepSet[p] = true
-				}
-			} else {
-				for _, f := range input.Files {
-					if !f.Deleted {
-						keepSet[f.Path] = true
-					}
+	keepSet := map[string]bool{}
+	if input.Prune && !input.KeepExisting {
+		if input.KeepPaths != nil {
+			for _, p := range input.KeepPaths {
+				keepSet[p] = true
+			}
+		} else {
+			for _, f := range input.Files {
+				if !f.Deleted {
+					keepSet[f.Path] = true
 				}
 			}
 		}
-		for p, entry := range cursor {
-			_, _, inFolders := ValidHostFilePath(p, folders)
-			if !inFolders || (input.Prune && !input.KeepExisting && !keepSet[p]) {
-				_, oldCount := FileCheckpoint(entry)
-				delete(cursor, p)
-				for part := 0; part < oldCount; part++ {
-					if err = memory.Ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, memory.Source{ID: FileSectionID(p, part), Deleted: true}, s.IngestFileFacts); err != nil {
-						core.Internal(w, err)
-						return
-					}
+	}
+	for p, entry := range cursor {
+		_, _, inFolders := ValidHostFilePath(p, folders)
+		if !inFolders || (input.Prune && !input.KeepExisting && !keepSet[p]) {
+			_, oldCount := FileCheckpoint(entry)
+			delete(cursor, p)
+			if oldCount > 0 {
+				changed = true
+			}
+			for part := 0; part < oldCount; part++ {
+				if err = memory.Ingest(ctx, tx, owner, connID, "files", settingsCfg.Timezone, memory.Source{ID: FileSectionID(p, part), Deleted: true}, s.IngestFileFacts); err != nil {
+					core.Internal(w, err)
+					return
 				}
 			}
 		}
@@ -928,7 +940,7 @@ func (s *Service) HostSyncFilesHTTP(w http.ResponseWriter, r *http.Request, owne
 		core.Internal(w, err)
 		return
 	}
-	if settingsCfg.EmbeddingModel != "" {
+	if settingsCfg.EmbeddingModel != "" && changed {
 		if err = s.deps.EnqueueEmbedJob(ctx, tx, owner, connID); err != nil {
 			core.Internal(w, err)
 			return

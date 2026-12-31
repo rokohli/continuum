@@ -229,3 +229,123 @@ func TestIndexedFileNotesResolveOnlyAuthorizedLinks(t *testing.T) {
 		t.Fatalf("retained a stale backlink after edit: %+v", note)
 	}
 }
+
+func TestFileNoteEdgeCasesAndEscaping(t *testing.T) {
+	body := "---\nproject: Atlas\n---\n" +
+		"| [[Decisions/Launch\\|launch plan]] | [[Overview#Today|today's overview]] |\n" +
+		"\\\\[[RealEscaped]] \\[[Literal]] `` `[[DoubleTick]]` `` [[AfterCode]]\n" +
+		"[[.hidden/Secret]] ![[.hidden/Secret.png]] ![[../outside.png]] ![[media/ok.png]]\n" +
+		"````md\n```\n[[InsideFourTickFence]]\n```\n<!-- comment inside fence\n````\n" +
+		"See [[AfterFence]].\n<!-- end comment -->\n"
+	note := readFileNote(body)
+	if note == nil {
+		t.Fatal("expected parsed file note")
+	}
+	wantLinks := []string{
+		"Decisions/Launch.md",
+		"Overview.md",
+		"RealEscaped.md",
+		"AfterCode.md",
+		"AfterFence.md",
+	}
+	if !slices.Equal(note.Links, wantLinks) {
+		t.Fatalf("unexpected links: got %v want %v", note.Links, wantLinks)
+	}
+	if !slices.Equal(note.Attachments, []string{"media/ok.png"}) {
+		t.Fatalf("unexpected attachments (hidden/traversal must be rejected): %v", note.Attachments)
+	}
+}
+
+func TestIndexedFileNotesVaultIsolationCaseAndMarkdownExt(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	ctx, root := t.Context(), t.TempDir()
+	t.Setenv("CONTINUUM_FILES_OWNER", owner.owner)
+	t.Setenv("CONTINUUM_FILES_PATH", root)
+	for name, body := range map[string]string{
+		"vaultA/Plan.md":           "# Plan\n[[guide]] [[Shared]] [[VaultBOnly]] [[vaultB/VaultBOnly]] [[DUP]] ![[diagram.png]]",
+		"vaultA/Guide.markdown":    "# Guide in .markdown",
+		"vaultA/a/Shared.md":       "# Shared A",
+		"vaultA/b/Shared.md":       "# Shared B",
+		"vaultA/a/Neighbor.md":     "# Neighbor\nLinks same-folder [[Shared]].",
+		"vaultA/CaseBack.md":       "# CaseBack\nPoints to [[plan#Section|the plan]].",
+		"vaultA/MixedA/Dup.md":     "# Dup Upper",
+		"vaultA/MixedB/dup.md":     "# Dup Lower",
+		"vaultB/VaultBOnly.md":     "# Other Vault\nCross-vault [[Plan]] [[vaultA/Plan]].",
+	} {
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner.call("POST", "connections/files/connect", map[string]any{"selected": []string{"vaultA", "vaultB"}}, 200, nil)
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sourceID := func(rel string) string {
+		t.Helper()
+		var id string
+		if err := a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND metadata->>'FilePath'=$2 AND metadata->>'FileSection'='1'`, owner.owner, rel).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	type details struct {
+		Links       []indexedNote
+		Backlinks   []indexedNote
+		Attachments []string
+	}
+	var plan details
+	owner.call("GET", "sources/"+sourceID("vaultA/Plan.md")+"/note", nil, 200, &plan)
+	if len(plan.Links) != 1 || plan.Links[0].Path != "vaultA/Guide.markdown" {
+		t.Fatalf("expected only vaultA/Guide.markdown resolved (no ambiguous/cross-vault links), got %+v", plan.Links)
+	}
+	if len(plan.Backlinks) != 1 || plan.Backlinks[0].Path != "vaultA/CaseBack.md" {
+		t.Fatalf("expected only same-vault case-insensitive backlink CaseBack.md, got %+v", plan.Backlinks)
+	}
+	if !slices.Equal(plan.Attachments, []string{"diagram.png"}) {
+		t.Fatalf("unexpected attachments: %+v", plan.Attachments)
+	}
+	var sharedA details
+	owner.call("GET", "sources/"+sourceID("vaultA/a/Shared.md")+"/note", nil, 200, &sharedA)
+	if len(sharedA.Backlinks) != 1 || sharedA.Backlinks[0].Path != "vaultA/a/Neighbor.md" {
+		t.Fatalf("expected only same-folder Neighbor.md backlink (ambiguous Plan.md excluded), got %+v", sharedA.Backlinks)
+	}
+}
+
+func TestIndexedFileNotesRootlessDotVaultBacklinks(t *testing.T) {
+	a := fixtureApp(t)
+	owner := register(t, a)
+	ctx, root := t.Context(), t.TempDir()
+	t.Setenv("CONTINUUM_FILES_OWNER", owner.owner)
+	t.Setenv("CONTINUUM_FILES_PATH", root)
+	for name, body := range map[string]string{
+		"Plan.md":     "# Root Plan\n",
+		"sub/Ref.md":  "# Ref\nSee [[Plan]] and [[lan]].\n",
+		"sub/Lane.md": "# Lane\n",
+	} {
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner.call("POST", "connections/files/connect", map[string]any{"selected": []string{"."}}, 200, nil)
+	if err := a.workOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := a.db.QueryRow(ctx, `SELECT id FROM sources WHERE owner=$1 AND metadata->>'FilePath'='Plan.md' AND metadata->>'FileSection'='1'`, owner.owner).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	var note struct{ Backlinks []indexedNote }
+	owner.call("GET", "sources/"+id+"/note", nil, 200, &note)
+	if len(note.Backlinks) != 1 || note.Backlinks[0].Path != "sub/Ref.md" {
+		t.Fatalf("expected sub/Ref.md backlink for rootless dot vault, got %+v", note.Backlinks)
+	}
+}

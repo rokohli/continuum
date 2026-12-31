@@ -14,7 +14,6 @@ import (
 
 var wikilink = regexp.MustCompile(`(!)?\[\[([^\]\r\n]{1,240})\]\]`)
 var noteComment = regexp.MustCompile(`(?s)<!--.*?-->|%%.*?%%`)
-var noteCodeSpan = regexp.MustCompile("`+[^`]*`+")
 
 type projectFactAt struct {
 	start, end int
@@ -136,15 +135,34 @@ func readFileNote(body string) *fileNote {
 	note := &fileNote{}
 	note.Properties, body = noteFrontmatter(body)
 	seen := map[string]bool{}
+	hasHiddenSegment := func(target string) bool {
+		for _, part := range strings.Split(target, "/") {
+			if strings.HasPrefix(part, ".") {
+				return true
+			}
+		}
+		return false
+	}
+	isEscaped := func(line string, idx int) bool {
+		backslashes := 0
+		for i := idx - 1; i >= 0 && line[i] == '\\'; i-- {
+			backslashes++
+		}
+		return backslashes%2 == 1
+	}
 	add := func(line string) {
 		for _, link := range wikilink.FindAllStringSubmatchIndex(line, -1) {
-			if link[0] > 0 && line[link[0]-1] == '\\' {
+			if isEscaped(line, link[0]) {
 				continue
 			}
-			target, _, _ := strings.Cut(line[link[4]:link[5]], "|")
+			target, _, hasAlias := strings.Cut(line[link[4]:link[5]], "|")
+			if hasAlias {
+				// Markdown tables escape alias separators as [[Note\|Alias]].
+				target = strings.TrimSuffix(target, `\`)
+			}
 			target, _, _ = strings.Cut(target, "#")
 			target = strings.TrimSpace(target)
-			if target == "." || !fs.ValidPath(target) || strings.ContainsAny(target, "\\:\x00") {
+			if target == "." || !fs.ValidPath(target) || strings.ContainsAny(target, "\\:\x00") || hasHiddenSegment(target) {
 				continue
 			}
 			ext := strings.ToLower(path.Ext(target))
@@ -164,8 +182,8 @@ func readFileNote(body string) *fileNote {
 			}
 		}
 	}
-	for _, line := range importEvidenceLines(noteComment.ReplaceAllString(body, " ")) {
-		add(noteCodeSpan.ReplaceAllString(line, " "))
+	for _, line := range noteEvidenceLines(body) {
+		add(stripNoteCodeSpans(line))
 	}
 	for _, key := range slices.Sorted(maps.Keys(note.Properties)) {
 		for _, value := range note.Properties[key] {
@@ -176,6 +194,82 @@ func readFileNote(body string) *fileNote {
 		return nil
 	}
 	return note
+}
+
+// noteEvidenceLines strips fenced code blocks (respecting fence length) before masking HTML/Obsidian comments,
+// so comment markers inside code examples cannot swallow links outside the fence.
+func noteEvidenceLines(body string) []string {
+	var kept strings.Builder
+	fence := ""
+	for _, raw := range strings.SplitAfter(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if fence != "" {
+			if strings.Trim(line, string(fence[0])) == "" && len(line) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:len(line)-len(strings.TrimLeft(line, string(line[0])))]
+			continue
+		}
+		if strings.HasPrefix(line, ">") {
+			continue
+		}
+		kept.WriteString(raw)
+	}
+	var lines []string
+	for _, line := range strings.Split(noteComment.ReplaceAllString(kept.String(), " "), "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-* "))
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// stripNoteCodeSpans removes CommonMark inline code spans matched by identical-length backtick delimiters.
+func stripNoteCodeSpans(line string) string {
+	if !strings.ContainsRune(line, '`') {
+		return line
+	}
+	var out strings.Builder
+	out.Grow(len(line))
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			out.WriteByte(line[i])
+			i++
+			continue
+		}
+		run := 0
+		for i+run < len(line) && line[i+run] == '`' {
+			run++
+		}
+		closeIdx := -1
+		for j := i + run; j < len(line); {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			closeRun := 0
+			for j+closeRun < len(line) && line[j+closeRun] == '`' {
+				closeRun++
+			}
+			if closeRun == run {
+				closeIdx = j + closeRun
+				break
+			}
+			j += closeRun
+		}
+		if closeIdx < 0 {
+			out.WriteString(line[i : i+run])
+			i += run
+			continue
+		}
+		out.WriteByte(' ')
+		i = closeIdx
+	}
+	return out.String()
 }
 
 func noteFrontmatter(body string) (map[string][]string, string) {
