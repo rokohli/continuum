@@ -643,4 +643,43 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 	if runState != "uncertain" {
 		t.Fatalf("expected submit-button target still present in form submitters to remain uncertain, got %q", runState)
 	}
+
+	// Case 5e: Uncertain receipt statusText (validation alert) echoed on form-absent page MUST NOT verify parent.
+	rAlert, jAlert := insertExecSubmit()
+	alertRaw, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{
+			"submitted": true, "readBackVerified": false,
+			"statusText": "Please enter a valid email",
+			"error":      "Submission returned a page alert without confirmation",
+		},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jAlert, rAlert, alertRaw); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jAlert.id)
+	var alertHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rAlert.ID).Scan(&alertHash)
+	user.call("POST", "runs/"+rAlert.ID+"/reconcile", map[string]string{"hash": alertHash}, 200, &recResp)
+	dirAlert := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirAlert, 0o700)
+	alertInspect, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"domHash": postHash, "profileId": "continuum-local",
+			"statusText": "Please enter a valid email",
+			"text":       "Please enter a valid email — Ada — Verified note (not saved)",
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirAlert, "result.json"), alertInspect, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rAlert.ID).Scan(&runState); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "uncertain" {
+		t.Fatalf("expected prior validation alert statusText to keep parent uncertain, got %q", runState)
+	}
 }

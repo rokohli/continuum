@@ -603,14 +603,20 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 			}
 			inspectText, _ := inspectOutcome["text"].(string)
 			textLower := strings.ToLower(inspectText)
-			hasConfirm := false
-			for _, hintKey := range []string{"confirmation", "statusText"} {
-				if hint, _ := parentOutcome[hintKey].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
-					hasConfirm = true
-					break
+			priorAlert := ""
+			if v, ok := parentOutcome["statusText"].(string); ok {
+				if verifiedPrior, _ := parentOutcome["readBackVerified"].(bool); !verifiedPrior {
+					priorAlert = strings.ToLower(strings.TrimSpace(v))
 				}
 			}
-			if !hasConfirm {
+			inspectStatus, _ := inspectOutcome["statusText"].(string)
+			inspectStatusLower := strings.ToLower(strings.TrimSpace(inspectStatus))
+			matchesPriorAlert := len(priorAlert) >= 4 && (strings.Contains(textLower, priorAlert) || (inspectStatusLower != "" && strings.Contains(inspectStatusLower, priorAlert)))
+			hasConfirm := false
+			if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
+				hasConfirm = true
+			}
+			if !hasConfirm && !matchesPriorAlert {
 				for _, marker := range []string{"confirmation", "confirmed", "saved", "received", "submitted"} {
 					if strings.Contains(textLower, marker) {
 						hasConfirm = true
