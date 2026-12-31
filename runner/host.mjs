@@ -102,13 +102,14 @@ function reportedUsage(data, provider) {
   const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const inputTokens = tokens(usage?.input_tokens ?? usage?.inputTokens);
   const cachedInputTokens = tokens(usage?.cached_input_tokens ?? usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? usage?.cachedInputTokens);
+  const cacheCreationTokens = tokens(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? usage?.cacheCreationTokens);
   const outputTokens = tokens(usage?.output_tokens ?? usage?.outputTokens);
   // Claude reports cache reads and writes separately from its input token count.
-  const additive = provider === "claude" ? [inputTokens,cachedInputTokens,tokens(usage?.cache_creation_input_tokens),outputTokens] :
+  const additive = provider === "claude" ? [inputTokens,cachedInputTokens,cacheCreationTokens,outputTokens] :
     provider === "codex" ? [inputTokens,outputTokens] : [tokens(usage?.total_tokens)];
   const totalTokens = additive.includes(null) ? null : tokens(additive.reduce((sum,value)=>sum+value,0));
   return {
-    inputTokens,cachedInputTokens,outputTokens,totalTokens,
+    inputTokens,cachedInputTokens,cacheCreationTokens,outputTokens,totalTokens,
     costUSD:Number.isFinite(data?.usd ?? data?.reportedUsd) && (data.usd ?? data.reportedUsd) >= 0 ? data.usd ?? data.reportedUsd : null,
     contextTokens:tokens(data?.contextTokens),
     quotaRemaining:null,

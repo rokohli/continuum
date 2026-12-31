@@ -53,6 +53,23 @@ func TestComputeTokenUsageNoDoubleCounting(t *testing.T) {
 		core.TokenModeForProvider("grok") != core.TokenModeInclusive {
 		t.Fatal("unexpected provider token mode mapping")
 	}
+	// Claude receipt with explicit cacheCreationTokens and legacy receipt recovering it from totalTokens.
+	u1, _, _, ok1 := core.ExtractOutcomeUsage("claude", map[string]any{
+		"usage": map[string]any{
+			"inputTokens": 45, "cachedInputTokens": 8, "cacheCreationTokens": 6, "outputTokens": 12, "totalTokens": 71,
+		},
+	})
+	if !ok1 || u1.CacheCreationTokens != 6 || u1.BillableTokens != 63 || u1.TotalTokens != 71 {
+		t.Fatalf("unexpected claude explicit cache creation usage: %+v (ok=%v)", u1, ok1)
+	}
+	u2, _, _, ok2 := core.ExtractOutcomeUsage("claude", map[string]any{
+		"usage": map[string]any{
+			"inputTokens": 45, "cachedInputTokens": 8, "outputTokens": 12, "totalTokens": 71,
+		},
+	})
+	if !ok2 || u2.CacheCreationTokens != 6 || u2.BillableTokens != 63 || u2.TotalTokens != 71 {
+		t.Fatalf("unexpected claude recovered cache creation usage: %+v (ok=%v)", u2, ok2)
+	}
 }
 
 func TestQuotaUnknownVsKnown(t *testing.T) {
@@ -166,16 +183,11 @@ func TestBudgetConcurrentContendersExactlyOneWins(t *testing.T) {
 					t.Errorf("reserve: %v", err)
 					return
 				}
-				// Reconcile tokens immediately inside tx so the winning reservation consumes the last 10 tokens.
-				usage := core.ComputeTokenUsage(core.TokenModeInclusive, 6, 4, 0, 0)
-				if _, err := core.ReconcileAIUsage(t.Context(), tx, u.owner, id, usage, 5, true, false); err != nil {
-					t.Errorf("reconcile: %v", err)
-					return
-				}
 				if err := tx.Commit(t.Context()); err != nil {
 					t.Errorf("commit: %v", err)
 					return
 				}
+				_ = id
 				won.Add(1)
 			}()
 		}
@@ -382,6 +394,17 @@ func TestSettingsBudgetValidationAndDiagnostics(t *testing.T) {
 	u.call("PATCH", "settings", map[string]any{"maxConcurrentCoding": -1}, 400, nil)
 	u.call("PATCH", "settings", map[string]any{"maxConcurrentCoding": 101}, 400, nil)
 	u.call("PATCH", "settings", map[string]any{"dailyTokens": 5000, "maxConcurrentCoding": 2}, 200, nil)
+	// Verify zeroing optional budget limits persists and restores unlimited operation.
+	var zeroed settings
+	u.call("PATCH", "settings", map[string]any{"dailyTokens": 0, "maxConcurrentCoding": 0}, 200, &zeroed)
+	if zeroed.DailyTokens != 0 || zeroed.MaxConcurrentCoding != 0 {
+		t.Fatalf("expected zeroed budget limits, got %+v", zeroed)
+	}
+	u.call("GET", "settings", nil, 200, &zeroed)
+	if zeroed.DailyTokens != 0 || zeroed.MaxConcurrentCoding != 0 {
+		t.Fatalf("expected persisted zero budget limits after GET, got %+v", zeroed)
+	}
+	u.call("PATCH", "settings", map[string]any{"dailyTokens": 5000, "maxConcurrentCoding": 2}, 200, nil)
 
 	spool := t.TempDir()
 	regPath := filepath.Join(spool, "registry", "status.json")
@@ -402,10 +425,11 @@ func TestSettingsBudgetValidationAndDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Insert one inference row and one coding row in rolling 24h window.
+	// Insert one inference row, one coding row, and one fully-cached reconciled row (billable=0, total>0).
 	if _, err := a.db.Exec(ctx, `INSERT INTO ai_usage(owner,kind,model,tokens,input_tokens,output_tokens,cached_input_tokens,cache_creation_tokens,billable_tokens,reserved_cents,reconciled_at)
  VALUES($1,'inference','gpt-5',120,100,20,40,0,80,3,now()),
-       ($1,'coding','claude-fixture',71,45,12,8,6,63,5,now())`, u.owner); err != nil {
+       ($1,'coding','claude-fixture',71,45,12,8,6,63,5,now()),
+       ($1,'inference','gpt-5',50,50,0,50,0,0,1,now())`, u.owner); err != nil {
 		t.Fatal(err)
 	}
 	var diag struct {
@@ -413,10 +437,10 @@ func TestSettingsBudgetValidationAndDiagnostics(t *testing.T) {
 	}
 	u.call("GET", "diagnostics", nil, 200, &diag)
 	b := diag.Budget
-	if b.WindowHours != 24 || b.CloudCentsUsed != 8 || b.CloudCentsLimit != 100 ||
+	if b.WindowHours != 24 || b.CloudCentsUsed != 9 || b.CloudCentsLimit != 100 ||
 		b.DailyTokensLimit != 5000 || b.MaxConcurrentCoding != 2 ||
-		b.BillableTokens != 143 || b.CachedInputTokens != 48 || b.CacheCreationTokens != 6 ||
-		b.InputTokens != 145 || b.OutputTokens != 32 ||
+		b.BillableTokens != 143 || b.CachedInputTokens != 98 || b.CacheCreationTokens != 6 ||
+		b.InputTokens != 195 || b.OutputTokens != 32 ||
 		b.QuotaStatus != core.QuotaStatusUnknown || b.QuotaRemaining != nil {
 		t.Fatalf("unexpected diagnostics budget window: %+v", b)
 	}

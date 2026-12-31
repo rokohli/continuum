@@ -198,7 +198,7 @@ func ReserveAIUsage(ctx context.Context, tx pgx.Tx, owner, kind, model string, r
 	err := tx.QueryRow(ctx, `SELECT
  coalesce((SELECT sum(reserved_cents) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
  coalesce((SELECT sum(reserved_cents) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint,
- coalesce((SELECT sum(CASE WHEN billable_tokens>0 THEN billable_tokens ELSE tokens END) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
+ coalesce((SELECT sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
  coalesce((SELECT sum(reserved_tokens) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint`,
 		owner).Scan(&centsUsed, &activeCents, &tokensUsed, &activeTokens)
 	if err != nil {
@@ -214,9 +214,10 @@ func ReserveAIUsage(ctx context.Context, tx pgx.Tx, owner, kind, model string, r
 		}
 	}
 	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,kind,model,reserved_cents,run_id)
- VALUES($1,$2,$3,$4::numeric,nullif($5,'')::uuid) RETURNING id`,
-		owner, kind, model, max(0, reserveCents), runID).Scan(&id)
+	reservedTok := max(0, reserveTokens)
+	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,kind,model,tokens,billable_tokens,reserved_cents,run_id)
+ VALUES($1,$2,$3,$4,$4,$5::numeric,nullif($6,'')::uuid) RETURNING id`,
+		owner, kind, model, reservedTok, max(0, reserveCents), runID).Scan(&id)
 	return id, err
 }
 
@@ -282,7 +283,7 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
 	if dailyTokens > 0 {
 		var tokensUsed, activeTokens int64
 		if err := tx.QueryRow(ctx, `SELECT
- coalesce((SELECT sum(CASE WHEN billable_tokens>0 THEN billable_tokens ELSE tokens END) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
+ coalesce((SELECT sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
  coalesce((SELECT sum(reserved_tokens) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint`, owner).Scan(&tokensUsed, &activeTokens); err != nil {
 			return "", err
 		}
@@ -321,7 +322,11 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 		hasUsage = true
 	}
 	if hasIn || hasOut || hasCached || hasCreate {
-		usage = ComputeTokenUsage(TokenModeForProvider(provider), inTok, outTok, cachedTok, cacheCreateTok)
+		mode := TokenModeForProvider(provider)
+		if mode == TokenModeExclusive && !hasCreate && hasTotal && totalTok > inTok+cachedTok+outTok {
+			cacheCreateTok = totalTok - (inTok + cachedTok + outTok)
+		}
+		usage = ComputeTokenUsage(mode, inTok, outTok, cachedTok, cacheCreateTok)
 		hasUsage = true
 		return usage, cents, latencyMS, hasUsage
 	}
@@ -456,7 +461,7 @@ func LoadBudgetWindow(ctx context.Context, q sqlQuerier, owner string, cfg Setti
  coalesce(sum(output_tokens),0)::bigint,
  coalesce(sum(cached_input_tokens),0)::bigint,
  coalesce(sum(cache_creation_tokens),0)::bigint,
- coalesce(sum(CASE WHEN billable_tokens>0 THEN billable_tokens ELSE tokens END),0)::bigint,
+ coalesce(sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END),0)::bigint,
  coalesce(sum(tokens),0)::bigint
  FROM ai_usage
  WHERE owner=$1 AND created_at>=now()-interval '24 hours'

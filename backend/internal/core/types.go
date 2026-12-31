@@ -25,8 +25,8 @@ type Settings struct {
 	RetentionDays       int           `json:"retentionDays"`
 	SyncMinutes         int           `json:"syncMinutes"`
 	DailyCents          int           `json:"dailyCents"`
-	DailyTokens         int           `json:"dailyTokens,omitempty"`
-	MaxConcurrentCoding int           `json:"maxConcurrentCoding,omitempty"`
+	DailyTokens         int           `json:"dailyTokens"`
+	MaxConcurrentCoding int           `json:"maxConcurrentCoding"`
 	CodingProvider      string        `json:"codingProvider"`
 	CodingMinutes       int           `json:"codingMinutes"`
 	ApprovalPolicy      string        `json:"approvalPolicy"`

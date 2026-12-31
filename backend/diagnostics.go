@@ -288,7 +288,7 @@ func (a *app) collectDiagnostics(ctx context.Context, owner string) (diagnostics
  coalesce(sum(output_tokens),0)::bigint,
  coalesce(sum(cached_input_tokens),0)::bigint,
  coalesce(sum(cache_creation_tokens),0)::bigint,
- coalesce(sum(CASE WHEN billable_tokens>0 THEN billable_tokens ELSE tokens END),0)::bigint,
+ coalesce(sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END),0)::bigint,
  coalesce(sum(reserved_cents),0)::bigint,
  count(*) FILTER(WHERE failed),coalesce(round(avg(latency_ms)),0)::bigint
  FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'`, owner).
