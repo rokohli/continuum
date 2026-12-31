@@ -21,6 +21,7 @@ import (
 	"continuum/internal/tools"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -131,9 +132,8 @@ func RedactComputerUseTextBounded(raw string, maxLen int) string {
 	return core.RedactDiagnosticsTextBounded(s, maxLen)
 }
 
-// BrowserInspectRuntimeReady verifies that a fresh runner registry advertises an isolated loopback browser runtime matching profileID and fingerprint.
-func BrowserInspectRuntimeReady(profileID, fingerprint string) (bool, string) {
-	reg := LoadCodingRegistry()
+// RuntimeReadyForHost verifies that a fresh runner registry advertises an isolated loopback browser runtime matching profileID and fingerprint.
+func RuntimeReadyForHost(reg core.CodingRegistry, profileID, fingerprint string) (bool, string) {
 	if reg.UpdatedAt.IsZero() {
 		return false, "Start the isolated runner to enable browser inspection"
 	}
@@ -143,14 +143,21 @@ func BrowserInspectRuntimeReady(profileID, fingerprint string) (bool, string) {
 		}
 		return false, "Browser inspection runtime is not ready on the runner"
 	}
+	wantProfile := strings.TrimSpace(profileID)
+	wantFP := strings.TrimSpace(fingerprint)
 	for _, host := range reg.Browser.Hosts {
 		if host.LoopbackOnly &&
-			strings.EqualFold(host.ProfileID, strings.TrimSpace(profileID)) &&
-			strings.EqualFold(host.Fingerprint, strings.TrimSpace(fingerprint)) {
+			strings.EqualFold(host.ProfileID, wantProfile) &&
+			strings.EqualFold(host.Fingerprint, wantFP) {
 			return true, ""
 		}
 	}
 	return false, "No verified isolated browser runtime matches the paired host and profile"
+}
+
+// BrowserInspectRuntimeReady verifies that a fresh runner registry advertises an isolated loopback browser runtime matching profileID and fingerprint.
+func BrowserInspectRuntimeReady(profileID, fingerprint string) (bool, string) {
+	return RuntimeReadyForHost(LoadCodingRegistry(), profileID, fingerprint)
 }
 
 func hasSensitiveQueryString(rawQuery string) bool {
@@ -471,11 +478,21 @@ func RedactBrowserSubmitReceipt(raw map[string]any) map[string]any {
 			}
 		}
 	}
-	if v, ok := raw["observationRunId"].(string); ok {
-		id := strings.ToLower(strings.TrimSpace(v))
-		if core.UUIDRE.MatchString(id) {
-			out["observationRunId"] = id
+	for _, idKey := range []string{"observationRunId", "reconciliationRunId", "reconciledByRunId"} {
+		if v, ok := raw[idKey].(string); ok {
+			id := strings.ToLower(strings.TrimSpace(v))
+			if core.UUIDRE.MatchString(id) {
+				out[idKey] = id
+			}
 		}
+	}
+	for _, strKey := range []string{"failureCode", "lastReconciliationState"} {
+		if v, ok := raw[strKey].(string); ok && strings.TrimSpace(v) != "" {
+			out[strKey] = core.Truncate(RedactComputerUseText(v), 80)
+		}
+	}
+	if v, ok := raw["nextStep"].(string); ok && strings.TrimSpace(v) != "" {
+		out["nextStep"] = RedactComputerUseTextBounded(v, 300)
 	}
 	if v, ok := raw["targetSelector"].(string); ok && strings.TrimSpace(v) != "" {
 		out["targetSelector"] = core.Truncate(RedactComputerUseText(v), 240)
@@ -758,8 +775,10 @@ func (s *Service) LoadComputerUsePolicyTx(ctx context.Context, q interface {
  AND lower(profile_id)=lower($2) AND lower(fingerprint)=lower($3) LIMIT 1`,
 				owner, host.ProfileID, host.Fingerprint).Scan(&profileID, &fingerprint)
 			if err == nil && profileID != "" {
-				p.RuntimeAvailable = true
-				return
+				if ready, _ := RuntimeReadyForHost(reg, profileID, fingerprint); ready {
+					p.RuntimeAvailable = true
+					return
+				}
 			}
 		}
 	}
@@ -946,11 +965,15 @@ func (s *Service) ComputerUsePolicyHandler(w http.ResponseWriter, r *http.Reques
 // CancelComputerUseRunsTx cancels in-flight computer-use runs and their active jobs when emergency stop or host revocation occurs.
 // Executing spool-backed write runs (e.g. browser.submit) keep their active job lease and empty outcome so the worker can collect the runner receipt or mark them uncertain.
 func CancelComputerUseRunsTx(ctx context.Context, tx pgx.Tx, owner, hostID, reason string) error {
+	cleanReason := RedactComputerUseText(reason)
+	if cleanReason == "" {
+		cleanReason = "computer_use_cancelled"
+	}
 	_, err := tx.Exec(ctx, `WITH target_runs AS (
  SELECT id, (tool = ANY($4) AND state='executing') AS await_receipt
  FROM runs
  WHERE owner=$1 AND (tool LIKE 'browser.%' OR tool LIKE 'desktop.%' OR tool LIKE 'computer.%')
-   AND state IN('approval','queued','executing','owner_takeover_required')
+   AND state IN('approval','queued','executing','waiting','owner_takeover_required')
    AND ($2='' OR payload->>'hostId'=$2)
  FOR UPDATE
 ),
@@ -968,7 +991,7 @@ stopped_jobs AS (
 INSERT INTO run_events(owner,run,stage,data)
 SELECT $1,id,CASE WHEN await_receipt THEN 'cancelling' ELSE 'cancelled' END,jsonb_build_object('reason',$3::text)
 FROM cancelled_runs`,
-		owner, hostID, reason, core.AwaitsReceiptOnCancelTools())
+		owner, hostID, cleanReason, core.AwaitsReceiptOnCancelTools())
 	return err
 }
 
@@ -1173,7 +1196,14 @@ func (s *Service) ComputerUseRevokeHost(w http.ResponseWriter, r *http.Request, 
 
 // EvaluateComputerUseGate runs the fail-closed computer-use gate checks for req.
 func (s *Service) EvaluateComputerUseGate(ctx context.Context, owner string, req core.ComputerUseActionRequest) (int, core.ComputerUseGateResult, error) {
-	policy, err := s.LoadComputerUsePolicyTx(ctx, s.deps.DB, owner)
+	return s.EvaluateComputerUseGateTx(ctx, s.deps.DB, owner, req)
+}
+
+// EvaluateComputerUseGateTx runs the fail-closed computer-use gate checks using the supplied queryer/transaction.
+func (s *Service) EvaluateComputerUseGateTx(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, owner string, req core.ComputerUseActionRequest) (int, core.ComputerUseGateResult, error) {
+	policy, err := s.LoadComputerUsePolicyTx(ctx, q, owner)
 	if err != nil {
 		return 500, core.ComputerUseGateResult{}, err
 	}
@@ -1202,12 +1232,16 @@ func (s *Service) EvaluateComputerUseGate(ctx context.Context, owner string, req
 		CredentialMode:  policy.CredentialMode,
 	}
 	deny := func(statusCode int, statusName, reason string, audit bool) (int, core.ComputerUseGateResult, error) {
+		cleanReason := RedactComputerUseText(reason)
 		res := baseResult
 		res.Allowed = false
 		res.Status = statusName
-		res.Reason = reason
+		res.Reason = cleanReason
 		if audit {
-			core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked computer-use "+mode+" "+kindLabel+": "+RedactComputerUseText(reason))
+			// Only write directly to the pool when not running inside a transaction that may hold LockOwner.
+			if pool, ok := q.(*pgxpool.Pool); ok {
+				core.AuditSecurityFailure(ctx, pool, owner, "Blocked computer-use "+mode+" "+kindLabel+": "+cleanReason)
+			}
 		}
 		return statusCode, res, nil
 	}
@@ -1239,7 +1273,7 @@ func (s *Service) EvaluateComputerUseGate(ctx context.Context, owner string, req
 		return deny(403, "host_unpaired", "Pair and select a trusted host before computer use", true)
 	}
 	var host core.ComputerUseHost
-	err = s.deps.DB.QueryRow(ctx, `SELECT id,label,fingerprint,browser_allowed,desktop_allowed,profile_id,status,paired_at,revoked_at
+	err = q.QueryRow(ctx, `SELECT id,label,fingerprint,browser_allowed,desktop_allowed,profile_id,status,paired_at,revoked_at
  FROM computer_use_hosts WHERE owner=$1 AND id=$2`, owner, req.HostID).
 		Scan(&host.ID, &host.Label, &host.Fingerprint, &host.BrowserAllowed, &host.DesktopAllowed, &host.ProfileID, &host.Status, &host.PairedAt, &host.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && host.Status != "paired") {
@@ -1260,18 +1294,25 @@ func (s *Service) EvaluateComputerUseGate(ctx context.Context, owner string, req
 		}
 		profile := strings.ToLower(strings.TrimSpace(req.ProfileID))
 		if profile == "" {
-			profile = host.ProfileID
+			profile = strings.ToLower(strings.TrimSpace(host.ProfileID))
 		}
-		if !IsIsolatedBrowserProfile(profile) || profile != host.ProfileID {
+		if !IsIsolatedBrowserProfile(profile) || !strings.EqualFold(profile, host.ProfileID) {
 			return deny(403, "profile_violation", "Personal or unpinned browser profiles are blocked", true)
 		}
-		baseResult.ProfileID = profile
+		baseResult.ProfileID = strings.ToLower(strings.TrimSpace(host.ProfileID))
 		origin, cleanURL, ok := NormalizeComputerUseDestinationURL(req.Destination)
 		if !ok {
 			return deny(403, "origin_blocked", "Destination URL uses an unsafe scheme, private network, or invalid origin", true)
 		}
 		if !slices.Contains(policy.AllowedOrigins, origin) {
 			return deny(403, "origin_out_of_scope", "Origin "+origin+" is outside the approved site allowlist", true)
+		}
+		cleanURL = PreserveSafeURLFragment(req.Destination, cleanURL)
+		if ready, reason := BrowserInspectRuntimeReady(host.ProfileID, host.Fingerprint); !ready || !policy.RuntimeAvailable {
+			if reason == "" {
+				reason = "Browser inspection runtime is not ready for the selected host"
+			}
+			return deny(409, "runtime_unavailable", reason, true)
 		}
 		normalizedDest = cleanURL
 	} else {
@@ -1314,8 +1355,11 @@ func (s *Service) EvaluateComputerUseGate(ctx context.Context, owner string, req
 
 	seal := SealComputerUseAction(req, normalizedDest, baseResult.ProfileID, policy.PolicyVersion)
 	baseResult.ApprovalHash = seal
+	if req.SealedPolicyVersion > 0 && req.SealedPolicyVersion != policy.PolicyVersion {
+		return deny(409, "approval_invalidated", "Destination, payload, host, or policy changed since approval", true)
+	}
 	if req.ApprovalHash != "" {
-		if req.SealedPolicyVersion != policy.PolicyVersion || req.ApprovalHash != seal {
+		if req.SealedPolicyVersion != policy.PolicyVersion || !strings.EqualFold(strings.TrimSpace(req.ApprovalHash), seal) {
 			return deny(409, "approval_invalidated", "Destination, payload, host, or policy changed since approval", true)
 		}
 	}

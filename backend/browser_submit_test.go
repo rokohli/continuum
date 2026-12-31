@@ -70,6 +70,14 @@ func insertObservedInspection(t *testing.T, a *app, owner, urlStr, hostID, profi
 		owner, raw, digest(raw), outcome).Scan(&runID); err != nil {
 		t.Fatal(err)
 	}
+	origin, cleanURL, _ := execengine.NormalizeComputerUseDestinationURL(urlStr)
+	cleanURL = execengine.PreserveSafeURLFragment(urlStr, cleanURL)
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO browser_observations(
+ owner,inspect_run_id,host_id,profile_id,origin,normalized_url,dom_hash,policy_version,expires_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '10 minutes')`,
+		owner, runID, hostID, strings.ToLower(strings.TrimSpace(profileID)), origin, cleanURL, strings.ToLower(strings.TrimSpace(domHash)), policyVersion); err != nil {
+		t.Fatal(err)
+	}
 	return runID
 }
 

@@ -642,7 +642,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
  FROM (SELECT r.*,c.provider,r.outcome<>'{}'::jsonb AS has_outcome,activity_action_title(r.tool,r.payload) AS title,
  CASE WHEN r.state='approval' AND r.execute_until>now() THEN 'approval'
  WHEN r.state IN('queued','executing') OR (r.state='cancelled' AND r.tool = ANY($2) AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb) THEN 'running'
- WHEN r.state IN('uncertain','owner_takeover_required') THEN 'attention'
+ WHEN r.state IN('uncertain','waiting','owner_takeover_required') THEN 'attention'
  ELSE 'history' END AS activity_group,
  CASE WHEN r.tool IN('coding.run','coding.apply') AND (r.state IN('queued','executing')
  OR (r.state='cancelled' AND r.started_at IS NOT NULL AND r.outcome='{}'::jsonb))
@@ -653,7 +653,7 @@ func (s *Service) RunsHTTP(w http.ResponseWriter, r *http.Request, owner string)
  WHERE (e.owner,e.run)=(r.owner,r.id) AND e.stage=r.state) END AS completed_at
  FROM runs r LEFT JOIN connections c ON (c.owner,c.id)=(r.owner,r.connection)
  WHERE r.owner=$1 AND r.workflow IS NULL
- ORDER BY (r.state IN('queued','executing','uncertain','owner_takeover_required') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner, core.AwaitsReceiptOnCancelTools())
+ ORDER BY (r.state IN('queued','executing','uncertain','waiting','owner_takeover_required') OR (r.state='approval' AND r.execute_until>now())) DESC,r.created_at DESC,r.id LIMIT 100)x`, owner, core.AwaitsReceiptOnCancelTools())
 }
 
 // RunDetailHTTP serves GET /api/runs/{id}.
@@ -733,13 +733,14 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 	}
 	var payload tools.Action
 	var state, hash, tool, base, agent, model, wireModel string
-	var approved, connectionless, demo bool
+	var approved, connectionless, demo, takeoverPaused bool
 	var until time.Time
 	err = tx.QueryRow(ctx, `SELECT state,payload_hash,execute_until,tool,payload,coalesce(payload->>'base',''),
  coalesce(payload->>'agent',''),coalesce(payload->>'model',''),coalesce(payload->>'wireModel',''),
  approved_at IS NOT NULL,connection IS NULL,
- EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo')
- FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &payload, &base, &agent, &model, &wireModel, &approved, &connectionless, &demo)
+ EXISTS(SELECT 1 FROM connections c WHERE (c.owner,c.id)=(runs.owner,runs.connection) AND c.provider='demo'),
+ (state='owner_takeover_required' OR (state='waiting' AND coalesce((outcome->>'takeoverRequired')::boolean,false)))
+ FROM runs WHERE owner=$1 AND id=$2 AND workflow IS NULL FOR UPDATE`, owner, id).Scan(&state, &hash, &until, &tool, &payload, &base, &agent, &model, &wireModel, &approved, &connectionless, &demo, &takeoverPaused)
 	if errors.Is(err, pgx.ErrNoRows) {
 		core.Fail(w, 404, "Run not found")
 		return
@@ -826,6 +827,30 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 				core.Fail(w, 409, "This action has no matching uncertain outcome")
 				return
 			}
+			if s.deps.ReconcileBrowserRun != nil {
+				resState, freshRunID, status, reason := s.deps.ReconcileBrowserRun(ctx, tx, owner, id, tool, payload)
+				if status != 200 {
+					_ = tx.Rollback(ctx)
+					if s.deps.RedactComputerUseText != nil {
+						reason = s.deps.RedactComputerUseText(reason)
+					}
+					core.Fail(w, status, reason)
+					return
+				}
+				if freshRunID != "" {
+					if err = tx.Commit(ctx); err != nil {
+						core.Internal(w, err)
+						return
+					}
+					core.Encode(w, 200, map[string]string{
+						"state":               resState,
+						"reconciliationRunId": freshRunID,
+					})
+					return
+				}
+				stage = resState
+				break
+			}
 			if s.deps.BrowserSpoolConfigured == nil || !s.deps.BrowserSpoolConfigured() {
 				core.Fail(w, 409, "The browser receipt spool is unavailable")
 				return
@@ -852,8 +877,8 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		}
 		stage = "executing"
 	case "resume":
-		if state != "owner_takeover_required" || !core.IsBrowserTool(tool) || hash != input.Hash {
-			core.Fail(w, 409, "Only a matching owner_takeover_required browser run can be resumed")
+		if !takeoverPaused || !core.IsBrowserTool(tool) || hash != input.Hash {
+			core.Fail(w, 409, "Only a matching paused takeover browser run can be resumed")
 			return
 		}
 		if s.deps.ResumeBrowserTakeover == nil {
@@ -864,6 +889,9 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		if status != 200 {
 			if status == 409 && !until.After(time.Now()) {
 				_ = tx.Commit(ctx)
+			}
+			if s.deps.RedactComputerUseText != nil {
+				reason = s.deps.RedactComputerUseText(reason)
 			}
 			core.Fail(w, status, reason)
 			return
@@ -884,7 +912,7 @@ func (s *Service) DecideHTTP(w http.ResponseWriter, r *http.Request, owner, id, 
 		}
 		stage = "rejected"
 	case "cancel":
-		if state != "approval" && state != "queued" && state != "owner_takeover_required" &&
+		if state != "approval" && state != "queued" && !takeoverPaused &&
 			(state != "executing" || !core.IsSpoolBackedTool(tool)) {
 			core.Fail(w, 409, "This state cannot be cancelled")
 			return
@@ -1195,7 +1223,7 @@ func (s *Service) Reconcile(ctx context.Context, c core.Connection, tok string, 
 				return Effect{}, e
 			}
 			if matchRef(v) == r.Ref {
-				return Effect{r.Ref, map[string]any{"verification": "GitHub confirmed the approved content", "url": core.SanitizeDisplayURL(v.HTMLURL)}, githubSource(v)}, nil
+				return Effect{Ref: r.Ref, Result: map[string]any{"verification": "GitHub confirmed the approved content", "url": core.SanitizeDisplayURL(v.HTMLURL)}, Synced: githubSource(v)}, nil
 			}
 		} else {
 			endpoint := root + "?state=all&sort=created&direction=desc&per_page=100"
@@ -1241,7 +1269,7 @@ func (s *Service) Reconcile(ctx context.Context, c core.Connection, tok string, 
 				return Effect{}, err
 			}
 			if ref := matchRef(candidate); ref != "" {
-				return Effect{ref, map[string]any{"verification": "Recovered the approved GitHub content", "url": core.SanitizeDisplayURL(candidate.HTMLURL)}, githubSource(candidate)}, nil
+				return Effect{Ref: ref, Result: map[string]any{"verification": "Recovered the approved GitHub content", "url": core.SanitizeDisplayURL(candidate.HTMLURL)}, Synced: githubSource(candidate)}, nil
 			}
 		}
 	}
@@ -1312,7 +1340,21 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 	if err != nil {
 		return err
 	}
-	if err = core.RecordRunEvent(ctx, tx, r.Owner, r.ID, state, map[string]string{"receipt": result.Ref}); err != nil {
+	if result.AfterState != nil {
+		if err = result.AfterState(ctx, tx, state); err != nil {
+			return err
+		}
+	}
+	eventData := map[string]string{"receipt": result.Ref}
+	if state == "waiting" {
+		if tr, ok := result.Result["takeoverReason"].(string); ok && strings.TrimSpace(tr) != "" {
+			if s.deps.RedactComputerUseText != nil {
+				tr = s.deps.RedactComputerUseText(tr)
+			}
+			eventData["takeoverReason"] = tr
+		}
+	}
+	if err = core.RecordRunEvent(ctx, tx, r.Owner, r.ID, state, eventData); err != nil {
 		return err
 	}
 	if state == "verified" && result.Synced != nil && r.Connection != "" {

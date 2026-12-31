@@ -1,0 +1,561 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"continuum/internal/core"
+	"continuum/internal/execengine"
+	"continuum/internal/tools"
+)
+
+func writeBrowserRegistryWithTime(t *testing.T, spool string, updatedAt time.Time, available bool, hosts []map[string]any) {
+	t.Helper()
+	regDir := filepath.Join(spool, "registry")
+	if err := os.MkdirAll(regDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"updatedAt":    updatedAt.UTC().Format(time.RFC3339),
+		"repositories": map[string]string{},
+		"providers":    []any{},
+		"browser": map[string]any{
+			"available":    available,
+			"runtime":      "playwright-core/1.65.1",
+			"loopbackOnly": true,
+			"hosts":        hosts,
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	if err := os.WriteFile(filepath.Join(regDir, "status.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sealSubmit(urlStr, hostID, profileID, obsID, domHash, target string, formValues map[string]string, policyVersion int) string {
+	return execengine.SealComputerUseAction(core.ComputerUseActionRequest{
+		Tool:                "browser.submit",
+		Mode:                "browser",
+		ActionKind:          "write",
+		Operation:           "submit",
+		Destination:         urlStr,
+		Target:              target,
+		Payload:             formValues,
+		HostID:              hostID,
+		ProfileID:           profileID,
+		ObservationRunID:    obsID,
+		DOMHash:             domHash,
+		SealedPolicyVersion: policyVersion,
+	}, urlStr, strings.ToLower(strings.TrimSpace(profileID)), policyVersion)
+}
+
+func TestBrowserSlice3RuntimeAgreementAndWrongHostIsolation(t *testing.T) {
+	a, user, spool, hostA, fpA := setupBrowserSlice2(t, true)
+	fpB := strings.Repeat("b", 64)
+	var pairedB struct {
+		Host computerUseHost `json:"host"`
+	}
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label":          "host-b",
+		"fingerprint":    fpB,
+		"profileId":      "continuum-other",
+		"browserAllowed": true,
+	}, 201, &pairedB)
+
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	if !policy.RuntimeAvailable {
+		t.Fatalf("expected runtimeAvailable=true when hostA matches registry")
+	}
+
+	// Host A is ready in registry, Host B is NOT. Wrong-host readiness must NEVER satisfy gate for Host B.
+	var gateB computerUseGateResult
+	user.call("POST", "computer-use/evaluate", map[string]any{
+		"tool":        "browser.inspect",
+		"mode":        "browser",
+		"actionKind":  "read",
+		"operation":   "inspect",
+		"destination": "http://127.0.0.1:43210/form",
+		"hostId":      pairedB.Host.ID,
+		"profileId":   "continuum-other",
+	}, 409, &gateB)
+	if gateB.Allowed || gateB.Status != "runtime_unavailable" {
+		t.Fatalf("expected wrong-host runner readiness rejected for host B, got %+v", gateB)
+	}
+
+	// Missing registry -> policy read, policy endpoint, gate evaluate, and dispatch all agree (unavailable).
+	_ = os.Remove(filepath.Join(spool, "registry", "status.json"))
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	if policy.RuntimeAvailable {
+		t.Fatalf("expected runtimeAvailable=false when registry missing")
+	}
+	loaded, err := a.loadComputerUsePolicyTx(t.Context(), a.db, user.owner)
+	if err != nil || loaded.RuntimeAvailable {
+		t.Fatalf("expected LoadComputerUsePolicyTx runtimeAvailable=false, got %+v err=%v", loaded, err)
+	}
+	var gateMissing computerUseGateResult
+	user.call("POST", "computer-use/evaluate", map[string]any{
+		"tool":        "browser.inspect",
+		"mode":        "browser",
+		"actionKind":  "read",
+		"operation":   "inspect",
+		"destination": "http://127.0.0.1:43210/form",
+		"hostId":      hostA,
+		"profileId":   "continuum-local",
+	}, 409, &gateMissing)
+	if gateMissing.Allowed {
+		t.Fatalf("expected gate denied when registry missing, got %+v", gateMissing)
+	}
+
+	// Stale registry (>2m old) -> unavailable everywhere.
+	writeBrowserRegistryWithTime(t, spool, time.Now().Add(-5*time.Minute), true, []map[string]any{{
+		"profileId": "continuum-local", "fingerprint": fpA, "runtime": "playwright-core/1.65.1", "loopbackOnly": true,
+	}})
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	if policy.RuntimeAvailable {
+		t.Fatalf("expected runtimeAvailable=false when registry stale")
+	}
+	user.call("POST", "computer-use/evaluate", map[string]any{
+		"tool": "browser.inspect", "mode": "browser", "actionKind": "read", "operation": "inspect",
+		"destination": "http://127.0.0.1:43210/form", "hostId": hostA, "profileId": "continuum-local",
+	}, 409, nil)
+
+	// Unavailable runner flag -> unavailable everywhere, and queued inspect does NOT write request.json.
+	writeBrowserRegistryWithTime(t, spool, time.Now(), false, []map[string]any{})
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	if policy.RuntimeAvailable {
+		t.Fatalf("expected runtimeAvailable=false when browser.available=false")
+	}
+	p := tools.Action{URL: "http://127.0.0.1:43210/form", HostID: hostA, ProfileID: "continuum-local", Expected: strconv.Itoa(policy.PolicyVersion)}
+	pRaw, _ := json.Marshal(p)
+	var runID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state)
+ VALUES($1,'browser.inspect',$2::jsonb,$3,'queued') RETURNING id`, user.owner, pRaw, digest(pRaw)).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, user.owner, runID)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(filepath.Join(spool, runID, "request.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected zero spool requests when runner unavailable")
+	}
+
+	// Restore fresh registry for hostA, then revoke hostA -> policy, gate, and dispatch all deny.
+	writeBrowserRegistry(t, spool, "continuum-local", fpA, true)
+	user.call("DELETE", "computer-use/hosts/"+hostA, nil, 200, nil)
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	if policy.RuntimeAvailable {
+		t.Fatalf("expected runtimeAvailable=false after paired host revoked")
+	}
+	user.call("POST", "computer-use/evaluate", map[string]any{
+		"tool": "browser.inspect", "mode": "browser", "actionKind": "read", "operation": "inspect",
+		"destination": "http://127.0.0.1:43210/form", "hostId": hostA, "profileId": "continuum-local",
+	}, 403, nil)
+}
+
+func TestBrowserSlice3ObservationsLegacyReplayAndMismatches(t *testing.T) {
+	a, user, spool, hostID, fp := setupBrowserSlice2(t, true)
+	other := register(t, a)
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+
+	// Pair a second host for mismatch test (not in registry).
+	var otherHost struct {
+		Host computerUseHost `json:"host"`
+	}
+	fp2 := strings.Repeat("d", 64)
+	writeBrowserRegistryWithTime(t, spool, time.Now(), true, []map[string]any{
+		{"profileId": "continuum-local", "fingerprint": fp, "runtime": "playwright-core/1.65.1", "loopbackOnly": true},
+		{"profileId": "continuum-second", "fingerprint": fp2, "runtime": "playwright-core/1.65.1", "loopbackOnly": true},
+	})
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label": "second-host", "fingerprint": fp2, "profileId": "continuum-second", "browserAllowed": true,
+	}, 201, &otherHost)
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+
+	domHash := strings.Repeat("e", 64)
+	// 1. Atomic observation persistence + idempotent replay (cannot extend expires_at).
+	inspectPayload := tools.Action{
+		URL:       "http://127.0.0.1:43210/form",
+		HostID:    hostID,
+		ProfileID: "continuum-local",
+		Expected:  strconv.Itoa(policy.PolicyVersion),
+	}
+	ipRaw, _ := json.Marshal(inspectPayload)
+	var obsID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'browser.inspect',$2::jsonb,$3,'executing',now()) RETURNING id`,
+		user.owner, ipRaw, digest(ipRaw)).Scan(&obsID); err != nil {
+		t.Fatal(err)
+	}
+	var jobID, lease string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO jobs(owner,kind,target,lease_token,lease_until)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '30 seconds') RETURNING id,lease_token`, user.owner, obsID).Scan(&jobID, &lease); err != nil {
+		t.Fatal(err)
+	}
+	receipt, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin":           "http://127.0.0.1:43210",
+			"url":              "http://127.0.0.1:43210/form",
+			"domHash":          domHash,
+			"profileId":        "continuum-local",
+			"takeoverRequired": false,
+			"text":             "Form ready",
+		},
+	})
+	j := job{id: jobID, owner: user.owner, kind: "run", target: obsID, lease: lease, attempt: 1}
+	r := runRecord{ID: obsID, Owner: user.owner, Tool: "browser.inspect", Payload: inspectPayload, State: "executing"}
+	if err := a.finishBrowserInspectReceipt(t.Context(), j, r, receipt); err != nil {
+		t.Fatal(err)
+	}
+	var firstExp time.Time
+	if err := a.db.QueryRow(t.Context(), `SELECT expires_at FROM browser_observations WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsID).Scan(&firstExp); err != nil {
+		t.Fatalf("expected persisted browser_observations row, err=%v", err)
+	}
+	// Backdate expires_at slightly and replay receipt -> expires_at must NOT change.
+	earlierExp := firstExp.Add(-2 * time.Minute)
+	if _, err := a.db.Exec(t.Context(), `UPDATE browser_observations SET expires_at=$3 WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsID, earlierExp); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishBrowserInspectReceipt(t.Context(), j, r, receipt); err != nil {
+		t.Fatal(err)
+	}
+	var afterReplayExp time.Time
+	if err := a.db.QueryRow(t.Context(), `SELECT expires_at FROM browser_observations WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsID).Scan(&afterReplayExp); err != nil {
+		t.Fatal(err)
+	}
+	if !afterReplayExp.Equal(earlierExp) {
+		t.Fatalf("receipt replay must not extend expires_at: want %v got %v", earlierExp, afterReplayExp)
+	}
+
+	// 2. Legacy observed inspect run WITHOUT browser_observations row is rejected with 409.
+	var legacyID string
+	legacyOutcome, _ := json.Marshal(map[string]any{
+		"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form", "domHash": domHash,
+	})
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
+ VALUES($1,'browser.inspect',$2::jsonb,$3,'observed',$4::jsonb) RETURNING id`,
+		user.owner, ipRaw, digest(ipRaw), legacyOutcome).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs", map[string]any{
+		"tool": "browser.submit",
+		"payload": map[string]any{
+			"url":              "http://127.0.0.1:43210/form",
+			"hostId":           hostID,
+			"profileId":        "continuum-local",
+			"expected":         strconv.Itoa(policy.PolicyVersion),
+			"observationRunId": legacyID,
+			"domHash":          domHash,
+			"targetSelector":   "form#feedback",
+			"formValues":       map[string]string{"name": "Ada"},
+			"actionHash":       sealSubmit("http://127.0.0.1:43210/form", hostID, "continuum-local", legacyID, domHash, "form#feedback", map[string]string{"name": "Ada"}, policy.PolicyVersion),
+		},
+	}, 409, nil)
+
+	// 3. Mismatches: other owner, wrong host, wrong profile, wrong URL, wrong DOM hash all fail with 409.
+	submitBody := func(u, h, prof, oid, dh string) map[string]any {
+		return map[string]any{
+			"tool": "browser.submit",
+			"payload": map[string]any{
+				"url": u, "hostId": h, "profileId": prof,
+				"expected":         strconv.Itoa(policy.PolicyVersion),
+				"observationRunId": oid, "domHash": dh,
+				"targetSelector": "form#feedback",
+				"formValues":     map[string]string{"name": "Ada"},
+				"actionHash":     sealSubmit(u, h, prof, oid, dh, "form#feedback", map[string]string{"name": "Ada"}, policy.PolicyVersion),
+			},
+		}
+	}
+	user.call("POST", "runs", submitBody("http://127.0.0.1:43210/form", otherHost.Host.ID, "continuum-second", obsID, domHash), 409, nil)
+	user.call("POST", "runs", submitBody("http://127.0.0.1:43210/form", hostID, "continuum-second", obsID, domHash), 409, nil)
+	user.call("POST", "runs", submitBody("http://127.0.0.1:43210/other", hostID, "continuum-local", obsID, domHash), 409, nil)
+	user.call("POST", "runs", submitBody("http://127.0.0.1:43210/form", hostID, "continuum-local", obsID, strings.Repeat("9", 64)), 409, nil)
+	other.call("POST", "runs", submitBody("http://127.0.0.1:43210/form", hostID, "continuum-local", obsID, domHash), 403, nil)
+
+	// 4. Expired observation is rejected at prepare with 409.
+	if _, err := a.db.Exec(t.Context(), `UPDATE browser_observations SET expires_at=now()-interval '1 second' WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsID); err != nil {
+		t.Fatal(err)
+	}
+	user.call("POST", "runs", submitBody("http://127.0.0.1:43210/form", hostID, "continuum-local", obsID, domHash), 409, nil)
+}
+
+func TestBrowserSlice3StageInvalidationReturns409AndCancelsZeroSpool(t *testing.T) {
+	a, user, spool, hostID, fp := setupBrowserSlice2(t, true)
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	domHash := strings.Repeat("c", 64)
+
+	prepare := func() (string, string, string) {
+		t.Helper()
+		user.call("GET", "computer-use/policy", nil, 200, &policy)
+		obsID := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, domHash)
+		var created struct {
+			ID   string `json:"id"`
+			Hash string `json:"hash"`
+		}
+		user.call("POST", "runs", map[string]any{
+			"tool": "browser.submit",
+			"payload": map[string]any{
+				"url":              "http://127.0.0.1:43210/form",
+				"hostId":           hostID,
+				"profileId":        "continuum-local",
+				"expected":         strconv.Itoa(policy.PolicyVersion),
+				"observationRunId": obsID,
+				"domHash":          domHash,
+				"targetSelector":   "form#feedback",
+				"formValues":       map[string]string{"name": "Ada"},
+				"actionHash":       sealSubmit("http://127.0.0.1:43210/form", hostID, "continuum-local", obsID, domHash, "form#feedback", map[string]string{"name": "Ada"}, policy.PolicyVersion),
+			},
+		}, 201, &created)
+		return created.ID, created.Hash, obsID
+	}
+
+	// Case A: Emergency stop between prepare and approve returns HTTP 409.
+	runA, hashA, _ := prepare()
+	user.call("POST", "computer-use/stop", map[string]string{"reason": "stop before approve"}, 200, nil)
+	user.call("POST", "runs/"+runA+"/approve", map[string]string{"hash": hashA}, 409, nil)
+	user.call("PUT", "computer-use/policy", map[string]any{
+		"browserEnabled": true, "allowWrites": true, "isolatedProfile": true,
+		"credentialMode": "owner_takeover_only", "allowedOrigins": []string{"http://127.0.0.1:43210"},
+		"clearEmergencyStop": true,
+	}, 200, nil)
+
+	// Case B: Observation expiry between prepare and approve returns HTTP 409.
+	runB, hashB, obsB := prepare()
+	_, _ = a.db.Exec(t.Context(), `UPDATE browser_observations SET expires_at=now()-interval '1 second' WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsB)
+	user.call("POST", "runs/"+runB+"/approve", map[string]string{"hash": hashB}, 409, nil)
+
+	// Case C: Observation expires AFTER approve, before worker dispatch -> cancels cleanly with ZERO spool requests!
+	runC, hashC, obsC := prepare()
+	user.call("POST", "runs/"+runC+"/approve", map[string]string{"hash": hashC}, 200, nil)
+	_, _ = a.db.Exec(t.Context(), `UPDATE browser_observations SET expires_at=now()-interval '1 second' WHERE owner=$1 AND inspect_run_id=$2`, user.owner, obsC)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var stateC string
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, runC).Scan(&stateC); err != nil || stateC != "cancelled" {
+		t.Fatalf("expected cancelled state on expired-at-dispatch submit, got state=%q err=%v", stateC, err)
+	}
+	if _, err := os.Stat(filepath.Join(spool, runC, "request.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero spool request for invalidated submit")
+	}
+
+	// Case D: Policy drift between approve and dispatch -> cancels cleanly with ZERO spool requests!
+	runD, hashD, _ := prepare()
+	user.call("POST", "runs/"+runD+"/approve", map[string]string{"hash": hashD}, 200, nil)
+	user.call("PUT", "computer-use/policy", map[string]any{
+		"browserEnabled": true, "allowWrites": true, "isolatedProfile": true,
+		"credentialMode": "owner_takeover_only", "allowedOrigins": []string{"http://127.0.0.1:43210"},
+	}, 200, nil)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var stateD string
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, runD).Scan(&stateD); err != nil || stateD != "cancelled" {
+		t.Fatalf("expected cancelled state on policy-drift-at-dispatch submit, got state=%q err=%v", stateD, err)
+	}
+	if _, err := os.Stat(filepath.Join(spool, runD, "request.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected zero spool request for policy-drifted submit")
+	}
+
+	// Case E: Host revocation between prepare and approve -> HTTP 409 (and cancelled).
+	runE, hashE, _ := prepare()
+	user.call("DELETE", "computer-use/hosts/"+hostID, nil, 200, nil)
+	user.call("POST", "runs/"+runE+"/approve", map[string]string{"hash": hashE}, 409, nil)
+	_ = fp
+}
+
+func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
+	a, user, spool, hostID, _ := setupBrowserSlice2(t, true)
+	var policy computerUsePolicy
+	user.call("GET", "computer-use/policy", nil, 200, &policy)
+	preHash := strings.Repeat("1", 64)
+	postHash := strings.Repeat("2", 64)
+
+	insertExecSubmit := func() (runRecord, job) {
+		t.Helper()
+		obsID := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, preHash)
+		p := tools.Action{
+			URL: "http://127.0.0.1:43210/form", HostID: hostID, ProfileID: "continuum-local",
+			Expected: strconv.Itoa(policy.PolicyVersion), ObservationRunID: obsID, DOMHash: preHash,
+			TargetSelector: "form#feedback", FormValues: map[string]string{"name": "Ada", "note": "Verified note"},
+			ActionHash: sealSubmit("http://127.0.0.1:43210/form", hostID, "continuum-local", obsID, preHash, "form#feedback", map[string]string{"name": "Ada", "note": "Verified note"}, policy.PolicyVersion),
+		}
+		pRaw, _ := json.Marshal(p)
+		var runID string
+		if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'executing',now()) RETURNING id`, user.owner, pRaw, digest(pRaw)).Scan(&runID); err != nil {
+			t.Fatal(err)
+		}
+		var jobID, lease string
+		if err := a.db.QueryRow(t.Context(), `INSERT INTO jobs(owner,kind,target,lease_token,lease_until)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '30 seconds') RETURNING id,lease_token`, user.owner, runID).Scan(&jobID, &lease); err != nil {
+			t.Fatal(err)
+		}
+		return runRecord{ID: runID, Owner: user.owner, Tool: "browser.submit", Payload: p, State: "executing"}, job{id: jobID, owner: user.owner, kind: "run", target: runID, lease: lease, attempt: 1}
+	}
+
+	// 1. owner_takeover_required -> state='waiting', preserves takeoverReason, pauses workflow, resumable via fresh inspect.
+	var wfID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO workflows(owner,goal,plan_hash,step_count,approved_at,expires_at)
+ VALUES($1,'Takeover pause test','ph1',1,now(),now()+interval '10 minutes') RETURNING id`, user.owner).Scan(&wfID); err != nil {
+		t.Fatal(err)
+	}
+	rTake, jTake := insertExecSubmit()
+	_, _ = a.db.Exec(t.Context(), `UPDATE runs SET workflow=$3,workflow_step=1 WHERE owner=$1 AND id=$2`, user.owner, rTake.ID, wfID)
+	rTake.Workflow = wfID
+	takeReceipt, _ := json.Marshal(map[string]any{
+		"status": "owner_takeover_required",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "takeoverReason": "captcha_challenge", "text": "secret_page_cookie=abc123",
+		},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jTake, rTake, takeReceipt); err != nil {
+		t.Fatal(err)
+	}
+	var wfState, runState string
+	var takeOutcome []byte
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM workflow_status WHERE owner=$1 AND id=$2`, user.owner, wfID).Scan(&wfState); err != nil || wfState != "waiting" {
+		t.Fatalf("expected associated workflow paused in waiting state, got %q err=%v", wfState, err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, rTake.ID).Scan(&runState, &takeOutcome); err != nil || runState != "waiting" {
+		t.Fatalf("expected waiting run state for takeover, got %q err=%v", runState, err)
+	}
+	if !strings.Contains(string(takeOutcome), "captcha_challenge") || strings.Contains(string(takeOutcome), "abc123") {
+		t.Fatalf("expected redacted takeoverReason preserved, got %s", string(takeOutcome))
+	}
+
+	// 2. Legacy paused run (owner_takeover_required state) remains resumable via POST /api/runs/{id}/resume.
+	rLegacy, _ := insertExecSubmit()
+	pLegacyRaw, _ := json.Marshal(rLegacy.Payload)
+	_, _ = a.db.Exec(t.Context(), `UPDATE runs SET state='owner_takeover_required',outcome='{"takeoverRequired":true,"takeoverReason":"login_form"}'::jsonb WHERE owner=$1 AND id=$2`, user.owner, rLegacy.ID)
+	var resumeLegacy struct {
+		State                 string `json:"state"`
+		FreshObservationRunID string `json:"freshObservationRunId"`
+	}
+	user.call("POST", "runs/"+rLegacy.ID+"/resume", map[string]string{"hash": digest(pLegacyRaw)}, 200, &resumeLegacy)
+	if resumeLegacy.State != "cancelled" || !core.UUIDRE.MatchString(resumeLegacy.FreshObservationRunID) {
+		t.Fatalf("expected legacy owner_takeover_required run resumable, got %+v", resumeLegacy)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, resumeLegacy.FreshObservationRunID)
+
+	// 3. stale_observation & ambiguous_target -> failed, non-retryable, clear nextStep, scrubbed secrets.
+	for _, code := range []string{"stale_observation", "ambiguous_target"} {
+		rec, jb := insertExecSubmit()
+		rawRec, _ := json.Marshal(map[string]any{
+			"status": code,
+			"result": map[string]any{"error": "Failed due to Authorization: Bearer SECRET_XYZ_99"},
+		})
+		if err := a.finishBrowserSubmitReceipt(t.Context(), jb, rec, rawRec); err != nil {
+			t.Fatal(err)
+		}
+		var st string
+		var outRaw []byte
+		if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, rec.ID).Scan(&st, &outRaw); err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(outRaw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if st != "failed" || out["retryable"] != false || out["failureCode"] != code || !strings.Contains(string(outRaw), "Inspect the page again") || strings.Contains(string(outRaw), "SECRET_XYZ_99") {
+			t.Fatalf("unexpected %s outcome: state=%q out=%s", code, st, string(outRaw))
+		}
+	}
+
+	// 4. verified without read-back evidence downgrades to uncertain.
+	rNoEvidence, jNoEvidence := insertExecSubmit()
+	noEvRaw, _ := json.Marshal(map[string]any{
+		"status": "verified",
+		"result": map[string]any{"readBackVerified": true, "submitted": true},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jNoEvidence, rNoEvidence, noEvRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rNoEvidence.ID).Scan(&runState); err != nil || runState != "uncertain" {
+		t.Fatalf("expected verified without read-back evidence downgraded to uncertain, got %q", runState)
+	}
+
+	// 5. Uncertain reconciliation via linked fresh browser.inspect (zero additional browser.submit POSTs!).
+	// Case 5a: Inconclusive read-only inspect keeps parent uncertain.
+	rUnc, jUnc := insertExecSubmit()
+	uncRaw, _ := json.Marshal(map[string]any{
+		"status": "uncertain",
+		"result": map[string]any{"submitted": true, "readBackVerified": false, "error": "timeout token=SECRET_REC_1"},
+	})
+	if err := a.finishBrowserSubmitReceipt(t.Context(), jUnc, rUnc, uncRaw); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jUnc.id)
+	var uncHash string
+	_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rUnc.ID).Scan(&uncHash)
+	var recResp struct {
+		State               string `json:"state"`
+		ReconciliationRunID string `json:"reconciliationRunId"`
+	}
+	user.call("POST", "runs/"+rUnc.ID+"/reconcile", map[string]string{"hash": uncHash}, 200, &recResp)
+	if recResp.State != "uncertain" || !core.UUIDRE.MatchString(recResp.ReconciliationRunID) {
+		t.Fatalf("expected linked reconciliation inspect scheduled, got %+v", recResp)
+	}
+	// Pre-populate inconclusive result.json (same preHash, form still present) and run worker.
+	dirInc := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirInc, 0o700)
+	incRes, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"domHash": preHash, "profileId": "continuum-local", "text": "Still showing form",
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirInc, "result.json"), incRes, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var parentOut []byte
+	if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, rUnc.ID).Scan(&runState, &parentOut); err != nil {
+		t.Fatal(err)
+	}
+	if runState != "uncertain" || strings.Contains(string(parentOut), "SECRET_REC_1") {
+		t.Fatalf("expected inconclusive reconciliation to keep parent uncertain and redacted, got state=%q out=%s", runState, string(parentOut))
+	}
+
+	// Case 5b: Conclusive read-only inspect (confirmation present, form absent, submitted values echoed, new domHash) promotes parent to verified with ZERO new browser.submit runs.
+	var submitCountBefore int
+	_ = a.db.QueryRow(t.Context(), `SELECT count(*) FROM runs WHERE owner=$1 AND tool='browser.submit'`, user.owner).Scan(&submitCountBefore)
+	user.call("POST", "runs/"+rUnc.ID+"/reconcile", map[string]string{"hash": uncHash}, 200, &recResp)
+	dirVer := filepath.Join(spool, recResp.ReconciliationRunID)
+	_ = os.MkdirAll(dirVer, 0o700)
+	verRes, _ := json.Marshal(map[string]any{
+		"status": "observed",
+		"result": map[string]any{
+			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"domHash": postHash, "profileId": "continuum-local",
+			"text": "Confirmation saved: Ada — Verified note",
+		},
+	})
+	_ = os.WriteFile(filepath.Join(dirVer, "result.json"), verRes, 0o600)
+	if err := a.workOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT state,outcome FROM runs WHERE owner=$1 AND id=$2`, user.owner, rUnc.ID).Scan(&runState, &parentOut); err != nil {
+		t.Fatal(err)
+	}
+	var parentOutMap map[string]any
+	_ = json.Unmarshal(parentOut, &parentOutMap)
+	if runState != "verified" || parentOutMap["readBackVerified"] != true || !strings.Contains(string(parentOut), recResp.ReconciliationRunID) {
+		t.Fatalf("expected conclusive read-only inspect to verify parent submit, got state=%q out=%s", runState, string(parentOut))
+	}
+	var submitCountAfter int
+	_ = a.db.QueryRow(t.Context(), `SELECT count(*) FROM runs WHERE owner=$1 AND tool='browser.submit'`, user.owner).Scan(&submitCountAfter)
+	if submitCountAfter != submitCountBefore {
+		t.Fatalf("reconciliation must never create another browser.submit run: before=%d after=%d", submitCountBefore, submitCountAfter)
+	}
+}

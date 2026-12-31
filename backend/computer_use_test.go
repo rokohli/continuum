@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -120,6 +121,11 @@ func TestComputerUseScopeProfileHostAndTransferBoundaries(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)
 	other := register(t, a)
+	spool := t.TempDir()
+	fp := strings.Repeat("b", 64)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "registry", "status.json"))
+	writeBrowserRegistry(t, spool, "continuum-work", fp, true)
 
 	// Reject unsafe policy configurations.
 	badPolicies := []map[string]any{
@@ -247,6 +253,11 @@ func TestComputerUseScopeProfileHostAndTransferBoundaries(t *testing.T) {
 func TestComputerUseUntrustedAuthorityAndApprovalDriftInvalidation(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)
+	spool := t.TempDir()
+	fp := strings.Repeat("c", 64)
+	t.Setenv("CODING_SPOOL", spool)
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "registry", "status.json"))
+	writeBrowserRegistry(t, spool, "continuum-browser", fp, true)
 	user.call("PUT", "settings/approval", map[string]string{"approvalPolicy": "full"}, 200, nil)
 	user.call("PUT", "computer-use/policy", map[string]any{
 		"browserEnabled":  true,
@@ -261,7 +272,7 @@ func TestComputerUseUntrustedAuthorityAndApprovalDriftInvalidation(t *testing.T)
 	}
 	user.call("POST", "computer-use/hosts", map[string]any{
 		"label":          "trusted-mac",
-		"fingerprint":    strings.Repeat("c", 64),
+		"fingerprint":    fp,
 		"profileId":      "continuum-browser",
 		"browserAllowed": true,
 	}, 201, &paired)

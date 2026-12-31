@@ -119,6 +119,7 @@ func (a *app) actions() *actions.Service {
 		ValidateBrowserSubmitProp:   a.validateBrowserSubmitProposal,
 		ValidateBrowserSubmitApprov: a.validateBrowserSubmitApproval,
 		ResumeBrowserTakeover:       a.resumeBrowserTakeover,
+		ReconcileBrowserRun:         a.reconcileBrowserRun,
 		BrowserSpoolConfigured:      func() bool { return codingSpool() != "" },
 		ValidActionPath:           execengine.ValidActionPath,
 		FileReadable:              execengine.FileReadable,

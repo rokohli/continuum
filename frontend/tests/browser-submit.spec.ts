@@ -69,7 +69,7 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
   const freshRunId = "66666666-6666-4666-8666-666666666666";
 
   let submitState = "approval";
-  let takeoverState = "owner_takeover_required";
+  let takeoverState = "waiting";
 
   await page.route("**/api/**", async (route) => {
     const req = route.request();
@@ -95,6 +95,9 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
     if (path === `runs/${takeoverRunId}/resume` && req.method() === "POST") {
       takeoverState = "cancelled";
       return json({ state: "cancelled", freshObservationRunId: freshRunId });
+    }
+    if (path === `runs/${uncertainRunId}/reconcile` && req.method() === "POST") {
+      return json({ state: "uncertain", reconciliationRunId: freshRunId });
     }
     if (path === `runs/${submitRunId}`) {
       return json({
