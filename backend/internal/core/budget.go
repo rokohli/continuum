@@ -25,6 +25,9 @@ const (
 
 	BudgetWindowHours = 24
 
+	// DefaultCodingReserveCents is the minimal per-run cloud-cost allowance reserved while a coding run is active
+	// when dailyCents is enabled, bounded by the remaining headroom.
+	DefaultCodingReserveCents = 1
 	// DefaultCodingReserveTokens is the per-run token allowance reserved while a coding run is active
 	// when dailyTokens is enabled, bounded by the remaining headroom.
 	DefaultCodingReserveTokens = 1000
@@ -261,9 +264,9 @@ func ReconcileAIUsage(ctx context.Context, exec sqlExecutor, owner string, id in
 	return tag.RowsAffected() == 1, nil
 }
 
-// ReserveCodingBudget atomically enforces maxConcurrentCoding and optional dailyTokens under the owner budget lock.
-// Re-entering for the same active runID is idempotent and returns the existing reservation ID.
-func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, maxConcurrent, dailyTokens int, expiresAt time.Time) (string, error) {
+// ReserveCodingBudget atomically enforces maxConcurrentCoding, optional dailyTokens, and optional dailyCents
+// under the owner budget lock. Re-entering for the same active runID is idempotent and returns the existing reservation ID.
+func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, maxConcurrent, dailyTokens int, expiresAt time.Time, dailyCents ...int) (string, error) {
 	if !UUIDRE.MatchString(runID) {
 		return "", errors.New("invalid coding run ID for budget reservation")
 	}
@@ -292,26 +295,41 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
 			return "", ErrCodingConcurrencyExceeded
 		}
 	}
-	var reserveTokens int64
-	if dailyTokens > 0 {
-		var tokensUsed, activeTokens int64
+	centsLimit := 0
+	if len(dailyCents) > 0 {
+		centsLimit = dailyCents[0]
+	}
+	var reserveCents, reserveTokens int64
+	if dailyTokens > 0 || centsLimit > 0 {
+		var centsUsed, activeCents, tokensUsed, activeTokens int64
 		if err := tx.QueryRow(ctx, `SELECT
+ coalesce((SELECT sum(reserved_cents) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
+ coalesce((SELECT sum(reserved_cents) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint,
  coalesce((SELECT sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END) FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'),0)::bigint,
- coalesce((SELECT sum(reserved_tokens) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint`, owner).Scan(&tokensUsed, &activeTokens); err != nil {
+ coalesce((SELECT sum(reserved_tokens) FROM budget_reservations WHERE owner=$1 AND status='active'),0)::bigint`, owner).Scan(&centsUsed, &activeCents, &tokensUsed, &activeTokens); err != nil {
 			return "", err
 		}
-		remaining := int64(dailyTokens) - (tokensUsed + activeTokens)
-		if remaining <= 0 {
-			return "", ErrDailyTokensExceeded
+		if centsLimit > 0 {
+			remainingCents := int64(centsLimit) - (centsUsed + activeCents)
+			if remainingCents <= 0 {
+				return "", ErrDailyCentsExceeded
+			}
+			reserveCents = min(int64(DefaultCodingReserveCents), remainingCents)
 		}
-		reserveTokens = min(int64(DefaultCodingReserveTokens), remaining)
+		if dailyTokens > 0 {
+			remaining := int64(dailyTokens) - (tokensUsed + activeTokens)
+			if remaining <= 0 {
+				return "", ErrDailyTokensExceeded
+			}
+			reserveTokens = min(int64(DefaultCodingReserveTokens), remaining)
+		}
 	}
 	if expiresAt.IsZero() {
 		expiresAt = time.Now().Add(15 * time.Minute)
 	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO budget_reservations(owner,kind,run_id,reserved_cents,reserved_tokens,status,expires_at)
- VALUES($1,'coding',$2::uuid,0,$4,'active',$3) RETURNING id::text`, owner, runID, expiresAt, reserveTokens).Scan(&id)
+ VALUES($1,'coding',$2::uuid,$5,$4,'active',$3) RETURNING id::text`, owner, runID, expiresAt, reserveTokens, reserveCents).Scan(&id)
 	return id, err
 }
 

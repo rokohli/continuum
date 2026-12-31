@@ -143,10 +143,15 @@ test("extractUsage avoids double-counting cached input for inclusive and exclusi
     extractUsage({ usage: { input_tokens: 45, cache_read_input_tokens: 8, cache_creation_input_tokens: 6, output_tokens: 12 } }, "anthropic"),
     { mode: "exclusive", inputTokens: 45, outputTokens: 12, cachedInputTokens: 8, cacheCreationTokens: 6, billableTokens: 63 }
   );
-  // Gemini inclusive style.
+  // Gemini inclusive style with thinking tokens.
   assert.deepEqual(
-    extractUsage({ usageMetadata: { promptTokenCount: 200, cachedContentTokenCount: 150, candidatesTokenCount: 25 } }, "gemini"),
-    { mode: "inclusive", inputTokens: 200, outputTokens: 25, cachedInputTokens: 150, cacheCreationTokens: 0, billableTokens: 75 }
+    extractUsage({ usageMetadata: { promptTokenCount: 200, cachedContentTokenCount: 150, candidatesTokenCount: 25, thoughtsTokenCount: 80, totalTokenCount: 305 } }, "gemini"),
+    { mode: "inclusive", inputTokens: 200, outputTokens: 25, cachedInputTokens: 150, cacheCreationTokens: 0, thinkingTokens: 80, totalTokens: 305, billableTokens: 155 }
+  );
+  // Gemini inclusive style recovering extra uncategorized tokens from totalTokenCount.
+  assert.deepEqual(
+    extractUsage({ usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 0, candidatesTokenCount: 20, totalTokenCount: 200 } }, "gemini"),
+    { mode: "inclusive", inputTokens: 100, outputTokens: 20, cachedInputTokens: 0, cacheCreationTokens: 0, thinkingTokens: 0, totalTokens: 200, billableTokens: 200 }
   );
   assert.equal(extractUsage({ not_usage: true }, "openai"), null);
   assert.equal(parseQuotaHeader(new Headers()).status, "unknown");
@@ -172,6 +177,11 @@ test("GET /usage tracks safe counters across JSON and SSE without leaking keys, 
       ].join("");
       return new Response(sse, { headers: { "content-type": "text/event-stream", "x-quota-remaining": "900" } });
     }
+    if (mode === "gemini") {
+      return new Response(JSON.stringify({
+        usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 0, candidatesTokenCount: 20, thoughtsTokenCount: 80, totalTokenCount: 200 },
+      }), { headers: { "content-type": "application/json" } });
+    }
     return new Response("not valid json {{{", { headers: { "content-type": "application/json" } });
   });
 
@@ -186,6 +196,8 @@ test("GET /usage tracks safe counters across JSON and SSE without leaking keys, 
 
   mode = "anthropic-sse";
   assert.equal((await request("/anthropic/v1/messages", { model: "claude-fixture", messages: [] })).status, 200);
+  mode = "gemini";
+  assert.equal((await request(geminiPath + "generateContent", { contents })).status, 200);
   mode = "malformed";
   assert.equal((await request(grokPath, { model: "grok-fixture", input: secretPrompt })).status, 200);
 
@@ -197,16 +209,18 @@ test("GET /usage tracks safe counters across JSON and SSE without leaking keys, 
   assert.deepEqual(Object.keys(usage).sort(), [
     "billableTokens", "cacheCreationTokens", "cachedInputTokens",
     "inputBytes", "inputTokens", "outputBytes", "outputTokens",
-    "quotaRemaining", "quotaStatus", "requests",
+    "quotaRemaining", "quotaStatus", "requests", "thinkingTokens", "totalTokens",
   ]);
-  assert.equal(usage.requests, 3);
+  assert.equal(usage.requests, 4);
   assert.ok(usage.inputBytes > 0);
   assert.ok(usage.outputBytes > 0);
-  assert.equal(usage.inputTokens, 145);
-  assert.equal(usage.outputTokens, 32);
+  assert.equal(usage.inputTokens, 245);
+  assert.equal(usage.outputTokens, 52);
   assert.equal(usage.cachedInputTokens, 48);
   assert.equal(usage.cacheCreationTokens, 6);
-  assert.equal(usage.billableTokens, 143);
+  assert.equal(usage.thinkingTokens, 80);
+  assert.equal(usage.totalTokens, 391);
+  assert.equal(usage.billableTokens, 343);
   assert.equal(usage.quotaStatus, "known");
   assert.equal(usage.quotaRemaining, 900);
 });

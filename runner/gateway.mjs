@@ -174,14 +174,21 @@ export function extractUsage(payload, provider = "") {
     const inputTokens = nonNegInt(u.promptTokenCount);
     const cachedInputTokens = nonNegInt(u.cachedContentTokenCount);
     const outputTokens = nonNegInt(u.candidatesTokenCount);
+    const thinkingTokens = nonNegInt(u.thoughtsTokenCount);
+    const reportedTotal = nonNegInt(u.totalTokenCount);
     const uncached = Math.max(0, inputTokens - cachedInputTokens);
+    const baseTotal = Math.max(inputTokens, cachedInputTokens) + outputTokens + thinkingTokens;
+    const extraFromTotal = reportedTotal > baseTotal ? reportedTotal - baseTotal : 0;
+    const totalTokens = Math.max(baseTotal, reportedTotal);
     return {
       mode: "inclusive",
       inputTokens,
       outputTokens,
       cachedInputTokens,
       cacheCreationTokens: 0,
-      billableTokens: uncached + outputTokens,
+      thinkingTokens,
+      totalTokens,
+      billableTokens: uncached + outputTokens + thinkingTokens + extraFromTotal,
     };
   }
   // OpenAI / Grok Responses inclusive mode: input_tokens includes cached_tokens.
@@ -213,16 +220,28 @@ export function createGatewayHandler(env = process.env, upstream = fetch) {
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheCreationTokens = 0;
+  let thinkingTokens = 0;
+  let totalTokens = 0;
   let billableTokens = 0;
   let quotaStatus = "unknown";
   let quotaRemaining = null;
   const requestLimit = Number(env.CONTINUUM_CALL_LIMIT ?? "20");
   const recordRequestUsage = usage => {
     if (!usage) return;
-    inputTokens += nonNegInt(usage.inputTokens);
-    outputTokens += nonNegInt(usage.outputTokens);
-    cachedInputTokens += nonNegInt(usage.cachedInputTokens);
-    cacheCreationTokens += nonNegInt(usage.cacheCreationTokens);
+    const inTok = nonNegInt(usage.inputTokens);
+    const outTok = nonNegInt(usage.outputTokens);
+    const cachedTok = nonNegInt(usage.cachedInputTokens);
+    const cacheCreateTok = nonNegInt(usage.cacheCreationTokens);
+    const thinkTok = nonNegInt(usage.thinkingTokens);
+    const computedTotal = usage.mode === "exclusive"
+      ? inTok + cachedTok + cacheCreateTok + thinkTok + outTok
+      : Math.max(inTok, cachedTok) + cacheCreateTok + thinkTok + outTok;
+    inputTokens += inTok;
+    outputTokens += outTok;
+    cachedInputTokens += cachedTok;
+    cacheCreationTokens += cacheCreateTok;
+    thinkingTokens += thinkTok;
+    totalTokens += Math.max(computedTotal, nonNegInt(usage.totalTokens));
     billableTokens += nonNegInt(usage.billableTokens);
   };
   return async (request, response) => {
@@ -237,6 +256,8 @@ export function createGatewayHandler(env = process.env, upstream = fetch) {
         outputTokens,
         cachedInputTokens,
         cacheCreationTokens,
+        thinkingTokens,
+        totalTokens,
         billableTokens,
         quotaStatus,
         quotaRemaining,
@@ -330,6 +351,8 @@ export function createGatewayHandler(env = process.env, upstream = fetch) {
         outputTokens: 0,
         cachedInputTokens: 0,
         cacheCreationTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
         billableTokens: 0,
       };
       let sawUsage = false;
@@ -341,9 +364,15 @@ export function createGatewayHandler(env = process.env, upstream = fetch) {
         reqUsage.outputTokens = Math.max(reqUsage.outputTokens, parsed.outputTokens);
         reqUsage.cachedInputTokens = Math.max(reqUsage.cachedInputTokens, parsed.cachedInputTokens);
         reqUsage.cacheCreationTokens = Math.max(reqUsage.cacheCreationTokens, parsed.cacheCreationTokens);
+        reqUsage.thinkingTokens = Math.max(reqUsage.thinkingTokens, nonNegInt(parsed.thinkingTokens));
         const uncached = reqUsage.mode === "exclusive" ?
           reqUsage.inputTokens : Math.max(0, reqUsage.inputTokens - reqUsage.cachedInputTokens);
-        reqUsage.billableTokens = uncached + reqUsage.cacheCreationTokens + reqUsage.outputTokens;
+        const baseTotal = reqUsage.mode === "exclusive"
+          ? reqUsage.inputTokens + reqUsage.cachedInputTokens + reqUsage.cacheCreationTokens + reqUsage.thinkingTokens + reqUsage.outputTokens
+          : Math.max(reqUsage.inputTokens, reqUsage.cachedInputTokens) + reqUsage.cacheCreationTokens + reqUsage.thinkingTokens + reqUsage.outputTokens;
+        reqUsage.totalTokens = Math.max(reqUsage.totalTokens, baseTotal, nonNegInt(parsed.totalTokens));
+        const extraFromTotal = reqUsage.totalTokens > baseTotal ? reqUsage.totalTokens - baseTotal : 0;
+        reqUsage.billableTokens = uncached + reqUsage.cacheCreationTokens + reqUsage.outputTokens + reqUsage.thinkingTokens + extraFromTotal;
       };
       const inspectChunks = [];
       let inspectBytes = 0;

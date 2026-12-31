@@ -346,6 +346,36 @@ func TestBudgetConcurrentContendersExactlyOneWins(t *testing.T) {
 			t.Fatalf("expected second overlapping inference call rejected with ErrDailyTokensExceeded, got %v", err)
 		}
 	})
+
+	t.Run("coding_dailyCents_enforced", func(t *testing.T) {
+		a := fixtureApp(t)
+		u := register(t, a)
+		if _, err := a.db.Exec(t.Context(), `INSERT INTO ai_usage(owner,kind,model,tokens,billable_tokens,reserved_cents,reconciled_at)
+ VALUES($1,'inference','gpt-5',50,50,10,now())`, u.owner); err != nil {
+			t.Fatal(err)
+		}
+		tx1, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx1.Rollback(t.Context())
+		if _, err := core.ReserveCodingBudget(t.Context(), tx1, u.owner, newTestUUID(), 4, 0, time.Now().Add(10*time.Minute), 10); !errors.Is(err, core.ErrDailyCentsExceeded) {
+			t.Fatalf("expected coding run rejected when dailyCents exhausted, got %v", err)
+		}
+		_ = tx1.Rollback(t.Context())
+		tx2, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback(t.Context())
+		runID := newTestUUID()
+		if _, err := core.ReserveCodingBudget(t.Context(), tx2, u.owner, runID, 4, 0, time.Now().Add(10*time.Minute), 11); err != nil {
+			t.Fatalf("expected coding run admitted with 1 cent remaining, got %v", err)
+		}
+		if _, err := core.ReserveCodingBudget(t.Context(), tx2, u.owner, newTestUUID(), 4, 0, time.Now().Add(10*time.Minute), 11); !errors.Is(err, core.ErrDailyCentsExceeded) {
+			t.Fatalf("expected second overlapping coding run rejected after last cent reserved, got %v", err)
+		}
+	})
 }
 
 func TestBudgetLocalOllamaExemptFromDailyCents(t *testing.T) {

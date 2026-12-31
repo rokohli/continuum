@@ -126,20 +126,24 @@ function mergeGatewayUsage(base, raw, provider) {
   const outputTokens = count(gw?.outputTokens);
   const cachedInputTokens = count(gw?.cachedInputTokens) ?? 0;
   const cacheCreationTokens = count(gw?.cacheCreationTokens) ?? 0;
+  const thinkingTokens = count(gw?.thinkingTokens) ?? 0;
+  const reportedTotal = count(gw?.totalTokens);
   const billableTokens = count(gw?.billableTokens);
-  if ((gw?.requests ?? 0) <= 0 || ((inputTokens ?? 0) === 0 && (outputTokens ?? 0) === 0 && (billableTokens ?? 0) === 0)) {
+  if ((gw?.requests ?? 0) <= 0 || ((inputTokens ?? 0) === 0 && (outputTokens ?? 0) === 0 && thinkingTokens === 0 && (reportedTotal ?? 0) === 0 && (billableTokens ?? 0) === 0)) {
     return base;
   }
   const inTok = inputTokens ?? 0;
   const outTok = outputTokens ?? 0;
-  const totalTokens = provider === "claude"
-    ? inTok + cachedInputTokens + cacheCreationTokens + outTok
-    : Math.max(inTok, cachedInputTokens) + cacheCreationTokens + outTok;
+  const baseTotal = provider === "claude"
+    ? inTok + cachedInputTokens + cacheCreationTokens + thinkingTokens + outTok
+    : Math.max(inTok, cachedInputTokens) + cacheCreationTokens + thinkingTokens + outTok;
+  const totalTokens = reportedTotal != null && reportedTotal > baseTotal ? reportedTotal : baseTotal;
   return {
     ...(base ?? reportedUsage()),
     inputTokens: inTok,
     cachedInputTokens,
     cacheCreationTokens,
+    thinkingTokens,
     outputTokens: outTok,
     totalTokens,
     ...(base?.quotaRemaining == null && count(gw?.quotaRemaining) != null ? { quotaRemaining: count(gw.quotaRemaining) } : {}),
