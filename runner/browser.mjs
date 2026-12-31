@@ -1,246 +1,177 @@
-// Thin Playwright/Chromium controller for Slice 1 read-only browser.inspect (P1-22).
-// Enforces dedicated isolated Continuum profiles, loopback-only origin allowlists,
-// blocked service workers/mutations/redirects/transfers, takeover gate stops, and
-// bounded redacted receipts.
+// Thin Playwright/Chromium controller for Slice 1 read-only browser.inspect and Slice 2 browser.submit (P1-22).
+// Orchestrates isolated sessions (browser-session.mjs), canonical DOM snapshots (browser-dom.mjs),
+// and outgoing payload verification (browser-payload.mjs).
 
-import { createHash, randomBytes } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
 import {
-  canonicalOrigin,
-  hasSensitiveFragment,
-  isIsolatedProfileId,
-  isLoopbackHostname,
   redactComputerUseText,
   redactComputerUseURL,
-  sanitizeComputerUseEnv,
-  SENSITIVE_URL_PARAM_RE,
+  SENSITIVE_FORM_FIELD_RE,
 } from "./computer-gate.mjs";
+import {
+  formPairsEqual,
+  normalizedComparableURL,
+  normalizeFormPairs,
+  SHA256_HEX_RE,
+  validateOutgoingSubmitRequest,
+} from "./browser-payload.mjs";
+import {
+  computeDomHash,
+  detectTakeoverGate,
+  extractPageSnapshot,
+  inspectSubmitPlan,
+  verifyPreClickSnapshot,
+} from "./browser-dom.mjs";
+import {
+  createDeferred,
+  ensureHostFingerprint,
+  ensureIsolatedProfileDir,
+  isDeadlineExpired,
+  isRequestOriginAllowed,
+  loadPlaywright,
+  openIsolatedBrowserSession,
+  parseAuthorizedLoopbackURL,
+  resolveChromiumExecutable,
+  verifyIsolatedBrowserRuntime,
+} from "./browser-session.mjs";
 
-const BLOCKED_PROFILE_PATH_MARKERS = [
-  "google/chrome",
-  "mozilla/firefox",
-  "library/safari",
-  "microsoft/edge",
-  "bravesoftware",
-  "user data",
-  ".config/chromium",
-  ".config/google-chrome",
-];
+export {
+  computeDomHash,
+  detectTakeoverGate,
+  ensureHostFingerprint,
+  ensureIsolatedProfileDir,
+  parseAuthorizedLoopbackURL,
+  resolveChromiumExecutable,
+  verifyIsolatedBrowserRuntime,
+};
 
-const LAUNCH_ARGS = [
-  "--disable-extensions",
-  "--disable-background-networking",
-  "--disable-sync",
-  "--no-first-run",
-  "--no-default-browser-check",
-  "--disable-default-apps",
-  "--disable-popup-blocking",
-];
-
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const MAX_TEXT_LEN = 4000;
-const MAX_FIELD_COUNT = 20;
-const MAX_FIELD_LEN = 160;
-const MAX_TITLE_LEN = 160;
-
-async function loadPlaywright() {
-  const mod = await import("playwright-core");
-  const pkg = JSON.parse(await readFile(new URL("./node_modules/playwright-core/package.json", import.meta.url), "utf8"));
-  return { chromium: mod.chromium, runtime: `playwright-core/${pkg.version || "unknown"}` };
-}
-
-function isSafeProfileRoot(rawRoot) {
-  const root = String(rawRoot ?? "").trim();
-  if (!root || !isAbsolute(root) || root.includes("\0")) return false;
-  const lower = resolve(root).toLowerCase();
-  if (BLOCKED_PROFILE_PATH_MARKERS.some(m => lower.includes(m))) return false;
-  return true;
-}
-
-export async function ensureIsolatedProfileDir(profileRoot, profileId) {
-  if (!isSafeProfileRoot(profileRoot)) {
-    throw new Error("Browser profile root must be an absolute non-personal directory");
-  }
-  const normalizedId = String(profileId ?? "").trim().toLowerCase();
-  if (!isIsolatedProfileId(normalizedId)) {
-    throw new Error("Browser automation requires an isolated continuum-* profileId");
-  }
-  const absRoot = resolve(profileRoot);
-  await mkdir(absRoot, { recursive: true, mode: 0o700 });
-  const rootInfo = await lstat(absRoot);
-  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
-    throw new Error("Browser profile root cannot be a symlink");
-  }
-  const rootReal = await realpath(absRoot);
-  if (BLOCKED_PROFILE_PATH_MARKERS.some(m => rootReal.toLowerCase().includes(m))) {
-    throw new Error("Resolved browser profile root points to a personal browser directory");
-  }
-  const profileDir = join(rootReal, normalizedId);
-  await mkdir(profileDir, { recursive: true, mode: 0o700 });
-  const info = await lstat(profileDir);
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new Error("Browser profile directory cannot be a symlink");
-  }
-  await chmod(profileDir, 0o700).catch(() => {});
-  return { profileDir, profileId: normalizedId, rootDir: rootReal };
-}
-
-export async function ensureHostFingerprint(profileRoot, explicitFingerprint = "") {
-  const trimmed = String(explicitFingerprint ?? "").trim().toLowerCase();
-  if (trimmed) {
-    if (!SHA256_HEX_RE.test(trimmed)) {
-      throw new Error("BROWSER_HOST_FINGERPRINT must be a 64-character SHA-256 hex digest");
-    }
-    return trimmed;
-  }
-  if (!isSafeProfileRoot(profileRoot)) {
-    throw new Error("Browser profile root must be an absolute non-personal directory");
-  }
-  const absRoot = resolve(profileRoot);
-  await mkdir(absRoot, { recursive: true, mode: 0o700 });
-  const fpPath = join(absRoot, ".browser-host-fingerprint");
-  try {
-    const existing = (await readFile(fpPath, "utf8")).trim().toLowerCase();
-    if (SHA256_HEX_RE.test(existing)) return existing;
-  } catch { /* Create a persistent host identity below. */ }
-  const created = createHash("sha256").update(randomBytes(32)).digest("hex");
-  await writeFile(fpPath, created + "\n", { mode: 0o600 });
-  return created;
-}
-
-export async function resolveChromiumExecutable(chromium, explicitPath = process.env.BROWSER_CHROMIUM_PATH || "") {
-  const candidate = String(explicitPath ?? "").trim();
-  if (candidate) {
-    if (!isAbsolute(candidate)) {
-      throw new Error("BROWSER_CHROMIUM_PATH must be an absolute path");
-    }
-    await access(candidate, fsConstants.X_OK);
-    return candidate;
-  }
-  const bundled = chromium.executablePath();
-  if (bundled) {
-    await access(bundled, fsConstants.X_OK);
-    return bundled;
-  }
-  throw new Error("Chromium executable is unavailable on this host");
-}
-
-export function parseAuthorizedLoopbackURL(rawURL, allowedOrigins) {
-  let parsed;
-  try {
-    parsed = new URL(String(rawURL ?? "").trim());
-  } catch {
-    throw new Error("Invalid browser destination URL");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Embedded URL credentials are blocked");
-  }
-  for (const key of parsed.searchParams.keys()) {
-    if (SENSITIVE_URL_PARAM_RE.test(key.trim())) {
-      throw new Error("Credential-bearing URL query parameters are blocked");
-    }
-  }
-  if (hasSensitiveFragment(parsed.hash)) {
-    throw new Error("Credential-bearing URL fragment parameters are blocked");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Browser destination scheme is blocked");
-  }
-  if (!isLoopbackHostname(parsed.hostname)) {
-    throw new Error("Slice 1 browser inspection supports loopback fixture origins only");
-  }
-  const origin = parsed.origin.toLowerCase();
-  const allow = Array.isArray(allowedOrigins) ? allowedOrigins.map(canonicalOrigin).filter(Boolean) : [];
-  if (!allow.includes(origin)) {
-    throw new Error(`Origin ${origin} is outside the approved site allowlist`);
-  }
-  return { parsed, origin };
-}
-
-function isRequestOriginAllowed(rawURL, allowedOrigins) {
-  let parsed;
-  try {
-    parsed = new URL(rawURL);
-  } catch {
-    return false;
-  }
-  if (parsed.username || parsed.password) return false;
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  if (!isLoopbackHostname(parsed.hostname)) return false;
-  const allow = new Set((allowedOrigins || []).map(canonicalOrigin).filter(Boolean));
-  return allow.has(parsed.origin.toLowerCase());
-}
-
-function launchOptions(executablePath) {
+function makeBlockRecorder() {
+  let blockedRequests = 0;
+  const blockedReasons = new Set();
   return {
-    headless: true,
-    chromiumSandbox: true,
-    executablePath,
-    env: sanitizeComputerUseEnv(process.env),
-    serviceWorkers: "block",
-    acceptDownloads: false,
-    ignoreHTTPSErrors: false,
-    args: LAUNCH_ARGS,
+    recordBlock(reason) {
+      blockedRequests++;
+      if (blockedReasons.size < 6) blockedReasons.add(reason);
+    },
+    counts: () => ({ blockedRequests, blockedReasons: [...blockedReasons] }),
   };
 }
 
-export async function verifyIsolatedBrowserRuntime({
-  profileRoot,
-  profileId = "continuum-local",
-  fingerprint = "",
-  executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
-}) {
-  let probeDir = "";
-  try {
-    const { chromium, runtime } = await loadPlaywright();
-    const fp = await ensureHostFingerprint(profileRoot, fingerprint);
-    const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
-    const execPath = await resolveChromiumExecutable(chromium, executablePath);
-    probeDir = await mkdtemp(join(rootDir, `${safeProfileId}-probe-`));
-    await chmod(probeDir, 0o700).catch(() => {});
-    const context = await chromium.launchPersistentContext(probeDir, launchOptions(execPath));
-    try {
-      const page = context.pages()[0] ?? await context.newPage();
-      await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5000 });
-    } finally {
-      await context.close().catch(() => {});
-    }
-    return {
-      available: true,
+function takeoverReceipt({ origin, url, title, httpStatus, domHash, preDomHash, observationRunId, targetSelector, profileId, runtime, takeoverReason, submitted, summary, verification, blockCounts }) {
+  return {
+    status: "owner_takeover_required",
+    result: {
+      origin,
+      url,
+      ...(url && submitted ? { resultUrl: url } : {}),
+      title,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      domHash,
+      ...(preDomHash ? { preDomHash, ...(submitted ? { postDomHash: domHash } : {}) } : {}),
+      ...(observationRunId !== undefined ? { observationRunId } : {}),
+      ...(targetSelector ? { targetSelector } : {}),
+      profileId,
       runtime,
-      loopbackOnly: true,
-      hosts: [
-        {
-          profileId: safeProfileId,
-          fingerprint: fp,
-          runtime,
-          loopbackOnly: true,
-        },
-      ],
-    };
-  } catch (error) {
-    return {
-      available: false,
-      loopbackOnly: true,
-      error: redactComputerUseText(error instanceof Error ? error.message : "Browser runtime probe failed"),
-      hosts: [],
-    };
-  } finally {
-    if (probeDir) {
-      await rm(probeDir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
+      takeoverRequired: true,
+      takeoverReason,
+      ...(submitted !== undefined ? { submitted, readBackVerified: false } : {}),
+      text: "",
+      fields: [],
+      ...blockCounts,
+      summary,
+      verification,
+    },
+  };
 }
 
-export function detectTakeoverGate(snapshot) {
-  const s = snapshot || {};
-  if (s.hasPasswordInput) return "login_form";
-  if (s.hasCaptcha) return "captcha_gate";
-  if (s.hasMfaInput) return "mfa_gate";
-  if (s.hasPaymentInput) return "checkout_gate";
-  return "";
+async function handleManualRedirectRoute({ route, session, exactOriginOnly, recordBlock, isMutation, onSubmitStatus, onSubmitFinalStatus, onSubmitRedirectBlocked, onMainRedirect }) {
+  const req = route.request();
+  const method = String(req.method() ?? "GET").toUpperCase();
+  const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && session.page && req.frame() === session.page.mainFrame();
+  let currentURL = req.url();
+  let currentMethod = method;
+  let postData = isMutation ? req.postDataBuffer() : undefined;
+  let headers = isMutation ? req.headers() : undefined;
+
+  for (let hop = 0; hop < 5; hop++) {
+    if (hop > 0 && currentMethod === "POST") {
+      recordBlock("post_redirect_blocked");
+      onSubmitRedirectBlocked?.("Blocked redirect that attempted to replay the POST submission; verify target state before retrying.");
+      await route.abort("blockedbyclient");
+      return;
+    }
+    const fetchOpts = {
+      url: currentURL,
+      method: currentMethod,
+      maxRedirects: 0,
+      timeout: Math.max(1000, session.remainingMs()),
+    };
+    if (currentMethod === "POST" && postData) {
+      fetchOpts.data = postData;
+      if (headers) {
+        const safeHeaders = {};
+        for (const [hk, hv] of Object.entries(headers)) {
+          const lower = hk.toLowerCase();
+          if (lower === "content-type" || lower === "accept") safeHeaders[hk] = hv;
+        }
+        fetchOpts.headers = safeHeaders;
+      }
+    }
+    const resp = await route.fetch(fetchOpts);
+    const status = resp.status();
+    if (isMutation && hop === 0) onSubmitStatus?.(status);
+    if (status >= 300 && status < 400) {
+      const loc = resp.headers()["location"];
+      let nextURL = "";
+      try {
+        if (loc) nextURL = new URL(loc, currentURL).toString();
+      } catch {
+        nextURL = "";
+      }
+      if (!nextURL) {
+        recordBlock("redirect_blocked");
+        if (isMutation) {
+          onSubmitRedirectBlocked?.(loc
+            ? "Submission response returned an invalid redirect URL. Redirect was blocked; verify target state before retrying."
+            : "Submission response returned a redirect without a Location header. Redirect was blocked; verify target state before retrying.");
+        }
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+        recordBlock("redirect_blocked");
+        if (isMutation) {
+          onSubmitRedirectBlocked?.("Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.");
+        }
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (currentMethod === "POST" && status !== 301 && status !== 302 && status !== 303) {
+        recordBlock("post_redirect_blocked");
+        onSubmitRedirectBlocked?.(`Submission response returned HTTP ${status} redirect, which would replay the POST request. Redirect was blocked; verify target state before retrying.`);
+        await route.abort("blockedbyclient");
+        return;
+      }
+      if (isMainNav) {
+        session.pendingMainRedirect = nextURL;
+        if (isMutation) onMainRedirect?.();
+        await route.abort("aborted");
+        return;
+      }
+      currentURL = nextURL;
+      if (currentMethod === "POST" && (status === 301 || status === 302 || status === 303)) {
+        currentMethod = "GET";
+        postData = undefined;
+        headers = undefined;
+      }
+      continue;
+    }
+    if (isMutation) onSubmitFinalStatus?.(status);
+    await route.fulfill({ response: resp });
+    return;
+  }
+  recordBlock("redirect_blocked");
+  if (isMutation) onSubmitRedirectBlocked?.("");
+  await route.abort("blockedbyclient");
 }
 
 export async function inspectPage({
@@ -249,6 +180,7 @@ export async function inspectPage({
   profileRoot,
   profileId,
   timeoutMs = 15000,
+  deadlineAt = 0,
   executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
   signal,
   onStage,
@@ -257,70 +189,30 @@ export async function inspectPage({
   const { chromium, runtime } = await loadPlaywright();
   const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
   const execPath = await resolveChromiumExecutable(chromium, executablePath);
-  if (signal?.aborted) {
+  if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
     return { status: "cancelled", result: { summary: "Stopped before launching browser." } };
   }
 
-  let blockedRequests = 0;
-  const blockedReasons = new Set();
-  const recordBlock = reason => {
-    blockedRequests++;
-    if (blockedReasons.size < 6) blockedReasons.add(reason);
-  };
-
-  await onStage?.("launching");
+  const blocks = makeBlockRecorder();
   const exactOriginOnly = [targetOrigin];
-  // Use a fresh ephemeral isolated profile directory per inspection so cookies/localStorage
-  // never persist across owners or across runs in Slice 1's unauthenticated read-only mode.
-  const runProfileDir = await mkdtemp(join(rootDir, `${safeProfileId}-run-`));
-  await chmod(runProfileDir, 0o700).catch(() => {});
-  let context;
-  let abortListener;
-  let pendingMainRedirect = "";
-  let mainPage = null;
-  try {
-    context = await chromium.launchPersistentContext(runProfileDir, launchOptions(execPath));
-    if (signal) {
-      abortListener = () => { void context.close().catch(() => {}); };
-      signal.addEventListener("abort", abortListener, { once: true });
-      if (signal.aborted) {
-        return { status: "cancelled", result: { summary: "Browser inspection cancelled during launch." } };
-      }
-    }
-    // Block WebSockets before any document script can run (init script + routeWebSocket defense-in-depth).
-    await context.addInitScript(() => {
-      const BlockedWebSocket = function () {
-        throw new DOMException("WebSockets are blocked during read-only inspection", "SecurityError");
-      };
-      BlockedWebSocket.CONNECTING = 0;
-      BlockedWebSocket.OPEN = 1;
-      BlockedWebSocket.CLOSING = 2;
-      BlockedWebSocket.CLOSED = 3;
-      try {
-        Object.defineProperty(globalThis, "WebSocket", {
-          value: BlockedWebSocket,
-          writable: false,
-          configurable: false,
-        });
-      } catch {
-        globalThis.WebSocket = BlockedWebSocket;
-      }
-    });
-    if (typeof context.routeWebSocket === "function") {
-      await context.routeWebSocket("**/*", ws => {
-        recordBlock("websocket_blocked");
-        ws.close({ code: 1008, reason: "WebSockets blocked" });
-      });
-    }
-    context.on("page", extra => {
-      recordBlock("popup_blocked");
-      void extra.close().catch(() => {});
-    });
-    await context.route("**/*", async route => {
+  await onStage?.("launching");
+
+  const session = await openIsolatedBrowserSession({
+    chromium,
+    rootDir,
+    profileId: safeProfileId,
+    prefix: "run",
+    execPath,
+    exactOriginOnly,
+    timeoutMs,
+    deadlineAt,
+    signal,
+    recordBlock: blocks.recordBlock,
+    onRoute: async (route, s) => {
       const req = route.request();
       const method = String(req.method() ?? "GET").toUpperCase();
       if (method !== "GET" && method !== "HEAD") {
-        recordBlock("mutation_blocked");
+        blocks.recordBlock("mutation_blocked");
         await route.abort("blockedbyclient");
         return;
       }
@@ -330,356 +222,675 @@ export async function inspectPage({
         return;
       }
       if (!isRequestOriginAllowed(reqURL, exactOriginOnly)) {
-        recordBlock("cross_origin_blocked");
+        blocks.recordBlock("cross_origin_blocked");
         await route.abort("blockedbyclient");
         return;
       }
-      const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && mainPage && req.frame() === mainPage.mainFrame();
-      // Manually check redirects (maxRedirects: 0) on every request so Chromium never fetches a cross-origin 3xx target.
       try {
-        let currentURL = reqURL;
-        for (let hop = 0; hop < 5; hop++) {
-          const resp = await route.fetch({ url: currentURL, method, maxRedirects: 0 });
-          const status = resp.status();
-          if (status >= 300 && status < 400) {
-            const loc = resp.headers()["location"];
-            if (!loc) {
-              recordBlock("redirect_blocked");
-              await route.abort("blockedbyclient");
-              return;
-            }
-            let nextURL;
-            try {
-              nextURL = new URL(loc, currentURL).toString();
-            } catch {
-              recordBlock("redirect_blocked");
-              await route.abort("blockedbyclient");
-              return;
-            }
-            if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
-              recordBlock("redirect_blocked");
-              await route.abort("blockedbyclient");
-              return;
-            }
-            // For top-level same-origin redirects, re-navigate via page.goto so Chromium updates
-            // document.URL, relative asset resolution, and path-based domHash accurately.
-            if (isMainNav) {
-              pendingMainRedirect = nextURL;
-              await route.abort("aborted");
-              return;
-            }
-            currentURL = nextURL;
-            continue;
-          }
-          await route.fulfill({ response: resp });
-          return;
-        }
-        recordBlock("redirect_blocked");
-        await route.abort("blockedbyclient");
+        await handleManualRedirectRoute({
+          route,
+          session: s,
+          exactOriginOnly,
+          recordBlock: blocks.recordBlock,
+          isMutation: false,
+        });
       } catch {
         await route.abort("failed");
       }
-    });
+    },
+  });
 
-    const page = context.pages()[0] ?? await context.newPage();
-    mainPage = page;
-    page.on("download", download => {
-      recordBlock("download_blocked");
-      void download.cancel().catch(() => {});
-    });
-    page.setDefaultTimeout(Math.max(1000, Math.min(timeoutMs, 25000)));
-
+  try {
+    if (session.isAbortedOrExpired()) {
+      return { status: "cancelled", result: { summary: "Browser inspection cancelled during launch." } };
+    }
     await onStage?.("inspecting");
     let response;
-    let navURL = targetURL.toString();
-    const visitedRedirects = new Set([navURL]);
     try {
-      for (let hop = 0; hop <= 5; hop++) {
-        pendingMainRedirect = "";
-        try {
-          response = await page.goto(navURL, {
-            waitUntil: "domcontentloaded",
-            timeout: Math.max(1000, Math.min(timeoutMs, 25000)),
-          });
-          break;
-        } catch (navErr) {
-          if (pendingMainRedirect) {
-            const nextURL = pendingMainRedirect;
-            pendingMainRedirect = "";
-            if (hop >= 5 || visitedRedirects.has(nextURL) || !isRequestOriginAllowed(nextURL, exactOriginOnly)) {
-              recordBlock("redirect_blocked");
-              return {
-                status: "failed",
-                result: {
-                  error: "Redirect limit exceeded or left the authorized loopback origin",
-                  origin: targetOrigin,
-                  profileId: safeProfileId,
-                  blockedRequests,
-                  blockedReasons: [...blockedReasons],
-                },
-              };
-            }
-            visitedRedirects.add(nextURL);
-            navURL = nextURL;
-            continue;
-          }
-          throw navErr;
-        }
-      }
+      response = await session.navigateLoop(targetURL.toString());
     } catch (navErr) {
-      if (signal?.aborted) {
+      if (session.isAbortedOrExpired()) {
         return { status: "cancelled", result: { summary: "Browser inspection cancelled." } };
       }
-      if (blockedRequests > 0) {
+      if (blocks.counts().blockedRequests > 0) {
         return {
           status: "failed",
           result: {
             error: "Navigation blocked by origin or mutation policy",
             origin: targetOrigin,
             profileId: safeProfileId,
-            blockedRequests,
-            blockedReasons: [...blockedReasons],
+            ...blocks.counts(),
           },
         };
       }
       throw navErr;
     }
-
-    if (signal?.aborted) {
+    if (!response) {
+      return {
+        status: "failed",
+        result: {
+          error: "Redirect limit exceeded or left the authorized loopback origin",
+          origin: targetOrigin,
+          profileId: safeProfileId,
+          ...blocks.counts(),
+        },
+      };
+    }
+    if (session.isAbortedOrExpired()) {
       return { status: "cancelled", result: { summary: "Browser inspection cancelled." } };
     }
-
-    const finalURLRaw = page.url();
+    const finalURLRaw = session.page.url();
     if (!isRequestOriginAllowed(finalURLRaw, exactOriginOnly)) {
-      recordBlock("redirect_blocked");
+      blocks.recordBlock("redirect_blocked");
       return {
         status: "failed",
         result: {
           error: "Redirect left the authorized loopback origin",
           origin: targetOrigin,
           profileId: safeProfileId,
-          blockedRequests,
-          blockedReasons: [...blockedReasons],
+          ...blocks.counts(),
         },
       };
     }
 
-    const httpStatus = response ? response.status() : 0;
-    const extracted = await page.evaluate(({ maxText, maxFields, maxFieldLen, maxTitle }) => {
-      const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
-      const captchaFrame = Array.from(document.querySelectorAll("iframe[src], div[class], form[action]")).some(el => {
-        const hay = [
-          el.getAttribute("src") || "",
-          el.getAttribute("class") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("title") || "",
-        ].join(" ").toLowerCase();
-        return /recaptcha|hcaptcha|turnstile|cf-challenge|captcha/.test(hay);
+    const httpStatus = response.status();
+    const snap = await extractPageSnapshot(session.page);
+    if (snap.takeoverReason) {
+      return takeoverReceipt({
+        origin: snap.finalParsed.origin.toLowerCase(),
+        url: snap.safeURL,
+        title: snap.safeTitle,
+        httpStatus,
+        domHash: snap.domHash,
+        profileId: safeProfileId,
+        runtime,
+        takeoverReason: snap.takeoverReason,
+        summary: `Stopped safely at ${snap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+        verification: "Stopped safely before reading sensitive authentication, verification, or checkout content.",
+        blockCounts: blocks.counts(),
       });
-      const mfaInput = Array.from(document.querySelectorAll("input")).some(el => {
-        const type = (el.getAttribute("type") || "").toLowerCase();
-        if (type === "hidden" || type === "submit" || type === "button") return false;
-        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
-        const hay = [
-          el.getAttribute("name") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("placeholder") || "",
-          el.getAttribute("aria-label") || "",
-        ].join(" ").toLowerCase();
-        return auto === "one-time-code" || /\b(otp|mfa|2fa|totp|verification.?code|auth.?code|passcode)\b/.test(hay);
-      });
-      const paymentInput = Array.from(document.querySelectorAll("input")).some(el => {
-        const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
-        if (/^cc-/.test(auto)) return true;
-        const hay = [
-          el.getAttribute("name") || "",
-          el.getAttribute("id") || "",
-          el.getAttribute("placeholder") || "",
-          el.getAttribute("aria-label") || "",
-        ].join(" ").toLowerCase();
-        return /\b(card.?number|credit.?card|cvv|cvc|expiry|expiration|routing.?number|account.?number)\b/.test(hay);
-      });
-
-      const title = (document.title || "").replace(/\s+/g, " ").trim().slice(0, maxTitle);
-
-      // Evaluate takeover gates and return BEFORE reading body text or structured fields.
-      const takeoverReason = hasPasswordInput
-        ? "login_form"
-        : captchaFrame
-          ? "captcha_gate"
-          : mfaInput
-            ? "mfa_gate"
-            : paymentInput
-              ? "checkout_gate"
-              : "";
-      if (takeoverReason) {
-        return {
-          title,
-          takeoverReason,
-          hasPasswordInput,
-          hasCaptcha: captchaFrame,
-          hasMfaInput: mfaInput,
-          hasPaymentInput: paymentInput,
-        };
-      }
-
-      const secretKeyRE = /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i;
-      const fields = [];
-      const pushField = (name, value) => {
-        if (fields.length >= maxFields) return;
-        const cleanName = String(name || "").replace(/\s+/g, " ").trim().slice(0, 80);
-        const cleanValue = String(value || "").replace(/\s+/g, " ").trim().slice(0, maxFieldLen);
-        if (!cleanName || !cleanValue) return;
-        fields.push({ name: cleanName, value: cleanValue });
-      };
-
-      const bodyClone = document.body ? document.body.cloneNode(true) : null;
-      if (bodyClone) {
-        for (const el of bodyClone.querySelectorAll("script,style,noscript,template,svg,input[type='password'],input[type='hidden']")) {
-          el.remove();
-        }
-        for (const dt of bodyClone.querySelectorAll("dl dt")) {
-          const dd = dt.nextElementSibling;
-          if (dd && dd.tagName === "DD" && secretKeyRE.test(dt.textContent || "")) {
-            dd.textContent = "[REDACTED]";
-          }
-          dt.appendChild(document.createTextNode(": "));
-          if (dd) dd.appendChild(document.createTextNode("\n"));
-        }
-        for (const row of bodyClone.querySelectorAll("tr")) {
-          const cells = row.querySelectorAll("th,td");
-          if (cells.length === 2) {
-            if (secretKeyRE.test(cells[0].textContent || "")) {
-              cells[1].textContent = "[REDACTED]";
-            }
-            cells[0].appendChild(document.createTextNode(": "));
-          }
-        }
-        for (const el of bodyClone.querySelectorAll("[data-field], [data-key]")) {
-          const k = el.getAttribute("data-field") || el.getAttribute("data-key") || "";
-          if (secretKeyRE.test(k)) {
-            el.textContent = "[REDACTED]";
-          }
-        }
-        for (const block of bodyClone.querySelectorAll("h1,h2,h3,h4,p,li,tr,div")) {
-          block.appendChild(document.createTextNode("\n"));
-        }
-      }
-      const rawText = (bodyClone?.textContent || "")
-        .replace(/\r/g, "")
-        .replace(/[ \t]+/g, " ")
-        .replace(/ *\n */g, "\n")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim()
-        .slice(0, maxText);
-
-      for (const dt of document.querySelectorAll("dl dt")) {
-        const dd = dt.nextElementSibling;
-        if (dd && dd.tagName === "DD") {
-          pushField(dt.textContent, dd.textContent);
-        }
-      }
-      for (const row of document.querySelectorAll("tr")) {
-        const cells = row.querySelectorAll("th,td");
-        if (cells.length === 2) {
-          pushField(cells[0].textContent, cells[1].textContent);
-        }
-      }
-      for (const el of document.querySelectorAll("[data-field], [data-key]")) {
-        const k = el.getAttribute("data-field") || el.getAttribute("data-key");
-        pushField(k, el.textContent);
-      }
-
-      return {
-        title,
-        takeoverReason: "",
-        text: rawText,
-        fields,
-        hasPasswordInput,
-        hasCaptcha: captchaFrame,
-        hasMfaInput: mfaInput,
-        hasPaymentInput: paymentInput,
-      };
-    }, {
-      maxText: MAX_TEXT_LEN,
-      maxFields: MAX_FIELD_COUNT,
-      maxFieldLen: MAX_FIELD_LEN,
-      maxTitle: MAX_TITLE_LEN,
-    });
-
-    const safeURL = redactComputerUseURL(finalURLRaw);
-    const safeTitle = redactComputerUseText(extracted.title, MAX_TITLE_LEN);
-    const finalParsed = new URL(finalURLRaw);
-    const extractedFields = Array.isArray(extracted.fields) ? extracted.fields : [];
-    const domHash = createHash("sha256")
-      .update(JSON.stringify({
-        origin: finalParsed.origin.toLowerCase(),
-        path: finalParsed.pathname,
-        title: safeTitle,
-        fields: extractedFields.map(f => f.name),
-      }))
-      .digest("hex");
-
-    const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
-    if (takeoverReason) {
-      return {
-        status: "observed",
-        result: {
-          origin: finalParsed.origin.toLowerCase(),
-          url: safeURL,
-          title: safeTitle,
-          httpStatus,
-          domHash,
-          profileId: safeProfileId,
-          runtime,
-          takeoverRequired: true,
-          takeoverReason,
-          text: "",
-          fields: [],
-          blockedRequests,
-          blockedReasons: [...blockedReasons],
-          summary: `Stopped safely at ${takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
-          verification: "Stopped safely before reading sensitive authentication, verification, or checkout content.",
-        },
-      };
     }
-
-    const safeFields = extractedFields.map(f => ({
-      name: redactComputerUseText(f.name, 80),
-      value: /(?:password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)/i.test(f.name)
-        ? "[REDACTED]"
-        : redactComputerUseText(f.value, MAX_FIELD_LEN),
-    }));
-    const safeText = redactComputerUseText(extracted.text, MAX_TEXT_LEN);
 
     return {
       status: "observed",
       result: {
-        origin: finalParsed.origin.toLowerCase(),
-        url: safeURL,
-        title: safeTitle,
+        origin: snap.finalParsed.origin.toLowerCase(),
+        url: snap.safeURL,
+        title: snap.safeTitle,
         httpStatus,
-        domHash,
+        domHash: snap.domHash,
         profileId: safeProfileId,
         runtime,
         takeoverRequired: false,
-        text: safeText,
-        fields: safeFields,
-        blockedRequests,
-        blockedReasons: [...blockedReasons],
-        summary: safeTitle
-          ? `Inspected ${safeTitle} (${finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
-          : `Inspected ${finalParsed.origin.toLowerCase()} in isolated read-only mode.`,
+        text: snap.safeText,
+        fields: snap.safeFields,
+        forms: snap.safeForms,
+        ...blocks.counts(),
+        summary: snap.safeTitle
+          ? `Inspected ${snap.safeTitle} (${snap.finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
+          : `Inspected ${snap.finalParsed.origin.toLowerCase()} in isolated read-only mode.`,
         verification: "Read-only page inspection completed in isolated Continuum browser profile.",
       },
     };
   } finally {
-    if (abortListener && signal) {
-      signal.removeEventListener("abort", abortListener);
+    await session.dispose();
+  }
+}
+
+export async function submitForm({
+  url,
+  allowedOrigins,
+  profileRoot,
+  profileId,
+  observationRunId = "",
+  expectedDomHash,
+  targetSelector,
+  formValues = {},
+  timeoutMs = 20000,
+  deadlineAt = 0,
+  executablePath = process.env.BROWSER_CHROMIUM_PATH || "",
+  signal,
+  onStage,
+}) {
+  const { parsed: targetURL, origin: targetOrigin } = parseAuthorizedLoopbackURL(url, allowedOrigins);
+  const wantHash = String(expectedDomHash ?? "").trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(wantHash)) {
+    throw new Error("A valid 64-character expectedDomHash is required for browser.submit");
+  }
+  const selector = String(targetSelector ?? "").trim();
+  if (!selector || selector.length > 240) {
+    throw new Error("A target form or submit control selector is required for browser.submit");
+  }
+  if (!formValues || typeof formValues !== "object" || Array.isArray(formValues)) {
+    throw new Error("formValues must be a key/value object");
+  }
+  const fieldEntries = Object.entries(formValues);
+  if (fieldEntries.length > 20) {
+    throw new Error("At most 20 form fields may be submitted");
+  }
+  for (const [k, v] of fieldEntries) {
+    if (!String(k).trim() || String(k).length > 120 || typeof v !== "string" || v.length > 2000) {
+      throw new Error("Invalid form field name or value");
     }
-    if (context) {
-      await context.close().catch(() => {});
+    if (SENSITIVE_FORM_FIELD_RE.test(k)) {
+      throw new Error("Sensitive credential or payment fields cannot be submitted automatically");
     }
-    await rm(runProfileDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  const { chromium, runtime } = await loadPlaywright();
+  const { rootDir, profileId: safeProfileId } = await ensureIsolatedProfileDir(profileRoot, profileId);
+  const execPath = await resolveChromiumExecutable(chromium, executablePath);
+  if (signal?.aborted || isDeadlineExpired(deadlineAt)) {
+    return { status: "cancelled", result: { submitted: false, summary: "Stopped before launching browser." } };
+  }
+
+  const blocks = makeBlockRecorder();
+  const exactOriginOnly = [targetOrigin];
+  const redactedSubmitted = Object.fromEntries(
+    fieldEntries.map(([k, v]) => [redactComputerUseText(k, 120), SENSITIVE_FORM_FIELD_RE.test(k) ? "[REDACTED]" : redactComputerUseText(v, 400)]),
+  );
+
+  let allowSingleSubmit = false;
+  let submitRequestFired = false;
+  let submitRequestIsMainNav = false;
+  let submitPlaywrightRequest = null;
+  let submitBlockedError = "";
+  let approvedActionURL = "";
+  let expectedSubmitPairs = [];
+  let submitRedirectBlocked = false;
+  let submitRedirectReason = "";
+  let submitHttpStatus = 0;
+  let submitFinalHttpStatus = 0;
+
+  const submitDispatched = createDeferred();
+  const submitBlocked = createDeferred();
+  const submitRouteSettled = createDeferred();
+  const submitBrowserSettled = createDeferred();
+  const mainRedirectDeferred = createDeferred();
+
+  const baseReceipt = (overrides = {}) => ({
+    origin: targetOrigin,
+    profileId: safeProfileId,
+    runtime,
+    observationRunId,
+    preDomHash: wantHash,
+    targetSelector: selector,
+    ...blocks.counts(),
+    ...overrides,
+  });
+  const uncertainReceipt = (error) => ({
+    status: "uncertain",
+    result: baseReceipt({
+      error,
+      submitted: true,
+      readBackVerified: false,
+      httpStatus: submitHttpStatus || undefined,
+      submittedFields: redactedSubmitted,
+    }),
+  });
+  const failBeforeSubmit = (error, urlForReceipt = undefined) => ({
+    status: "failed",
+    result: baseReceipt({
+      error,
+      ...(urlForReceipt ? { url: urlForReceipt } : {}),
+      submitted: false,
+      readBackVerified: false,
+    }),
+  });
+
+  await onStage?.("launching");
+  const session = await openIsolatedBrowserSession({
+    chromium,
+    rootDir,
+    profileId: safeProfileId,
+    prefix: "submit",
+    execPath,
+    exactOriginOnly,
+    timeoutMs,
+    deadlineAt,
+    signal,
+    recordBlock: blocks.recordBlock,
+    onRequestSettled: req => {
+      if (submitPlaywrightRequest && req === submitPlaywrightRequest) {
+        submitBrowserSettled.resolve();
+      }
+    },
+    onRoute: async (route, s) => {
+      const req = route.request();
+      const method = String(req.method() ?? "GET").toUpperCase();
+      const reqURL = req.url();
+      if (reqURL === "about:blank") {
+        await route.continue();
+        return;
+      }
+      if (!isRequestOriginAllowed(reqURL, exactOriginOnly)) {
+        blocks.recordBlock("cross_origin_blocked");
+        await route.abort("blockedbyclient");
+        return;
+      }
+      try {
+        parseAuthorizedLoopbackURL(reqURL, exactOriginOnly);
+      } catch {
+        blocks.recordBlock("credential_url_blocked");
+        await route.abort("blockedbyclient");
+        return;
+      }
+      const isMutation = method !== "GET" && method !== "HEAD";
+      if (isMutation) {
+        if (method !== "POST" || !allowSingleSubmit || submitRequestFired) {
+          blocks.recordBlock("mutation_blocked");
+          await route.abort("blockedbyclient");
+          return;
+        }
+        const check = validateOutgoingSubmitRequest(req, approvedActionURL, expectedSubmitPairs);
+        if (!check.ok) {
+          blocks.recordBlock(check.reason || "submit_mismatch_blocked");
+          submitBlockedError = check.error || "Outgoing POST departed from the approved form action or values";
+          allowSingleSubmit = false;
+          submitBlocked.resolve();
+          await route.abort("blockedbyclient");
+          return;
+        }
+        submitRequestFired = true;
+        allowSingleSubmit = false;
+        submitRequestIsMainNav = Boolean(
+          req.isNavigationRequest() && req.resourceType() === "document" && s.page && req.frame() === s.page.mainFrame(),
+        );
+        submitPlaywrightRequest = req;
+        submitDispatched.resolve();
+      }
+      try {
+        await handleManualRedirectRoute({
+          route,
+          session: s,
+          exactOriginOnly,
+          recordBlock: blocks.recordBlock,
+          isMutation,
+          onSubmitStatus: status => { submitHttpStatus = status; },
+          onSubmitFinalStatus: status => { submitFinalHttpStatus = status; },
+          onSubmitRedirectBlocked: reason => {
+            submitRedirectBlocked = true;
+            if (reason) submitRedirectReason = reason;
+          },
+          onMainRedirect: () => mainRedirectDeferred.resolve(),
+        });
+      } catch {
+        await route.abort("failed");
+      } finally {
+        if (isMutation) submitRouteSettled.resolve();
+      }
+    },
+  });
+
+  try {
+    if (session.isAbortedOrExpired()) {
+      return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled during launch." } };
+    }
+    const page = session.page;
+    await onStage?.("verifying_prestate");
+    let preResp;
+    try {
+      preResp = await session.navigateLoop(targetURL.toString());
+    } catch (navErr) {
+      if (session.isAbortedOrExpired()) {
+        return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled before load." } };
+      }
+      throw navErr;
+    }
+    if (!preResp) {
+      return failBeforeSubmit("Pre-submit navigation redirect left the authorized loopback origin");
+    }
+    if (session.isAbortedOrExpired()) {
+      return { status: "cancelled", result: { submitted: false, summary: "Browser submission cancelled before verification." } };
+    }
+
+    const preURL = page.url();
+    if (!isRequestOriginAllowed(preURL, exactOriginOnly) ||
+        normalizedComparableURL(preURL) !== normalizedComparableURL(targetURL.toString())) {
+      return failBeforeSubmit(
+        "Live page URL no longer matches the approved destination; refusing to submit",
+        redactComputerUseURL(preURL),
+      );
+    }
+
+    const preSnap = await extractPageSnapshot(page);
+    if (preSnap.takeoverReason) {
+      return takeoverReceipt({
+        origin: preSnap.finalParsed.origin.toLowerCase(),
+        url: preSnap.safeURL,
+        title: preSnap.safeTitle,
+        httpStatus: preResp.status(),
+        domHash: preSnap.domHash,
+        preDomHash: wantHash,
+        observationRunId,
+        targetSelector: selector,
+        profileId: safeProfileId,
+        runtime,
+        takeoverReason: preSnap.takeoverReason,
+        submitted: false,
+        summary: `Stopped safely before submission at ${preSnap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+        verification: "No form fields were filled or submitted.",
+        blockCounts: blocks.counts(),
+      });
+    }
+    if (preSnap.domHash !== wantHash) {
+      return {
+        status: "failed",
+        result: baseReceipt({
+          error: "Page DOM drifted since inspection; refusing to submit stale form",
+          url: preSnap.safeURL,
+          domHash: preSnap.domHash,
+          submitted: false,
+          readBackVerified: false,
+        }),
+      };
+    }
+
+    const planCheck = await inspectSubmitPlan(page, {
+      targetSel: selector,
+      entries: fieldEntries,
+      expectedOrigin: targetOrigin,
+    });
+    if (!planCheck.ok) {
+      if (planCheck.takeover) {
+        return takeoverReceipt({
+          origin: targetOrigin,
+          url: preSnap.safeURL,
+          title: preSnap.safeTitle,
+          domHash: preSnap.domHash,
+          preDomHash: wantHash,
+          observationRunId,
+          targetSelector: selector,
+          profileId: safeProfileId,
+          runtime,
+          takeoverReason: planCheck.takeover,
+          submitted: false,
+          summary: `Stopped safely before submission at ${planCheck.takeover.replace(/_/g, " ")}. Owner takeover is required.`,
+          verification: "No form fields were filled or submitted.",
+          blockCounts: blocks.counts(),
+        });
+      }
+      return failBeforeSubmit(planCheck.error || "Target form or controls failed validation", preSnap.safeURL);
+    }
+
+    await onStage?.("filling");
+    for (const f of planCheck.fields) {
+      if (session.isAbortedOrExpired()) {
+        return { status: "cancelled", result: { submitted: false, summary: "Cancelled before filling form." } };
+      }
+      const loc = page.locator(`[data-continuum-fill-id="${f.marker}"]`);
+      if (f.tag === "select") {
+        await loc.selectOption(f.value);
+      } else if (f.type === "checkbox" || f.type === "radio") {
+        await loc.setChecked(["true", "on", "yes", "1", "checked"].includes(f.value.toLowerCase()));
+      } else {
+        await loc.fill(f.value);
+      }
+    }
+    if (session.isAbortedOrExpired()) {
+      return { status: "cancelled", result: { submitted: false, summary: "Cancelled before clicking submit." } };
+    }
+    if (!isRequestOriginAllowed(page.url(), exactOriginOnly)) {
+      return failBeforeSubmit("Page origin changed before submit click; aborted without submitting");
+    }
+
+    approvedActionURL = normalizedComparableURL(planCheck.action);
+    expectedSubmitPairs = normalizeFormPairs(planCheck.expectedPairs);
+
+    const snapshot = await verifyPreClickSnapshot(page, planCheck.fields);
+    if (snapshot.takeover) {
+      return takeoverReceipt({
+        origin: targetOrigin,
+        url: preSnap.safeURL,
+        title: preSnap.safeTitle,
+        domHash: preSnap.domHash,
+        preDomHash: wantHash,
+        observationRunId,
+        targetSelector: selector,
+        profileId: safeProfileId,
+        runtime,
+        takeoverReason: snapshot.takeover,
+        submitted: false,
+        summary: `Stopped safely before submission at ${snapshot.takeover.replace(/_/g, " ")}. Owner takeover is required.`,
+        verification: "No submission request was dispatched.",
+        blockCounts: blocks.counts(),
+      });
+    }
+    if (!snapshot.ok ||
+        snapshot.method !== "POST" ||
+        snapshot.enctype !== planCheck.enctype ||
+        normalizedComparableURL(snapshot.action) !== approvedActionURL) {
+      return failBeforeSubmit(
+        snapshot.error || "Form action, method, or encoding changed before submission; aborted without submitting",
+        preSnap.safeURL,
+      );
+    }
+    if (!formPairsEqual(normalizeFormPairs(snapshot.pairs), expectedSubmitPairs)) {
+      return failBeforeSubmit(
+        "Unfilled or approved form control values changed before submission; aborted without submitting",
+        preSnap.safeURL,
+      );
+    }
+
+    await onStage?.("submitting");
+    allowSingleSubmit = true;
+    const submitLocator = page.locator('[data-continuum-submit-id="continuum-submit-target"]');
+    let navResp = null;
+    try {
+      const waitNav = page.waitForNavigation({
+        waitUntil: "domcontentloaded",
+        timeout: Math.max(1000, session.remainingMs()),
+      }).catch(() => null);
+      const clickPromise = submitLocator.click({ timeout: Math.max(1000, Math.min(session.remainingMs(), 5000)) });
+      const firstEvent = await session.raceWithAbort(
+        Promise.race([
+          submitDispatched.promise.then(() => "dispatched"),
+          submitBlocked.promise.then(() => "blocked"),
+          clickPromise.then(() => "clicked"),
+        ]),
+        session.remainingMs(),
+      );
+      await clickPromise.catch(err => {
+        if (!submitRequestFired) throw err;
+      });
+      if (firstEvent.kind === "aborted" || firstEvent.kind === "timeout") {
+        if (submitRequestFired) throw new Error("Submission wait interrupted after POST dispatch");
+        if (submitBlockedError) return failBeforeSubmit(submitBlockedError, preSnap.safeURL);
+        return { status: "cancelled", result: { submitted: false, summary: "Cancelled before submission request left the browser." } };
+      }
+      if (!submitRequestFired && !submitBlockedError) {
+        await session.raceWithAbort(
+          Promise.race([submitDispatched.promise, submitBlocked.promise]),
+          Math.min(session.remainingMs(), 1500),
+        );
+      }
+      if (submitRequestFired && !submitRequestIsMainNav) {
+        const settleRes = await session.raceWithAbort(
+          Promise.all([submitRouteSettled.promise, submitBrowserSettled.promise]),
+          session.remainingMs(),
+        );
+        if (settleRes.kind !== "done") throw new Error("Timed out or cancelled waiting for submission response");
+        if (!submitRedirectBlocked && submitHttpStatus >= 200 && submitHttpStatus < 400 && !session.isAbortedOrExpired()) {
+          const domWaitMs = Math.min(session.remainingMs(), 1500);
+          if (domWaitMs > 0) {
+            await page.waitForFunction(
+              ({ prevConf, prevAlert, prevText, prevFormCount }) => {
+                const confEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
+                const conf = confEl ? String(confEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+                if (conf && conf !== prevConf) return true;
+                const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
+                const alert = alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+                if (alert && alert !== prevAlert) return true;
+                if (document.querySelectorAll("form").length !== prevFormCount) return true;
+                const curText = String(document.body?.textContent || "").replace(/\s+/g, " ").trim();
+                return curText !== prevText;
+              },
+              {
+                prevConf: snapshot.baselineConf,
+                prevAlert: snapshot.baselineAlert,
+                prevText: snapshot.baselineText,
+                prevFormCount: snapshot.baselineFormCount,
+              },
+              { timeout: domWaitMs },
+            ).catch(async err => {
+              const msg = String(err instanceof Error ? err.message : err);
+              if (/execution context was destroyed|navigat/i.test(msg)) {
+                await page.waitForLoadState("domcontentloaded", { timeout: Math.max(500, session.remainingMs()) }).catch(() => {});
+              }
+            });
+          }
+        }
+      } else if (submitRequestFired && submitRequestIsMainNav) {
+        const navWait = await session.raceWithAbort(
+          Promise.race([
+            waitNav.then(r => ({ nav: r })),
+            mainRedirectDeferred.promise.then(() => ({ redirected: true })),
+          ]),
+          session.remainingMs(),
+        );
+        if (navWait.kind !== "done") throw new Error("Timed out or cancelled waiting for submission navigation");
+        if (navWait.value?.nav) navResp = navWait.value.nav;
+        if (session.pendingMainRedirect) {
+          const nextURL = session.pendingMainRedirect;
+          session.pendingMainRedirect = "";
+          if (!isRequestOriginAllowed(nextURL, exactOriginOnly)) {
+            blocks.recordBlock("redirect_blocked");
+            submitRedirectBlocked = true;
+          } else {
+            navResp = await session.navigateLoop(nextURL);
+          }
+        }
+      }
+    } catch (submitErr) {
+      if (submitRequestFired) {
+        return uncertainReceipt("Submission request was dispatched, but waiting for the response failed or was interrupted. Verify the target page before retrying.");
+      }
+      if (session.isAbortedOrExpired()) {
+        return { status: "cancelled", result: { submitted: false, summary: "Cancelled before submission request left the browser." } };
+      }
+      throw submitErr;
+    }
+
+    if (submitRedirectBlocked) {
+      return uncertainReceipt(submitRedirectReason || "Submission response attempted to redirect outside the authorized loopback origin. Redirect was blocked; verify target state before retrying.");
+    }
+    if (!submitRequestFired) {
+      return failBeforeSubmit(submitBlockedError || "Clicking submit did not dispatch a POST request to the authorized origin.", preSnap.safeURL);
+    }
+    if (session.isAbortedOrExpired()) {
+      return uncertainReceipt("Submission was sent, then cancelled or timed out before read-back verification completed. Verify the target page before retrying.");
+    }
+
+    await onStage?.("verifying");
+    if (!isRequestOriginAllowed(page.url(), exactOriginOnly)) {
+      blocks.recordBlock("redirect_blocked");
+      return uncertainReceipt("Post-submit page left the authorized loopback origin; verify target state before retrying.");
+    }
+
+    const postSnap = await extractPageSnapshot(page);
+    const finalStatus = navResp ? navResp.status() : (submitFinalHttpStatus || submitHttpStatus);
+    if (postSnap.takeoverReason) {
+      return takeoverReceipt({
+        origin: postSnap.finalParsed.origin.toLowerCase(),
+        url: postSnap.safeURL,
+        title: postSnap.safeTitle,
+        httpStatus: finalStatus || submitHttpStatus || 0,
+        domHash: postSnap.domHash,
+        preDomHash: wantHash,
+        observationRunId,
+        targetSelector: selector,
+        profileId: safeProfileId,
+        runtime,
+        takeoverReason: postSnap.takeoverReason,
+        submitted: true,
+        summary: `Submission triggered a ${postSnap.takeoverReason.replace(/_/g, " ")}. Owner takeover is required.`,
+        verification: "Stopped safely before reading sensitive post-submit gate content.",
+        blockCounts: blocks.counts(),
+      });
+    }
+
+    if (submitHttpStatus >= 400 || finalStatus >= 400) {
+      return {
+        status: "failed",
+        result: baseReceipt({
+          error: `Submission returned HTTP ${finalStatus || submitHttpStatus}`,
+          origin: postSnap.finalParsed.origin.toLowerCase(),
+          url: postSnap.safeURL,
+          resultUrl: postSnap.safeURL,
+          title: postSnap.safeTitle,
+          httpStatus: finalStatus || submitHttpStatus,
+          domHash: postSnap.domHash,
+          postDomHash: postSnap.domHash,
+          submitted: true,
+          readBackVerified: false,
+          statusText: postSnap.statusText || undefined,
+          submittedFields: redactedSubmitted,
+          text: postSnap.safeText,
+          fields: postSnap.safeFields,
+        }),
+      };
+    }
+
+    const preLines = new Set(preSnap.safeText.split("\n").map(line => line.trim()).filter(Boolean));
+    const addedLines = postSnap.safeText.split("\n").map(line => line.trim()).filter(line => line && !preLines.has(line));
+    const newConfirmation = Boolean(postSnap.confirmationText && postSnap.confirmationText !== preSnap.confirmationText);
+    const newAlert = Boolean(postSnap.alertText && postSnap.alertText !== preSnap.alertText);
+    const effectiveStatus = finalStatus || submitHttpStatus;
+    const httpOK = (submitHttpStatus >= 200 && submitHttpStatus < 400) && (effectiveStatus >= 200 && effectiveStatus < 400);
+    const domChanged = postSnap.domHash !== wantHash;
+    const sameFormStillPresent = postSnap.allFormSignatures.some(pf =>
+      preSnap.allFormSignatures.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
+    );
+    const confirmationText = newConfirmation
+      ? postSnap.confirmationText
+      : (!newAlert && addedLines.length > 0 ? addedLines[0].slice(0, 240) : "");
+    const hasOutcomeChange = Boolean(newConfirmation || (!sameFormStillPresent && addedLines.length > 0));
+    if (!(httpOK && domChanged && !newAlert && hasOutcomeChange)) {
+      const uncertainError = newAlert
+        ? `Submission returned a page alert without confirmation (${postSnap.alertText.slice(0, 200)}); verify target state before retrying.`
+        : "Submission request fired, but no post-submit outcome change or confirmation could be verified.";
+      return {
+        status: "uncertain",
+        result: baseReceipt({
+          error: uncertainError,
+          origin: postSnap.finalParsed.origin.toLowerCase(),
+          url: postSnap.safeURL,
+          resultUrl: postSnap.safeURL,
+          httpStatus: effectiveStatus,
+          postDomHash: postSnap.domHash,
+          submitted: true,
+          readBackVerified: false,
+          statusText: (newAlert ? postSnap.alertText : "") || undefined,
+          submittedFields: redactedSubmitted,
+        }),
+      };
+    }
+
+    return {
+      status: "verified",
+      result: baseReceipt({
+        origin: postSnap.finalParsed.origin.toLowerCase(),
+        url: postSnap.safeURL,
+        resultUrl: postSnap.safeURL,
+        title: postSnap.safeTitle,
+        httpStatus: effectiveStatus,
+        domHash: postSnap.domHash,
+        postDomHash: postSnap.domHash,
+        takeoverRequired: false,
+        submitted: true,
+        readBackVerified: true,
+        statusText: confirmationText,
+        confirmation: confirmationText,
+        submittedFields: redactedSubmitted,
+        text: postSnap.safeText,
+        fields: postSnap.safeFields,
+        summary: confirmationText
+          ? `Submitted form on ${postSnap.finalParsed.origin.toLowerCase()} and verified: ${confirmationText}`
+          : `Submitted form on ${postSnap.finalParsed.origin.toLowerCase()} and verified updated page state.`,
+        verification: "Post-submit page state was read back and verified in the isolated Continuum browser profile.",
+      }),
+    };
+  } finally {
+    await session.dispose();
   }
 }

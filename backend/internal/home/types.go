@@ -183,6 +183,8 @@ type Choice struct {
 	Checklist, CalendarTiming                               string
 	Operation, Left, Right                                  string
 	URL, HostID                                             string
+	ObservationRunID, DOMHash, TargetSelector, Summary      string
+	FormValues                                              map[string]string
 	Sources                                                 []string
 	Steps                                                   []tools.WorkflowStepInput
 	Result                                                  int

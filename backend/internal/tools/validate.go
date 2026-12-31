@@ -109,6 +109,23 @@ func ValidateAction(tool string, p Action) bool {
 		return strings.TrimSpace(p.URL) != "" && len(p.URL) <= 2048 &&
 			!core.HasControlOrBidi(false, p.URL, p.HostID, p.ProfileID) && !core.ContainsUnsafeURI(p.URL) &&
 			core.UUIDRE.MatchString(p.HostID) && len(p.ProfileID) <= 64
+	case "browser.submit":
+		if strings.TrimSpace(p.URL) == "" || len(p.URL) > 2048 ||
+			core.HasControlOrBidi(false, p.URL, p.HostID, p.ProfileID, p.ObservationRunID, p.DOMHash, p.TargetSelector, p.ActionHash) ||
+			core.ContainsUnsafeURI(p.URL) ||
+			!core.UUIDRE.MatchString(p.HostID) || len(p.ProfileID) > 64 ||
+			!core.UUIDRE.MatchString(p.ObservationRunID) || !SHA256RE.MatchString(p.DOMHash) ||
+			strings.TrimSpace(p.TargetSelector) == "" || len(p.TargetSelector) > 240 ||
+			!SHA256RE.MatchString(p.ActionHash) || len(p.FormValues) > 20 {
+			return false
+		}
+		for k, v := range p.FormValues {
+			if strings.TrimSpace(k) == "" || len(k) > 120 || len(v) > 2000 ||
+				core.HasControlOrBidi(true, k, v) || core.ContainsUnsafeURI(v) {
+				return false
+			}
+		}
+		return true
 	case "settings.update":
 		s := p.Settings
 		if s == nil || (s.Timezone == "" && s.WeekdayHours == nil && !s.ResetWeekdayHours && s.SyncMinutes == 0 && s.RetentionDays == 0 && s.CodingMinutes == 0 && s.CodingProvider == "") {

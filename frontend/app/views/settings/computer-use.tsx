@@ -107,14 +107,14 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
       setBusy(false);
     }
   }
-  async function updatePolicy(patch: { browserEnabled?: boolean; allowedOrigins?: string[] }, message: string) {
+  async function updatePolicy(patch: { browserEnabled?: boolean; allowWrites?: boolean; allowedOrigins?: string[] }, message: string) {
     if (!p) return;
     setBusy(true);
     try {
       await api("computer-use/policy", "PUT", {
         browserEnabled: patch.browserEnabled ?? p.browserEnabled,
         desktopEnabled: p.desktopEnabled,
-        allowWrites: p.allowWrites,
+        allowWrites: patch.allowWrites ?? p.allowWrites,
         allowDownloads: p.allowDownloads,
         allowUploads: p.allowUploads,
         isolatedProfile: true,
@@ -169,12 +169,12 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
           <dl className="health-grid">
             <div>
               <dt>Automation status</dt>
-              <dd>{p.emergencyStop ? "Emergency stop active" : p.browserEnabled && p.runtimeAvailable ? "Loopback inspect ready" : p.browserEnabled ? "Enabled (runtime unavailable)" : "Gated & disabled"}</dd>
+              <dd>{p.emergencyStop ? "Emergency stop active" : p.browserEnabled && p.runtimeAvailable && p.allowWrites ? "Loopback inspect & submit ready" : p.browserEnabled && p.runtimeAvailable ? "Loopback inspect ready" : p.browserEnabled ? "Enabled (runtime unavailable)" : "Gated & disabled"}</dd>
             </div>
             <div>
-              <dt>Browser / Desktop</dt>
+              <dt>Browser / Writes</dt>
               <dd>
-                {p.browserEnabled ? "Browser enabled" : "Browser off"} · {p.desktopEnabled ? "Desktop enabled" : "Desktop off"}
+                {p.browserEnabled ? "Browser enabled" : "Browser off"} · {p.allowWrites ? "Loopback submits on (manual approval)" : "Read-only (writes off)"}
               </dd>
             </div>
             <div>
@@ -200,6 +200,14 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
             >
               {p.browserEnabled ? "Disable browser inspection" : "Enable browser inspection"}
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || p.emergencyStop || !p.browserEnabled}
+              onClick={() => void updatePolicy({ allowWrites: !p.allowWrites }, p.allowWrites ? "Loopback form submits disabled" : "Loopback form submits enabled (manual approval required)")}
+            >
+              {p.allowWrites ? "Disable loopback form submits" : "Allow loopback form submits"}
+            </Button>
             {!p.emergencyStop ? (
               <Button type="button" variant="danger" disabled={busy} onClick={() => void engageEmergencyStop()}>
                 Engage emergency stop
@@ -212,7 +220,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
           </div>
           <div className="stack">
             <h3>Allowed loopback origins</h3>
-            <p className="muted">Slice 1 permits read-only inspection only on explicitly authorized loopback origins (e.g., http://127.0.0.1:43210). Browser writes, transfers, and public sites stay disabled.</p>
+            <p className="muted">Slice 2 permits read-only inspection and manually approved form submissions only on explicitly authorized disposable loopback origins (e.g., http://127.0.0.1:43210). Writes stay off by default and always require manual approval. Remote CDP, public sites, authenticated cookies, downloads/uploads, and desktop tools remain disabled.</p>
             <form
               className="inline"
               onSubmit={(e) => {

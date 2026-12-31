@@ -84,8 +84,12 @@ type Deps struct {
 	AdvanceWorkflow           func(ctx context.Context, tx pgx.Tx, r tools.RunRecord) error
 	PropagateWorkflowStop     func(ctx context.Context, tx pgx.Tx, r tools.RunRecord, terminalState string) error
 	RecordCodingRunHandoff    func(ctx context.Context, tx pgx.Tx, r tools.RunRecord, result map[string]any) error
-	RecordCodingApplyMemory   func(ctx context.Context, tx pgx.Tx, r tools.RunRecord, result map[string]any) error
-	RedactComputerUseText     func(raw string) string
+	RecordCodingApplyMemory     func(ctx context.Context, tx pgx.Tx, r tools.RunRecord, result map[string]any) error
+	RedactComputerUseText       func(raw string) string
+	ValidateBrowserSubmitProp   func(ctx context.Context, owner string, p *tools.Action) (int, string)
+	ValidateBrowserSubmitApprov func(ctx context.Context, tx pgx.Tx, owner, id string, p tools.Action) (int, string)
+	ResumeBrowserTakeover       func(ctx context.Context, tx pgx.Tx, owner, id, tool string, p tools.Action, until time.Time) (string, string, int, string)
+	BrowserSpoolConfigured      func() bool
 
 	// File permission/snapshot collaborators from execengine.
 	ValidActionPath      func(name string, directory bool) bool

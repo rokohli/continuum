@@ -29,7 +29,7 @@ type SettingsAction struct {
 	CodingProvider    string             `json:"codingProvider,omitempty"`
 }
 
-// Action holds the canonical wire payload for all 19 registered Continuum tools.
+// Action holds the canonical wire payload for all 21 registered Continuum tools.
 type Action struct {
 	Status         string          `json:"status,omitempty"`
 	To             string          `json:"to,omitempty"`
@@ -63,9 +63,14 @@ type Action struct {
 	ArtifactFiles  []string        `json:"artifactFiles,omitempty"`
 	File           *FileAction     `json:"file,omitempty"`
 	Settings       *SettingsAction `json:"settings,omitempty"`
-	URL            string          `json:"url,omitempty"`
-	HostID         string          `json:"hostId,omitempty"`
-	ProfileID      string          `json:"profileId,omitempty"`
+	URL              string            `json:"url,omitempty"`
+	HostID           string            `json:"hostId,omitempty"`
+	ProfileID        string            `json:"profileId,omitempty"`
+	ObservationRunID string            `json:"observationRunId,omitempty"`
+	DOMHash          string            `json:"domHash,omitempty"`
+	TargetSelector   string            `json:"targetSelector,omitempty"`
+	FormValues       map[string]string `json:"formValues,omitempty"`
+	ActionHash       string            `json:"actionHash,omitempty"`
 
 	RepositoryID      int64 `json:"repositoryId,omitempty"`
 	RepositoryOwnerID int64 `json:"repositoryOwnerId,omitempty"`

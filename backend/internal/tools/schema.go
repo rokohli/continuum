@@ -140,6 +140,15 @@ func HomeSchema() map[string]any {
 	add("search", map[string]any{"query": text, "project": text, "provider": text}, "query")
 	add("read", map[string]any{"path": text}, "path")
 	add("browser_inspect", map[string]any{"url": text, "hostId": text}, "url")
+	add("browser_submit", map[string]any{
+		"url":              text,
+		"hostId":           text,
+		"observationRunId": text,
+		"domHash":          text,
+		"targetSelector":   text,
+		"formValues":       map[string]any{"type": "object", "additionalProperties": text},
+		"summary":          text,
+	}, "url", "observationRunId", "domHash", "targetSelector", "formValues")
 	add("agenda", map[string]any{"period": text, "present": boolean}, "period")
 	add("work", map[string]any{"project": text, "query": text, "period": text, "present": boolean})
 	add("recap", map[string]any{"project": text, "present": boolean}, "project")

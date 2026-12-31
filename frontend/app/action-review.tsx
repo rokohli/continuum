@@ -17,16 +17,25 @@ const fieldLabels:Record<string,string> = {
   fallbackAgent:"Backup agent",fallbackModel:"Backup model",
   sourceRunId:"Source coding run",artifactDigest:"Patch SHA-256 digest",artifactBytes:"Patch size (bytes)",artifactFiles:"Patch files",
   projectContext:"Context shared with the agent",minutes:"Time limit (minutes)",intent:"Task type",prompt:"Instructions",
-  url:"Inspected URL",hostId:"Paired host ID",profileId:"Isolated browser profile",
+  url:"Destination URL",hostId:"Paired host ID",profileId:"Isolated browser profile",
+  observationRunId:"Bound inspection run",domHash:"Bound DOM snapshot hash",targetSelector:"Target form/control",
+  formValues:"Submitted values",actionHash:"Approval seal SHA-256",
 };
 const outcomeLabels:Record<string,string> = {
   summary:"Summary",error:"What went wrong",reason:"Reason",verification:"Confirmation",
   provider:"Coding agent used",model:"Model used",files:"Changed files",tests:"Reported test results",
   patchUnavailable:"Suggested changes",artifactDigest:"Verified patch SHA-256",diffVerified:"Diff integrity verified",
-  origin:"Authorized origin",url:"Inspected URL",title:"Page title",domHash:"DOM snapshot hash",
+  origin:"Authorized origin",url:"Inspected URL",resultUrl:"Resulting URL",title:"Page title",domHash:"DOM snapshot hash",
+  preDomHash:"Pre-submit DOM hash",postDomHash:"Post-submit DOM hash",observationRunId:"Bound inspection run",
+  targetSelector:"Target form/control",statusText:"Result status",confirmation:"Confirmation text",
+  submittedFields:"Submitted values (redacted)",
   profileId:"Browser profile",runtime:"Browser runtime",blockedRequests:"Blocked requests",
   blockedReasons:"Blocked request types",takeoverRequired:"Takeover gate hit",takeoverReason:"Takeover gate reason",
 };
+const sensitiveFieldKeyRE = /(?:password|passwd|secret|token|cookie|otp|mfa|passcode|cvv|cvc|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization|screenshot)/i;
+function redactedEntries(record:Record<string,unknown>) {
+  return Object.entries(record).map(([k,v]) => [k, sensitiveFieldKeyRE.test(k) ? "[REDACTED]" : String(v)] as const);
+}
 const confirmations:Record<string,string> = {
   "github.issue":"Issue confirmed on GitHub.", "github.issue.update":"Issue update confirmed on GitHub.", "github.comment":"Comment confirmed on GitHub.",
 };
@@ -64,7 +73,7 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
     : (step.tool === "email.draft" || step.tool === "email.send") ? p.subject
     : (step.tool === "github.issue" || step.tool === "github.issue.update" || step.tool === "github.comment") && p.repository ? p.repository + (p.number ? " #" + p.number : "") + (p.title ? " · " + p.title : "")
     : step.tool === "coding.run" && p.repository ? p.repository + (p.intent ? " · " + pretty(p.intent) : "") + (p.agent ? " · " + p.agent : "")
-    : step.tool === "browser.inspect" && p.url ? p.url
+    : (step.tool === "browser.inspect" || step.tool === "browser.submit") && p.url ? p.url
     : "";
   return <li className="chat-step">
     <div className="chat-step-head">
@@ -99,11 +108,27 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
         {extraFields.map(field=><div key={field}><dt>{fieldLabels[field]}</dt><dd className="preline">{p[field]}</dd></div>)}
       </dl>
     </details>}
-    {step.tool === "browser.inspect" && step.outcome && <p className="chat-step-meta">
+    {step.tool === "browser.submit" && approval && <div className="chat-step-meta stack">
+      <p>
+        {p.hostId && <>Host: <code>{p.hostId.slice(0, 8)}</code></>}
+        {p.profileId && <> · Profile: <code>{p.profileId}</code></>}
+        {p.targetSelector && <> · Control: <code>{p.targetSelector}</code></>}
+        {p.domHash && <> · Bound hash: <code>{p.domHash.slice(0, 12)}</code></>}
+        {p.observationRunId && <> · Observation: <code>{p.observationRunId.slice(0, 8)}</code></>}
+      </p>
+      {p.formValues && Object.keys(p.formValues).length > 0 && <dl className="payload" aria-label="Submitted form values">
+        {redactedEntries(p.formValues).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
+      </dl>}
+    </div>}
+    {(step.tool === "browser.inspect" || step.tool === "browser.submit") && step.outcome && <p className="chat-step-meta">
       {typeof step.outcome.profileId === "string" && <>Profile: <code>{step.outcome.profileId}</code></>}
-      {typeof step.outcome.domHash === "string" && <> · Hash: <code>{step.outcome.domHash.slice(0, 12)}</code></>}
+      {typeof step.outcome.preDomHash === "string" && typeof step.outcome.postDomHash === "string"
+        ? <> · Hash: <code>{step.outcome.preDomHash.slice(0, 8)}</code> → <code>{step.outcome.postDomHash.slice(0, 8)}</code></>
+        : typeof step.outcome.domHash === "string" && <> · Hash: <code>{step.outcome.domHash.slice(0, 12)}</code></>}
+      {step.outcome.readBackVerified === true && <> · Read-back verified</>}
+      {typeof step.outcome.statusText === "string" && step.outcome.statusText && <> · {step.outcome.statusText}</>}
       {typeof step.outcome.blockedRequests === "number" && step.outcome.blockedRequests > 0 && <> · Blocked: {step.outcome.blockedRequests}</>}
-      {step.outcome.takeoverRequired === true && <> · Stopped at takeover gate</>}
+      {(step.outcome.takeoverRequired === true || step.state === "owner_takeover_required") && <> · Stopped at takeover gate{typeof step.outcome.takeoverReason === "string" && step.outcome.takeoverReason ? ` (${step.outcome.takeoverReason.replaceAll("_", " ")})` : ""}</>}
     </p>}
     {summary && <p className="chat-step-meta">{summary}</p>}
     {err && <p className="form-error">{err}</p>}
@@ -136,7 +161,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
       {controls && <div className="inline chat-decisions">{controls}</div>}
     </article>;
   }
-  const recovering=["waiting","uncertain","failed","partially_completed"].includes(state);
+  const recovering=["waiting","uncertain","failed","partially_completed","owner_takeover_required"].includes(state);
   const events=steps.flatMap(step=>(step.events??[]).map(event=>({...event,step}))).sort((a,b)=>a.created_at.localeCompare(b.created_at));
   const latestPhase=(step:ReviewedStep)=>{
     if(step.tool!=="coding.run"||!["queued","executing","running","cancelling"].includes(runState(step)))return undefined;
@@ -196,9 +221,12 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
           {step.payload.body!==undefined&&<Disclosure label="Full proposed file"><pre className="preline">{step.payload.body}</pre></Disclosure>}
         </>}
         {step.tool==="email.draft"&&<p>Gmail will save this message as a draft.</p>}
-        <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")).map(([key,value])=><div key={key}>
+        <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")&&key!=="formValues").map(([key,value])=><div key={key}>
           <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="github.issue"||step.tool==="github.issue.update"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
           <dd className="preline">{key==="status"||key==="intent"?pretty(valueText(value)):valueText(value)}</dd></div>)}
+          {step.tool==="browser.submit"&&step.payload.formValues&&Object.keys(step.payload.formValues).length>0&&redactedEntries(step.payload.formValues).map(([k,v])=><div key={"fv-"+k}>
+            <dt>Field · {k}</dt><dd className="preline">{v}</dd>
+          </div>)}
           {(step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="calendar.delete")&&<>
             <div><dt>Calendar</dt><dd>{!step.payload.calendar||step.payload.calendar==="primary"?"Primary calendar":step.payload.calendar}</dd></div>
             {step.payload.start&&<div><dt>Starts</dt><dd><time dateTime={step.payload.start}>{calendarTime(step.payload.start,step.payload.timezone)}</time></dd></div>}
@@ -228,11 +256,16 @@ function ActionOutcome({step}:{step:ReviewedStep}) {
   const confirmation=outcome.simulation===true?"Demo action verified.":step.tool.startsWith("file.")?"File change confirmed.":confirmations[step.tool];
   const url=typeof outcome.url==="string"?safeLink(outcome.url):undefined;
   const fields=Object.entries(outcome).filter(([key,value])=>Object.hasOwn(outcomeLabels,key)&&
-    (typeof value==="string"&&value||Array.isArray(value)&&value.length&&value.every(item=>typeof item==="string")));
+    (typeof value==="string"&&value||Array.isArray(value)&&value.length&&value.every(item=>typeof item==="string")||
+      (key==="submittedFields"&&value&&typeof value==="object"&&!Array.isArray(value)&&Object.keys(value).length>0)));
   if(!url&&!fields.length)return null;
   return <div className="stack"><h4>Outcome</h4>
     {!!fields.length&&<dl className="payload">{fields.map(([key,value])=><div key={key}>
-      <dt>{outcomeLabels[key]}</dt><dd className="preline">{key==="verification"&&confirmation?confirmation:valueText(value)}</dd>
+      <dt>{outcomeLabels[key]}</dt>
+      <dd className="preline">{key==="verification"&&confirmation?confirmation:
+        key==="submittedFields"&&value&&typeof value==="object"&&!Array.isArray(value)
+          ? redactedEntries(value as Record<string,unknown>).map(([k,v])=>`${k}: ${v}`).join("\n")
+          : valueText(value)}</dd>
     </div>)}</dl>}
     {url&&<a href={url}>Open result</a>}
   </div>;
@@ -263,14 +296,18 @@ function CodingPatch({run}:{run:Run}) {
 }
 
 export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{id:string;publish?:()=>void;applyPatch?:()=>void;chat?:boolean;standalone?:boolean}) {
-  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const [error,setError]=useState(""),[busy,setBusy]=useState(false),[freshObsRun,setFreshObsRun]=useState("");
   const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
   const client=useQueryClient();
   const run=q.data;
   const state=run?runState(run):"";
   async function decide(decision:string) {
     setBusy(true);setError("");
-    try {await api("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});await invalidateRuns(client, id);}
+    try {
+      const res=await api<{state?:string;freshObservationRunId?:string}>("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});
+      if(res?.freshObservationRunId)setFreshObsRun(res.freshObservationRunId);
+      await invalidateRuns(client, id);
+    }
     catch(e){setError(e instanceof Error?e.message:"Could not update the action");}
     finally{setBusy(false);}
   }
@@ -285,13 +322,20 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
+        {state==="owner_takeover_required"&&<>
+          <Button disabled={busy} onClick={()=>void decide("resume")}>Resume (fresh check)</Button>
+          <Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel</Button>
+          <small>Resuming runs a fresh read-only check instead of replaying a stale submit.</small>
+        </>}
         {run.can_reconcile&&<Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>Check outcome</Button>}
-        {(run.state==="queued"||run.state==="executing"&&run.tool==="coding.run")&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
+        {(run.state==="queued"||run.state==="executing"&&(run.tool==="coding.run"||run.tool==="coding.apply"||run.tool==="browser.inspect"||run.tool==="browser.submit"))&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&publish&&<Button variant="outline" onClick={publish}>Propose GitHub comment</Button>}
         {run.tool==="coding.run"&&run.state==="observed"&&run.payload.intent==="coding"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&run.outcome.diff.length<500000&&applyPatch&&<Button variant="outline" onClick={applyPatch}>Prepare patch apply</Button>}
       </>}
     />}
+    {freshObsRun&&<div className="stack"><p className="muted">Fresh observation started:</p><RunReview id={freshObsRun} chat={chat}/></div>}
     {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}
     {state==="uncertain"&&run&&!run.can_reconcile&&(run.tool==="coding.run"||run.tool==="coding.apply")&&<p className="muted">Inspect the runner receipt or repository state before making another request.</p>}
+    {state==="uncertain"&&run&&(run.tool==="browser.submit"||run.tool==="browser.inspect")&&<p className="muted">Browser outcome is uncertain. Verify the target page before submitting again — do not blindly retry.</p>}
   </div>;
 }

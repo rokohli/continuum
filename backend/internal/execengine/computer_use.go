@@ -35,6 +35,7 @@ var (
 	computerUseAppIDRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	computerUseDownloadFile = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	sensitiveURLParamRE     = regexp.MustCompile(`(?i)^(?:token|access_token|refresh_token|id_token|auth_token|code|key|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sessionid|cookie|otp|mfa|passcode|credential|creds|sig|signature|bearer)$`)
+	sensitiveFormFieldRE    = regexp.MustCompile(`(?i)(password|passwd|secret|token|cookie|otp|mfa|passcode|cvv|cvc|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization|screenshot)`)
 	urlInTextRE             = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 )
 
@@ -295,6 +296,11 @@ func RedactComputerUseURL(raw string) string {
 	return core.Truncate(out, 512)
 }
 
+// IsSensitiveFormField reports whether a form field name/key may carry credentials or PII secrets.
+func IsSensitiveFormField(name string) bool {
+	return sensitiveFormFieldRE.MatchString(strings.TrimSpace(name))
+}
+
 // RedactBrowserInspectReceipt returns a bounded, redacted receipt map for browser.inspect outcomes.
 func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 	out := map[string]any{}
@@ -303,7 +309,7 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 	}
 	copyStr := func(key string, limit int) {
 		if v, ok := raw[key].(string); ok && strings.TrimSpace(v) != "" {
-			if key == "url" {
+			if key == "url" || key == "resultUrl" {
 				if safe := RedactComputerUseURL(v); safe != "" {
 					out[key] = core.Truncate(safe, limit)
 				}
@@ -365,7 +371,7 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 				if name == "" {
 					continue
 				}
-				if regexp.MustCompile(`(?i)(password|passwd|secret|token|cookie|otp|passcode|cvv|ssn|card|private[\s_-]*key|api[\s_-]*key|credential|authorization)`).MatchString(name) {
+				if IsSensitiveFormField(name) {
 					value = "[REDACTED]"
 				} else {
 					value = RedactComputerUseText(value)
@@ -376,8 +382,138 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 				out["fields"] = fields
 			}
 		}
+		if formsRaw, ok := raw["forms"].([]any); ok {
+			forms := make([]map[string]any, 0, min(len(formsRaw), 6))
+			for _, item := range formsRaw {
+				if len(forms) >= 6 {
+					break
+				}
+				fm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				selector, _ := fm["selector"].(string)
+				if strings.TrimSpace(selector) == "" {
+					continue
+				}
+				method, _ := fm["method"].(string)
+				action, _ := fm["action"].(string)
+				submitSel, _ := fm["submitSelector"].(string)
+				cleanForm := map[string]any{
+					"selector": RedactComputerUseText(selector),
+					"method":   strings.ToUpper(core.Truncate(strings.TrimSpace(method), 12)),
+				}
+				if strings.TrimSpace(action) != "" {
+					cleanForm["action"] = RedactComputerUseURL(action)
+				}
+				if strings.TrimSpace(submitSel) != "" {
+					cleanForm["submitSelector"] = RedactComputerUseText(submitSel)
+				}
+				if inputsRaw, ok := fm["inputs"].([]any); ok {
+					inputs := make([]map[string]string, 0, min(len(inputsRaw), 16))
+					for _, inpItem := range inputsRaw {
+						if len(inputs) >= 16 {
+							break
+						}
+						im, ok := inpItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						name, _ := im["name"].(string)
+						typ, _ := im["type"].(string)
+						sel, _ := im["selector"].(string)
+						label, _ := im["label"].(string)
+						if strings.TrimSpace(name) == "" && strings.TrimSpace(sel) == "" {
+							continue
+						}
+						if strings.EqualFold(strings.TrimSpace(typ), "password") {
+							continue
+						}
+						inputs = append(inputs, map[string]string{
+							"name":     RedactComputerUseText(name),
+							"type":     core.Truncate(strings.ToLower(strings.TrimSpace(typ)), 32),
+							"selector": RedactComputerUseText(sel),
+							"label":    RedactComputerUseText(label),
+						})
+					}
+					if len(inputs) > 0 {
+						cleanForm["inputs"] = inputs
+					}
+				}
+				forms = append(forms, cleanForm)
+			}
+			if len(forms) > 0 {
+				out["forms"] = forms
+			}
+		}
 	} else {
 		out["text"] = ""
+	}
+	return out
+}
+
+// RedactBrowserSubmitReceipt returns a bounded, redacted receipt map for browser.submit outcomes.
+func RedactBrowserSubmitReceipt(raw map[string]any) map[string]any {
+	out := RedactBrowserInspectReceipt(raw)
+	if len(raw) == 0 {
+		return out
+	}
+	if v, ok := raw["resultUrl"].(string); ok && strings.TrimSpace(v) != "" {
+		if safe := RedactComputerUseURL(v); safe != "" {
+			out["resultUrl"] = core.Truncate(safe, 512)
+		}
+	}
+	for _, hKey := range []string{"preDomHash", "postDomHash"} {
+		if v, ok := raw[hKey].(string); ok {
+			h := strings.ToLower(strings.TrimSpace(v))
+			if tools.SHA256RE.MatchString(h) {
+				out[hKey] = h
+			}
+		}
+	}
+	if v, ok := raw["observationRunId"].(string); ok {
+		id := strings.ToLower(strings.TrimSpace(v))
+		if core.UUIDRE.MatchString(id) {
+			out["observationRunId"] = id
+		}
+	}
+	if v, ok := raw["targetSelector"].(string); ok && strings.TrimSpace(v) != "" {
+		out["targetSelector"] = core.Truncate(RedactComputerUseText(v), 240)
+	}
+	if v, ok := raw["statusText"].(string); ok && strings.TrimSpace(v) != "" {
+		out["statusText"] = RedactComputerUseTextBounded(v, 400)
+	}
+	if v, ok := raw["confirmation"].(string); ok && strings.TrimSpace(v) != "" {
+		out["confirmation"] = RedactComputerUseTextBounded(v, 400)
+	}
+	if v, ok := raw["submitted"].(bool); ok {
+		out["submitted"] = v
+	}
+	if v, ok := raw["readBackVerified"].(bool); ok {
+		out["readBackVerified"] = v
+	}
+	if takeover, _ := out["takeoverRequired"].(bool); takeover {
+		out["readBackVerified"] = false
+		delete(out, "statusText")
+		delete(out, "confirmation")
+		delete(out, "fields")
+		delete(out, "forms")
+		delete(out, "submittedFields")
+	} else if submittedRaw, ok := raw["submittedFields"].(map[string]any); ok && len(submittedRaw) > 0 {
+		strMap := make(map[string]string, min(len(submittedRaw), 20))
+		for k, val := range submittedRaw {
+			if len(strMap) >= 20 {
+				break
+			}
+			s, ok := val.(string)
+			if !ok {
+				continue
+			}
+			strMap[core.Truncate(RedactComputerUseText(k), 120)] = s
+		}
+		if len(strMap) > 0 {
+			out["submittedFields"] = RedactComputerUseMap(strMap)
+		}
 	}
 	return out
 }
@@ -389,13 +525,7 @@ func RedactComputerUseMap(in map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(in))
 	for k, v := range in {
-		lower := strings.ToLower(strings.TrimSpace(k))
-		if strings.Contains(lower, "password") || strings.Contains(lower, "passwd") ||
-			strings.Contains(lower, "secret") || strings.Contains(lower, "token") ||
-			strings.Contains(lower, "cookie") || strings.Contains(lower, "otp") ||
-			strings.Contains(lower, "passcode") || strings.Contains(lower, "cvv") ||
-			strings.Contains(lower, "ssn") || strings.Contains(lower, "authorization") ||
-			strings.Contains(lower, "screenshot") {
+		if IsSensitiveFormField(k) {
 			out[k] = "[REDACTED]"
 			continue
 		}
@@ -575,26 +705,30 @@ func SealComputerUseAction(req core.ComputerUseActionRequest, normalizedDest, re
 		Destination   string   `json:"destination"`
 		Target        string   `json:"target"`
 		Payload       []string `json:"payload"`
-		HostID        string   `json:"hostId"`
-		ProfileID     string   `json:"profileId"`
-		UploadPath    string   `json:"uploadPath,omitempty"`
-		DownloadName  string   `json:"downloadName,omitempty"`
-		DownloadBytes int64    `json:"downloadBytes,omitempty"`
-		PolicyVersion int      `json:"policyVersion"`
+		HostID           string   `json:"hostId"`
+		ProfileID        string   `json:"profileId"`
+		ObservationRunID string   `json:"observationRunId,omitempty"`
+		DOMHash          string   `json:"domHash,omitempty"`
+		UploadPath       string   `json:"uploadPath,omitempty"`
+		DownloadName     string   `json:"downloadName,omitempty"`
+		DownloadBytes    int64    `json:"downloadBytes,omitempty"`
+		PolicyVersion    int      `json:"policyVersion"`
 	}{
-		Tool:          strings.ToLower(strings.TrimSpace(req.Tool)),
-		Mode:          strings.ToLower(strings.TrimSpace(req.Mode)),
-		ActionKind:    strings.ToLower(strings.TrimSpace(req.ActionKind)),
-		Operation:     strings.ToLower(strings.TrimSpace(req.Operation)),
-		Destination:   normalizedDest,
-		Target:        strings.TrimSpace(req.Target),
-		Payload:       pairs,
-		HostID:        strings.ToLower(strings.TrimSpace(req.HostID)),
-		ProfileID:     resolvedProfile,
-		UploadPath:    strings.TrimSpace(req.UploadPath),
-		DownloadName:  strings.TrimSpace(req.DownloadName),
-		DownloadBytes: req.DownloadBytes,
-		PolicyVersion: policyVersion,
+		Tool:             strings.ToLower(strings.TrimSpace(req.Tool)),
+		Mode:             strings.ToLower(strings.TrimSpace(req.Mode)),
+		ActionKind:       strings.ToLower(strings.TrimSpace(req.ActionKind)),
+		Operation:        strings.ToLower(strings.TrimSpace(req.Operation)),
+		Destination:      normalizedDest,
+		Target:           strings.TrimSpace(req.Target),
+		Payload:          pairs,
+		HostID:           strings.ToLower(strings.TrimSpace(req.HostID)),
+		ProfileID:        resolvedProfile,
+		ObservationRunID: strings.ToLower(strings.TrimSpace(req.ObservationRunID)),
+		DOMHash:          strings.ToLower(strings.TrimSpace(req.DOMHash)),
+		UploadPath:       strings.TrimSpace(req.UploadPath),
+		DownloadName:     strings.TrimSpace(req.DownloadName),
+		DownloadBytes:    req.DownloadBytes,
+		PolicyVersion:    policyVersion,
 	}
 	raw, _ := json.Marshal(canonical)
 	return core.Digest(raw)
@@ -810,21 +944,31 @@ func (s *Service) ComputerUsePolicyHandler(w http.ResponseWriter, r *http.Reques
 }
 
 // CancelComputerUseRunsTx cancels in-flight computer-use runs and their active jobs when emergency stop or host revocation occurs.
+// Executing spool-backed write runs (e.g. browser.submit) keep their active job lease and empty outcome so the worker can collect the runner receipt or mark them uncertain.
 func CancelComputerUseRunsTx(ctx context.Context, tx pgx.Tx, owner, hostID, reason string) error {
-	_, err := tx.Exec(ctx, `WITH cancelled_runs AS (
- UPDATE runs SET state='cancelled',outcome=jsonb_build_object('error',$3::text)
+	_, err := tx.Exec(ctx, `WITH target_runs AS (
+ SELECT id, (tool = ANY($4) AND state='executing') AS await_receipt
+ FROM runs
  WHERE owner=$1 AND (tool LIKE 'browser.%' OR tool LIKE 'desktop.%' OR tool LIKE 'computer.%')
-   AND state IN('approval','queued','executing')
+   AND state IN('approval','queued','executing','owner_takeover_required')
    AND ($2='' OR payload->>'hostId'=$2)
- RETURNING id
+ FOR UPDATE
+),
+cancelled_runs AS (
+ UPDATE runs r SET state='cancelled',
+   outcome=CASE WHEN t.await_receipt THEN r.outcome ELSE jsonb_build_object('error',$3::text) END
+ FROM target_runs t
+ WHERE r.owner=$1 AND r.id=t.id
+ RETURNING r.id, t.await_receipt
 ),
 stopped_jobs AS (
  UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL
- WHERE owner=$1 AND kind='run' AND target IN (SELECT id FROM cancelled_runs)
+ WHERE owner=$1 AND kind='run' AND target IN (SELECT id FROM cancelled_runs WHERE NOT await_receipt)
 )
 INSERT INTO run_events(owner,run,stage,data)
-SELECT $1,id,'cancelled',jsonb_build_object('reason',$3::text) FROM cancelled_runs`,
-		owner, hostID, reason)
+SELECT $1,id,CASE WHEN await_receipt THEN 'cancelling' ELSE 'cancelled' END,jsonb_build_object('reason',$3::text)
+FROM cancelled_runs`,
+		owner, hostID, reason, core.AwaitsReceiptOnCancelTools())
 	return err
 }
 

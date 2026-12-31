@@ -15,6 +15,7 @@ export const generatedTools: Record<string, string> = {
   "coding.run": "Delegate coding task",
   "coding.apply": "Apply verified patch",
   "browser.inspect": "Inspect web page",
+  "browser.submit": "Submit web form",
 };
 
 export const generatedFileActionLabels: Record<string, string> = {

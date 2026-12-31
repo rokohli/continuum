@@ -23,7 +23,7 @@ export type Source = {id:string;title:string;body:string;url:string;kind:string;
 export type TaskDetail = Task & {evidence:Source[];workflows:{id:string;goal:string;state:string}[];dependencies:Pick<Task,"id"|"title"|"status">[];review_evidence:Source[];related:Pick<Task,"id"|"title"|"status"|"origin">[];history:{id:number;status:string;reason:string;created_at:string}[]};
 export type Summary = {open:number;waiting:number;approval:number;done:number;demo:boolean;hasSources:boolean};
 export type FileAction = {path:string;destination?:string;displayPath?:string;displayDestination?:string;diff?:string;consequence?:string};
-export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;thread?:string;eventId?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;model?:string;wireModel?:string;fallbackAgent?:string;fallbackModel?:string;projectContext?:string;intent?:string;base?:string;minutes?:number;sourceRunId?:string;artifactDigest?:string;artifactBytes?:number;artifactFiles?:string[];url?:string;hostId?:string;profileId?:string};
+export type Action = {file?:FileAction;status?:string;title?:string;subject?:string;body?:string;to?:string;thread?:string;eventId?:string;start?:string;end?:string;timezone?:string;calendar?:string;attendees?:string[];repository?:string;number?:string;prompt?:string;agent?:string;model?:string;wireModel?:string;fallbackAgent?:string;fallbackModel?:string;projectContext?:string;intent?:string;base?:string;minutes?:number;sourceRunId?:string;artifactDigest?:string;artifactBytes?:number;artifactFiles?:string[];url?:string;hostId?:string;profileId?:string;observationRunId?:string;domHash?:string;targetSelector?:string;formValues?:Record<string,string>;actionHash?:string};
 export type ActivityGroup = "approval"|"running"|"attention"|"history";
 export type AssistantThread = {id:string;title:string;project?:string|null;project_name?:string|null;created_at?:string;updated_at?:string;turn_count?:number};
 export type Run = {id:string;title?:string;activity_group?:ActivityGroup;phase?:string|null;task?:string;account?:string;started_at?:string;completed_at?:string;tool:string;payload:Action;payload_hash:string;provider?:string;state:string;created_at:string;execute_until:string;provider_ref:string;can_reconcile?:boolean;outcome?:Record<string,unknown>;has_outcome?:boolean;events?:{id:number;stage:string;data:Record<string,unknown>;created_at:string}[]};
@@ -40,11 +40,13 @@ export function safeLink(value?:string) {
 
 export function actionStatus(state:string, tool?:string) {
   if (state === "observed" && tool === "browser.inspect") return "Inspected";
+  if (state === "verified" && tool === "browser.submit") return "Submitted & verified";
   return ({
     planned:"Prepared", pending:"Prepared", approval:"Waiting for approval", awaiting_approval:"Waiting for approval",
     queued:"Running", executing:"Running", running:"Running", verified:"Verified",
     completed:"Complete", reports_ready:"Reports ready", observed:"Awaiting review", partially_completed:"Partially complete",
     waiting:"Awaiting check", uncertain:"Awaiting check", failed:"Needs attention",
+    owner_takeover_required:"Owner takeover required",
     cancelling:"Stopping",
   } as Record<string,string>)[state] ?? pretty(state);
 }
