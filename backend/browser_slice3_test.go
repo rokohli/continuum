@@ -732,4 +732,72 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 			t.Fatalf("case %s: expected uncertain state, got %q", tc.name, runState)
 		}
 	}
+
+	// Case 5g: Structured confirmationText with negative wording or echoing a prior alert MUST keep parent uncertain,
+	// while genuinely affirmative confirmationText on a clean form-absent HTTP 200 page MUST verify it.
+	for _, tc := range []struct {
+		name       string
+		priorAlert string
+		result     map[string]any
+		wantState  string
+	}{
+		{
+			name: "negative_role_status_confirmation_text",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"confirmationText": "Submission not saved",
+				"text":             "Submission not saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name:       "confirmation_text_echoing_prior_alert",
+			priorAlert: "Please review email",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"confirmationText": "Please review email",
+				"text":             "Please review email — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "affirmative_confirmation_text",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "verified",
+		},
+	} {
+		rCfg, jCfg := insertExecSubmit()
+		resMap := map[string]any{"submitted": true, "readBackVerified": false, "error": "timeout"}
+		if tc.priorAlert != "" {
+			resMap["statusText"] = tc.priorAlert
+		}
+		cfgRaw, _ := json.Marshal(map[string]any{"status": "uncertain", "result": resMap})
+		if err := a.finishBrowserSubmitReceipt(t.Context(), jCfg, rCfg, cfgRaw); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jCfg.id)
+		var cfgHash string
+		_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rCfg.ID).Scan(&cfgHash)
+		user.call("POST", "runs/"+rCfg.ID+"/reconcile", map[string]string{"hash": cfgHash}, 200, &recResp)
+		dirCfg := filepath.Join(spool, recResp.ReconciliationRunID)
+		_ = os.MkdirAll(dirCfg, 0o700)
+		inspectBytes, _ := json.Marshal(map[string]any{"status": "observed", "result": tc.result})
+		_ = os.WriteFile(filepath.Join(dirCfg, "result.json"), inspectBytes, 0o600)
+		if err := a.workOne(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rCfg.ID).Scan(&runState); err != nil {
+			t.Fatal(err)
+		}
+		if runState != tc.wantState {
+			t.Fatalf("case %s: expected %q, got %q", tc.name, tc.wantState, runState)
+		}
+	}
 }

@@ -564,6 +564,23 @@ func inspectOutcomeContainsTarget(inspectOutcome map[string]any, targetSel strin
 	return false
 }
 
+func isNegativeOutcomeText(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "" {
+		return false
+	}
+	for _, neg := range []string{
+		"not saved", "not submitted", "not received", "not confirmed",
+		"failed", "failure", "error", "invalid", "rejected",
+		"unable to", "could not", "couldn't", "cannot ", "can't ",
+	} {
+		if strings.Contains(lower, neg) {
+			return true
+		}
+	}
+	return false
+}
+
 func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, parentID, inspectRunID string, inspectPayload tools.Action, inspectOutcome map[string]any, inspectState string) error {
 	var parentTool, parentState string
 	var parentPayloadRaw, parentOutcomeRaw []byte
@@ -625,17 +642,19 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 			inspectStatusLower := strings.ToLower(strings.TrimSpace(inspectStatus))
 			matchesPriorAlert := len(priorAlert) >= 4 && (strings.Contains(textLower, priorAlert) || (inspectStatusLower != "" && strings.Contains(inspectStatusLower, priorAlert)))
 			inspectConfirm, _ := inspectOutcome["confirmationText"].(string)
-			hasConfirm := strings.TrimSpace(inspectConfirm) != ""
+			inspectConfirmLower := strings.ToLower(strings.TrimSpace(inspectConfirm))
+			confirmMatchesPriorAlert := len(priorAlert) >= 4 && inspectConfirmLower != "" && strings.Contains(inspectConfirmLower, priorAlert)
+			hasConfirm := inspectConfirmLower != "" && !confirmMatchesPriorAlert && !isNegativeOutcomeText(inspectConfirmLower)
 			if !hasConfirm {
-				if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 && strings.Contains(textLower, strings.ToLower(strings.TrimSpace(hint))) {
-					hasConfirm = true
+				if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 {
+					hintLower := strings.ToLower(strings.TrimSpace(hint))
+					hintMatchesPriorAlert := len(priorAlert) >= 4 && strings.Contains(hintLower, priorAlert)
+					if !hintMatchesPriorAlert && !isNegativeOutcomeText(hintLower) && strings.Contains(textLower, hintLower) {
+						hasConfirm = true
+					}
 				}
 			}
-			if !hasConfirm && !matchesPriorAlert &&
-				!strings.Contains(textLower, "not saved") &&
-				!strings.Contains(textLower, "not submitted") &&
-				!strings.Contains(textLower, "not received") &&
-				!strings.Contains(textLower, "not confirmed") {
+			if !hasConfirm && !matchesPriorAlert && !isNegativeOutcomeText(textLower) {
 				for _, marker := range []string{"confirmation", "confirmed", "saved", "received", "submitted"} {
 					if strings.Contains(textLower, marker) {
 						hasConfirm = true

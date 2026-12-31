@@ -34,6 +34,16 @@ import {
   verifyIsolatedBrowserRuntime,
 } from "./browser-session.mjs";
 
+function isNegativeOutcomeText(text) {
+  const lower = String(text || "").trim().toLowerCase();
+  if (!lower) return false;
+  return [
+    "not saved", "not submitted", "not received", "not confirmed",
+    "failed", "failure", "error", "invalid", "rejected",
+    "unable to", "could not", "couldn't", "cannot ", "can't ",
+  ].some(neg => lower.includes(neg));
+}
+
 export {
   computeDomHash,
   detectTakeoverGate,
@@ -836,7 +846,11 @@ export async function submitForm({
 
     const preLines = new Set(preSnap.safeText.split("\n").map(line => line.trim()).filter(Boolean));
     const addedLines = postSnap.safeText.split("\n").map(line => line.trim()).filter(line => line && !preLines.has(line));
-    const newConfirmation = Boolean(postSnap.confirmationText && postSnap.confirmationText !== preSnap.confirmationText);
+    const newConfirmation = Boolean(
+      postSnap.confirmationText &&
+      postSnap.confirmationText !== preSnap.confirmationText &&
+      !isNegativeOutcomeText(postSnap.confirmationText),
+    );
     const newAlert = Boolean(postSnap.alertText && postSnap.alertText !== preSnap.alertText);
     const effectiveStatus = finalStatus || submitHttpStatus;
     const httpOK = (submitHttpStatus >= 200 && submitHttpStatus < 400) && (effectiveStatus >= 200 && effectiveStatus < 400);
