@@ -27,7 +27,7 @@ test("Budget gates persist limits, surface Home exhaustion, and recover after re
   const diagBefore = await (await page.request.get("/api/diagnostics")).json();
   expect(diagBefore.budget.dailyTokensLimit).toBe(5000);
   expect(diagBefore.budget.maxConcurrentCoding).toBe(1);
-  expect(diagBefore.budget.dailyCentsLimit).toBe(100);
+  expect(diagBefore.budget.cloudCentsLimit).toBe(100);
 
   // Settings UI displays and persists cloud budget across reload.
   await page.getByRole("button", { name: "Settings", exact: true }).click();
