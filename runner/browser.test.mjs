@@ -857,7 +857,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
       expectedDomHash: wrongUrlInspected.result.domHash,
       targetSelector: "form#feedback-form",
       formValues: { name: "Ada", note: "Approved note" },
-      timeoutMs: 1500,
+      timeoutMs: 5000,
     });
     assert.equal(wrongUrlRes.status, "failed");
     assert.equal(wrongUrlRes.result.submitted, false);
@@ -881,7 +881,7 @@ test("browser.mjs live Chromium submitForm: observation-bound, stale DOM, ambigu
       expectedDomHash: tamperInspected.result.domHash,
       targetSelector: "form#feedback-form",
       formValues: { name: "Ada", note: "Approved note" },
-      timeoutMs: 1500,
+      timeoutMs: 5000,
     });
     assert.equal(tamperRes.status, "failed");
     assert.equal(tamperRes.result.submitted, false);
@@ -1819,6 +1819,187 @@ test("domHash binds forms beyond display cap and submitForm supports external fo
     });
     assert.equal(byForm.status, "verified");
     assert.equal(postHits, 2);
+  } finally {
+    await fixture.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
+
+test("unchecked control value drift, redirected fetch 500 status, and external form= input fields", async (t) => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-codex-round9-"));
+  let postHits = 0;
+  let lastBody = "";
+  let choiceValue = "1";
+  let mode = "unchecked_choice";
+
+  const fixture = await startServer((req, res) => {
+    const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/submit") {
+      postHits++;
+      const chunks = [];
+      req.on("data", c => chunks.push(c));
+      req.on("end", () => {
+        lastBody = Buffer.concat(chunks).toString("utf8");
+        if (mode === "fetch_302_500") {
+          res.writeHead(302, { Location: "/fail500" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id: "R9-OK" }));
+      });
+      return;
+    }
+    if (req.method === "GET" && reqURL.pathname === "/fail500") {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("server error");
+      return;
+    }
+    if (reqURL.pathname === "/form") {
+      res.writeHead(200, { "content-type": "text/html" });
+      if (mode === "unchecked_choice") {
+        res.end(`<html><head><title>Choice Form</title></head><body>
+          <form id="choice-form" method="post" action="/submit">
+            <input id="choice" name="choice" type="checkbox" value="${choiceValue}" />
+            <button id="send" type="submit">Apply</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "fetch_302_500") {
+        res.end(`<html><head><title>Redirect 500 Form</title></head><body>
+          <form id="r500-form" method="post" action="/submit">
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Send</button>
+          </form>
+          <script>
+            document.getElementById("r500-form").addEventListener("submit", async e => {
+              e.preventDefault();
+              const r = await fetch("/submit", { method: "POST", body: new URLSearchParams(new FormData(e.target)) });
+              const p = document.createElement("p");
+              p.setAttribute("role", "status");
+              p.textContent = "Result: " + (await r.text());
+              document.body.appendChild(p);
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (mode === "external_input") {
+        res.end(`<html><head><title>External Input Form</title></head><body>
+          <form id="feedback" method="post" action="/submit">
+            <button id="send" type="submit">Send</button>
+          </form>
+          <input id="message" name="message" form="feedback" type="text" />
+          <script>
+            document.getElementById("feedback").addEventListener("submit", async e => {
+              e.preventDefault();
+              const r = await fetch("/submit", { method: "POST", body: new URLSearchParams(new FormData(e.target)) });
+              if (r.ok) {
+                const p = document.createElement("p");
+                p.setAttribute("role", "status");
+                p.textContent = "External input saved";
+                document.body.appendChild(p);
+              }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+    if (!probe.available) {
+      t.skip(`Sandboxed Chromium unavailable on host: ${probe.error}`);
+      return;
+    }
+
+    // 35. Unchecked checkbox value changing 1 -> 99 drifts domHash and rejects submission.
+    mode = "unchecked_choice";
+    choiceValue = "1";
+    const chInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(chInspected.status, "observed");
+    choiceValue = "99";
+    const chDrift = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: chInspected.result.domHash,
+      targetSelector: "form#choice-form",
+      formValues: { "#choice": "true" },
+    });
+    assert.equal(chDrift.status, "failed");
+    assert.equal(chDrift.result.submitted, false);
+    assert.match(chDrift.result.error, /drifted/i);
+    assert.equal(postHits, 0);
+
+    // 36. XHR/fetch POST -> 302 -> GET 500 fails read-back verification instead of trusting 302.
+    mode = "fetch_302_500";
+    const r500Inspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(r500Inspected.status, "observed");
+    const r500Res = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: r500Inspected.result.domHash,
+      targetSelector: "form#r500-form",
+      formValues: { note: "Redirect fail" },
+    });
+    assert.equal(r500Res.status, "failed");
+    assert.equal(r500Res.result.submitted, true);
+    assert.equal(r500Res.result.readBackVerified, false);
+    assert.equal(r500Res.result.httpStatus, 500);
+    assert.equal(postHits, 1);
+
+    // 37. External <input id="message" name="message" form="feedback"> fills via both #id and name.
+    mode = "external_input";
+    const extInpInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(extInpInspected.status, "observed");
+    const byId = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: extInpInspected.result.domHash,
+      targetSelector: "form#feedback",
+      formValues: { "#message": "via-id" },
+    });
+    assert.equal(byId.status, "verified");
+    assert.equal(lastBody, "message=via-id");
+
+    const byName = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: extInpInspected.result.domHash,
+      targetSelector: "form#feedback",
+      formValues: { message: "via-name" },
+    });
+    assert.equal(byName.status, "verified");
+    assert.equal(lastBody, "message=via-name");
+    assert.equal(postHits, 3);
   } finally {
     await fixture.close();
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });

@@ -67,6 +67,36 @@ const SHARED_DOM_HELPERS_SOURCE = `
     return false;
   };
   const resolveFormOwner = (el) => (el && el.form instanceof HTMLFormElement ? el.form : null);
+  const listFormControlState = (formEl) => {
+    const state = [];
+    for (const el of Array.from(formEl.elements)) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "fieldset" || tag === "object" || tag === "output") continue;
+      const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+      const entry = {
+        tag,
+        type,
+        name: el.getAttribute("name") || "",
+        id: el.getAttribute("id") || "",
+        disabled: Boolean(el.disabled || el.closest("fieldset[disabled]")),
+        readOnly: Boolean(el.readOnly),
+        value: tag === "select" ? String(el.value || "") : String(el.value ?? ""),
+      };
+      if (type === "checkbox" || type === "radio") {
+        entry.checked = Boolean(el.checked);
+        entry.hasValueAttr = el.hasAttribute("value");
+        entry.rawValueAttr = el.hasAttribute("value") ? el.getAttribute("value") : "";
+      } else if (tag === "select") {
+        entry.options = Array.from(el.options || []).map(opt => ({
+          value: String(opt.value ?? ""),
+          selected: Boolean(opt.selected),
+          disabled: Boolean(opt.disabled),
+        }));
+      }
+      state.push(entry);
+    }
+    return state;
+  };
   const readFormDataPairs = (formEl, submitEl = null) => {
     const pairs = [];
     let hasFile = false;
@@ -409,6 +439,7 @@ export async function extractPageSnapshot(page) {
         };
       });
       const baseFD = readFormDataPairs(form);
+      const controlState = listFormControlState(form);
       const hashInputs = [];
       for (const el of Array.from(form.elements)) {
         const tag = el.tagName.toLowerCase();
@@ -433,6 +464,7 @@ export async function extractPageSnapshot(page) {
         inputs: hashInputs,
         basePairs: baseFD.pairs,
         baseHasFile: baseFD.hasFile,
+        controlState,
       });
 
       if (i >= maxForms) continue;
@@ -508,7 +540,12 @@ export async function extractPageSnapshot(page) {
     action: form.action,
     submitterCount: form.submitterCount,
     submitSelector: form.submitSelector,
-    controlsDigest: digestFormPairs(form.basePairs, form.baseHasFile),
+    controlsDigest: createHash("sha256")
+      .update(JSON.stringify({
+        formData: digestFormPairs(form.basePairs, form.baseHasFile),
+        controls: Array.isArray(form.controlState) ? form.controlState : [],
+      }))
+      .digest("hex"),
     submitters: (Array.isArray(form.submitters) ? form.submitters : []).map(s => ({
       selector: s.selector,
       method: s.method,
@@ -632,12 +669,12 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
       let candidates = [];
       if (key.startsWith("#")) {
         try {
-          candidates = Array.from(form.querySelectorAll(key));
+          candidates = formControls.filter(el => el.matches(key));
         } catch {
           return { ok: false, error: `Invalid field selector ${key}` };
         }
       } else {
-        candidates = Array.from(form.querySelectorAll(`[name="${cssAttr(key)}"]`));
+        candidates = formControls.filter(el => el.getAttribute("name") === key);
       }
       if (candidates.length !== 1) {
         return { ok: false, error: `Field "${key}" matched ${candidates.length} controls (expected exactly 1)` };

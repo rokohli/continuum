@@ -83,7 +83,7 @@ function takeoverReceipt({ origin, url, title, httpStatus, domHash, preDomHash, 
   };
 }
 
-async function handleManualRedirectRoute({ route, session, exactOriginOnly, recordBlock, isMutation, onSubmitStatus, onSubmitRedirectBlocked, onMainRedirect }) {
+async function handleManualRedirectRoute({ route, session, exactOriginOnly, recordBlock, isMutation, onSubmitStatus, onSubmitFinalStatus, onSubmitRedirectBlocked, onMainRedirect }) {
   const req = route.request();
   const method = String(req.method() ?? "GET").toUpperCase();
   const isMainNav = req.isNavigationRequest() && req.resourceType() === "document" && session.page && req.frame() === session.page.mainFrame();
@@ -165,6 +165,7 @@ async function handleManualRedirectRoute({ route, session, exactOriginOnly, reco
       }
       continue;
     }
+    if (isMutation) onSubmitFinalStatus?.(status);
     await route.fulfill({ response: resp });
     return;
   }
@@ -399,6 +400,7 @@ export async function submitForm({
   let submitRedirectBlocked = false;
   let submitRedirectReason = "";
   let submitHttpStatus = 0;
+  let submitFinalHttpStatus = 0;
 
   const submitDispatched = createDeferred();
   const submitBlocked = createDeferred();
@@ -505,6 +507,7 @@ export async function submitForm({
           recordBlock: blocks.recordBlock,
           isMutation,
           onSubmitStatus: status => { submitHttpStatus = status; },
+          onSubmitFinalStatus: status => { submitFinalHttpStatus = status; },
           onSubmitRedirectBlocked: reason => {
             submitRedirectBlocked = true;
             if (reason) submitRedirectReason = reason;
@@ -692,6 +695,7 @@ export async function submitForm({
       });
       if (firstEvent.kind === "aborted" || firstEvent.kind === "timeout") {
         if (submitRequestFired) throw new Error("Submission wait interrupted after POST dispatch");
+        if (submitBlockedError) return failBeforeSubmit(submitBlockedError, preSnap.safeURL);
         return { status: "cancelled", result: { submitted: false, summary: "Cancelled before submission request left the browser." } };
       }
       if (!submitRequestFired && !submitBlockedError) {
@@ -784,7 +788,7 @@ export async function submitForm({
     }
 
     const postSnap = await extractPageSnapshot(page);
-    const finalStatus = navResp ? navResp.status() : submitHttpStatus;
+    const finalStatus = navResp ? navResp.status() : (submitFinalHttpStatus || submitHttpStatus);
     if (postSnap.takeoverReason) {
       return takeoverReceipt({
         origin: postSnap.finalParsed.origin.toLowerCase(),
