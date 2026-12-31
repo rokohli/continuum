@@ -14,10 +14,11 @@ export function normalizeEOL(value) {
   return String(value ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
+// Stable sort by field name preserves document/wire ordering among repeated field names.
 export function normalizeFormPairs(pairs) {
   return (Array.isArray(pairs) ? pairs : [])
     .map(([k, v]) => [String(k), normalizeEOL(v)])
-    .sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
 export function formPairsEqual(actual, expected) {
@@ -35,20 +36,6 @@ export function digestFormPairs(pairs, hasFile = false) {
       pairs: normalizeFormPairs(pairs),
     }))
     .digest("hex");
-}
-
-export function applyFieldDeltas(baselinePairs, fieldDeltas) {
-  const expected = normalizeFormPairs(baselinePairs);
-  for (const delta of fieldDeltas || []) {
-    for (const [rk, rv] of normalizeFormPairs(delta.removes)) {
-      const idx = expected.findIndex(([k, v]) => k === rk && v === rv);
-      if (idx >= 0) expected.splice(idx, 1);
-    }
-    for (const [ak, av] of normalizeFormPairs(delta.adds)) {
-      expected.push([ak, av]);
-    }
-  }
-  return normalizeFormPairs(expected);
 }
 
 export function parseMultipartFormData(bodyText, boundary) {

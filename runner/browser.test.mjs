@@ -11,6 +11,7 @@ import {
   submitForm,
   verifyIsolatedBrowserRuntime,
 } from "./browser.mjs";
+import { digestFormPairs, formPairsEqual, normalizeFormPairs } from "./browser-payload.mjs";
 import { validateComputerUseDispatch } from "./computer-gate.mjs";
 
 async function startServer(handler) {
@@ -1463,6 +1464,202 @@ test("submitForm binds unfilled controls, blocks pre-click takeover, and waits f
     assert.equal(slowRes.result.httpStatus, 200);
     assert.match(slowRes.result.statusText, /SLOW-XHR-OK/);
     assert.equal(postHits, 1);
+  } finally {
+    await fixture.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
+
+test("repeated field-name ordering is preserved across normalization, hashing, and live submitForm", async (t) => {
+  const ordered = normalizeFormPairs([["enabled", "0"], ["enabled", "1"]]);
+  const reversed = normalizeFormPairs([["enabled", "1"], ["enabled", "0"]]);
+  assert.deepEqual(ordered, [["enabled", "0"], ["enabled", "1"]]);
+  assert.deepEqual(reversed, [["enabled", "1"], ["enabled", "0"]]);
+  assert.equal(formPairsEqual(ordered, reversed), false);
+  assert.notEqual(digestFormPairs(ordered), digestFormPairs(reversed));
+
+  const profileRoot = await mkdtemp(join(tmpdir(), "cu-submit-codex-round7-"));
+  let postHits = 0;
+  let lastBody = "";
+  let mode = "unfilled_sensitive";
+
+  const fixture = await startServer((req, res) => {
+    const reqURL = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && reqURL.pathname === "/submit") {
+      postHits++;
+      const chunks = [];
+      req.on("data", c => chunks.push(c));
+      req.on("end", () => {
+        lastBody = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id: "ORDER-OK" }));
+      });
+      return;
+    }
+    if (reqURL.pathname === "/form") {
+      res.writeHead(200, { "content-type": "text/html" });
+      if (mode === "unfilled_sensitive") {
+        res.end(`<html><head><title>Credential Form</title></head><body>
+          <form id="cred-form" method="post" action="/submit">
+            <input type="hidden" name="api_token" value="super-secret-value" />
+            <input id="note" name="note" type="text" />
+            <button id="send" type="submit">Save</button>
+          </form>
+        </body></html>`);
+        return;
+      }
+      if (mode === "repeated_reverse" || mode === "repeated_ok") {
+        const reverseScript = mode === "repeated_reverse"
+          ? `const reversed = new URLSearchParams(); for (const [k, v] of [...fd.entries()].reverse()) reversed.append(k, v); body = reversed;`
+          : `body = new URLSearchParams(fd);`;
+        res.end(`<html><head><title>Repeated Order</title></head><body>
+          <form id="rep-form" method="post" action="/submit">
+            <input type="hidden" name="enabled" value="0" />
+            <input id="enabled-cb" type="checkbox" name="enabled" value="1" />
+            <button id="send" type="submit">Apply</button>
+          </form>
+          <script>
+            document.getElementById("rep-form").addEventListener("submit", async e => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              let body;
+              ${reverseScript}
+              const r = await fetch("/submit", { method: "POST", body });
+              if (r.ok) {
+                const p = document.createElement("p");
+                p.setAttribute("role", "status");
+                p.textContent = "Saved order";
+                document.body.appendChild(p);
+              }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (mode === "repeated_middle") {
+        res.end(`<html><head><title>Repeated Middle</title></head><body>
+          <form id="mid-form" method="post" action="/submit">
+            <input type="hidden" name="tag" value="first" />
+            <input id="mid-tag" name="tag" type="text" value="old" />
+            <input type="hidden" name="tag" value="last" />
+            <button id="send" type="submit">Apply</button>
+          </form>
+          <script>
+            document.getElementById("mid-form").addEventListener("submit", async e => {
+              e.preventDefault();
+              const r = await fetch("/submit", { method: "POST", body: new URLSearchParams(new FormData(e.target)) });
+              if (r.ok) {
+                const p = document.createElement("p");
+                p.setAttribute("role", "status");
+                p.textContent = "Saved middle";
+                document.body.appendChild(p);
+              }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+    if (!probe.available) {
+      t.skip(`Sandboxed Chromium unavailable on host: ${probe.error}`);
+      return;
+    }
+
+    // 30. Unfilled populated hidden credential control is rejected even when omitted from formValues.
+    mode = "unfilled_sensitive";
+    const credInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(credInspected.status, "observed");
+    const credRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: credInspected.result.domHash,
+      targetSelector: "form#cred-form",
+      formValues: { note: "Harmless note" },
+    });
+    assert.equal(credRes.status, "failed");
+    assert.equal(credRes.result.submitted, false);
+    assert.match(credRes.result.error, /sensitive credential or payment control/i);
+    assert.ok(!JSON.stringify(credRes).includes("super-secret-value"));
+    assert.equal(postHits, 0);
+
+    // 31a. Reversed order for repeated field names (enabled=1 before enabled=0) is blocked.
+    mode = "repeated_reverse";
+    const revInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(revInspected.status, "observed");
+    const revRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: revInspected.result.domHash,
+      targetSelector: "form#rep-form",
+      formValues: { "#enabled-cb": "true" },
+    });
+    assert.equal(revRes.status, "failed");
+    assert.equal(revRes.result.submitted, false);
+    assert.equal(postHits, 0);
+
+    // 31b. Preserved order (enabled=0 before enabled=1) succeeds.
+    mode = "repeated_ok";
+    const okInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(okInspected.status, "observed");
+    const okRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: okInspected.result.domHash,
+      targetSelector: "form#rep-form",
+      formValues: { "#enabled-cb": "true" },
+    });
+    assert.equal(okRes.status, "verified");
+    assert.equal(postHits, 1);
+    assert.equal(lastBody, "enabled=0&enabled=1");
+
+    // 32. Filling the middle repeated control preserves tree order (first, new, last).
+    mode = "repeated_middle";
+    const midInspected = await inspectPage({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(midInspected.status, "observed");
+    const midRes = await submitForm({
+      url: `${fixture.origin}/form`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+      expectedDomHash: midInspected.result.domHash,
+      targetSelector: "form#mid-form",
+      formValues: { "#mid-tag": "new" },
+    });
+    assert.equal(midRes.status, "verified");
+    assert.equal(postHits, 2);
+    assert.equal(lastBody, "tag=first&tag=new&tag=last");
   } finally {
     await fixture.close();
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });

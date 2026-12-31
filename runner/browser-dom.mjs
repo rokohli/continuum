@@ -84,6 +84,42 @@ const SHARED_DOM_HELPERS_SOURCE = `
     }
     return { ok: true, pairs, hasFile };
   };
+  const isSensitiveControl = (el, sensitiveFieldRe) => {
+    const autoTokens = String(el.getAttribute("autocomplete") || "").trim().toLowerCase().split(/\\s+/).filter(Boolean);
+    const isSensitiveAuto = autoTokens.some(tok =>
+      tok === "current-password" || tok === "new-password" || tok === "one-time-code" || tok.startsWith("cc-"),
+    );
+    const controlMeta = [
+      el.getAttribute("name") || "",
+      el.getAttribute("id") || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("placeholder") || "",
+      labelFor(el),
+    ].join(" ");
+    return isSensitiveAuto || sensitiveFieldRe.test(controlMeta);
+  };
+  const findSensitiveSuccessfulControl = (formEl, submitEl, sensitiveFieldRe, pairKeys = []) => {
+    for (const key of pairKeys) {
+      if (sensitiveFieldRe.test(String(key || ""))) {
+        return String(key || "control");
+      }
+    }
+    for (const el of Array.from(formEl.elements)) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "fieldset" || tag === "object" || tag === "output") continue;
+      if (el.disabled || el.closest("fieldset[disabled]") || el.closest("datalist")) continue;
+      const name = el.getAttribute("name") || "";
+      if (!name) continue;
+      const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+      if (type === "button" || type === "reset") continue;
+      if ((tag === "button" || type === "submit" || type === "image") && el !== submitEl) continue;
+      if ((type === "checkbox" || type === "radio") && !el.checked) continue;
+      if (isSensitiveControl(el, sensitiveFieldRe)) {
+        return name;
+      }
+    }
+    return "";
+  };
   const detectTakeover = () => {
     const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
     const hasCaptcha = Array.from(document.querySelectorAll("iframe[src], div[class], form[action]")).some(el => {
@@ -539,9 +575,17 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
     if (!baselineFD.ok || baselineFD.hasFile) {
       return { ok: false, error: "File uploads are blocked in Slice 2" };
     }
+    const sensitiveBaseline = findSensitiveSuccessfulControl(form, submitEl, sensitiveFieldRe, baselineFD.pairs.map(([k]) => k));
+    if (sensitiveBaseline) {
+      return {
+        ok: false,
+        error: "Form contains a sensitive credential or payment control and cannot be submitted automatically",
+      };
+    }
 
     const resolvedFields = [];
-    const fieldDeltas = [];
+    const overrides = new Map();
+    const checkedRadioGroups = new Set();
     for (const [key, value] of entries) {
       let candidates = [];
       if (key.startsWith("#")) {
@@ -565,61 +609,60 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
       if (type === "password" || type === "hidden" || type === "file" || type === "submit" || type === "button") {
         return { ok: false, error: `Field "${key}" has unsupported or sensitive input type "${type}"` };
       }
-      const autoTokens = String(el.getAttribute("autocomplete") || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-      const isSensitiveAuto = autoTokens.some(tok =>
-        tok === "current-password" || tok === "new-password" || tok === "one-time-code" || tok.startsWith("cc-"),
-      );
-      const controlMeta = [
-        el.getAttribute("name") || "",
-        el.getAttribute("id") || "",
-        el.getAttribute("aria-label") || "",
-        el.getAttribute("placeholder") || "",
-        labelFor(el),
-      ].join(" ");
-      if (isSensitiveAuto || sensitiveFieldRe.test(controlMeta)) {
+      if (isSensitiveControl(el, sensitiveFieldRe)) {
         return { ok: false, error: `Field "${key}" resolves to a sensitive credential or payment control and cannot be submitted automatically` };
       }
       const marker = `continuum-field-${resolvedFields.length}`;
       el.setAttribute("data-continuum-fill-id", marker);
       resolvedFields.push({ key, value, type, tag, marker });
-
-      const controlName = el.getAttribute("name") || "";
-      if (controlName) {
-        if (type === "checkbox") {
-          const submitVal = el.hasAttribute("value") ? el.getAttribute("value") : "on";
-          const wantChecked = isCheckedValue(value);
-          fieldDeltas.push({
-            name: controlName,
-            removes: el.checked ? [[controlName, submitVal]] : [],
-            adds: wantChecked ? [[controlName, submitVal]] : [],
-          });
-        } else if (type === "radio") {
-          const submitVal = el.hasAttribute("value") ? el.getAttribute("value") : "on";
-          const wantChecked = isCheckedValue(value);
-          const removes = [];
-          if (wantChecked) {
-            for (const sibling of Array.from(form.elements)) {
-              if (sibling.tagName === "INPUT" && sibling.type === "radio" && sibling.name === controlName && sibling.checked) {
-                removes.push([controlName, sibling.hasAttribute("value") ? sibling.getAttribute("value") : "on"]);
-              }
-            }
-          } else if (el.checked) {
-            removes.push([controlName, submitVal]);
-          }
-          fieldDeltas.push({
-            name: controlName,
-            removes,
-            adds: wantChecked ? [[controlName, submitVal]] : [],
-          });
-        } else {
-          fieldDeltas.push({
-            name: controlName,
-            removes: [[controlName, el.value]],
-            adds: [[controlName, value]],
-          });
-        }
+      overrides.set(el, { value, type, tag });
+      if (type === "radio" && isCheckedValue(value)) {
+        const controlName = el.getAttribute("name") || "";
+        if (controlName) checkedRadioGroups.add(controlName);
       }
     }
+
+    // Build expected FormData pairs in exact HTML tree order so repeated field names
+    // keep their approved within-name sequence after filling.
+    const expectedPairs = [];
+    for (const el of Array.from(form.elements)) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "fieldset" || tag === "object" || tag === "output") continue;
+      if (el.disabled || el.closest("fieldset[disabled]") || el.closest("datalist")) continue;
+      const name = el.getAttribute("name") || "";
+      if (!name) continue;
+      const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : tag;
+      if (type === "button" || type === "reset") continue;
+      if ((tag === "button" || type === "submit" || type === "image") && el !== submitEl) continue;
+
+      const ov = overrides.get(el);
+      if (type === "checkbox") {
+        const checked = ov ? isCheckedValue(ov.value) : Boolean(el.checked);
+        if (checked) expectedPairs.push([name, el.hasAttribute("value") ? el.getAttribute("value") : "on"]);
+      } else if (type === "radio") {
+        const checked = ov
+          ? isCheckedValue(ov.value)
+          : (checkedRadioGroups.has(name) ? false : Boolean(el.checked));
+        if (checked) expectedPairs.push([name, el.hasAttribute("value") ? el.getAttribute("value") : "on"]);
+      } else if (tag === "select" && el.multiple) {
+        if (ov) {
+          expectedPairs.push([name, ov.value]);
+        } else {
+          for (const opt of Array.from(el.selectedOptions || [])) {
+            if (!opt.disabled) expectedPairs.push([name, opt.value]);
+          }
+        }
+      } else if (tag === "select") {
+        if (ov) {
+          expectedPairs.push([name, ov.value]);
+        } else if (el.selectedIndex >= 0) {
+          expectedPairs.push([name, el.value]);
+        }
+      } else {
+        expectedPairs.push([name, ov ? ov.value : el.value]);
+      }
+    }
+
     submitEl.setAttribute("data-continuum-submit-id", "continuum-submit-target");
     return {
       ok: true,
@@ -628,7 +671,7 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
       action: actionURL.toString(),
       fields: resolvedFields,
       baselinePairs: baselineFD.pairs,
-      fieldDeltas,
+      expectedPairs,
     };
   }, {
     targetSel,
@@ -640,7 +683,8 @@ export async function inspectSubmitPlan(page, { targetSel, entries, expectedOrig
 }
 
 export async function verifyPreClickSnapshot(page, expectedFields) {
-  return evaluateWithDomHelpers(page, (fields) => {
+  return evaluateWithDomHelpers(page, ({ fields, sensitivePattern, sensitiveFlags }) => {
+    const sensitiveFieldRe = new RegExp(sensitivePattern, sensitiveFlags);
     const gate = detectTakeover();
     if (gate.takeoverReason) {
       return {
@@ -674,6 +718,12 @@ export async function verifyPreClickSnapshot(page, expectedFields) {
     if (!fd.ok || fd.hasFile) {
       return { ok: false, error: "File uploads are blocked in Slice 2" };
     }
+    if (findSensitiveSuccessfulControl(form, submitEl, sensitiveFieldRe, fd.pairs.map(([k]) => k))) {
+      return {
+        ok: false,
+        error: "Form contains a sensitive credential or payment control and cannot be submitted automatically",
+      };
+    }
     const confEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
     const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
     return {
@@ -687,5 +737,9 @@ export async function verifyPreClickSnapshot(page, expectedFields) {
       baselineAlert: alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim() : "",
       baselineFormCount: document.querySelectorAll("form").length,
     };
-  }, expectedFields);
+  }, {
+    fields: expectedFields,
+    sensitivePattern: SENSITIVE_FORM_FIELD_RE.source,
+    sensitiveFlags: SENSITIVE_FORM_FIELD_RE.flags,
+  });
 }

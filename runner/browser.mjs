@@ -8,7 +8,6 @@ import {
   SENSITIVE_FORM_FIELD_RE,
 } from "./computer-gate.mjs";
 import {
-  applyFieldDeltas,
   formPairsEqual,
   normalizedComparableURL,
   normalizeFormPairs,
@@ -633,7 +632,7 @@ export async function submitForm({
     }
 
     approvedActionURL = normalizedComparableURL(planCheck.action);
-    expectedSubmitPairs = applyFieldDeltas(planCheck.baselinePairs, planCheck.fieldDeltas);
+    expectedSubmitPairs = normalizeFormPairs(planCheck.expectedPairs);
 
     const snapshot = await verifyPreClickSnapshot(page, planCheck.fields);
     if (snapshot.takeover) {
