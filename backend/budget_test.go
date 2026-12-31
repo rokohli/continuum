@@ -17,6 +17,7 @@ import (
 
 	"continuum/internal/core"
 	"continuum/internal/home"
+	"continuum/internal/tools"
 )
 
 func newTestUUID() string {
@@ -628,5 +629,60 @@ func TestMigration037To039PreservesExistingUsage(t *testing.T) {
 	// Verify budget_reservations table exists and is usable.
 	if _, err := conn.Exec(ctx, `INSERT INTO budget_reservations(owner,kind,expires_at) VALUES($1,'coding',now()+interval '5 minutes')`, owner); err != nil {
 		t.Fatalf("budget_reservations insert failed: %v", err)
+	}
+}
+
+func TestFinalizeRunUncertainCodingRetainsReservation(t *testing.T) {
+	a := fixtureApp(t)
+	ctx := t.Context()
+	u := register(t, a)
+
+	p := tools.Action{Repository: "rokohli/continuum", Agent: "codex", Model: "gpt-5"}
+	pRaw, _ := json.Marshal(p)
+	var runID string
+	if err := a.db.QueryRow(ctx, `INSERT INTO runs(owner,tool,payload,payload_hash,state,started_at)
+ VALUES($1,'coding.run',$2::jsonb,$3,'executing',now()) RETURNING id::text`, u.owner, pRaw, digest(pRaw)).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	var jobID, lease string
+	if err := a.db.QueryRow(ctx, `INSERT INTO jobs(owner,kind,target,lease_token,lease_until)
+ VALUES($1,'run',$2,gen_random_uuid(),now()+interval '30 seconds') RETURNING id::text,lease_token::text`, u.owner, runID).Scan(&jobID, &lease); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := core.ReserveCodingBudget(ctx, tx, u.owner, runID, 1, 5000, time.Now().Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	j := job{id: jobID, owner: u.owner, kind: "run", target: runID, lease: lease, attempt: 1}
+	r := runRecord{ID: runID, Owner: u.owner, Tool: "coding.run", Payload: p, State: "executing"}
+	uncOutcome := effect{result: map[string]any{"error": "Runner did not confirm that the sandbox stopped"}}
+	if err := a.finalizeRun(ctx, tx, j, r, "uncertain", uncOutcome); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reservation must still be active with reserved_tokens intact, blocking a second run with maxConcurrentCoding=1.
+	var status string
+	var reservedTokens int64
+	if err := a.db.QueryRow(ctx, `SELECT status,reserved_tokens FROM budget_reservations WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, u.owner, runID).Scan(&status, &reservedTokens); err != nil {
+		t.Fatal(err)
+	}
+	if status != core.ReservationActive || reservedTokens <= 0 {
+		t.Fatalf("expected uncertain coding reservation kept active with token headroom, got status=%q reservedTokens=%d", status, reservedTokens)
+	}
+	tx2, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx2.Rollback(ctx)
+	if _, err := core.ReserveCodingBudget(ctx, tx2, u.owner, newTestUUID(), 1, 5000, time.Now().Add(10*time.Minute)); !errors.Is(err, core.ErrCodingConcurrencyExceeded) {
+		t.Fatalf("expected second coding run blocked while uncertain reservation active, got %v", err)
 	}
 }

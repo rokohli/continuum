@@ -1339,9 +1339,19 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 		if provider == "" {
 			provider = r.Payload.Agent
 		}
-		failed := state == "failed" || state == "uncertain"
-		if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, failed); err != nil {
-			return err
+		if state == "uncertain" {
+			// Retain coding reservations when termination is unconfirmed (no usage receipt),
+			// so concurrency slots and token headroom stay held until expiry or a final receipt.
+			if _, _, _, hasUsage := core.ExtractOutcomeUsage(provider, result.Result); hasUsage {
+				if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, true); err != nil {
+					return err
+				}
+			}
+		} else {
+			failed := state == "failed"
+			if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, failed); err != nil {
+				return err
+			}
 		}
 	}
 	if r.Tool == "coding.run" && state == "observed" {
