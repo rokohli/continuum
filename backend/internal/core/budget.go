@@ -28,6 +28,9 @@ const (
 	// DefaultCodingReserveTokens is the per-run token allowance reserved while a coding run is active
 	// when dailyTokens is enabled, bounded by the remaining headroom.
 	DefaultCodingReserveTokens = 1000
+	// DefaultInferenceReserveTokens is the default per-call token allowance reserved by ReserveAIUsage
+	// when dailyTokens is enabled and a caller does not supply an explicit ceiling.
+	DefaultInferenceReserveTokens = 1000
 )
 
 // TokenAccountingMode specifies whether input_tokens already includes cached input tokens.
@@ -211,14 +214,19 @@ func ReserveAIUsage(ctx context.Context, tx pgx.Tx, owner, kind, model string, r
 	if reserveCents > 0 && centsUsed+activeCents+int64(reserveCents) > int64(dailyCents) {
 		return 0, ErrDailyCentsExceeded
 	}
+	reservedTok := max(0, reserveTokens)
 	if dailyTokens > 0 {
-		projected := tokensUsed + activeTokens + int64(max(0, reserveTokens))
-		if projected > int64(dailyTokens) || (reserveTokens <= 0 && tokensUsed+activeTokens >= int64(dailyTokens)) {
+		remaining := int64(dailyTokens) - (tokensUsed + activeTokens)
+		if remaining <= 0 {
+			return 0, ErrDailyTokensExceeded
+		}
+		if reservedTok <= 0 {
+			reservedTok = int(min(int64(DefaultInferenceReserveTokens), remaining))
+		} else if int64(reservedTok) > remaining {
 			return 0, ErrDailyTokensExceeded
 		}
 	}
 	var id int64
-	reservedTok := max(0, reserveTokens)
 	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,kind,model,tokens,billable_tokens,reserved_cents,run_id)
  VALUES($1,$2,$3,$4,$4,$5::numeric,nullif($6,'')::uuid) RETURNING id`,
 		owner, kind, model, reservedTok, max(0, reserveCents), runID).Scan(&id)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"continuum/internal/core"
+	"continuum/internal/home"
 )
 
 func newTestUUID() string {
@@ -82,6 +83,38 @@ func TestComputeTokenUsageNoDoubleCounting(t *testing.T) {
 	})
 	if !ok4 || u4.BillableTokens != 200 || u4.TotalTokens != 200 {
 		t.Fatalf("unexpected antigravity recovered total usage: %+v (ok=%v)", u4, ok4)
+	}
+}
+
+func TestHostedHomeInferRecordsCachedInputUsage(t *testing.T) {
+	a := fixtureApp(t)
+	u := register(t, a)
+	var recorded core.TokenUsage
+	svc := home.New(home.Deps{
+		ReviewModelDisclosure: func(owner, model, token, purpose, checkpoint string, messages []map[string]string, limit int) (*core.MemoryDisclosure, bool) {
+			return &core.MemoryDisclosure{Endpoint: "https://fixture.test/chat", Payload: "{}"}, true
+		},
+		ReserveModelCall: func(ctx context.Context, owner string, cfg core.Settings, disclosure *core.MemoryDisclosure) (int64, error) {
+			return 1, nil
+		},
+		SendModelDisclosure: func(ctx context.Context, owner string, cfg core.Settings, disclosure *core.MemoryDisclosure, versions map[string]string, out any) (bool, error) {
+			raw := []byte(`{"choices":[{"message":{"content":"{\"use\":\"search\",\"query\":\"atlas\"}"},"finish_reason":"stop"}],"usage":{"total_tokens":120,"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":80}}}`)
+			return true, json.Unmarshal(raw, out)
+		},
+		RecordModelCallDetailed: func(ctx context.Context, owner string, id int64, usage core.TokenUsage, start time.Time, attempted, failed bool) error {
+			recorded = usage
+			return nil
+		},
+	})
+	cfg := defaults()
+	cfg.Inference = "cloud"
+	cfg.Model = "gpt-5"
+	state := &home.Checkpoint{ID: "cp-1", Model: "gpt-5", Started: time.Now()}
+	if _, _, _, err := svc.HostedHomeInfer(t.Context(), u.owner, cfg, home.Input{Message: "hello"}, state, map[string]any{"question": "hello"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if recorded.InputTokens != 100 || recorded.CachedInputTokens != 80 || recorded.OutputTokens != 20 || recorded.BillableTokens != 40 || recorded.TotalTokens != 120 {
+		t.Fatalf("expected cache-aware hosted Home usage (billable=40, total=120), got %+v", recorded)
 	}
 }
 
@@ -282,6 +315,34 @@ func TestBudgetConcurrentContendersExactlyOneWins(t *testing.T) {
 		defer tx2.Rollback(t.Context())
 		if _, err := core.ReserveCodingBudget(t.Context(), tx2, u.owner, newTestUUID(), 4, 5000, time.Now().Add(10*time.Minute)); !errors.Is(err, core.ErrDailyTokensExceeded) {
 			t.Fatalf("expected second concurrent coding run rejected with ErrDailyTokensExceeded, got %v", err)
+		}
+	})
+
+	t.Run("inference_zero_reserve_defaults_headroom", func(t *testing.T) {
+		a := fixtureApp(t)
+		u := register(t, a)
+		if _, err := a.db.Exec(t.Context(), `INSERT INTO ai_usage(owner,kind,model,tokens,billable_tokens,reserved_cents,reconciled_at)
+ VALUES($1,'inference','gpt-5',90,90,0,now())`, u.owner); err != nil {
+			t.Fatal(err)
+		}
+		tx1, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx1.Rollback(t.Context())
+		if _, err := core.ReserveAIUsage(t.Context(), tx1, u.owner, core.UsageKindInference, "gpt-5", 0, 0, 0, 100, ""); err != nil {
+			t.Fatalf("expected first inference call with reserveTokens=0 to reserve remaining headroom, got %v", err)
+		}
+		if err := tx1.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback(t.Context())
+		if _, err := core.ReserveAIUsage(t.Context(), tx2, u.owner, core.UsageKindInference, "gpt-5", 0, 0, 0, 100, ""); !errors.Is(err, core.ErrDailyTokensExceeded) {
+			t.Fatalf("expected second overlapping inference call rejected with ErrDailyTokensExceeded, got %v", err)
 		}
 	})
 }

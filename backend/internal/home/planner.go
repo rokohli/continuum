@@ -543,7 +543,12 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 			Finish  string `json:"finish_reason"`
 		}
 		Usage struct {
-			Total *int `json:"total_tokens"`
+			Total               *int `json:"total_tokens"`
+			Prompt              *int `json:"prompt_tokens"`
+			Completion          *int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 		}
 	}
 	attempted, err := s.deps.SendModelDisclosure(ctx, owner, cfg, disclosure, in.DisclosureVersions, &response)
@@ -558,11 +563,26 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 	if err == nil && !slices.Contains([]string{"search", "calculate", "answer", "clarify", "show", "open", "task", "plan"}, choice.Use) {
 		err = errors.New("This request needs a Home capability available with local reasoning. Try the request locally.")
 	}
-	tokens := 0
-	if response.Usage.Total != nil {
-		tokens = *response.Usage.Total
+	var usage core.TokenUsage
+	if response.Usage.Prompt != nil || response.Usage.Completion != nil {
+		var inTok, outTok int
+		if response.Usage.Prompt != nil {
+			inTok = *response.Usage.Prompt
+		}
+		if response.Usage.Completion != nil {
+			outTok = *response.Usage.Completion
+		}
+		usage = core.ComputeTokenUsage(core.TokenModeInclusive, inTok, outTok, response.Usage.PromptTokensDetails.CachedTokens, 0)
+	} else if response.Usage.Total != nil && *response.Usage.Total > 0 {
+		usage = core.TokenUsage{Mode: core.TokenModeInclusive, BillableTokens: *response.Usage.Total, TotalTokens: *response.Usage.Total}
 	}
-	if writeErr := s.deps.RecordModelCall(ctx, owner, id, tokens, start, attempted, err != nil); writeErr != nil && err == nil {
+	var writeErr error
+	if s.deps.RecordModelCallDetailed != nil {
+		writeErr = s.deps.RecordModelCallDetailed(ctx, owner, id, usage, start, attempted, err != nil)
+	} else {
+		writeErr = s.deps.RecordModelCall(ctx, owner, id, usage.BillableTokens, start, attempted, err != nil)
+	}
+	if writeErr != nil && err == nil {
 		err = errors.New("Home could not record hosted model usage. Start the request again.")
 	}
 	if err == nil && (choice.Use == "search" || choice.Use == "calculate") {

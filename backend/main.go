@@ -225,6 +225,7 @@ func (a *app) home() *home.Service {
 		ReserveModelCall:          a.reserveModelCall,
 		SendModelDisclosure:       a.sendModelDisclosure,
 		RecordModelCall:           a.recordModelCall,
+		RecordModelCallDetailed:   a.recordModelCallDetailed,
 		RequestModel:              requestModel,
 		LoadMonitoringPreferences: a.loadMonitoringPreferences,
 		ChooseChecklistPath:       chooseChecklistPath,

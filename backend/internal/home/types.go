@@ -64,6 +64,7 @@ type Deps struct {
 	ReserveModelCall          func(ctx context.Context, owner string, cfg core.Settings, disclosure *core.MemoryDisclosure) (int64, error)
 	SendModelDisclosure       func(ctx context.Context, owner string, cfg core.Settings, disclosure *core.MemoryDisclosure, versions map[string]string, out any) (bool, error)
 	RecordModelCall           func(ctx context.Context, owner string, id int64, tokens int, start time.Time, attempted, failed bool) error
+	RecordModelCallDetailed   func(ctx context.Context, owner string, id int64, usage core.TokenUsage, start time.Time, attempted, failed bool) error
 	RequestModel              func(ctx context.Context, client *http.Client, url, key string, payload, out any) error
 	LoadMonitoringPreferences func(ctx context.Context, owner string) map[string]any
 	ChooseChecklistPath       func(paths []string, message string) (string, bool)
