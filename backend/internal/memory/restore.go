@@ -40,7 +40,7 @@ var (
 		"agent_handoff": true, "agent_decision": true,
 	}
 	validRestoreEntityKinds = map[string]bool{
-		"person": true, "project": true, "repository": true, "calendar": true,
+		"person": true, "project": true, "repository": true, "calendar": true, "organization": true,
 	}
 	validRestoreCategories = map[string]bool{
 		"episodic": true, "semantic": true, "operational": true, "preference": true,
@@ -979,12 +979,21 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 		}
 		seenRel[key] = true
 		if existingSourceIDs[targetSrc] {
-			var exists bool
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_entities WHERE owner=$1 AND source=$2::uuid AND entity=$3::uuid AND relationship=$4)`,
-				owner, targetSrc, targetEnt, rel.Relationship).Scan(&exists); err != nil {
+			var skipRel bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM source_entities se
+ WHERE se.owner=$1 AND se.source=$2::uuid AND se.entity=$3::uuid
+ AND (se.relationship=$4 OR se.relationship='excluded')
+ ) OR EXISTS(
+ SELECT 1 FROM sources s
+ JOIN entities e ON e.owner=s.owner AND e.id=$3::uuid
+ WHERE s.owner=$1 AND s.id=$2::uuid
+ AND coalesce((s.metadata->>'ProjectReviewed')::boolean,false)
+ AND e.kind IN('project','repository')
+ )`, owner, targetSrc, targetEnt, rel.Relationship).Scan(&skipRel); err != nil {
 				return res, 500, err
 			}
-			if exists {
+			if skipRel {
 				res.Counts.Relationships.Skip++
 				continue
 			}

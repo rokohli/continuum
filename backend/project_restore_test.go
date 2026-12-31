@@ -563,3 +563,46 @@ func TestProjectRestoreDoubleNewCopyPreservesNoteLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectRestoreAcceptsOrganizationAndPreservesExclusions(t *testing.T) {
+	a := fixtureApp(t)
+	owner, dest := register(t, a), register(t, a)
+	projectID, convSrc, _, _, _, _, _, _ := seedExportableProject(t, a, owner.owner)
+
+	// Attach an organization entity (as produced by storeImportFact) to the exported project.
+	var orgID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'organization','acme corp','Acme Corp') RETURNING id::text`, owner.owner).Scan(&orgID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO source_entities(owner,source,entity,relationship) VALUES($1,$2::uuid,$3::uuid,'references')`, owner.owner, convSrc, orgID); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// 1. Fresh destination owner can restore snapshots containing organization entities.
+	var restored memory.ProjectRestoreResult
+	dest.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &restored)
+	var orgCount int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM entities WHERE owner=$1 AND kind='organization' AND identifier='acme corp'`, dest.owner).Scan(&orgCount); err != nil || orgCount != 1 {
+		t.Fatalf("expected restored organization entity, count=%d err=%v", orgCount, err)
+	}
+
+	// 2. Owner removes project assignment via CorrectImportProject -> restore in skip mode must preserve exclusion.
+	owner.call("PATCH", "sources/"+convSrc+"/project", map[string]string{"project": ""}, 200, nil)
+	var skipRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+	var activeConfirmed int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM source_entities WHERE owner=$1 AND source=$2::uuid AND entity=$3::uuid AND relationship='confirmed'`, owner.owner, convSrc, projectID).Scan(&activeConfirmed); err != nil || activeConfirmed != 0 {
+		t.Fatalf("skip restore re-added excluded confirmed project link: count=%d err=%v", activeConfirmed, err)
+	}
+}
