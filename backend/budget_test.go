@@ -741,6 +741,132 @@ func TestFinalizeRunUncertainCodingRetainsReservation(t *testing.T) {
 	}
 }
 
+func TestBudgetMissingPricingRetainsAllowanceAndUncertainUsageKeepsSlot(t *testing.T) {
+	a := fixtureApp(t)
+	ctx := t.Context()
+	u := register(t, a)
+
+	// 1. Omitted costUSD on a coding receipt retains reserved_cents so dailyCents=1 cannot be recycled.
+	runNoPrice := newTestUUID()
+	tx1, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, tx1, u.owner, runNoPrice, 2, 0, time.Now().Add(10*time.Minute), 1); err != nil {
+		_ = tx1.Rollback(ctx)
+		t.Fatal(err)
+	}
+	noPriceOutcome := map[string]any{"usage": map[string]any{"inputTokens": 200, "outputTokens": 50}}
+	if _, err := core.ReconcileCodingBudget(ctx, tx1, u.owner, runNoPrice, "codex-mini", "codex", noPriceOutcome, false); err != nil {
+		_ = tx1.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var recordedCents int64
+	if err := a.db.QueryRow(ctx, `SELECT reserved_cents::bigint FROM ai_usage WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, u.owner, runNoPrice).Scan(&recordedCents); err != nil {
+		t.Fatal(err)
+	}
+	if recordedCents != 1 {
+		t.Fatalf("expected omitted costUSD to retain reservation allowance of 1 cent, got %d", recordedCents)
+	}
+	txCheck, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txCheck.Rollback(ctx)
+	if _, err := core.ReserveCodingBudget(ctx, txCheck, u.owner, newTestUUID(), 2, 0, time.Now().Add(10*time.Minute), 1); !errors.Is(err, core.ErrDailyCentsExceeded) {
+		t.Fatalf("expected next coding run rejected after omitted-pricing run consumed dailyCents=1, got %v", err)
+	}
+	_ = txCheck.Rollback(ctx)
+
+	// 2. Explicit costUSD=0 IS honored as zero cents.
+	runZeroPrice := newTestUUID()
+	txZero, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, txZero, u.owner, runZeroPrice, 2, 0, time.Now().Add(10*time.Minute), 5); err != nil {
+		_ = txZero.Rollback(ctx)
+		t.Fatal(err)
+	}
+	zeroOutcome := map[string]any{"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "costUSD": 0.0}}
+	if _, err := core.ReconcileCodingBudget(ctx, txZero, u.owner, runZeroPrice, "local", "ollama", zeroOutcome, false); err != nil {
+		_ = txZero.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := txZero.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `SELECT reserved_cents::bigint FROM ai_usage WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, u.owner, runZeroPrice).Scan(&recordedCents); err != nil {
+		t.Fatal(err)
+	}
+	if recordedCents != 0 {
+		t.Fatalf("expected explicit costUSD=0 to record 0 cents, got %d", recordedCents)
+	}
+
+	// 3. Uncertain stop with partial gateway usage records usage BUT keeps concurrency slot active;
+	// subsequent confirmed settlement transitions the reservation and updates the single ai_usage row.
+	u2 := register(t, a)
+	runUnc := newTestUUID()
+	txU, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, txU, u2.owner, runUnc, 1, 5000, time.Now().Add(10*time.Minute), 5); err != nil {
+		_ = txU.Rollback(ctx)
+		t.Fatal(err)
+	}
+	partial := map[string]any{"usage": map[string]any{"inputTokens": 120, "outputTokens": 30}}
+	if _, err := core.RecordUncertainCodingUsage(ctx, txU, u2.owner, runUnc, "codex-mini", "codex", partial); err != nil {
+		_ = txU.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := txU.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var uncStatus string
+	if err := a.db.QueryRow(ctx, `SELECT status FROM budget_reservations WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, u2.owner, runUnc).Scan(&uncStatus); err != nil {
+		t.Fatal(err)
+	}
+	if uncStatus != core.ReservationActive {
+		t.Fatalf("expected uncertain stop with partial usage to keep reservation active, got %q", uncStatus)
+	}
+	txBlock, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, txBlock, u2.owner, newTestUUID(), 1, 5000, time.Now().Add(10*time.Minute), 5); !errors.Is(err, core.ErrCodingConcurrencyExceeded) {
+		_ = txBlock.Rollback(ctx)
+		t.Fatalf("expected second run blocked while unconfirmed stop with usage holds slot, got %v", err)
+	}
+	_ = txBlock.Rollback(ctx)
+
+	// Confirm termination later -> transitions reservation to reconciled, keeps reserved_cents=1 on omitted pricing, single row.
+	txFinal, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := map[string]any{"usage": map[string]any{"inputTokens": 200, "outputTokens": 80}}
+	if _, err := core.ReconcileCodingBudget(ctx, txFinal, u2.owner, runUnc, "codex-mini", "codex", final, true); err != nil {
+		_ = txFinal.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := txFinal.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var usageRows int
+	var finalBillable, finalCents int64
+	if err := a.db.QueryRow(ctx, `SELECT count(*), coalesce(sum(billable_tokens),0)::bigint, coalesce(sum(reserved_cents),0)::bigint
+ FROM ai_usage WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, u2.owner, runUnc).Scan(&usageRows, &finalBillable, &finalCents); err != nil {
+		t.Fatal(err)
+	}
+	if usageRows != 1 || finalBillable != 280 || finalCents != 1 {
+		t.Fatalf("expected 1 finalized usage row (billable=280, cents=1), got rows=%d billable=%d cents=%d", usageRows, finalBillable, finalCents)
+	}
+}
+
 func TestHomeInferPropagatesBudgetErrors(t *testing.T) {
 	a := fixtureApp(t)
 	ctx := t.Context()

@@ -1340,10 +1340,10 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 			provider = r.Payload.Agent
 		}
 		if state == "uncertain" {
-			// Retain coding reservations when termination is unconfirmed (no usage receipt),
-			// so concurrency slots and token headroom stay held until expiry or a final receipt.
-			if _, _, _, hasUsage := core.ExtractOutcomeUsage(provider, result.Result); hasUsage {
-				if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, true); err != nil {
+			// Retain coding reservations (concurrency slot and cost allowance) until termination is confirmed
+			// or the reservation expires, while still recording any captured partial usage.
+			if _, _, _, _, hasUsage := core.ExtractOutcomeUsageWithCost(provider, result.Result); hasUsage {
+				if _, err = core.RecordUncertainCodingUsage(ctx, tx, r.Owner, r.ID, model, provider, result.Result); err != nil {
 					return err
 				}
 			}

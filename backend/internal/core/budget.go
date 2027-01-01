@@ -339,15 +339,22 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
 
 // ExtractOutcomeUsage parses runner outcome usage fields using the provider's cache-accounting convention.
 func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUsage, cents int64, latencyMS int64, hasUsage bool) {
+	usage, cents, _, latencyMS, hasUsage = ExtractOutcomeUsageWithCost(provider, outcome)
+	return usage, cents, latencyMS, hasUsage
+}
+
+// ExtractOutcomeUsageWithCost behaves like ExtractOutcomeUsage and additionally reports whether costUSD
+// was explicitly present (distinguishing an explicit $0 from omitted/unknown pricing).
+func ExtractOutcomeUsageWithCost(provider string, outcome map[string]any) (usage TokenUsage, cents int64, hasCost bool, latencyMS int64, hasUsage bool) {
 	if len(outcome) == 0 {
-		return TokenUsage{}, 0, 0, false
+		return TokenUsage{}, 0, false, 0, false
 	}
 	if elapsed, ok := asNonNegInt(outcome["elapsedMs"]); ok {
 		latencyMS = int64(elapsed)
 	}
 	rawUsage, ok := outcome["usage"].(map[string]any)
 	if !ok || len(rawUsage) == 0 {
-		return TokenUsage{}, 0, latencyMS, false
+		return TokenUsage{}, 0, false, latencyMS, false
 	}
 	inTok, hasIn := asNonNegInt(rawUsage["inputTokens"])
 	outTok, hasOut := asNonNegInt(rawUsage["outputTokens"])
@@ -357,6 +364,7 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 	totalTok, hasTotal := asNonNegInt(rawUsage["totalTokens"])
 	if costUSD, ok := asNonNegFloat(rawUsage["costUSD"]); ok {
 		cents = int64(math.Round(costUSD * 100))
+		hasCost = true
 		hasUsage = true
 	}
 	if hasIn || hasOut || hasCached || hasCreate || hasThinking {
@@ -375,7 +383,7 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 			usage.TotalTokens += excess
 		}
 		hasUsage = true
-		return usage, cents, latencyMS, hasUsage
+		return usage, cents, hasCost, latencyMS, hasUsage
 	}
 	if hasTotal {
 		usage = TokenUsage{
@@ -385,7 +393,7 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 		}
 		hasUsage = true
 	}
-	return usage, cents, latencyMS, hasUsage
+	return usage, cents, hasCost, latencyMS, hasUsage
 }
 
 func asNonNegInt(v any) (int, bool) {
@@ -425,27 +433,65 @@ func asNonNegFloat(v any) (float64, bool) {
 }
 
 // ReconcileCodingBudget atomically transitions a coding run's active reservation to reconciled/released
-// and records its cache-aware ai_usage row at most once. Repeated calls return (false, nil).
+// and records its cache-aware ai_usage row at most once. When costUSD is omitted from the receipt,
+// the reservation's reserved_cents allowance is retained instead of resetting cost to zero.
 func ReconcileCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID, model, provider string, outcome map[string]any, failed bool) (bool, error) {
+	return reconcileCodingBudget(ctx, tx, owner, runID, model, provider, outcome, failed, false)
+}
+
+// RecordUncertainCodingUsage records captured partial usage for an unconfirmed coding stop
+// while keeping its budget_reservations row active so the concurrency slot and reserved cost
+// allowance stay held until termination is confirmed or the reservation expires.
+func RecordUncertainCodingUsage(ctx context.Context, tx pgx.Tx, owner, runID, model, provider string, outcome map[string]any) (bool, error) {
+	return reconcileCodingBudget(ctx, tx, owner, runID, model, provider, outcome, true, true)
+}
+
+func reconcileCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID, model, provider string, outcome map[string]any, failed, keepActive bool) (bool, error) {
 	if !UUIDRE.MatchString(runID) {
 		return false, nil
 	}
 	if err := LockOwnerBudget(ctx, tx, owner); err != nil {
 		return false, err
 	}
-	usage, cents, latencyMS, hasUsage := ExtractOutcomeUsage(provider, outcome)
+	usage, cents, hasCost, latencyMS, hasUsage := ExtractOutcomeUsageWithCost(provider, outcome)
+	if keepActive {
+		if !hasUsage {
+			return false, nil
+		}
+		effectiveCents := int64(0)
+		if hasCost {
+			effectiveCents = max(int64(0), cents)
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO ai_usage(
+ owner,kind,model,tokens,input_tokens,output_tokens,cached_input_tokens,cache_creation_tokens,billable_tokens,
+ reserved_cents,latency_ms,failed,reconciled_at,run_id)
+ VALUES($1,'coding',$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10,$11,NULL,$12::uuid)
+ ON CONFLICT (owner, kind, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+			owner, model, max(0, usage.TotalTokens), max(0, usage.InputTokens), max(0, usage.OutputTokens),
+			max(0, usage.CachedInputTokens), max(0, usage.CacheCreationTokens), max(0, usage.BillableTokens),
+			effectiveCents, int(max(int64(0), latencyMS)), failed, runID)
+		if err != nil {
+			return false, err
+		}
+		return tag.RowsAffected() == 1, nil
+	}
 	nextStatus := ReservationReleased
 	if hasUsage {
 		nextStatus = ReservationReconciled
 	}
-	tag, err := tx.Exec(ctx, `UPDATE budget_reservations
+	var reservedCents int64
+	transitioned := false
+	err := tx.QueryRow(ctx, `UPDATE budget_reservations
  SET status=$3, reconciled_at=clock_timestamp()
- WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid AND status='active' AND reconciled_at IS NULL`,
-		owner, runID, nextStatus)
-	if err != nil {
+ WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid AND status='active' AND reconciled_at IS NULL
+ RETURNING reserved_cents::bigint`,
+		owner, runID, nextStatus).Scan(&reservedCents)
+	if err == nil {
+		transitioned = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	if tag.RowsAffected() == 0 {
+	if !transitioned {
 		// Already reconciled/released (or no reservation existed): check if usage already recorded.
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ai_usage WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid)`, owner, runID).Scan(&exists); err != nil {
@@ -456,16 +502,39 @@ func ReconcileCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID, model, 
 		}
 	}
 	if !hasUsage {
-		return tag.RowsAffected() == 1, nil
+		return transitioned, nil
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO ai_usage(
+	effectiveCents := max(int64(0), cents)
+	if !hasCost {
+		effectiveCents = max(int64(0), reservedCents)
+	}
+	query := `INSERT INTO ai_usage(
  owner,kind,model,tokens,input_tokens,output_tokens,cached_input_tokens,cache_creation_tokens,billable_tokens,
  reserved_cents,latency_ms,failed,reconciled_at,run_id)
  VALUES($1,'coding',$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10,$11,clock_timestamp(),$12::uuid)
- ON CONFLICT (owner, kind, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+ ON CONFLICT (owner, kind, run_id) WHERE run_id IS NOT NULL DO NOTHING`
+	if transitioned {
+		query = `INSERT INTO ai_usage(
+ owner,kind,model,tokens,input_tokens,output_tokens,cached_input_tokens,cache_creation_tokens,billable_tokens,
+ reserved_cents,latency_ms,failed,reconciled_at,run_id)
+ VALUES($1,'coding',$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10,$11,clock_timestamp(),$12::uuid)
+ ON CONFLICT (owner, kind, run_id) WHERE run_id IS NOT NULL DO UPDATE SET
+  model=EXCLUDED.model,
+  tokens=EXCLUDED.tokens,
+  input_tokens=EXCLUDED.input_tokens,
+  output_tokens=EXCLUDED.output_tokens,
+  cached_input_tokens=EXCLUDED.cached_input_tokens,
+  cache_creation_tokens=EXCLUDED.cache_creation_tokens,
+  billable_tokens=EXCLUDED.billable_tokens,
+  reserved_cents=EXCLUDED.reserved_cents,
+  latency_ms=EXCLUDED.latency_ms,
+  failed=EXCLUDED.failed,
+  reconciled_at=EXCLUDED.reconciled_at`
+	}
+	_, err = tx.Exec(ctx, query,
 		owner, model, max(0, usage.TotalTokens), max(0, usage.InputTokens), max(0, usage.OutputTokens),
 		max(0, usage.CachedInputTokens), max(0, usage.CacheCreationTokens), max(0, usage.BillableTokens),
-		max(int64(0), cents), int(max(int64(0), latencyMS)), failed, runID)
+		effectiveCents, int(max(int64(0), latencyMS)), failed, runID)
 	if err != nil {
 		return false, err
 	}
