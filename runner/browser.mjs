@@ -34,23 +34,19 @@ import {
   verifyIsolatedBrowserRuntime,
 } from "./browser-session.mjs";
 
-function isNegativeOutcomeText(text) {
-  const lower = String(text || "").trim().toLowerCase();
-  if (!lower) return false;
-  return [
-    "not saved", "not submitted", "not received", "not confirmed",
-    "failed", "failure", "error", "invalid", "rejected",
-    "unable to", "could not", "couldn't", "cannot ", "can't ",
-  ].some(neg => lower.includes(neg));
-}
-
-function hasAffirmativeText(text) {
+export function isAffirmativeConfirmationText(text) {
   const cleaned = String(text || "")
     .replace(/\[REDACTED\]/gi, " ")
-    .replace(/[^A-Za-z0-9]+/g, " ")
+    .replace(/\u2019/g, "'")
     .trim();
-  return cleaned.length > 0 && !isNegativeOutcomeText(text);
+  if (!cleaned) return false;
+  if (NEGATIVE_OUTCOME_RE.test(cleaned)) return false;
+  return AFFIRMATIVE_CONFIRMATION_RE.test(cleaned);
 }
+
+// Keep in sync with browserNegativeOutcomeRE / browserAffirmativeConfRE in backend/browser_reconcile.go.
+const NEGATIVE_OUTCOME_RE = /\b(?:not|no|never|none|unable|cannot|can't|couldn't|could\s+not|didn't|did\s+not|wasn't|was\s+not|weren't|were\s+not|won't|will\s+not|failed|fail|failure|error|errors|invalid|rejected|reject|denied|deny|declined|decline|pending|unconfirmed|unsaved|unreceived|unsubmitted|retry|try\s+again|problem|issue|warning|incomplete|blocked|cancelled|canceled|timeout|timed\s+out|please\s+review|please\s+fix|please\s+enter|please\s+correct)\b/i;
+const AFFIRMATIVE_CONFIRMATION_RE = /\b(?:confirmation|confirmed|saved|received|submitted|accepted|completed|success|successful|successfully|thank\s+you|thanks)\b/i;
 
 export {
   computeDomHash,
@@ -859,7 +855,7 @@ export async function submitForm({
     const newConfirmation = Boolean(
       postSnap.confirmationText &&
       postSnap.confirmationText !== preSnap.confirmationText &&
-      hasAffirmativeText(postSnap.confirmationText),
+      isAffirmativeConfirmationText(postSnap.confirmationText),
     );
     const newAlert = Boolean(postSnap.alertText && postSnap.alertText !== preSnap.alertText);
     const effectiveStatus = finalStatus || submitHttpStatus;
@@ -868,10 +864,11 @@ export async function submitForm({
     const sameFormStillPresent = postSnap.allFormSignatures.some(pf =>
       preSnap.allFormSignatures.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
     );
+    const affirmativeAddedLine = !newAlert ? addedLines.find(isAffirmativeConfirmationText) || "" : "";
     const confirmationText = newConfirmation
       ? postSnap.confirmationText
-      : (!newAlert && addedLines.length > 0 ? addedLines[0].slice(0, 240) : "");
-    const hasOutcomeChange = Boolean(newConfirmation || (!sameFormStillPresent && addedLines.length > 0));
+      : affirmativeAddedLine.slice(0, 240);
+    const hasOutcomeChange = Boolean(newConfirmation || (!sameFormStillPresent && affirmativeAddedLine));
     if (!(httpOK && domChanged && !newAlert && hasOutcomeChange)) {
       const uncertainError = newAlert
         ? `Submission returned a page alert without confirmation (${postSnap.alertText.slice(0, 200)}); verify target state before retrying.`

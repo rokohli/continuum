@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   ensureIsolatedProfileDir,
   inspectPage,
+  isAffirmativeConfirmationText,
   parseAuthorizedLoopbackURL,
   submitForm,
   verifyIsolatedBrowserRuntime,
@@ -2078,5 +2079,36 @@ test("inspectPage redacts DOM-aware secrets in structured status fields and repo
   } finally {
     await fixture.close();
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
+
+test("isAffirmativeConfirmationText requires explicit positive confirmation and rejects negations", () => {
+  for (const ok of [
+    "Confirmation: SAVED-OK-42",
+    "Request saved",
+    "Saved: AJAX-OK-55",
+    "Order confirmed",
+    "Feedback received",
+    "Submitted successfully",
+    "Thank you for your feedback",
+  ]) {
+    assert.equal(isAffirmativeConfirmationText(ok), true, `expected affirmative for ${JSON.stringify(ok)}`);
+  }
+  for (const bad of [
+    "",
+    "[REDACTED]",
+    "Please review email",
+    "Pending review",
+    "Draft ready",
+    "Order unconfirmed",
+    "Submission not saved",
+    "Your request wasn\u2019t saved",
+    "Please check your submission and try again",
+    "Submission denied",
+    "Request declined",
+    "Validation error: note is required",
+    "Unable to save your changes",
+  ]) {
+    assert.equal(isAffirmativeConfirmationText(bad), false, `expected rejected for ${JSON.stringify(bad)}`);
   }
 });

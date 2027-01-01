@@ -538,8 +538,10 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 		"status": "observed",
 		"result": map[string]any{
 			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+			"httpStatus": 200,
 			"domHash": postHash, "profileId": "continuum-local",
 			"formCount": 0, "formsComplete": true,
+			"confirmationText": "Confirmation saved",
 			"text": "Confirmation saved: Ada — Verified note",
 		},
 	})
@@ -785,6 +787,71 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 				"text":             "[REDACTED] — Ada — Verified note",
 			},
 			wantState: "uncertain",
+		},
+		{
+			name: "missing_http_status_fails_closed",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "body_text_without_structured_confirmation_element",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"text": "Your previous draft was saved: Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "unconfirmed_word_does_not_match_confirmed",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "Order unconfirmed",
+				"text":             "Order unconfirmed — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "generic_non_affirmative_confirmation_text",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "Please check your submission and try again",
+				"text":             "Please check your submission and try again — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "curly_apostrophe_negation_rejected",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "Your request wasn\u2019t saved",
+				"text":             "Your request wasn\u2019t saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "confirmation_saved_code_verified",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "Confirmation: SAVED-OK-42",
+				"text":             "Confirmation: SAVED-OK-42 — Ada — Verified note",
+			},
+			wantState: "verified",
 		},
 	} {
 		rCfg, jCfg := insertExecSubmit()
