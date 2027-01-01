@@ -130,7 +130,8 @@ test("Command menu, accurate OAuth scope wording, and disclosed Local account ID
   await expect(page.getByRole("option", { name: "Threads", exact: true })).toBeVisible();
   await cmd.fill("Local files");
   await page.getByRole("option", { name: "Local files", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Local files", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sources", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#connections$/);
 
   await page.getByRole("button", { name: "Choose folders", exact: true }).click();
   const folders = page.getByRole("dialog", { name: "Local folders" });
@@ -140,7 +141,6 @@ test("Command menu, accurate OAuth scope wording, and disclosed Local account ID
   await expect(folders.getByRole("button", { name: "Copy ID", exact: true })).toBeVisible();
   await folders.getByRole("button", { name: "Close", exact: true }).click();
 
-  await page.getByRole("link", { name: "Sources", exact: true }).click();
   await page.getByRole("button", { name: "Manage Gmail", exact: true }).click();
   const gmail = page.getByRole("region", { name: "Gmail details" });
   await expect(gmail.getByText("Can read emails, save drafts, and send emails")).toBeVisible();
@@ -153,7 +153,7 @@ test("Command menu, accurate OAuth scope wording, and disclosed Local account ID
   expect(consoleErrors.filter((err) => /duplicate key|same key/i.test(err))).toEqual([]);
 });
 
-test("Everyday settings cleanup preserves syncMinutes, links Local files, shows live setup progress, and clarifies intervals", async ({ page }) => {
+test("Everyday settings cleanup preserves syncMinutes, consolidates Local files into Sources, shows OAuth pre-flight and indexing progress", async ({ page }) => {
   let savedSettingsPayload: Record<string, unknown> | undefined;
   let cancelSyncCalled = false;
   await page.route("**/api/**", async (route) => {
@@ -164,6 +164,8 @@ test("Everyday settings cleanup preserves syncMinutes, links Local files, shows 
         return route.fulfill({ json: { id: "fixture-account", email: "cleanup@example.test" } });
       case "/api/overview":
         return route.fulfill({ json: { approval: 0, hasSources: true } });
+      case "/api/connections/providers":
+        return route.fulfill({ json: { gmail: false, calendar: false, github: true } });
       case "/api/settings":
         if (req.method() === "PATCH") {
           savedSettingsPayload = req.postDataJSON() as Record<string, unknown>;
@@ -193,6 +195,8 @@ test("Everyday settings cleanup preserves syncMinutes, links Local files, shows 
               scopes: "repo",
               status: "connected",
               sync_state: "syncing",
+              initial_indexing: true,
+              indexed_count: 14,
               error: "",
               config: { selected: ["octo/alpha"] },
             },
@@ -202,6 +206,7 @@ test("Everyday settings cleanup preserves syncMinutes, links Local files, shows 
               account: "",
               scopes: "",
               status: "connected",
+              indexed_count: 5,
               error: "",
               config: { selected: ["docs", "notes"] },
             },
@@ -257,14 +262,21 @@ test("Everyday settings cleanup preserves syncMinutes, links Local files, shows 
   expect(savedSettingsPayload?.syncMinutes).toBe(37);
   expect(savedSettingsPayload?.model).toBe("qwen3:8b");
 
-  // 2. Sources -> Local files links cleanly to #folders with no duplicate inline controls,
-  //    and cancel-sync toast does not hardcode "20 minutes".
+  // 2. Settings sidebar no longer duplicates Local files; Sources shows OAuth pre-flight status,
+  //    rich initial indexing progress, and inline Local files controls.
   await page.getByRole("link", { name: "Sources", exact: true }).click();
+  await expect(page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: "Local files" })).toHaveCount(0);
+
+  const gmailRow = page.locator(".settings-list > li").filter({ hasText: "Gmail" });
+  await expect(gmailRow.getByText("OAuth not configured on this server")).toBeVisible();
+  await expect(gmailRow.getByRole("button", { name: "Connect Gmail", exact: true })).toBeDisabled();
+
+  const githubRow = page.locator(".settings-list > li").filter({ hasText: "GitHub" });
+  await expect(githubRow.getByText("First sync in progress · 14 items indexed")).toBeVisible();
+
   const filesRow = page.locator(".settings-list > li").filter({ hasText: "Local files" });
-  const manageFilesLink = filesRow.getByRole("link", { name: "Manage Local files", exact: true });
-  await expect(manageFilesLink).toHaveAttribute("href", "#folders");
-  await expect(filesRow.getByRole("button", { name: "Manage Local files" })).toHaveCount(0);
-  await expect(filesRow.getByRole("button", { name: /Pause file updates|Check for file changes|Change folders/ })).toHaveCount(0);
+  const manageFilesBtn = filesRow.getByRole("button", { name: "Manage Local files", exact: true });
+  await expect(manageFilesBtn).toBeVisible();
 
   await page.getByRole("button", { name: "Manage GitHub", exact: true }).click();
   await page.getByRole("region", { name: "GitHub details" }).getByRole("button", { name: "Cancel sync", exact: true }).click();
@@ -272,10 +284,17 @@ test("Everyday settings cleanup preserves syncMinutes, links Local files, shows 
   await expect(page.getByText("Sync cancelled. Automatic updates will resume on schedule.")).toBeVisible();
   await expect(page.getByText(/20 minutes/)).toHaveCount(0);
 
-  await manageFilesLink.click();
-  await expect(page.getByRole("heading", { name: "Local files", exact: true })).toBeVisible();
+  await manageFilesBtn.click();
+  const filesDetails = page.getByRole("region", { name: "Local files details" });
+  await expect(filesDetails.getByRole("region", { name: "Searchable files" })).toBeVisible();
+  await expect(filesDetails.getByRole("button", { name: "Revoke access", exact: true })).toHaveCount(1);
+  await expect(filesDetails.getByText("5", { exact: true })).toBeVisible();
+
+  // #folders alias redirects cleanly to #connections and expands Local files.
+  await page.goto("/?view=settings#folders");
+  await expect(page).toHaveURL(/#connections$/);
+  await expect(page.getByRole("heading", { name: "Sources", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Searchable files" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Revoke access", exact: true })).toHaveCount(1);
 
   // 3. SetupChecklist (Get started) reflects live completion across all 4 steps.
   await page.getByRole("link", { name: "Get started", exact: true }).click();

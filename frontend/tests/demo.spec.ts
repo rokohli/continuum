@@ -18,6 +18,7 @@ test.afterEach(async ({page,baseURL})=>{
 test("Google Connect requests write scopes on the first authorization", async ({page})=>{
   let connected=false;
   const providers=[["gmail","Gmail","gmail.readonly"],["calendar","Google Calendar","calendar.readonly"]];
+  await page.route("**/api/connections/providers", route=>route.fulfill({json:{gmail:true,calendar:true,github:true}}));
   await page.route("**/api/connections", async route=>{
     const response=await route.fetch();
     await route.fulfill({response,json:[...await response.json(),...connected?providers.map(([provider,,scope])=>({
@@ -26,6 +27,7 @@ test("Google Connect requests write scopes on the first authorization", async ({
     })):[]]});
   });
   await page.route("**/api/connections/*/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.reload();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Sources",exact:true}).click();
   for(const [provider,name] of providers){
@@ -71,6 +73,7 @@ test("correcting a preference clears the previous Memory answer", async ({page})
 });
 
 test("Gmail recovery keeps the requested scope and explains initial sync", async ({page})=>{
+  await page.route("**/api/connections/providers", route=>route.fulfill({json:{gmail:true,calendar:true,github:true}}));
   await page.route("**/api/connections", async route=>{
     const response=await route.fetch();
     await route.fulfill({response,json:[...await response.json(),{
@@ -80,6 +83,7 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
     }]});
   });
   await page.route("**/api/connections/gmail/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.reload();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage Gmail",exact:true}).click();
@@ -92,6 +96,7 @@ test("Gmail recovery keeps the requested scope and explains initial sync", async
 });
 
 test("GitHub connection explains retry and provider-side revocation", async ({page})=>{
+  await page.route("**/api/connections/providers", route=>route.fulfill({json:{gmail:true,calendar:true,github:true}}));
   await page.route("**/api/connections", async route=>{
     const response=await route.fetch();
     await route.fulfill({response,json:[...await response.json(),{
@@ -101,6 +106,7 @@ test("GitHub connection explains retry and provider-side revocation", async ({pa
     }]});
   });
   await page.route("**/api/connections/github/start", route=>route.fulfill({status:409,json:{error:"Fixture stopped before provider authorization"}}));
+  await page.reload();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await page.getByRole("link",{name:"Sources",exact:true}).click();
   await page.getByRole("button",{name:"Manage GitHub",exact:true}).click();

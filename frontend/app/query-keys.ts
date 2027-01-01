@@ -12,6 +12,7 @@ export const qk = {
   diagnostics: ["diagnostics"] as const,
   audit: ["audit"] as const,
   connections: ["connections"] as const,
+  connectionProviders: ["connection-providers"] as const,
   connectionOptions: ["connection-options"] as const,
   fileFolders: ["file-folders"] as const,
   fileHostState: ["file-host-state"] as const,

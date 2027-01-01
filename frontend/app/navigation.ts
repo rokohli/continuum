@@ -26,7 +26,6 @@ export const labels: Record<View, { title: string; description: string }> = {
 export const settingsSections = [
   { id: "models-privacy", label: "General", description: "Manage your local workspace, work hours, and approval settings." },
   { id: "connections", label: "Sources", description: "See what Continuum can read, when it last synced, and which permissions each source has." },
-  { id: "folders", label: "Local files", description: "Choose which folders Continuum can index and review its searchable files." },
   { id: "models", label: "AI and models", description: "Configure local reasoning, optional hosted help, and the default coding provider." },
   { id: "monitoring", label: "Assistance", description: "Choose what Continuum notices or prepares while you work." },
   { id: "setup", label: "Get started", description: "Give Continuum useful context and try your first request." },
@@ -55,7 +54,7 @@ export function settingsSectionFromURL(search?: string, hash?: string): Settings
   const query = new URLSearchParams(search ?? window.location.search);
   const rawHash = hash ?? window.location.hash;
   const id = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
-  if (query.has("connectAgent") || id === "data-memory" || (!id && query.get("view") === "connections")) return "connections";
+  if (query.has("connectAgent") || id === "data-memory" || id === "folders" || (!id && query.get("view") === "connections")) return "connections";
   if (id === "account") return "models-privacy";
   return settingsSections.find((section) => section.id === id)?.id ?? "models-privacy";
 }
