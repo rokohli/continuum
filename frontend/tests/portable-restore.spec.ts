@@ -136,3 +136,50 @@ test("uploads a portable snapshot, previews conflicts, switches conflict mode, a
     { mode: "new-copy", dryRun: false },
   ]);
 });
+
+test("displays restored note links and backlinks in the source-evidence dialog", async ({ page }) => {
+  const draftId = "22222222-2222-4222-8222-222222222222";
+  const nextId = "55555555-5555-4555-8555-555555555555";
+  const noteCalls: string[] = [];
+
+  await page.route("**/api/me", (route) => route.fulfill({ json: { id: "00000000-0000-4000-8000-000000000001", email: "restore@example.test" } }));
+  await page.route("**/api/overview", (route) => route.fulfill({ json: { open: 0, waiting: 0, approval: 0, done: 0, demo: false, hasSources: true } }));
+  await page.route("**/api/projects?*", (route) => route.fulfill({ json: [] }));
+  await page.route(`**/api/sources/${draftId}`, (route) =>
+    route.fulfill({
+      json: {
+        id: draftId,
+        kind: "local_file",
+        title: "Draft Note",
+        body: "",
+        url: `/?view=memory&source=${draftId}`,
+        occurred_at: "2026-01-01T00:00:00Z",
+        conversation_id: "",
+        projects: ["Atlas"],
+        metadata: {
+          Restored: true,
+          RestoredNoteLinks: [nextId],
+          FilePath: "Atlas/Draft.md",
+          FileSection: 1,
+        },
+      },
+    }),
+  );
+  await page.route(`**/api/sources/${draftId}/note`, (route) => {
+    noteCalls.push(draftId);
+    return route.fulfill({
+      json: {
+        properties: null,
+        links: [{ id: nextId, path: "Atlas/Next.md" }],
+        backlinks: [],
+        attachments: null,
+      },
+    });
+  });
+
+  await page.goto(`/?view=memory&source=${draftId}`);
+  await expect(page.getByText("Note properties and relationships")).toBeVisible();
+  await page.getByText("Note properties and relationships").click();
+  await expect(page.getByRole("link", { name: "Atlas/Next.md" })).toHaveAttribute("href", `/?view=memory&source=${nextId}`);
+  expect(noteCalls).toEqual([draftId]);
+});

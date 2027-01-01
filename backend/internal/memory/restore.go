@@ -119,8 +119,9 @@ type PortableMemory struct {
 	Provenance    string     `json:"provenance"`
 	Confidence    *float64   `json:"confidence"`
 	Extractor     string     `json:"extractor"`
-	CreatedAt     *time.Time `json:"created_at"`
-	FactType      string     `json:"fact_type"`
+	CreatedAt       *time.Time `json:"created_at"`
+	FactKey         string     `json:"fact_key,omitempty"`
+	FactType        string     `json:"fact_type"`
 	FactTopic     string     `json:"fact_topic"`
 	FactAt        *time.Time `json:"fact_at"`
 	DecisionState   string     `json:"decision_state"`
@@ -367,6 +368,9 @@ func ValidatePortableSnapshot(raw []byte) (*PortableProjectSnapshot, error) {
 		}
 		if len(mem.Extractor) > 200 || hasNullByte(mem.Extractor) {
 			return nil, fmt.Errorf("Memory %s has an invalid extractor", mem.ID)
+		}
+		if len(mem.FactKey) > 240 || hasNullByte(mem.FactKey) {
+			return nil, fmt.Errorf("Memory %s has an invalid fact_key", mem.ID)
 		}
 		if !validRestoreFactTypes[mem.FactType] {
 			return nil, fmt.Errorf("Memory %s has an invalid fact_type", mem.ID)
@@ -886,10 +890,13 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 			res.Counts.Memories.Skip++
 			continue
 		}
-		fk := normalizedFactKey(mem.Statement)
+		fk := mem.FactKey
+		if fk == "" {
+			fk = normalizedFactKey(mem.Statement)
+		}
 		if existingSourceIDs[targetSource] && conflictMode == "skip" {
 			var suppressed bool
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE owner=$1 AND source=$2::uuid AND fact_key=$3)`,
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE owner=$1 AND source=$2::uuid AND fact_key IN('',$3))`,
 				owner, targetSource, fk).Scan(&suppressed); err != nil {
 				return res, 500, err
 			}

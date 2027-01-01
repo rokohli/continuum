@@ -14,7 +14,18 @@ import { RestoreSnapshotModal } from "./project-restore";
 type ImportedSource = Source & {
   conversation_id: string;
   projects: string[];
-  metadata: { FilePath?: string; FileType?: string; FileSection?: number; FilePage?: number; Origin?: string; Role?: string; ThreadID?: string; TurnID?: number };
+  metadata: {
+    FilePath?: string;
+    FileType?: string;
+    FileSection?: number;
+    FilePage?: number;
+    Origin?: string;
+    Role?: string;
+    ThreadID?: string;
+    TurnID?: number;
+    Restored?: boolean;
+    RestoredNoteLinks?: string[];
+  };
 };
 type NoteLink = { id: string; path: string };
 type NoteDetails = { properties: Record<string, string[]> | null; links: NoteLink[]; backlinks: NoteLink[]; attachments: string[] | null };
@@ -93,7 +104,9 @@ export function ImportedConversation({ source, conversation, onChanged }: { sour
   const note = useQuery({
     queryKey: [...qk.fileNote, source],
     queryFn: () => api<NoteDetails>("sources/" + source + "/note"),
-    enabled: selected?.metadata.FileType === "markdown",
+    enabled:
+      selected?.metadata.FileType === "markdown" ||
+      Boolean(selected?.metadata.Restored && (selected.kind === "local_file" || selected.metadata.RestoredNoteLinks?.length)),
   }).data;
   async function correctProject(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();

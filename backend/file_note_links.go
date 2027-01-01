@@ -15,7 +15,75 @@ type indexedNote struct {
 }
 
 func (a *app) sourceNote(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(r.Context(), `WITH current AS (
+	ctx := r.Context()
+	owner := uid(r)
+	id := sqlID(r)
+	var isRestored bool
+	if err := a.db.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.owner=$1 AND s.id=$2 AND NOT s.suppressed
+ AND c.provider='continuum' AND coalesce((s.metadata->>'Restored')::boolean,false)
+ )`, owner, id).Scan(&isRestored); err != nil {
+		internal(w, err)
+		return
+	}
+	if isRestored {
+		linkRows, err := a.db.Query(ctx, `SELECT DISTINCT s.id::text, coalesce(nullif(s.metadata->>'FilePath',''), s.title)
+ FROM sources cur
+ CROSS JOIN LATERAL jsonb_array_elements_text(
+  CASE WHEN jsonb_typeof(cur.metadata->'RestoredNoteLinks')='array' THEN cur.metadata->'RestoredNoteLinks' ELSE '[]'::jsonb END
+ ) AS lnk(id_text)
+ JOIN sources s ON s.owner=$1 AND s.id::text=lnk.id_text
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE cur.owner=$1 AND cur.id=$2 AND NOT cur.suppressed
+ AND NOT s.suppressed AND s.id<>cur.id
+ AND (c.provider='continuum' OR (c.provider='files' AND c.status IN('connected','paused')))
+ ORDER BY 2, 1 LIMIT 200`, owner, id)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		links, err := pgx.CollectRows(linkRows, func(row pgx.CollectableRow) (indexedNote, error) {
+			var item indexedNote
+			err := row.Scan(&item.ID, &item.Path)
+			return item, err
+		})
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		backlinkRows, err := a.db.Query(ctx, `SELECT DISTINCT s.id::text, coalesce(nullif(s.metadata->>'FilePath',''), s.title)
+ FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.owner=$1 AND NOT s.suppressed AND s.id<>$2::uuid
+ AND c.provider='continuum' AND coalesce((s.metadata->>'Restored')::boolean,false)
+ AND jsonb_typeof(s.metadata->'RestoredNoteLinks')='array'
+ AND s.metadata->'RestoredNoteLinks' ? $2::text
+ ORDER BY 2, 1 LIMIT 50`, owner, id)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		backlinks, err := pgx.CollectRows(backlinkRows, func(row pgx.CollectableRow) (indexedNote, error) {
+			var item indexedNote
+			err := row.Scan(&item.ID, &item.Path)
+			return item, err
+		})
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if links == nil {
+			links = []indexedNote{}
+		}
+		if backlinks == nil {
+			backlinks = []indexedNote{}
+		}
+		encode(w, 200, map[string]any{"properties": nil, "links": links, "backlinks": backlinks, "attachments": nil})
+		return
+	}
+	rows, err := a.db.Query(ctx, `WITH current AS (
  SELECT s.connection,s.metadata->>'FilePath' AS path,
  CASE WHEN jsonb_typeof(c.config->'selected')='array' THEN c.config->'selected' ELSE '[]'::jsonb END AS folders
  FROM sources s
@@ -181,6 +249,39 @@ func (a *app) sourceNote(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(backlinks) == 50 {
 			break
+		}
+	}
+	if len(backlinks) < 50 {
+		seenBack := map[string]bool{current.ID: true}
+		for _, item := range backlinks {
+			seenBack[item.ID] = true
+		}
+		restoredRows, rErr := a.db.Query(ctx, `SELECT DISTINCT s.id::text, coalesce(nullif(s.metadata->>'FilePath',''), s.title)
+ FROM sources s
+ JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
+ WHERE s.owner=$1 AND NOT s.suppressed AND s.id<>$2::uuid
+ AND c.provider='continuum' AND coalesce((s.metadata->>'Restored')::boolean,false)
+ AND jsonb_typeof(s.metadata->'RestoredNoteLinks')='array'
+ AND s.metadata->'RestoredNoteLinks' ? $2::text
+ ORDER BY 2, 1 LIMIT $3`, owner, current.ID, 50-len(backlinks))
+		if rErr != nil {
+			internal(w, rErr)
+			return
+		}
+		restoredBack, rErr := pgx.CollectRows(restoredRows, func(row pgx.CollectableRow) (indexedNote, error) {
+			var item indexedNote
+			err := row.Scan(&item.ID, &item.Path)
+			return item, err
+		})
+		if rErr != nil {
+			internal(w, rErr)
+			return
+		}
+		for _, item := range restoredBack {
+			if !seenBack[item.ID] && len(backlinks) < 50 {
+				backlinks = append(backlinks, item)
+				seenBack[item.ID] = true
+			}
 		}
 	}
 	encode(w, 200, map[string]any{"properties": current.note.Properties, "links": links, "backlinks": backlinks, "attachments": current.note.Attachments})

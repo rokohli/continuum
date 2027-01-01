@@ -813,3 +813,112 @@ func TestProjectRestorePunctuatedFactKeyMatchesSuppression(t *testing.T) {
 		t.Fatalf("skip restore recreated forgotten punctuated memory: count=%d err=%v", recreated, err)
 	}
 }
+
+func TestProjectRestoreCorrectedMemoryFactKeyMatchesSuppression(t *testing.T) {
+	a := fixtureApp(t)
+	owner, dest := register(t, a), register(t, a)
+	projectID, convSrc, _, _, _, _, _, _ := seedExportableProject(t, a, owner.owner)
+
+	// Insert a memory with an original statement and fact_key, then correct it so statement != hash(fact_key).
+	const origKey = "orig-fact-key-123"
+	var memID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,content_hash)
+ VALUES($1,$2::uuid,'semantic','Initial draft statement','observed_statement',0.8,'import',$3,'mem-corr-1') RETURNING id::text`, owner.owner, convSrc, origKey).Scan(&memID); err != nil {
+		t.Fatal(err)
+	}
+	var corrected struct {
+		ID      string `json:"id"`
+		FactKey string `json:"fact_key"`
+	}
+	owner.call("PATCH", "memory/"+memID, map[string]string{"statement": "Completely different corrected wording"}, 200, &corrected)
+	if corrected.FactKey != origKey {
+		t.Fatalf("expected correction to retain fact_key %q, got %q", origKey, corrected.FactKey)
+	}
+
+	var rawSnap json.RawMessage
+	owner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+	if !strings.Contains(string(rawSnap), origKey) {
+		t.Fatalf("expected exported snapshot to preserve stored fact_key %q", origKey)
+	}
+
+	// Restoring into a fresh owner must preserve the retained fact_key on the DB row and on re-export.
+	var freshRes memory.ProjectRestoreResult
+	dest.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &freshRes)
+	var restoredKey string
+	if err := a.db.QueryRow(t.Context(), `SELECT fact_key FROM memories WHERE owner=$1 AND id=$2::uuid`, dest.owner, freshRes.IDMap.Memories[corrected.ID]).Scan(&restoredKey); err != nil {
+		t.Fatal(err)
+	}
+	if restoredKey != origKey {
+		t.Fatalf("expected restored memory to preserve fact_key %q, got %q", origKey, restoredKey)
+	}
+
+	// Forget the corrected memory on the original source while keeping the other seeded memory on convSrc,
+	// then restore with skip: the forgotten corrected statement MUST NOT be recreated.
+	tx, err := a.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forgetMemoryTx(t.Context(), tx, owner.owner, corrected.ID); err != nil {
+		_ = tx.Rollback(t.Context())
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var skipRes memory.ProjectRestoreResult
+	owner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &skipRes)
+	var recreated int
+	if err := a.db.QueryRow(t.Context(), `SELECT count(*) FROM memories WHERE owner=$1 AND source=$2::uuid AND statement='Completely different corrected wording' AND invalidated_at IS NULL`, owner.owner, convSrc).Scan(&recreated); err != nil || recreated != 0 {
+		t.Fatalf("skip restore recreated forgotten corrected memory: count=%d err=%v", recreated, err)
+	}
+}
+
+func TestProjectRestoreNoteLinksExposedInNoteAPI(t *testing.T) {
+	a := fixtureApp(t)
+	srcOwner, destOwner, otherOwner := register(t, a), register(t, a), register(t, a)
+	projectID, draftNote, nextNote, _, _, _, _, _ := seedExportableProject(t, a, srcOwner.owner)
+
+	var rawSnap json.RawMessage
+	srcOwner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	var restored memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &restored)
+
+	restoredDraft := restored.IDMap.Sources[draftNote]
+	restoredNext := restored.IDMap.Sources[nextNote]
+
+	type noteResp struct {
+		Links     []struct{ ID, Path string } `json:"links"`
+		Backlinks []struct{ ID, Path string } `json:"backlinks"`
+	}
+	var draftDetails noteResp
+	destOwner.call("GET", "sources/"+restoredDraft+"/note", nil, 200, &draftDetails)
+	if len(draftDetails.Links) != 1 || draftDetails.Links[0].ID != restoredNext || draftDetails.Links[0].Path != "Atlas/Next.md" || len(draftDetails.Backlinks) != 0 {
+		t.Fatalf("unexpected restored draft note details: %+v", draftDetails)
+	}
+	var nextDetails noteResp
+	destOwner.call("GET", "sources/"+restoredNext+"/note", nil, 200, &nextDetails)
+	if len(nextDetails.Links) != 0 || len(nextDetails.Backlinks) != 1 || nextDetails.Backlinks[0].ID != restoredDraft || nextDetails.Backlinks[0].Path != "Atlas/Draft.md" {
+		t.Fatalf("unexpected restored next note details: %+v", nextDetails)
+	}
+	otherOwner.call("GET", "sources/"+restoredDraft+"/note", nil, 404, nil)
+
+	// Deleting the target source hides it from restored outgoing links.
+	destOwner.call("DELETE", "sources/"+restoredNext, nil, 200, nil)
+	destOwner.call("GET", "sources/"+restoredDraft+"/note", nil, 200, &draftDetails)
+	if len(draftDetails.Links) != 0 {
+		t.Fatalf("expected deleted restored target to be omitted from links, got %+v", draftDetails.Links)
+	}
+}
