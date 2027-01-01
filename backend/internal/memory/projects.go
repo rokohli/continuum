@@ -27,7 +27,7 @@ const (
 const ProjectExportQuery = `WITH project AS (
  SELECT id,kind,name FROM entities WHERE owner=$1 AND id=$2 AND kind IN('project','repository')
  ), source_rows AS MATERIALIZED (
- SELECT s.id,s.kind,s.title,c.provider,s.connection,
+ SELECT s.id,s.kind,s.title,coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider) AS provider,s.connection,
  CASE WHEN s.kind NOT IN('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END AS occurred_at,
  CASE WHEN s.kind='local_file' THEN s.metadata->>'FilePath' END AS file_path,
  CASE WHEN s.kind='local_file' THEN s.metadata->>'FileSection' END AS file_section,

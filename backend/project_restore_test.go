@@ -922,3 +922,83 @@ func TestProjectRestoreNoteLinksExposedInNoteAPI(t *testing.T) {
 		t.Fatalf("expected deleted restored target to be omitted from links, got %+v", draftDetails.Links)
 	}
 }
+
+func TestProjectRestoreProviderAttributionAndOlderUserCorrectionEvidence(t *testing.T) {
+	a := fixtureApp(t)
+	srcOwner, destOwner := register(t, a), register(t, a)
+	projectID, convSrc, _, _, _, _, _, _ := seedExportableProject(t, a, srcOwner.owner)
+
+	// Attach a chatgpt connection to convSrc and add two user-corrected non-decision memories.
+	var chatgptConn string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO connections(owner,provider,account,status)
+ VALUES($1,'chatgpt','ChatGPT','connected') RETURNING id::text`, srcOwner.owner).Scan(&chatgptConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `UPDATE sources SET connection=$3::uuid, title='Migration notes' WHERE owner=$1 AND id=$2::uuid`, srcOwner.owner, convSrc, chatgptConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,content_hash,created_at)
+ VALUES
+  ($1,$2::uuid,'semantic','Older user correction about zebra-quorum rollout','user',1.0,'correction','k-older','h-older',now()-interval '2 hours'),
+  ($1,$2::uuid,'semantic','Latest user correction about something else','user',1.0,'correction','k-newer','h-newer',now()-interval '1 hour')`,
+		srcOwner.owner, convSrc); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	srcOwner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	var restored memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":     rawSnap,
+		"conflictMode": "skip",
+		"dryRun":       false,
+	}, 200, &restored)
+
+	// 1. Provider-filtered retrieval for ChatGPT finds the restored source with provider='chatgpt'.
+	var searchResp struct {
+		Results []struct {
+			Title    string `json:"title"`
+			Provider string `json:"provider"`
+			Body     string `json:"body"`
+		} `json:"results"`
+	}
+	destOwner.call("POST", "memory/search", map[string]any{"question": "What did ChatGPT say about zebra-quorum?"}, 200, &searchResp)
+	found := false
+	for _, r := range searchResp.Results {
+		if r.Title == "Migration notes" {
+			found = true
+			if r.Provider != "chatgpt" {
+				t.Fatalf("expected restored provider 'chatgpt', got %q", r.Provider)
+			}
+			if !strings.Contains(r.Body, "zebra-quorum") {
+				t.Fatalf("expected older matching restored user correction in body evidence, got %q", r.Body)
+			}
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected restored ChatGPT source found by provider-filtered search, got %+v", searchResp.Results)
+	}
+
+	// 2. Re-exporting the restored project preserves provider='chatgpt' instead of replacing it with 'continuum'.
+	var reExported struct {
+		Sources []struct {
+			Title    string `json:"title"`
+			Provider string `json:"provider"`
+		} `json:"sources"`
+	}
+	destOwner.call("GET", "projects/"+restored.Project.TargetID+"/export", nil, 200, &reExported)
+	reFound := false
+	for _, s := range reExported.Sources {
+		if s.Title == "Migration notes" {
+			reFound = true
+			if s.Provider != "chatgpt" {
+				t.Fatalf("expected re-exported provider 'chatgpt', got %q", s.Provider)
+			}
+		}
+	}
+	if !reFound {
+		t.Fatalf("expected 'Migration notes' in re-export, got %+v", reExported.Sources)
+	}
+}
