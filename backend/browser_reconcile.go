@@ -23,7 +23,22 @@ import (
 var (
 	browserNegativeOutcomeRE = regexp.MustCompile(`(?i)\b(?:not|no|never|none|unable|cannot|can't|couldn't|could\s+not|didn't|did\s+not|wasn't|was\s+not|weren't|were\s+not|won't|will\s+not|failed|fail|failure|error|errors|invalid|rejected|reject|denied|deny|declined|decline|pending|unconfirmed|unsaved|unreceived|unsubmitted|retry|try\s+again|problem|issue|warning|incomplete|blocked|cancelled|canceled|timeout|timed\s+out|please\s+review|please\s+fix|please\s+enter|please\s+correct)\b`)
 	browserAffirmativeConfRE = regexp.MustCompile(`(?i)\b(?:confirmation|confirmed|saved|received|submitted|accepted|completed|success|successful|successfully|thank\s+you|thanks)\b`)
+	browserSimpleIDSelRE     = regexp.MustCompile(`^(?:[a-zA-Z][a-zA-Z0-9_-]*)?(#[a-zA-Z0-9_\-]+)$`)
 )
+
+func selectorsEquivalent(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	am := browserSimpleIDSelRE.FindStringSubmatch(na)
+	bm := browserSimpleIDSelRE.FindStringSubmatch(nb)
+	return am != nil && bm != nil && am[1] == bm[1]
+}
 
 func browserReceiptHasReadBackEvidence(redacted map[string]any) bool {
 	if verified, _ := redacted["readBackVerified"].(bool); !verified {
@@ -210,29 +225,29 @@ func inspectOutcomeContainsTarget(inspectOutcome map[string]any, targetSel strin
 		return false
 	}
 	matchesTarget := func(fm map[string]any) bool {
-		if sel, _ := fm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+		if sel, _ := fm["selector"].(string); selectorsEquivalent(sel, targetSel) {
 			return true
 		}
-		if subSel, _ := fm["submitSelector"].(string); strings.EqualFold(strings.TrimSpace(subSel), targetSel) {
+		if subSel, _ := fm["submitSelector"].(string); selectorsEquivalent(subSel, targetSel) {
 			return true
 		}
 		switch subs := fm["submitters"].(type) {
 		case []map[string]string:
 			for _, sm := range subs {
-				if strings.EqualFold(strings.TrimSpace(sm["selector"]), targetSel) {
+				if selectorsEquivalent(sm["selector"], targetSel) {
 					return true
 				}
 			}
 		case []map[string]any:
 			for _, sm := range subs {
-				if sel, _ := sm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+				if sel, _ := sm["selector"].(string); selectorsEquivalent(sel, targetSel) {
 					return true
 				}
 			}
 		case []any:
 			for _, subItem := range subs {
 				if sm, ok := subItem.(map[string]any); ok {
-					if sel, _ := sm["selector"].(string); strings.EqualFold(strings.TrimSpace(sel), targetSel) {
+					if sel, _ := sm["selector"].(string); selectorsEquivalent(sel, targetSel) {
 						return true
 					}
 				}
@@ -275,7 +290,7 @@ func receiptNonNegInt(m map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
-func inspectOutcomeProvesTargetAbsent(inspectOutcome map[string]any, targetSel string) bool {
+func inspectOutcomeProvesTargetAbsent(inspectOutcome map[string]any, targetSel string, obsOutcome map[string]any) bool {
 	if targetSel == "" {
 		return true
 	}
@@ -347,6 +362,12 @@ func inspectOutcomeProvesTargetAbsent(inspectOutcome map[string]any, targetSel s
 			return false
 		}
 	}
+	// When other forms remain on the page, only conclude targetSel is absent if it maps
+	// to a canonical selector recorded in the bound browser.inspect observation.
+	// Arbitrary CSS aliases (e.g. form[action="/submit"]) cannot be compared by string equality.
+	if len(obsOutcome) == 0 || !inspectOutcomeContainsTarget(obsOutcome, targetSel) {
+		return false
+	}
 	return true
 }
 
@@ -411,7 +432,7 @@ func inspectOutcomeReflectsFormValues(inspectOutcome map[string]any, formValues 
 // that the submitted target is absent, a structured affirmative confirmationText
 // element (never free-form body text scanning) that does not echo a prior
 // unverified alert, and every non-sensitive submitted value reflected.
-func reconciliationEvidenceSatisfied(parentPayload tools.Action, parentOutcome map[string]any, inspectPayload tools.Action, inspectOutcome map[string]any, inspectState string) bool {
+func reconciliationEvidenceSatisfied(parentPayload tools.Action, parentOutcome map[string]any, obsOutcome map[string]any, inspectPayload tools.Action, inspectOutcome map[string]any, inspectState string) bool {
 	if inspectState != "observed" {
 		return false
 	}
@@ -436,7 +457,7 @@ func reconciliationEvidenceSatisfied(parentPayload tools.Action, parentOutcome m
 		return false
 	}
 	if targetSel := strings.TrimSpace(parentPayload.TargetSelector); targetSel != "" {
-		if !inspectOutcomeProvesTargetAbsent(inspectOutcome, targetSel) {
+		if !inspectOutcomeProvesTargetAbsent(inspectOutcome, targetSel, obsOutcome) {
 			return false
 		}
 	}
@@ -482,7 +503,15 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 		parentOutcome = map[string]any{}
 	}
 
-	if reconciliationEvidenceSatisfied(parentPayload, parentOutcome, inspectPayload, inspectOutcome, inspectState) {
+	var obsOutcome map[string]any
+	if obsID := strings.TrimSpace(parentPayload.ObservationRunID); core.UUIDRE.MatchString(obsID) {
+		var obsRaw []byte
+		if qErr := tx.QueryRow(ctx, `SELECT coalesce(outcome,'{}'::jsonb) FROM runs WHERE owner=$1 AND id=$2 AND tool='browser.inspect'`, owner, obsID).Scan(&obsRaw); qErr == nil {
+			_ = json.Unmarshal(obsRaw, &obsOutcome)
+		}
+	}
+
+	if reconciliationEvidenceSatisfied(parentPayload, parentOutcome, obsOutcome, inspectPayload, inspectOutcome, inspectState) {
 		inspectDOMHash := strings.ToLower(strings.TrimSpace(stringField(inspectOutcome, "domHash")))
 		parentOutcome["readBackVerified"] = true
 		parentOutcome["postDomHash"] = inspectDOMHash

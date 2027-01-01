@@ -63,6 +63,15 @@ func insertObservedInspection(t *testing.T, a *app, owner, urlStr, hostID, profi
 		"runtime":          "playwright-core/1.65.1",
 		"takeoverRequired": false,
 		"text":             "Feedback Form",
+		"formCount":        1,
+		"formsComplete":    true,
+		"forms": []map[string]any{{
+			"selector":       "form#feedback",
+			"method":         "POST",
+			"submitSelector": "#submit",
+			"submitterCount": 1,
+			"submitters":     []map[string]any{{"selector": "#submit", "method": "POST"}},
+		}},
 	})
 	var runID string
 	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)

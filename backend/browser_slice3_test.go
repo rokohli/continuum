@@ -1071,4 +1071,77 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 		t.Fatalf("expected off-origin resultUrl to fall back to form URL, got %q", childURL)
 	}
 	_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false WHERE owner=$1 AND kind='run' AND target=$2`, user.owner, recResp.ReconciliationRunID)
+
+	// Case 5j: Selector aliasing (#feedback vs form#feedback) and uncanonicalized CSS selectors
+	// (form[action="/submit"]) MUST keep parent uncertain when forms remain on the page.
+	for _, tc := range []struct {
+		name      string
+		targetSel string
+		forms     []map[string]any
+		wantState string
+	}{
+		{
+			name:      "id_alias_matches_canonical_form",
+			targetSel: "#feedback",
+			forms: []map[string]any{{
+				"selector":       "form#feedback",
+				"method":         "POST",
+				"submitSelector": "#submit",
+				"submitterCount": 1,
+				"submitters":     []map[string]any{{"selector": "#submit", "method": "POST"}},
+			}},
+			wantState: "uncertain",
+		},
+		{
+			name:      "uncanonicalized_css_alias_fails_closed_when_forms_exist",
+			targetSel: `form[action="/submit"]`,
+			forms: []map[string]any{{
+				"selector":       "form#other-1",
+				"method":         "POST",
+				"submitSelector": "#other-submit-1",
+				"submitterCount": 1,
+				"submitters":     []map[string]any{{"selector": "#other-submit-1", "method": "POST"}},
+			}},
+			wantState: "uncertain",
+		},
+	} {
+		obsSel := insertObservedInspection(t, a, user.owner, "http://127.0.0.1:43210/form", hostID, "continuum-local", policy.PolicyVersion, preHash)
+		selPayload := tools.Action{
+			URL: "http://127.0.0.1:43210/form", HostID: hostID, ProfileID: "continuum-local",
+			Expected: strconv.Itoa(policy.PolicyVersion), ObservationRunID: obsSel, DOMHash: preHash,
+			TargetSelector: tc.targetSel, FormValues: map[string]string{"name": "Ada", "note": "Verified note"},
+			ActionHash: sealSubmit("http://127.0.0.1:43210/form", hostID, "continuum-local", obsSel, preHash, tc.targetSel, map[string]string{"name": "Ada", "note": "Verified note"}, policy.PolicyVersion),
+		}
+		selRaw, _ := json.Marshal(selPayload)
+		var selRunID string
+		if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome,started_at)
+ VALUES($1,'browser.submit',$2::jsonb,$3,'uncertain','{"submitted":true,"readBackVerified":false}'::jsonb,now()) RETURNING id`, user.owner, selRaw, digest(selRaw)).Scan(&selRunID); err != nil {
+			t.Fatal(err)
+		}
+		var selHash string
+		_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, selRunID).Scan(&selHash)
+		user.call("POST", "runs/"+selRunID+"/reconcile", map[string]string{"hash": selHash}, 200, &recResp)
+		dirSel := filepath.Join(spool, recResp.ReconciliationRunID)
+		_ = os.MkdirAll(dirSel, 0o700)
+		selInspect, _ := json.Marshal(map[string]any{
+			"status": "observed",
+			"result": map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": len(tc.forms), "formsComplete": true, "forms": tc.forms,
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+		})
+		_ = os.WriteFile(filepath.Join(dirSel, "result.json"), selInspect, 0o600)
+		if err := a.workOne(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, selRunID).Scan(&runState); err != nil {
+			t.Fatal(err)
+		}
+		if runState != tc.wantState {
+			t.Fatalf("case %s: expected %q, got %q", tc.name, tc.wantState, runState)
+		}
+	}
 }
