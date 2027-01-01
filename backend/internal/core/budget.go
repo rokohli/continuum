@@ -295,9 +295,13 @@ func ReserveCodingBudget(ctx context.Context, tx pgx.Tx, owner, runID string, ma
 			return "", ErrCodingConcurrencyExceeded
 		}
 	}
+	hasDailyCents := len(dailyCents) > 0
 	centsLimit := 0
-	if len(dailyCents) > 0 {
+	if hasDailyCents {
 		centsLimit = dailyCents[0]
+		if centsLimit <= 0 {
+			return "", ErrDailyCentsExceeded
+		}
 	}
 	var reserveCents, reserveTokens int64
 	if dailyTokens > 0 || centsLimit > 0 {

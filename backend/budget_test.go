@@ -390,6 +390,15 @@ func TestBudgetConcurrentContendersExactlyOneWins(t *testing.T) {
 		if _, err := core.ReserveCodingBudget(t.Context(), tx2, u.owner, newTestUUID(), 4, 0, time.Now().Add(10*time.Minute), 11); !errors.Is(err, core.ErrDailyCentsExceeded) {
 			t.Fatalf("expected second overlapping coding run rejected after last cent reserved, got %v", err)
 		}
+		_ = tx2.Rollback(t.Context())
+		tx3, err := a.db.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx3.Rollback(t.Context())
+		if _, err := core.ReserveCodingBudget(t.Context(), tx3, u.owner, newTestUUID(), 4, 0, time.Now().Add(10*time.Minute), 0); !errors.Is(err, core.ErrDailyCentsExceeded) {
+			t.Fatalf("expected coding run rejected when dailyCents is explicitly zero, got %v", err)
+		}
 	})
 }
 
