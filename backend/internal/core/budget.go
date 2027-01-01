@@ -361,13 +361,14 @@ func ExtractOutcomeUsage(provider string, outcome map[string]any) (usage TokenUs
 			cacheCreateTok = totalTok - (inTok + cachedTok + outTok)
 		}
 		usage = ComputeTokenUsage(mode, inTok, outTok, cachedTok, cacheCreateTok)
-		extra := thinkingTok
-		if !hasThinking && mode != TokenModeExclusive && hasTotal && totalTok > usage.TotalTokens {
-			extra = totalTok - usage.TotalTokens
+		if thinkingTok > 0 {
+			usage.BillableTokens += thinkingTok
+			usage.TotalTokens += thinkingTok
 		}
-		if extra > 0 {
-			usage.BillableTokens += extra
-			usage.TotalTokens += extra
+		if mode != TokenModeExclusive && hasTotal && totalTok > usage.TotalTokens {
+			excess := totalTok - usage.TotalTokens
+			usage.BillableTokens += excess
+			usage.TotalTokens += excess
 		}
 		hasUsage = true
 		return usage, cents, latencyMS, hasUsage

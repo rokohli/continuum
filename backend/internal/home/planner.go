@@ -393,6 +393,10 @@ func duplicateChoiceMessage(use string, observations []Observation) string {
 	return msg
 }
 
+func isBudgetError(err error) bool {
+	return errors.Is(err, core.ErrDailyTokensExceeded) || errors.Is(err, core.ErrDailyCentsExceeded)
+}
+
 // HomeInfer performs one local Ollama structured-output inference step (with one JSON repair retry).
 func (s *Service) HomeInfer(ctx context.Context, owner string, cfg core.Settings, data map[string]any) (Choice, *int, error) {
 	timeout := 40 * time.Second
@@ -413,6 +417,9 @@ func (s *Service) HomeInfer(ctx context.Context, owner string, cfg core.Settings
 	start := time.Now()
 	usageID, reserveErr := s.deps.ReserveModelCall(ctx, owner, cfg, nil)
 	if reserveErr != nil {
+		if isBudgetError(reserveErr) {
+			return Choice{}, nil, reserveErr
+		}
 		return Choice{}, nil, errors.New("Local Ollama did not finish this request. Try again.")
 	}
 	var totalTokens int
@@ -535,6 +542,9 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 	start := time.Now()
 	id, err := s.deps.ReserveModelCall(ctx, owner, cfg, disclosure)
 	if err != nil {
+		if isBudgetError(err) {
+			return choice, nil, nil, err
+		}
 		return choice, nil, nil, errors.New("This hosted approval could not be used. Check the inference settings and start the request again.")
 	}
 	var response struct {

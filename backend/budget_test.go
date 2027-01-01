@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -84,6 +85,20 @@ func TestComputeTokenUsageNoDoubleCounting(t *testing.T) {
 	})
 	if !ok4 || u4.BillableTokens != 200 || u4.TotalTokens != 200 {
 		t.Fatalf("unexpected antigravity recovered total usage: %+v (ok=%v)", u4, ok4)
+	}
+	// Gateway fallback always emits thinkingTokens (0 when omitted): excess totalTokens must still be recovered.
+	u5, _, _, ok5 := core.ExtractOutcomeUsage("antigravity", map[string]any{
+		"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "thinkingTokens": 0, "totalTokens": 200},
+	})
+	if !ok5 || u5.BillableTokens != 200 || u5.TotalTokens != 200 {
+		t.Fatalf("unexpected antigravity zero-thinking excess total usage: %+v (ok=%v)", u5, ok5)
+	}
+	// Partial thinkingTokens plus additional uncategorized tokens in totalTokens must recover only the remaining excess.
+	u6, _, _, ok6 := core.ExtractOutcomeUsage("antigravity", map[string]any{
+		"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "thinkingTokens": 30, "totalTokens": 200},
+	})
+	if !ok6 || u6.BillableTokens != 200 || u6.TotalTokens != 200 {
+		t.Fatalf("unexpected antigravity partial-thinking excess total usage: %+v (ok=%v)", u6, ok6)
 	}
 }
 
@@ -714,5 +729,55 @@ func TestFinalizeRunUncertainCodingRetainsReservation(t *testing.T) {
 	defer tx2.Rollback(ctx)
 	if _, err := core.ReserveCodingBudget(ctx, tx2, u.owner, newTestUUID(), 1, 5000, time.Now().Add(10*time.Minute)); !errors.Is(err, core.ErrCodingConcurrencyExceeded) {
 		t.Fatalf("expected second coding run blocked while uncertain reservation active, got %v", err)
+	}
+}
+
+func TestHomeInferPropagatesBudgetErrors(t *testing.T) {
+	a := fixtureApp(t)
+	ctx := t.Context()
+	u := register(t, a)
+
+	for _, want := range []error{core.ErrDailyTokensExceeded, core.ErrDailyCentsExceeded} {
+		svc := home.New(home.Deps{
+			ReviewModelDisclosure: func(owner, model, token, purpose, checkpoint string, messages []map[string]string, limit int) (*core.MemoryDisclosure, bool) {
+				return &core.MemoryDisclosure{Endpoint: "https://fixture.test/chat", Payload: "{}"}, true
+			},
+			ReserveModelCall: func(ctx context.Context, owner string, cfg core.Settings, disclosure *core.MemoryDisclosure) (int64, error) {
+				return 0, want
+			},
+		})
+		if _, _, err := svc.HomeInfer(ctx, u.owner, core.Settings{Inference: "ollama", Model: "qwen3:4b"}, map[string]any{"question": "hi"}); !errors.Is(err, want) {
+			t.Fatalf("HomeInfer masked budget error: want %v, got %v", want, err)
+		}
+		state := &home.Checkpoint{ID: "cp-1", Model: "gpt-5", Started: time.Now()}
+		if _, _, _, err := svc.HostedHomeInfer(ctx, u.owner, core.Settings{Inference: "cloud", Model: "gpt-5"}, home.Input{Message: "hi"}, state, map[string]any{"question": "hi"}, 0); !errors.Is(err, want) {
+			t.Fatalf("HostedHomeInfer masked budget error: want %v, got %v", want, err)
+		}
+	}
+
+	// End-to-end: real POST /api/assistant/turn hits reserveModelCall with exhausted dailyTokens.
+	t.Setenv("OLLAMA_URL", "http://localhost:11434")
+	a.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/tags":
+			return respond(200, `{"models":[{"name":"qwen3:4b"}]}`), nil
+		case "/api/show":
+			return respond(200, `{}`), nil
+		default:
+			t.Fatalf("budget exhaustion should prevent /api/chat call, got %s", r.URL.Path)
+			return nil, nil
+		}
+	})
+	u.call("PATCH", "settings", map[string]any{"inference": "ollama", "model": "qwen3:4b", "dailyTokens": 100}, 200, nil)
+	if _, err := a.db.Exec(ctx, `INSERT INTO ai_usage(owner,kind,model,tokens,input_tokens,output_tokens,billable_tokens,reconciled_at)
+ VALUES($1,'inference','qwen3:4b',100,80,20,100,now())`, u.owner); err != nil {
+		t.Fatal(err)
+	}
+	var reply struct {
+		Answer string `json:"answer"`
+	}
+	u.call("POST", "assistant/turn", map[string]any{"thread": "new", "message": "What is my status?"}, 200, &reply)
+	if !strings.Contains(reply.Answer, core.ErrDailyTokensExceeded.Error()) {
+		t.Fatalf("expected /api/assistant/turn to surface %q, got %q", core.ErrDailyTokensExceeded.Error(), reply.Answer)
 	}
 }
