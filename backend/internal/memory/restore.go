@@ -123,6 +123,7 @@ type PortableMemory struct {
 	FactKey         string     `json:"fact_key,omitempty"`
 	FactType        string     `json:"fact_type"`
 	FactTopic     string     `json:"fact_topic"`
+	FactProject     *string    `json:"fact_project,omitempty"`
 	FactAt        *time.Time `json:"fact_at"`
 	DecisionState   string     `json:"decision_state"`
 	Resolution      *string    `json:"resolution"`
@@ -883,6 +884,20 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 	plannedMemories := make([]plannedMemory, 0, len(snap.Memories))
 	usedMemKeys := map[string]bool{}
 	targetProjectIdentifier := strings.ToLower(strings.TrimSpace(projectTargetName))
+	sourceProjectIdentifier := strings.ToLower(strings.TrimSpace(snap.Project.Name))
+	resolveFactProject := func(raw *string) string {
+		if raw == nil {
+			return targetProjectIdentifier
+		}
+		fp := strings.ToLower(strings.TrimSpace(*raw))
+		if fp == "" {
+			return ""
+		}
+		if fp == sourceProjectIdentifier {
+			return targetProjectIdentifier
+		}
+		return fp
+	}
 
 	for _, mem := range snap.Memories {
 		targetSource := res.IDMap.Sources[mem.Source]
@@ -949,7 +964,7 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 				res.IDMap.Memories[mem.ID] = newID
 				res.Counts.Memories.Create++
 				plannedMemories = append(plannedMemories, plannedMemory{
-					snap: mem, targetID: newID, targetSource: targetSource, factKey: memKey, factProject: targetProjectIdentifier, create: true,
+					snap: mem, targetID: newID, targetSource: targetSource, factKey: memKey, factProject: resolveFactProject(mem.FactProject), create: true,
 				})
 			}
 			continue
@@ -970,7 +985,7 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 		res.IDMap.Memories[mem.ID] = newID
 		res.Counts.Memories.Create++
 		plannedMemories = append(plannedMemories, plannedMemory{
-			snap: mem, targetID: newID, targetSource: targetSource, factKey: memKey, factProject: targetProjectIdentifier, create: true,
+			snap: mem, targetID: newID, targetSource: targetSource, factKey: memKey, factProject: resolveFactProject(mem.FactProject), create: true,
 		})
 	}
 

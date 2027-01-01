@@ -1002,3 +1002,53 @@ func TestProjectRestoreProviderAttributionAndOlderUserCorrectionEvidence(t *test
 		t.Fatalf("expected 'Migration notes' in re-export, got %+v", reExported.Sources)
 	}
 }
+
+func TestProjectRestorePreservesPerMemoryFactProject(t *testing.T) {
+	a := fixtureApp(t)
+	srcOwner, destOwner := register(t, a), register(t, a)
+	projectID, convSrc, _, _, _, _, _, _ := seedExportableProject(t, a, srcOwner.owner)
+
+	// Add two same-topic decisions on the shared conversation belonging to distinct projects (atlas vs beacon).
+	var decAtlas, decBeacon string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,content_hash,created_at)
+ VALUES($1,$2::uuid,'semantic','Atlas uses Postgres','observed_statement',0.9,'import','k-atlas-db','decision','database','atlas','approved','h-atlas-db',now()-interval '2 hours')
+ RETURNING id::text`, srcOwner.owner, convSrc).Scan(&decAtlas); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO memories(owner,source,category,statement,provenance,confidence,extractor,fact_key,fact_type,fact_topic,fact_project,decision_state,content_hash,created_at)
+ VALUES($1,$2::uuid,'semantic','Beacon uses SQLite','observed_statement',0.9,'import','k-beacon-db','decision','database','beacon','approved','h-beacon-db',now()-interval '1 hour')
+ RETURNING id::text`, srcOwner.owner, convSrc).Scan(&decBeacon); err != nil {
+		t.Fatal(err)
+	}
+
+	var rawSnap json.RawMessage
+	srcOwner.call("GET", "projects/"+projectID+"/export", nil, 200, &rawSnap)
+
+	// Restore into a renamed target project (atlas-copy): atlas-scoped fact remaps to atlas-copy,
+	// while beacon-scoped fact retains 'beacon' so the two decisions never compete in memory_decisions.
+	var targetProjectID string
+	if err := a.db.QueryRow(t.Context(), `INSERT INTO entities(owner,kind,identifier,name) VALUES($1,'project','atlas-copy','Atlas Copy') RETURNING id::text`, destOwner.owner).Scan(&targetProjectID); err != nil {
+		t.Fatal(err)
+	}
+	var restored memory.ProjectRestoreResult
+	destOwner.call("POST", "projects/restore", map[string]any{
+		"snapshot":        rawSnap,
+		"conflictMode":    "skip",
+		"targetProjectId": targetProjectID,
+		"dryRun":          false,
+	}, 200, &restored)
+
+	var fpAtlas, fpBeacon string
+	if err := a.db.QueryRow(t.Context(), `SELECT fact_project FROM memories WHERE owner=$1 AND id=$2::uuid`, destOwner.owner, restored.IDMap.Memories[decAtlas]).Scan(&fpAtlas); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(t.Context(), `SELECT fact_project FROM memories WHERE owner=$1 AND id=$2::uuid`, destOwner.owner, restored.IDMap.Memories[decBeacon]).Scan(&fpBeacon); err != nil {
+		t.Fatal(err)
+	}
+	if fpBeacon != "beacon" {
+		t.Fatalf("expected beacon-scoped memory to retain fact_project='beacon', got %q", fpBeacon)
+	}
+	if fpAtlas == fpBeacon {
+		t.Fatalf("expected distinct fact_project scopes after restore, both got %q", fpAtlas)
+	}
+}

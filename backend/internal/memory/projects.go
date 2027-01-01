@@ -43,7 +43,7 @@ const ProjectExportQuery = `WITH project AS (
  ORDER BY s.id LIMIT ($3::int+1)
  ), memory_rows AS MATERIALIZED (
  SELECT m.id,m.source,m.category,m.statement,m.provenance,m.confidence,m.extractor,m.created_at,
- m.fact_key,m.fact_type,m.fact_topic,m.fact_at,m.decision_state,m.superseded_by,m.owner_superseded_by
+ m.fact_key,m.fact_type,m.fact_topic,m.fact_project,m.fact_at,m.decision_state,m.superseded_by,m.owner_superseded_by
  FROM source_rows s JOIN memories m ON m.owner=$1 AND m.source=s.id
  WHERE m.invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM memory_suppressions x
  WHERE (x.owner,x.source,x.fact_key)=(m.owner,m.source,m.fact_key))
