@@ -591,6 +591,99 @@ func inspectOutcomeContainsTarget(inspectOutcome map[string]any, targetSel strin
 	return false
 }
 
+func receiptNonNegInt(m map[string]any, key string) (int, bool) {
+	switch v := m[key].(type) {
+	case int:
+		if v >= 0 {
+			return v, true
+		}
+	case int64:
+		if v >= 0 {
+			return int(v), true
+		}
+	case float64:
+		if v >= 0 {
+			return int(v), true
+		}
+	}
+	return 0, false
+}
+
+func inspectOutcomeProvesTargetAbsent(inspectOutcome map[string]any, targetSel string) bool {
+	if targetSel == "" {
+		return true
+	}
+	if inspectOutcomeContainsTarget(inspectOutcome, targetSel) {
+		return false
+	}
+	formLen := 0
+	var formMaps []map[string]any
+	switch forms := inspectOutcome["forms"].(type) {
+	case []map[string]any:
+		formMaps = forms
+		formLen = len(forms)
+	case []any:
+		formLen = len(forms)
+		for _, item := range forms {
+			if fm, ok := item.(map[string]any); ok {
+				formMaps = append(formMaps, fm)
+			}
+		}
+	}
+	if formCount, hasCount := receiptNonNegInt(inspectOutcome, "formCount"); hasCount {
+		if formCount > formLen {
+			return false
+		}
+		if formCount == 0 && formLen == 0 {
+			return true
+		}
+	} else if _, hasComplete := inspectOutcome["formsComplete"].(bool); !hasComplete {
+		// Fail closed when the receipt does not establish completeness across the full DOM.
+		return false
+	}
+	formsComplete, hasComplete := inspectOutcome["formsComplete"].(bool)
+	if !hasComplete || !formsComplete {
+		return false
+	}
+	for _, fm := range formMaps {
+		if sel, _ := fm["selector"].(string); strings.TrimSpace(sel) == "" {
+			return false
+		}
+		subLen := 0
+		switch subs := fm["submitters"].(type) {
+		case []map[string]string:
+			subLen = len(subs)
+			for _, sm := range subs {
+				if strings.TrimSpace(sm["selector"]) == "" {
+					return false
+				}
+			}
+		case []map[string]any:
+			subLen = len(subs)
+			for _, sm := range subs {
+				if sel, _ := sm["selector"].(string); strings.TrimSpace(sel) == "" {
+					return false
+				}
+			}
+		case []any:
+			subLen = len(subs)
+			for _, subItem := range subs {
+				sm, ok := subItem.(map[string]any)
+				if !ok {
+					return false
+				}
+				if sel, _ := sm["selector"].(string); strings.TrimSpace(sel) == "" {
+					return false
+				}
+			}
+		}
+		if subCount, hasSubCount := receiptNonNegInt(fm, "submitterCount"); hasSubCount && subCount > subLen {
+			return false
+		}
+	}
+	return true
+}
+
 func isNegativeOutcomeText(s string) bool {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	if lower == "" {
@@ -606,6 +699,18 @@ func isNegativeOutcomeText(s string) bool {
 		}
 	}
 	return false
+}
+
+func isAffirmativeConfirmationText(s string) bool {
+	cleaned := strings.ReplaceAll(strings.ToLower(s), "[redacted]", " ")
+	hasWord := false
+	for _, r := range cleaned {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			hasWord = true
+			break
+		}
+	}
+	return hasWord && !isNegativeOutcomeText(s)
 }
 
 func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, parentID, inspectRunID string, inspectPayload tools.Action, inspectOutcome map[string]any, inspectState string) error {
@@ -655,7 +760,7 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 			targetAbsent := true
 			targetSel := strings.TrimSpace(parentPayload.TargetSelector)
 			if targetSel != "" {
-				targetAbsent = !inspectOutcomeContainsTarget(inspectOutcome, targetSel)
+				targetAbsent = inspectOutcomeProvesTargetAbsent(inspectOutcome, targetSel)
 			}
 			inspectText, _ := inspectOutcome["text"].(string)
 			textLower := strings.ToLower(inspectText)
@@ -671,12 +776,12 @@ func reconcileParentUncertainSubmitTx(ctx context.Context, tx pgx.Tx, owner, par
 			inspectConfirm, _ := inspectOutcome["confirmationText"].(string)
 			inspectConfirmLower := strings.ToLower(strings.TrimSpace(inspectConfirm))
 			confirmMatchesPriorAlert := len(priorAlert) >= 4 && inspectConfirmLower != "" && strings.Contains(inspectConfirmLower, priorAlert)
-			hasConfirm := inspectConfirmLower != "" && !confirmMatchesPriorAlert && !isNegativeOutcomeText(inspectConfirmLower)
+			hasConfirm := inspectConfirmLower != "" && !confirmMatchesPriorAlert && isAffirmativeConfirmationText(inspectConfirmLower)
 			if !hasConfirm {
 				if hint, _ := parentOutcome["confirmation"].(string); len(strings.TrimSpace(hint)) >= 4 {
 					hintLower := strings.ToLower(strings.TrimSpace(hint))
 					hintMatchesPriorAlert := len(priorAlert) >= 4 && strings.Contains(hintLower, priorAlert)
-					if !hintMatchesPriorAlert && !isNegativeOutcomeText(hintLower) && strings.Contains(textLower, hintLower) {
+					if !hintMatchesPriorAlert && isAffirmativeConfirmationText(hintLower) && strings.Contains(textLower, hintLower) {
 						hasConfirm = true
 					}
 				}

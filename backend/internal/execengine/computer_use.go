@@ -365,6 +365,26 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 		copyStr("alertText", 320)
 		copyStr("statusText", 320)
 		copyStr("text", 4000)
+		copyNonNegInt := func(src map[string]any, dst map[string]any, key string, limit int) {
+			switch v := src[key].(type) {
+			case float64:
+				if v >= 0 && v < float64(limit) {
+					dst[key] = int(v)
+				}
+			case int:
+				if v >= 0 && v < limit {
+					dst[key] = v
+				}
+			case int64:
+				if v >= 0 && v < int64(limit) {
+					dst[key] = int(v)
+				}
+			}
+		}
+		copyNonNegInt(raw, out, "formCount", 100000)
+		if v, ok := raw["formsComplete"].(bool); ok {
+			out["formsComplete"] = v
+		}
 		if fieldsRaw, ok := raw["fields"].([]any); ok {
 			fields := make([]map[string]string, 0, min(len(fieldsRaw), 20))
 			for _, item := range fieldsRaw {
@@ -419,6 +439,7 @@ func RedactBrowserInspectReceipt(raw map[string]any) map[string]any {
 				if strings.TrimSpace(submitSel) != "" {
 					cleanForm["submitSelector"] = RedactComputerUseText(submitSel)
 				}
+				copyNonNegInt(fm, cleanForm, "submitterCount", 100000)
 				if submittersRaw, ok := fm["submitters"].([]any); ok {
 					submitters := make([]map[string]string, 0, min(len(submittersRaw), 8))
 					for _, subItem := range submittersRaw {

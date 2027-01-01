@@ -44,6 +44,14 @@ function isNegativeOutcomeText(text) {
   ].some(neg => lower.includes(neg));
 }
 
+function hasAffirmativeText(text) {
+  const cleaned = String(text || "")
+    .replace(/\[REDACTED\]/gi, " ")
+    .replace(/[^A-Za-z0-9]+/g, " ")
+    .trim();
+  return cleaned.length > 0 && !isNegativeOutcomeText(text);
+}
+
 export {
   computeDomHash,
   detectTakeoverGate,
@@ -338,6 +346,8 @@ export async function inspectPage({
         text: snap.safeText,
         fields: snap.safeFields,
         forms: snap.safeForms,
+        formCount: snap.formCount,
+        formsComplete: snap.formsComplete,
         ...blocks.counts(),
         summary: snap.safeTitle
           ? `Inspected ${snap.safeTitle} (${snap.finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
@@ -849,7 +859,7 @@ export async function submitForm({
     const newConfirmation = Boolean(
       postSnap.confirmationText &&
       postSnap.confirmationText !== preSnap.confirmationText &&
-      !isNegativeOutcomeText(postSnap.confirmationText),
+      hasAffirmativeText(postSnap.confirmationText),
     );
     const newAlert = Boolean(postSnap.alertText && postSnap.alertText !== preSnap.alertText);
     const effectiveStatus = finalStatus || submitHttpStatus;

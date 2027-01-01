@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -538,6 +539,7 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 		"result": map[string]any{
 			"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
 			"domHash": postHash, "profileId": "continuum-local",
+			"formCount": 0, "formsComplete": true,
 			"text": "Confirmation saved: Ada — Verified note",
 		},
 	})
@@ -767,10 +769,22 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 			result: map[string]any{
 				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
 				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
 				"confirmationText": "Request saved",
 				"text":             "Request saved — Ada — Verified note",
 			},
 			wantState: "verified",
+		},
+		{
+			name: "redacted_only_confirmation_text",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 0, "formsComplete": true,
+				"confirmationText": "[REDACTED]",
+				"text":             "[REDACTED] — Ada — Verified note",
+			},
+			wantState: "uncertain",
 		},
 	} {
 		rCfg, jCfg := insertExecSubmit()
@@ -794,6 +808,113 @@ func TestBrowserSlice3ReceiptTableWaitingLegacyAndReconciliation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rCfg.ID).Scan(&runState); err != nil {
+			t.Fatal(err)
+		}
+		if runState != tc.wantState {
+			t.Fatalf("case %s: expected %q, got %q", tc.name, tc.wantState, runState)
+		}
+	}
+
+	// Case 5i: Incomplete form/submitter inspection receipts MUST keep parent uncertain;
+	// only complete receipts that prove the target absent can promote to verified.
+	sixForms := make([]map[string]any, 0, 6)
+	for i := 1; i <= 6; i++ {
+		sixForms = append(sixForms, map[string]any{
+			"selector":       fmt.Sprintf("form#other-%d", i),
+			"method":         "POST",
+			"submitSelector": fmt.Sprintf("#other-submit-%d", i),
+			"submitterCount": 1,
+			"submitters":     []map[string]any{{"selector": fmt.Sprintf("#other-submit-%d", i), "method": "POST"}},
+		})
+	}
+	eightSubmitters := make([]map[string]any, 0, 8)
+	for i := 1; i <= 8; i++ {
+		eightSubmitters = append(eightSubmitters, map[string]any{"selector": fmt.Sprintf("#btn-%d", i), "method": "POST"})
+	}
+	for _, tc := range []struct {
+		name      string
+		result    map[string]any
+		wantState string
+	}{
+		{
+			name: "seventh_form_truncated",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 7, "formsComplete": false, "forms": sixForms,
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "ninth_submitter_truncated",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 1, "formsComplete": false,
+				"forms": []map[string]any{{
+					"selector":       "form#other-1",
+					"method":         "POST",
+					"submitSelector": "#btn-1",
+					"submitterCount": 9,
+					"submitters":     eightSubmitters,
+				}},
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "missing_completeness_metadata",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"forms":            sixForms,
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "uncertain",
+		},
+		{
+			name: "complete_forms_target_absent",
+			result: map[string]any{
+				"origin": "http://127.0.0.1:43210", "url": "http://127.0.0.1:43210/form",
+				"httpStatus": 200, "domHash": postHash, "profileId": "continuum-local",
+				"formCount": 1, "formsComplete": true,
+				"forms": []map[string]any{{
+					"selector":       "form#other-1",
+					"method":         "POST",
+					"submitSelector": "#other-submit-1",
+					"submitterCount": 1,
+					"submitters":     []map[string]any{{"selector": "#other-submit-1", "method": "POST"}},
+				}},
+				"confirmationText": "Request saved",
+				"text":             "Request saved — Ada — Verified note",
+			},
+			wantState: "verified",
+		},
+	} {
+		rCmp, jCmp := insertExecSubmit()
+		cmpRaw, _ := json.Marshal(map[string]any{
+			"status": "uncertain",
+			"result": map[string]any{"submitted": true, "readBackVerified": false, "error": "timeout"},
+		})
+		if err := a.finishBrowserSubmitReceipt(t.Context(), jCmp, rCmp, cmpRaw); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = a.db.Exec(t.Context(), `UPDATE jobs SET active=false,lease_token=NULL,lease_until=NULL WHERE id=$1`, jCmp.id)
+		var cmpHash string
+		_ = a.db.QueryRow(t.Context(), `SELECT payload_hash FROM runs WHERE owner=$1 AND id=$2`, user.owner, rCmp.ID).Scan(&cmpHash)
+		user.call("POST", "runs/"+rCmp.ID+"/reconcile", map[string]string{"hash": cmpHash}, 200, &recResp)
+		dirCmp := filepath.Join(spool, recResp.ReconciliationRunID)
+		_ = os.MkdirAll(dirCmp, 0o700)
+		inspectBytes, _ := json.Marshal(map[string]any{"status": "observed", "result": tc.result})
+		_ = os.WriteFile(filepath.Join(dirCmp, "result.json"), inspectBytes, 0o600)
+		if err := a.workOne(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.db.QueryRow(t.Context(), `SELECT state FROM runs WHERE owner=$1 AND id=$2`, user.owner, rCmp.ID).Scan(&runState); err != nil {
 			t.Fatal(err)
 		}
 		if runState != tc.wantState {
