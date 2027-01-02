@@ -20,28 +20,30 @@ import (
 const (
 	ProjectExportRecords = 1000
 	ProjectExportBytes   = 1 << 20
-	ProjectExportLimits  = "This is a reference snapshot. Continuum cannot import it to restore a workspace. It omits original source bodies, session and connection data, workflow state, note attachments, and links outside this project. Titles and statements retain their authored text."
+	ProjectExportLimits  = "This is a portable reference snapshot (version 1). Continuum can preview and additively restore its structured project metadata, source stubs, memories, entities, relationships, and note links via POST /api/projects/restore. It omits original source bodies, credentials, session and connection data, workflow state, approvals, execution history, note attachments, and links outside this project. Titles and statements retain their authored text."
 )
 
 // ProjectExportQuery selects portable project fields without raw provider credentials.
 const ProjectExportQuery = `WITH project AS (
  SELECT id,kind,name FROM entities WHERE owner=$1 AND id=$2 AND kind IN('project','repository')
  ), source_rows AS MATERIALIZED (
- SELECT s.id,s.kind,s.title,c.provider,s.connection,
+ SELECT s.id,s.kind,s.title,coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider) AS provider,s.connection,
  CASE WHEN s.kind NOT IN('ai_conversation','ai_summary') OR s.metadata->>'Created' IS NOT NULL THEN s.occurred_at END AS occurred_at,
  CASE WHEN s.kind='local_file' THEN s.metadata->>'FilePath' END AS file_path,
  CASE WHEN s.kind='local_file' THEN s.metadata->>'FileSection' END AS file_section,
  CASE WHEN s.kind IN('agent_handoff','agent_decision') THEN s.metadata#>>'{Handoff,summary}' END AS agent_summary,
  CASE s.kind WHEN 'agent_handoff' THEN 'agent_reported' WHEN 'agent_decision' THEN 'proposed' END AS agent_state,
  CASE WHEN s.kind='local_file' AND jsonb_typeof(s.metadata#>'{FileNote,links}')='array'
- THEN s.metadata#>'{FileNote,links}' ELSE '[]'::jsonb END AS note_targets
+ THEN s.metadata#>'{FileNote,links}' ELSE '[]'::jsonb END AS note_targets,
+ CASE WHEN jsonb_typeof(s.metadata->'RestoredNoteLinks')='array'
+ THEN s.metadata->'RestoredNoteLinks' END AS restored_note_targets
  FROM project p JOIN sources s ON s.owner=$1 JOIN connections c ON (c.owner,c.id)=(s.owner,s.connection)
  WHERE NOT s.suppressed AND EXISTS (SELECT 1 FROM source_entities x
  WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,p.id) AND ` + core.ActiveRelationship + `)
  ORDER BY s.id LIMIT ($3::int+1)
  ), memory_rows AS MATERIALIZED (
  SELECT m.id,m.source,m.category,m.statement,m.provenance,m.confidence,m.extractor,m.created_at,
- m.fact_type,m.fact_topic,m.fact_at,m.decision_state,m.superseded_by
+ m.fact_key,m.fact_type,m.fact_topic,m.fact_project,m.fact_at,m.decision_state,m.superseded_by,m.owner_superseded_by
  FROM source_rows s JOIN memories m ON m.owner=$1 AND m.source=s.id
  WHERE m.invalidated_at IS NULL AND NOT EXISTS (SELECT 1 FROM memory_suppressions x
  WHERE (x.owner,x.source,x.fact_key)=(m.owner,m.source,m.fact_key))
@@ -59,6 +61,11 @@ const ProjectExportQuery = `WITH project AS (
  CROSS JOIN LATERAL jsonb_array_elements_text(s.note_targets) t(path)
  JOIN source_rows target ON target.file_section='1' AND target.connection=s.connection AND target.id<>s.id
  AND target.file_path=CASE WHEN strpos(t.path,'/')>0 THEN t.path ELSE regexp_replace(s.file_path,'[^/]+$','')||t.path END
+ WHERE s.restored_note_targets IS NULL
+ UNION
+ SELECT DISTINCT s.id AS source, target.id AS related_source FROM source_rows s
+ CROSS JOIN LATERAL jsonb_array_elements_text(s.restored_note_targets) t(id)
+ JOIN source_rows target ON target.id::text=t.id AND target.id<>s.id
  ORDER BY 1,2 LIMIT ($3::int+1)
  ), document AS MATERIALIZED (
  SELECT CASE WHEN (SELECT count(*) FROM source_rows)+(SELECT count(*) FROM memory_rows)+
@@ -66,7 +73,7 @@ const ProjectExportQuery = `WITH project AS (
  THEN jsonb_build_object('version',1,'restoration_limits',$5::text,'project',to_jsonb(p),
  'sources',coalesce((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM (
  SELECT id,kind,title,provider,occurred_at,file_path,file_section,agent_summary,agent_state FROM source_rows)s),'[]'),
- 'memories',coalesce((SELECT jsonb_agg((to_jsonb(m)-'superseded_by') || jsonb_build_object('resolution',d.resolution,'replacement',replacement.id) ORDER BY m.id)
+ 'memories',coalesce((SELECT jsonb_agg((to_jsonb(m)-'superseded_by'-'owner_superseded_by') || jsonb_build_object('resolution',d.resolution,'replacement',replacement.id,'owner_superseded',(m.owner_superseded_by IS NOT NULL AND replacement.id IS NOT NULL AND m.owner_superseded_by=replacement.id)) ORDER BY m.id)
  FROM memory_rows m LEFT JOIN memory_decisions d ON d.owner=$1 AND d.id=m.id
  LEFT JOIN memory_rows replacement ON replacement.id=coalesce(d.replacement,m.superseded_by)),'[]'),
  'entities',coalesce((SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM related_entities e),'[]'),

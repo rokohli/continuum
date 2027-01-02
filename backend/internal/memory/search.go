@@ -268,24 +268,32 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
    SELECT DISTINCT ON (m.source) m.source AS src_id, m.statement
    FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source)
    WHERE NOT $14 AND cardinality($2::text[])>0 AND m.owner=$1 AND m.invalidated_at IS NULL AND m.provenance='user' AND NOT s.suppressed
-    AND (s.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+    AND (s.kind<>'user_note' OR coalesce((s.metadata->>'Restored')::boolean,false) OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
    ORDER BY m.source,m.created_at DESC,m.id
   ) latest CROSS JOIN q
   WHERE to_tsvector('english',statement) @@ q.terms
  ),
+ restored_memory_hits AS MATERIALIZED (
+  SELECT m.source, max(ts_rank_cd(to_tsvector('english',m.statement),q.terms)*3) AS rank
+  FROM memories m JOIN sources s ON (s.owner,s.id)=(m.owner,m.source) CROSS JOIN q
+  WHERE NOT $14 AND cardinality($2::text[])>0 AND m.owner=$1 AND m.invalidated_at IS NULL AND NOT s.suppressed
+   AND coalesce((s.metadata->>'Restored')::boolean,false)
+   AND to_tsvector('english',m.statement) @@ q.terms
+  GROUP BY m.source
+ ),
  candidate_sources AS (
-  SELECT s.id,s.title,s.body,s.url,s.kind,c.provider,
+  SELECT s.id,s.title,s.body,s.url,s.kind,coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider) AS provider,
    CASE WHEN ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL) AND s.kind IN ('ai_conversation','ai_summary') AND s.metadata->>'Created' IS NULL
     THEN imported_meta.fact_at ELSE s.occurred_at END AS base_occurred_at,
    s.metadata,
    (CASE WHEN $14 THEN 0 ELSE
     (CASE WHEN s.search @@ q.terms THEN ts_rank_cd(s.search,q.terms)*2+.12 ELSE 0 END)+
     CASE WHEN $11::boolean AND (cardinality($2::text[])=0 OR s.search@@q.terms OR $10<>'') AND imported_meta.has_imported THEN .18 ELSE 0 END+
-    coalesce(uc.rank,0) END)+
-   CASE WHEN $16 AND s.kind='issue' AND c.provider='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
+    greatest(coalesce(uc.rank,0),coalesce(rm.rank,0)) END)+
+   CASE WHEN $16 AND s.kind='issue' AND coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider)='github' AND s.metadata->>'State'='open' THEN .25 ELSE 0 END+
    CASE WHEN e.dimensions=$5 AND $5>0 THEN coalesce(greatest(0,1-(e.value <=> $4::vector)),0) ELSE 0 END AS score,
    CASE WHEN NOT $14 AND cardinality($2::text[])=0 AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL OR $9<>'' OR $10<>'') THEN .1 ELSE 0 END AS time_match,
-   coalesce(s.metadata->>'Role',CASE WHEN c.provider='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) AS role,
+   coalesce(s.metadata->>'Role',CASE WHEN coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider)='gmail' AND s.metadata->>'Outbound'='true' THEN 'user' ELSE '' END) AS role,
    coalesce(s.metadata->>'State','') AS state,
    s.body AS raw_body,
    s.remote_id,
@@ -296,6 +304,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   CROSS JOIN q
   LEFT JOIN embeddings e ON (e.owner,e.source,e.content_hash,e.model)=(s.owner,s.id,s.content_hash,$3)
   LEFT JOIN user_correction_hits uc ON uc.source=s.id
+  LEFT JOIN restored_memory_hits rm ON rm.source=s.id
   LEFT JOIN LATERAL (
    SELECT
     count(*)>0 AS has_imported,
@@ -311,7 +320,7 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
         AND (rej.fact_project,rej.fact_topic)=(m.fact_project,m.fact_topic) AND NOT rs.suppressed)))
     AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)
   ) imported_meta ON true
-  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR c.provider=$9)
+  WHERE s.owner=$1 AND NOT s.suppressed AND ($6='' OR s.kind=$6) AND ($9='' OR coalesce(nullif(s.metadata->>'RestoredProvider',''),c.provider)=$9)
    AND ($10='' OR EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$10::uuid) AND `+core.ActiveRelationship+`))
    AND ($20='' OR EXISTS(SELECT 1 FROM source_entities x WHERE (x.owner,x.source,x.entity)=(s.owner,s.id,$20::uuid) AND `+core.ActiveRelationship+`)
     OR (NOT EXISTS(SELECT 1 FROM source_entities x JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity)
@@ -389,13 +398,15 @@ func (s *Service) SearchMemory(ctx context.Context, owner string, mode Retrieval
   coalesce(array_agg(DISTINCT x.entity::text ORDER BY x.entity::text) FILTER (WHERE ent.kind IN('project','repository')),'{}') project_ids
   FROM source_entities x LEFT JOIN entities ent ON (ent.owner,ent.id)=(x.owner,x.entity) WHERE NOT t.is_preference AND (x.owner,x.source)=($1,t.id) AND `+core.ActiveRelationship+`) linked ON true
  LEFT JOIN LATERAL(SELECT statement FROM memories m WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id) AND m.invalidated_at IS NULL AND provenance='user'
-  AND (t.kind<>'user_note' OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
+  AND (t.kind<>'user_note' OR coalesce((s.metadata->>'Restored')::boolean,false) OR m.extractor='correction' OR EXISTS(SELECT 1 FROM memories prev WHERE (prev.owner,prev.source)=(m.owner,m.source) AND prev.superseded_by=m.id))
   ORDER BY m.created_at DESC,m.id LIMIT 1) correction ON true
  LEFT JOIN LATERAL(SELECT string_agg(m.statement||coalesce(' ('||d.resolution||')',''), E'\n' ORDER BY m.fact_at DESC NULLS LAST,m.id) AS statement,
   jsonb_object_agg(m.statement,CASE WHEN d.owner_confirmed AND d.resolution='current' THEN 'owner_confirmed' ELSE d.resolution END ORDER BY m.fact_at NULLS FIRST,m.id)
   FILTER(WHERE d.resolution IS NOT NULL) decisions
   FROM memories m LEFT JOIN top_decisions d ON d.id=m.id WHERE NOT t.is_preference AND (m.owner,m.source)=($1,t.id)
-  AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL))
+  AND m.invalidated_at IS NULL AND (d.owner_confirmed OR m.owner_superseded_by IS NOT NULL OR m.fact_type=ANY($12::text[]) OR m.fact_at IS NOT NULL AND ($7::timestamptz IS NOT NULL OR $8::timestamptz IS NOT NULL)
+   OR (coalesce((s.metadata->>'Restored')::boolean,false) AND (m.provenance<>'user'
+    OR (NOT $14 AND cardinality($2::text[])>0 AND EXISTS(SELECT 1 FROM q WHERE to_tsvector('english',m.statement) @@ q.terms) AND m.statement IS DISTINCT FROM correction.statement))))
   AND ($7::timestamptz IS NULL OR m.fact_at>=$7) AND ($8::timestamptz IS NULL OR m.fact_at<$8)) imported ON true
  ORDER BY t.relevance-CASE WHEN $13::boolean THEN .08*(t.position-1) ELSE 0 END DESC,t.occurred_at DESC NULLS LAST,t.provider,t.remote_id,t.id`,
 		owner, useful, model, VectorString(vector), len(vector), p.Kind, from, to, p.Provider, p.Entity, decisionQuery, RequestedFactTypes(question), p.Provider == "" && (sixMonths || SourceComparisonRE.MatchString(question)), mode.NoLexical, scope.IDs(), !mode.NoLexical && OpenIssueQuestion(p.Question), p.Conversations, discussion.Date != "", p.DisclosureVersions != nil || !mode.NoSynthesis && cfg.Inference == "cloud" && p.CloudApproval != "", p.PriorProject, preferredProject)

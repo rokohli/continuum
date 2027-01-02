@@ -5,7 +5,7 @@ import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {Button, Input, Textarea} from "../components/ui";
 import {api, date, pretty, safeLink, type Memory, type Source} from "./api";
 import {Problem as SharedProblem} from "./components/shared";
-import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, useAgentContributions} from "./imports";
+import {DecisionResolution, ImportedConversation, ProjectTimelines, AgentMemoryPanel, RestoreSnapshotModal, useAgentContributions} from "./imports";
 import {useAppNavigation} from "./navigation";
 import {invalidateMemory} from "./query-keys";
 import "./memory.css";
@@ -65,7 +65,7 @@ export function MemoryView({notify,open,initialQuery,ask}:{notify:(message:strin
       view==="Agent memory"?<AgentMemoryPanel project={agentProject} setProject={setAgentProject}/>:
       view==="Review"?<MemoryRecords notify={notify} onMutation={changed} review/>:<>
         <MemorySearch key={memoryRevision} project={project} initialQuery={initialQuery}/>
-        {view==="Timeline"?<MemoryRecords notify={notify} onMutation={changed}/>:
+        {view==="Timeline"?<MemoryRecords notify={notify} onMutation={changed} onRestored={setProject}/>:
           <ProjectTimelines open={open} project={project} onProject={setProject} view="Graph" onChanged={changed} ask={ask}/>}
       </>}
   </div>;
@@ -171,8 +171,9 @@ function Evidence({sources,cited=false}:{sources:Source[];cited?:boolean}) {
   </li>)}</ul>;
 }
 
-function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)=>void;onMutation:()=>void;review?:boolean}) {
+function MemoryRecords({notify,onMutation,onRestored,review=false}:{notify:(message:string)=>void;onMutation:()=>void;onRestored?:(projectId:string)=>void;review?:boolean}) {
   const [category,setCategory]=useState(""),[history,setHistory]=useState(false);
+  const [restoreOpen,setRestoreOpen]=useState(false);
   const [selected,setSelected]=useState("");
   const [offset,setOffset]=useState(0);
   const [evidence,setEvidence]=useState(false);
@@ -269,8 +270,10 @@ function MemoryRecords({notify,onMutation,review=false}:{notify:(message:string)
         {category!=="entities"&&<label className="check"><input type="checkbox" checked={history} onChange={event=>{setHistory(event.target.checked);setOffset(0);select("");}}/> Include history</label>}
         <Button variant="ghost" disabled={busy} onClick={()=>{select("");setMode("add");}}>Add preference</Button>
         <Button variant="ghost" disabled={busy} onClick={()=>{select("");setMode("addNote");}}>Add note</Button>
+        <Button variant="ghost" disabled={busy} onClick={()=>setRestoreOpen(true)}>Restore snapshot</Button>
       </div>}
     </div>
+    {restoreOpen&&<RestoreSnapshotModal onClose={()=>setRestoreOpen(false)} onRestored={projectId=>{onMutation();onRestored?.(projectId);}}/>}
     {review?<p className="muted">Compare competing decisions and choose which statement should stay current.</p>:
     <div className="tabs memory-facets" role="group" aria-label="Filter timeline">
       {[["","All"],["decisions","Decisions"],["entities","Entities"],["preference","Preferences"],["operational","Work"],["semantic","Facts"],["episodic","Events"]].map(([value,label])=>

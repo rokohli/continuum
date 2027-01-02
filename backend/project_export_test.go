@@ -101,7 +101,7 @@ func TestProjectExport(t *testing.T) {
 	_, structured, _ := strings.Cut(markdown, "```json\n")
 	if response.Code != 200 || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/markdown") ||
 		!strings.Contains(response.Header().Get("Content-Disposition"), project+".md") || !strings.HasPrefix(markdown, "# Atlas\n") ||
-		!strings.Contains(markdown, `Use the \[vetted\] storage engine`) || !strings.Contains(markdown, "cannot import it to restore") ||
+		!strings.Contains(markdown, `Use the \[vetted\] storage engine`) || !strings.Contains(markdown, "additively restore") ||
 		!json.Valid([]byte(strings.TrimSuffix(structured, "\n```\n"))) {
 		t.Fatalf("invalid Markdown export: %d %+v %s", response.Code, response.Header(), markdown)
 	}
