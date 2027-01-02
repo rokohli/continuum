@@ -57,6 +57,11 @@ function endTime(value:string,timezone?:string) {
 }
 
 const valueText = (value:unknown) => Array.isArray(value)?value.join(", "):String(value);
+const shortHash = (value?:string, len=12) => (value ? value.slice(0, len) : "");
+function sealedOrigin(raw?:string) {
+  if (!raw) return "";
+  try { return new URL(raw).origin; } catch { return ""; }
+}
 
 function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
   const p = step.payload;
@@ -109,16 +114,16 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
       </dl>
     </details>}
     {step.tool === "browser.submit" && approval && <div className="chat-step-meta stack">
-      <p>
-        {p.hostId && <>Host: <code>{p.hostId.slice(0, 8)}</code></>}
-        {p.profileId && <> · Profile: <code>{p.profileId}</code></>}
-        {p.targetSelector && <> · Control: <code>{p.targetSelector}</code></>}
-        {p.domHash && <> · Bound hash: <code>{p.domHash.slice(0, 12)}</code></>}
-        {p.observationRunId && <> · Observation: <code>{p.observationRunId.slice(0, 8)}</code></>}
-      </p>
-      {p.formValues && Object.keys(p.formValues).length > 0 && <dl className="payload" aria-label="Submitted form values">
-        {redactedEntries(p.formValues).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
-      </dl>}
+      <dl className="payload" aria-label="Sealed browser submission details">
+        {sealedOrigin(p.url) && <div><dt>Origin</dt><dd><code>{sealedOrigin(p.url)}</code></dd></div>}
+        {p.url && <div><dt>URL</dt><dd><code>{p.url}</code></dd></div>}
+        {p.targetSelector && <div><dt>Target control</dt><dd><code>{p.targetSelector}</code></dd></div>}
+        {p.hostId && <div><dt>Host ID</dt><dd><code>{p.hostId}</code></dd></div>}
+        {p.profileId && <div><dt>Profile ID</dt><dd><code>{p.profileId}</code></dd></div>}
+        {p.domHash && <div><dt>Bound domHash</dt><dd><code title={p.domHash}>{shortHash(p.domHash)}</code></dd></div>}
+        {p.observationRunId && <div><dt>Observation run</dt><dd><code>{p.observationRunId}</code></dd></div>}
+        {p.formValues && Object.keys(p.formValues).length > 0 && redactedEntries(p.formValues).map(([k, v]) => <div key={k}><dt>Field · {k}</dt><dd>{v}</dd></div>)}
+      </dl>
     </div>}
     {(step.tool === "browser.inspect" || step.tool === "browser.submit") && step.outcome && <p className="chat-step-meta">
       {typeof step.outcome.profileId === "string" && <>Profile: <code>{step.outcome.profileId}</code></>}
@@ -151,7 +156,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     if (!approval && (step.tool==="browser.inspect"||step.tool==="browser.submit") && step.state==="waiting" && step.outcome?.takeoverRequired===true) return "Owner takeover required";
     return actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state, step.tool);
   };
-  const headerTakeover = steps.length===1 && (steps[0].tool==="browser.inspect"||steps[0].tool==="browser.submit") && state==="waiting" && steps[0].outcome?.takeoverRequired===true;
+  const headerTakeover = steps.length===1 && (steps[0].tool==="browser.inspect"||steps[0].tool==="browser.submit") && (state==="owner_takeover_required" || (state==="waiting" && steps[0].outcome?.takeoverRequired===true));
   const headerStatus = unavailable ? "Unavailable" : headerTakeover ? "Owner takeover required" : actionStatus(state, steps.length===1?steps[0].tool:undefined);
   if (chat) {
     return <article className="stack chat-review" aria-label="Action review">
@@ -184,9 +189,9 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     </div>
     {approvedBy && <p className="muted">{approvedBy}</p>}
     {standalone&&recovering&&<section className="run-recovery-note stack" aria-label="Run recovery">
-      <h4>{state==="waiting"||state==="uncertain"?"Outcome needs verification":"Run needs attention"}</h4>
-      <p>{state==="waiting"||state==="uncertain"?"Check the original result before repeating an action.":"Inspect the failed steps and verified results before continuing."}</p>
-      {steps.filter(step=>["failed","uncertain","waiting"].includes(step.state)).map(step=><p key={step.id}>
+      <h4>{headerTakeover?"Owner takeover required":state==="waiting"||state==="uncertain"?"Outcome needs verification":"Run needs attention"}</h4>
+      <p>{headerTakeover?"Complete the verification or sign-in gate directly in the browser. Re-inspect / Resume starts a fresh read-only inspection without replaying any submission.":state==="waiting"||state==="uncertain"?"Check the original result before repeating an action.":"Inspect the failed steps and verified results before continuing."}</p>
+      {steps.filter(step=>["failed","uncertain","waiting","owner_takeover_required"].includes(step.state)).map(step=><p key={step.id}>
         {destination(step)}{typeof step.outcome?.error==="string"&&" · "+step.outcome.error}
       </p>)}
     </section>}
@@ -227,9 +232,17 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
           {step.payload.body!==undefined&&<Disclosure label="Full proposed file"><pre className="preline">{step.payload.body}</pre></Disclosure>}
         </>}
         {step.tool==="email.draft"&&<p>Gmail will save this message as a draft.</p>}
-        <dl className="payload">{Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")&&key!=="formValues").map(([key,value])=><div key={key}>
-          <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="github.issue"||step.tool==="github.issue.update"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
-          <dd className="preline">{key==="status"||key==="intent"?pretty(valueText(value)):valueText(value)}</dd></div>)}
+        <dl className="payload">
+          {(step.tool==="browser.submit"||step.tool==="browser.inspect")&&sealedOrigin(step.payload.url)&&<div>
+            <dt>Origin</dt><dd><code>{sealedOrigin(step.payload.url)}</code></dd>
+          </div>}
+          {Object.entries(step.payload).filter(([key])=>Object.hasOwn(fieldLabels,key)&&!(step.payload.file&&key==="body")&&key!=="formValues").map(([key,value])=><div key={key}>
+            <dt>{key==="body"?(step.tool==="email.draft"?"Full draft":step.tool==="calendar.create"||step.tool==="calendar.update"||step.tool==="github.issue"||step.tool==="github.issue.update"?"Description":fieldLabels[key]):fieldLabels[key]}</dt>
+            <dd className="preline">{key==="domHash"
+              ? <code title={valueText(value)}>{shortHash(valueText(value))}</code>
+              : key==="hostId"||key==="profileId"||key==="observationRunId"||key==="targetSelector"||key==="actionHash"
+                ? <code>{valueText(value)}</code>
+                : key==="status"||key==="intent"?pretty(valueText(value)):valueText(value)}</dd></div>)}
           {step.tool==="browser.submit"&&step.payload.formValues&&Object.keys(step.payload.formValues).length>0&&redactedEntries(step.payload.formValues).map(([k,v])=><div key={"fv-"+k}>
             <dt>Field · {k}</dt><dd className="preline">{v}</dd>
           </div>)}
@@ -247,6 +260,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
         {step.payload.thread&&<p>Gmail will place this message in the <a href={safeLink("https://mail.google.com/mail/u/"+encodeURIComponent(step.account||"0")+"/#all/"+encodeURIComponent(step.payload.thread))}>original conversation</a>.</p>}
         {step.payload.base&&<p className="preline">Code version · <code>{step.payload.base}</code></p>}
         {step.started_at&&<p>Started {date(step.started_at,true)}{step.finished_at&&" · Updated "+date(step.finished_at,true)}</p>}
+        {approval&&step.tool==="browser.submit"&&<p className="muted review-footer-note">Manual approval is required in Ask, Local, and Full modes. Nothing runs without your approval.</p>}
         <ActionOutcome step={step}/>
         {step.tool==="coding.run"&&<CodingPatch run={step}/>}
       </div>
@@ -308,6 +322,8 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
   const run=q.data;
   const state=run?runState(run):"";
   const takeoverPaused = Boolean(run && (state==="owner_takeover_required" || (state==="waiting" && (run.tool==="browser.inspect"||run.tool==="browser.submit") && run.outcome?.takeoverRequired===true)));
+  const linkedFreshObsRun = freshObsRun || (typeof run?.outcome?.freshObservationRunId==="string" ? run.outcome.freshObservationRunId : "");
+  const linkedReconcileRun = reconcileRun || (typeof run?.outcome?.reconciliationRunId==="string" ? run.outcome.reconciliationRunId : "");
   async function decide(decision:string) {
     setBusy(true);setError("");
     try {
@@ -331,9 +347,9 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
         {takeoverPaused&&<>
-          <Button disabled={busy} onClick={()=>void decide("resume")}>Resume (fresh check)</Button>
+          <Button disabled={busy} onClick={()=>void decide("resume")}>Re-inspect / Resume</Button>
           <Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel</Button>
-          <small>Resuming runs a fresh read-only check instead of replaying a stale submit.</small>
+          <small>Re-inspect / Resume runs a fresh read-only check instead of replaying a submit. Any later submission needs a fresh proposal and approval.</small>
         </>}
         {run.can_reconcile&&<Button variant="outline" disabled={busy} onClick={()=>void decide("reconcile")}>Check outcome</Button>}
         {(run.state==="queued"||run.state==="executing"&&(run.tool==="coding.run"||run.tool==="coding.apply"||run.tool==="browser.inspect"||run.tool==="browser.submit"))&&<Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel run</Button>}
@@ -341,8 +357,15 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
         {run.tool==="coding.run"&&run.state==="observed"&&run.payload.intent==="coding"&&typeof run.outcome?.diff==="string"&&run.outcome.diff.length>0&&run.outcome.diff.length<500000&&applyPatch&&<Button variant="outline" onClick={applyPatch}>Prepare patch apply</Button>}
       </>}
     />}
-    {freshObsRun&&<div className="stack"><p className="muted">Fresh observation started:</p><RunReview id={freshObsRun} chat={chat}/></div>}
-    {reconcileRun&&<div className="stack"><p className="muted">Read-only outcome check started:</p><RunReview id={reconcileRun} chat={chat}/></div>}
+    {run&&(run.tool==="browser.submit"||run.tool==="browser.inspect")&&(state==="queued"||state==="executing")&&<p className="muted" role="status">Pending execution and read-back verification before confirming the outcome.</p>}
+    {linkedFreshObsRun&&linkedFreshObsRun!==id&&<div className="stack">
+      <p className="muted">Fresh observation started: <a href={`/?view=agent&kind=run&action=${encodeURIComponent(linkedFreshObsRun)}`}>Open inspection run</a></p>
+      <RunReview id={linkedFreshObsRun} chat={chat}/>
+    </div>}
+    {linkedReconcileRun&&linkedReconcileRun!==id&&<div className="stack">
+      <p className="muted">Read-only outcome check started: <a href={`/?view=agent&kind=run&action=${encodeURIComponent(linkedReconcileRun)}`}>Open outcome check run</a></p>
+      <RunReview id={linkedReconcileRun} chat={chat}/>
+    </div>}
     {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}
     {state==="uncertain"&&run&&!run.can_reconcile&&(run.tool==="coding.run"||run.tool==="coding.apply")&&<p className="muted">Inspect the runner receipt or repository state before making another request.</p>}
     {state==="uncertain"&&run&&(run.tool==="browser.submit"||run.tool==="browser.inspect")&&<p className="muted">Browser outcome is uncertain. Verify the target page before submitting again — do not blindly retry.</p>}
