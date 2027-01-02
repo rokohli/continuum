@@ -1,4 +1,4 @@
-.PHONY: init dev stop test test-clean coding-image browser-mcp verify-smoke backup backup-drill
+.PHONY: init dev stop test test-clean coding-image browser-mcp verify-smoke verify-writable-files backup backup-drill
 init:
 	@mkdir -p .continuum/coding/registry .continuum/verification .continuum/backups
 	@chmod 700 .continuum .continuum/coding .continuum/verification
@@ -26,6 +26,9 @@ browser-mcp:
 
 verify-smoke:
 	./scripts/verify_live.sh
+
+verify-writable-files:
+	./scripts/verify_writable_files.sh
 
 test-clean:
 	@containers=$$(docker ps -a --format '{{.Names}}' | grep -E '^continuum-(integration|more|test|.*preview|.*browser)-' || true); \
