@@ -16,6 +16,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
   const [hostProfileId, setHostProfileId] = useState("continuum-local");
   const policy = useQuery({
     queryKey: [...qk.computerUse, "policy"],
+    refetchInterval: 3000,
     queryFn: () =>
       api<{
         browserEnabled: boolean;
@@ -44,6 +45,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
   });
   const hosts = useQuery({
     queryKey: [...qk.computerUse, "hosts"],
+    refetchInterval: 3000,
     queryFn: () =>
       api<
         {
@@ -168,14 +170,46 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
         <>
           <dl className="health-grid">
             <div>
-              <dt>Automation status</dt>
-              <dd>{p.emergencyStop ? "Emergency stop active" : p.browserEnabled && p.runtimeAvailable && p.allowWrites ? "Loopback inspect & submit ready" : p.browserEnabled && p.runtimeAvailable ? "Loopback inspect ready" : p.browserEnabled ? "Enabled (runtime unavailable)" : "Gated & disabled"}</dd>
+              <dt>Runtime status</dt>
+              <dd>
+                {p.runtimeAvailable ? (
+                  <span role="status" className="pill state-ok">
+                    <span />
+                    Runtime ready
+                  </span>
+                ) : (
+                  <span role="status" className="pill state-warning">
+                    <span />
+                    Runtime unavailable
+                  </span>
+                )}
+              </dd>
             </div>
             <div>
-              <dt>Browser / Writes</dt>
+              <dt>Emergency stop</dt>
+              <dd>
+                {p.emergencyStop ? (
+                  <span role="status" className="pill state-error">
+                    <span />
+                    Emergency stop active
+                  </span>
+                ) : (
+                  <span role="status" className="pill">
+                    <span />
+                    Clear
+                  </span>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>Browser policy</dt>
               <dd>
                 {p.browserEnabled ? "Browser enabled" : "Browser off"} · {p.allowWrites ? "Loopback submits on (manual approval)" : "Read-only (writes off)"}
               </dd>
+            </div>
+            <div>
+              <dt>Automation status</dt>
+              <dd>{p.emergencyStop ? "Emergency stop active" : p.browserEnabled && p.runtimeAvailable && p.allowWrites ? "Loopback inspect & submit ready" : p.browserEnabled && p.runtimeAvailable ? "Loopback inspect ready" : p.browserEnabled ? "Enabled (runtime unavailable)" : "Gated & disabled"}</dd>
             </div>
             <div>
               <dt>Profile &amp; credentials</dt>
@@ -186,6 +220,11 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
               <dd>{activeHosts.length}</dd>
             </div>
           </dl>
+          {!p.runtimeAvailable && (
+            <p className="muted">
+              Start the isolated runner and check host pairing to enable loopback browser checks.
+            </p>
+          )}
           {p.emergencyStop && p.stopReason && (
             <p className="form-error" role="alert">
               {p.stopReason}
@@ -220,7 +259,7 @@ export function ComputerUseGate({ notify }: { notify: Notify }) {
           </div>
           <div className="stack">
             <h3>Allowed loopback origins</h3>
-            <p className="muted">Slice 2 permits read-only inspection and manually approved form submissions only on explicitly authorized disposable loopback origins (e.g., http://127.0.0.1:43210). Writes stay off by default and always require manual approval. Remote CDP, public sites, authenticated cookies, downloads/uploads, and desktop tools remain disabled.</p>
+            <p className="muted">Permits read-only inspection and manually approved form submissions only on explicitly authorized disposable loopback origins (e.g., http://127.0.0.1:43210). Writes stay off by default and always require manual approval. Remote CDP, public sites, authenticated cookies, downloads/uploads, and desktop tools remain disabled.</p>
             <form
               className="inline"
               onSubmit={(e) => {

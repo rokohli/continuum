@@ -14,6 +14,7 @@ test("Settings computer-use safety gate enables loopback inspect and pairs detec
     allowedApps: [] as string[],
     maxDownloadBytes: 5242880,
     emergencyStop: false,
+    stopReason: "",
     policyVersion: 1,
     pairedHosts: 0,
     runtimeAvailable: false,
@@ -80,6 +81,9 @@ test("Settings computer-use safety gate enables loopback inspect and pairs detec
   const gate = page.getByRole("region", { name: "Computer-use safety gate" });
   await expect(gate).toBeVisible();
   await expect(gate.getByText("Gated & disabled")).toBeVisible();
+  await expect(gate.getByText("Runtime unavailable")).toBeVisible();
+  await expect(gate.getByText("Start the isolated runner and check host pairing")).toBeVisible();
+  await expect(gate.getByText("Clear")).toBeVisible();
 
   await gate.getByRole("button", { name: "Enable browser inspection" }).click();
   await expect(gate.getByRole("button", { name: "Disable browser inspection" })).toBeVisible();
@@ -89,8 +93,17 @@ test("Settings computer-use safety gate enables loopback inspect and pairs detec
   await expect(gate.getByText("http://127.0.0.1:43210")).toBeVisible();
 
   await gate.getByRole("button", { name: "Pair detected host" }).click();
+  await expect(gate.getByText("Runtime ready")).toBeVisible();
   await expect(gate.getByText("Loopback inspect ready")).toBeVisible();
   await expect(gate.getByRole("list", { name: "Paired computer-use hosts" }).getByText("continuum-local")).toBeVisible();
+
+  // Live readiness transition while Settings stays open (without manual reload).
+  policy = { ...policy, runtimeAvailable: false, emergencyStop: false };
+  await expect(gate.getByText("Runtime unavailable", { exact: true })).toBeVisible({ timeout: 8_000 });
+  policy = { ...policy, runtimeAvailable: true, browserEnabled: false, emergencyStop: true, stopReason: "Stopped for check" };
+  await expect(gate.getByText("Runtime ready", { exact: true })).toBeVisible({ timeout: 8_000 });
+  await expect(gate.getByText("Emergency stop active").first()).toBeVisible();
+  await expect(gate.getByText("Browser off")).toBeVisible();
 });
 
 test("Threads retains browser.inspect redacted receipt across reload", async ({ page }) => {

@@ -70,6 +70,8 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
 
   let submitState = "approval";
   let takeoverState = "waiting";
+  let takeoverFreshId = "";
+  let cancelledTakeover = false;
 
   await page.route("**/api/**", async (route) => {
     const req = route.request();
@@ -79,7 +81,7 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
       route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
 
     if (path === "me") return json({ id: "u1", email: "owner@example.test" });
-    if (path === "settings") return json({ timezone: "UTC", inference: "ollama", model: "qwen3:4b", approvalPolicy: "ask" });
+    if (path === "settings") return json({ timezone: "UTC", inference: "ollama", model: "qwen3:4b", approvalPolicy: "full" });
     if (path === "assistant/threads") return json([{ id: threadId, title: "Submit form", turn_count: 3 }]);
     if (path === "assistant/turns") {
       return json([
@@ -89,12 +91,18 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
       ]);
     }
     if (path === `runs/${submitRunId}/approve` && req.method() === "POST") {
-      submitState = "verified";
+      submitState = "executing";
       return json({ state: "queued" });
     }
     if (path === `runs/${takeoverRunId}/resume` && req.method() === "POST") {
       takeoverState = "cancelled";
+      takeoverFreshId = freshRunId;
       return json({ state: "cancelled", freshObservationRunId: freshRunId });
+    }
+    if (path === `runs/${takeoverRunId}/cancel` && req.method() === "POST") {
+      cancelledTakeover = true;
+      takeoverState = "cancelled";
+      return json({ state: "cancelled" });
     }
     if (path === `runs/${uncertainRunId}/reconcile` && req.method() === "POST") {
       return json({ state: "uncertain", reconciliationRunId: freshRunId });
@@ -140,7 +148,11 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
         created_at: new Date().toISOString(),
         execute_until: new Date(Date.now() + 600_000).toISOString(),
         provider_ref: "",
-        outcome: { takeoverRequired: true, takeoverReason: "login_form" },
+        outcome: {
+          takeoverRequired: true,
+          takeoverReason: "login_form",
+          ...(takeoverFreshId ? { freshObservationRunId: takeoverFreshId } : {}),
+        },
         events: [],
       });
     }
@@ -177,21 +189,76 @@ test("Threads renders browser.submit approval details, takeover resume, and unce
   });
 
   await page.goto(`/?view=threads&thread=${threadId}`);
-  await expect(page.getByText("form#feedback-form")).toBeVisible();
-  await expect(page.getByText("Ada Lovelace")).toBeVisible();
-  await expect(page.getByText("raw-should-mask")).toHaveCount(0);
-  await expect(page.getByText("[REDACTED]")).toBeVisible();
+  const sealed = page.getByLabel("Sealed browser submission details");
+  await expect(sealed.getByText("http://127.0.0.1:43210", { exact: true })).toBeVisible();
+  await expect(sealed.getByText("http://127.0.0.1:43210/form", { exact: true })).toBeVisible();
+  await expect(sealed.getByText("form#feedback-form")).toBeVisible();
+  await expect(sealed.getByText("11111111-1111-4111-8111-111111111111")).toBeVisible();
+  await expect(sealed.getByText("continuum-local")).toBeVisible();
+  await expect(sealed.getByText("abcdef123456")).toBeVisible();
+  await expect(sealed.getByText("Ada Lovelace")).toBeVisible();
+  await expect(sealed.getByText("raw-should-mask")).toHaveCount(0);
+  await expect(sealed.getByText("[REDACTED]")).toBeVisible();
 
   await page.getByRole("button", { name: "Approve" }).click();
-  await expect(page.getByText("Submitted & verified").first()).toBeVisible();
+  await expect(page.getByText("Pending execution and read-back verification before confirming the outcome.")).toBeVisible();
+  await expect(page.getByText("Submitted & verified")).toHaveCount(0);
+  submitState = "verified";
+  await expect(page.getByText("Submitted & verified").first()).toBeVisible({ timeout: 5_000 });
   await expect(page.getByText("Read-back verified")).toBeVisible();
   await expect(page.getByText("Saved OK-42")).toBeVisible();
 
   await expect(page.getByText("Owner takeover required").first()).toBeVisible();
-  await page.getByRole("button", { name: "Resume (fresh check)" }).click();
+  await page.getByRole("button", { name: "Re-inspect / Resume" }).click();
   await expect(page.getByText("Fresh observation started:")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open inspection run" })).toHaveAttribute("href", `/?view=agent&kind=run&action=${freshRunId}`);
   await expect(page.getByText("Inspected").first()).toBeVisible();
 
+  // Reload preserves link to fresh observation run from persisted outcome.
+  await page.reload();
+  await expect(page.getByRole("link", { name: "Open inspection run" })).toHaveAttribute("href", `/?view=agent&kind=run&action=${freshRunId}`);
   await expect(page.getByText("do not blindly retry")).toBeVisible();
   await expect(page.getByRole("button", { name: "Check outcome" })).toBeVisible();
+  expect(cancelledTakeover).toBe(false);
+});
+
+test("Legacy owner_takeover_required run displays takeover banner, Re-inspect / Resume, and Cancel", async ({ page }) => {
+  const legacyId = "88888888-8888-4888-8888-888888888888";
+  let state = "owner_takeover_required";
+
+  await page.route("**/api/**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname.replace(/^\/api\//, "");
+    const json = (data: unknown, status = 200) =>
+      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) });
+
+    if (path === "me") return json({ id: "u1", email: "owner@example.test" });
+    if (path === "settings") return json({ timezone: "UTC", inference: "ollama", model: "qwen3:4b", approvalPolicy: "ask" });
+    if (path === `runs/${legacyId}/cancel` && req.method() === "POST") {
+      state = "cancelled";
+      return json({ state: "cancelled" });
+    }
+    if (path === `runs/${legacyId}`) {
+      return json({
+        id: legacyId,
+        tool: "browser.inspect",
+        state,
+        payload: { url: "http://127.0.0.1:43210/login", hostId: "11111111-1111-4111-8111-111111111111", profileId: "continuum-local" },
+        payload_hash: "h-legacy",
+        created_at: new Date().toISOString(),
+        execute_until: new Date(Date.now() + 600_000).toISOString(),
+        provider_ref: "",
+        outcome: { takeoverRequired: true, takeoverReason: "login_form" },
+        events: [],
+      });
+    }
+    return json([]);
+  });
+
+  await page.goto(`/?view=agent&kind=run&action=${legacyId}`);
+  await expect(page.getByText("Owner takeover required").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Re-inspect / Resume" })).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("button", { name: "Re-inspect / Resume" })).toHaveCount(0);
 });
