@@ -66,6 +66,9 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 	if err = lockOwner(ctx, tx, owner); err != nil {
 		return 0, err
 	}
+	if err = core.LockOwnerBudget(ctx, tx, owner); err != nil {
+		return 0, err
+	}
 	if disclosure != nil {
 		if err := checkDisclosureSettings(ctx, tx, owner, &p, disclosure); err != nil {
 			return 0, err
@@ -81,10 +84,15 @@ func (a *app) reserveModelCall(ctx context.Context, owner string, p settings, di
 			return 0, answerFailure("disclosure_already_used")
 		}
 	}
-	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,model,reserved_cents)
- SELECT $1,$2,$3 WHERE $3::numeric=0 OR $3::numeric+(SELECT coalesce(sum(reserved_cents),0) FROM ai_usage WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')) <= $4::numeric RETURNING id`,
-		owner, p.Model, reserve, p.DailyCents).Scan(&id)
+	var dbDailyTokens int
+	if err = tx.QueryRow(ctx, `SELECT coalesce((settings->>'dailyTokens')::int,0) FROM users WHERE id=$1`, owner).Scan(&dbDailyTokens); err != nil {
+		return 0, err
+	}
+	dailyTokens := p.DailyTokens
+	if dbDailyTokens > 0 {
+		dailyTokens = dbDailyTokens
+	}
+	id, err := core.ReserveAIUsage(ctx, tx, owner, core.UsageKindInference, p.Model, reserve, 0, p.DailyCents, dailyTokens, "")
 	if err != nil {
 		return 0, err
 	}
@@ -145,7 +153,7 @@ func (a *app) sendModelDisclosure(ctx context.Context, owner string, p settings,
 	}
 	var withinBudget bool
 	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(reserved_cents),0) <= $2::numeric FROM ai_usage
- WHERE owner=$1 AND created_at >= date_trunc('day',now(),'UTC')`, owner, p.DailyCents).Scan(&withinBudget); err != nil {
+ WHERE owner=$1 AND created_at >= now()-interval '24 hours'`, owner, p.DailyCents).Scan(&withinBudget); err != nil {
 		return false, err
 	}
 	if !withinBudget || time.Now().Unix() >= disclosure.Expires {
@@ -184,7 +192,7 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		return nil, err
 	}
 	var content string
-	var tokens int
+	var usage core.TokenUsage
 	attempted := true
 	inferenceStart := time.Now()
 	var finish string
@@ -202,7 +210,7 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		content, finish = response.Message.Content, response.DoneReason
 		metrics.InputTokens, metrics.OutputTokens = response.PromptEvalCount, response.EvalCount
 		if metrics.InputTokens != nil && metrics.OutputTokens != nil {
-			tokens = *metrics.InputTokens + *metrics.OutputTokens
+			usage = core.ComputeTokenUsage(core.TokenModeInclusive, *metrics.InputTokens, *metrics.OutputTokens, 0, 0)
 		}
 	} else {
 		var response struct {
@@ -211,9 +219,12 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 				Finish  string `json:"finish_reason"`
 			}
 			Usage struct {
-				Total      int  `json:"total_tokens"`
-				Prompt     *int `json:"prompt_tokens"`
-				Completion *int `json:"completion_tokens"`
+				Total               int  `json:"total_tokens"`
+				Prompt              *int `json:"prompt_tokens"`
+				Completion          *int `json:"completion_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			}
 		}
 		versions := map[string]string{}
@@ -224,8 +235,19 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		if len(response.Choices) > 0 {
 			content, finish = response.Choices[0].Message.Content, response.Choices[0].Finish
 		}
-		tokens = response.Usage.Total
 		metrics.InputTokens, metrics.OutputTokens = response.Usage.Prompt, response.Usage.Completion
+		if response.Usage.Prompt != nil || response.Usage.Completion != nil {
+			var inTok, outTok int
+			if response.Usage.Prompt != nil {
+				inTok = *response.Usage.Prompt
+			}
+			if response.Usage.Completion != nil {
+				outTok = *response.Usage.Completion
+			}
+			usage = core.ComputeTokenUsage(core.TokenModeInclusive, inTok, outTok, response.Usage.PromptTokensDetails.CachedTokens, 0)
+		} else if response.Usage.Total > 0 {
+			usage = core.TokenUsage{Mode: core.TokenModeInclusive, BillableTokens: response.Usage.Total, TotalTokens: response.Usage.Total}
+		}
 	}
 	metrics.InferenceUS = time.Since(inferenceStart).Microseconds()
 	var claims [][]answerEvidence
@@ -243,16 +265,25 @@ func (a *app) answer(ctx context.Context, owner string, p settings, question, st
 		claims, metrics.SchemaValid, err = validateAnswerPlan(content, status, question, registry)
 		metrics.VerificationUS = time.Since(start).Microseconds()
 	}
-	if writeErr := a.recordModelCall(ctx, owner, id, tokens, start, attempted, err != nil); writeErr != nil && err == nil {
+	if writeErr := a.recordModelCallDetailed(ctx, owner, id, usage, start, attempted, err != nil); writeErr != nil && err == nil {
 		err = answerFailure("usage_write_failed")
 	}
 	return claims, err
 }
 
 func (a *app) recordModelCall(ctx context.Context, owner string, id int64, tokens int, start time.Time, attempted, failed bool) error {
+	clean := max(0, tokens)
+	usage := core.TokenUsage{
+		Mode:           core.TokenModeInclusive,
+		BillableTokens: clean,
+		TotalTokens:    clean,
+	}
+	return a.recordModelCallDetailed(ctx, owner, id, usage, start, attempted, failed)
+}
+
+func (a *app) recordModelCallDetailed(ctx context.Context, owner string, id int64, usage core.TokenUsage, start time.Time, attempted, failed bool) error {
 	writeCtx, finishWrite := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer finishWrite()
-	_, err := a.db.Exec(writeCtx, `UPDATE ai_usage SET tokens=$3,latency_ms=$4,failed=$5,
- reserved_cents=CASE WHEN $6 THEN reserved_cents ELSE 0 END WHERE owner=$1 AND id=$2`, owner, id, tokens, time.Since(start).Milliseconds(), failed, attempted)
+	_, err := core.ReconcileAIUsage(writeCtx, a.db, owner, id, usage, time.Since(start).Milliseconds(), attempted, failed)
 	return err
 }

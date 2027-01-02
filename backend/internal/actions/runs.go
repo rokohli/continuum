@@ -1376,6 +1376,30 @@ func (s *Service) FinalizeRun(ctx context.Context, tx pgx.Tx, j core.Job, r tool
 			return err
 		}
 	}
+	if r.Tool == "coding.run" {
+		model, _ := result.Result["model"].(string)
+		if model == "" {
+			model = r.Payload.Model
+		}
+		provider, _ := result.Result["provider"].(string)
+		if provider == "" {
+			provider = r.Payload.Agent
+		}
+		if state == "uncertain" {
+			// Retain coding reservations (concurrency slot and cost allowance) until termination is confirmed
+			// or the reservation expires, while still recording any captured partial usage.
+			if _, _, _, _, hasUsage := core.ExtractOutcomeUsageWithCost(provider, result.Result); hasUsage {
+				if _, err = core.RecordUncertainCodingUsage(ctx, tx, r.Owner, r.ID, model, provider, result.Result); err != nil {
+					return err
+				}
+			}
+		} else {
+			failed := state == "failed"
+			if _, err = core.ReconcileCodingBudget(ctx, tx, r.Owner, r.ID, model, provider, result.Result, failed); err != nil {
+				return err
+			}
+		}
+	}
 	if r.Tool == "coding.run" && state == "observed" {
 		if err = s.deps.RecordCodingRunHandoff(ctx, tx, r, result.Result); err != nil {
 			return err

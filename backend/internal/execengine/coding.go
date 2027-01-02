@@ -665,7 +665,7 @@ func (s *Service) ExecuteCoding(ctx context.Context, j core.Job, r tools.RunReco
 		envelope["artifact"] = upstream
 	}
 	deadline, state, err := s.DispatchCodingRequest(ctx, j, r, requestPath, envelope)
-	if errors.Is(err, core.ErrAutomaticApprovalChanged) {
+	if errors.Is(err, core.ErrAutomaticApprovalChanged) || errors.Is(err, core.ErrCodingConcurrencyExceeded) || errors.Is(err, core.ErrDailyTokensExceeded) || errors.Is(err, core.ErrDailyCentsExceeded) {
 		return StepOutcome{Result: map[string]any{"error": err.Error(), "retryable": false}}, "failed", nil
 	}
 	if err != nil || state == "" {
@@ -859,6 +859,15 @@ func (s *Service) DispatchCodingRequest(ctx context.Context, j core.Job, r tools
 				}
 				if !s.deps.PolicyAllowsStep(policy, r.Tool) {
 					return deadline, "", core.ErrAutomaticApprovalChanged
+				}
+			}
+			if r.Tool == "coding.run" {
+				var maxConcurrent, dailyTokens, dailyCents int
+				if err := tx.QueryRow(ctx, `SELECT coalesce((settings->>'maxConcurrentCoding')::int,0), coalesce((settings->>'dailyTokens')::int,0), coalesce((settings->>'dailyCents')::int,100) FROM users WHERE id=$1`, r.Owner).Scan(&maxConcurrent, &dailyTokens, &dailyCents); err != nil {
+					return deadline, "", err
+				}
+				if _, err := core.ReserveCodingBudget(ctx, tx, r.Owner, r.ID, maxConcurrent, dailyTokens, deadline.Add(5*time.Minute), dailyCents); err != nil {
+					return deadline, "", err
 				}
 			}
 			envelope["deadline"] = deadline

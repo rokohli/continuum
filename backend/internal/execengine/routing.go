@@ -68,7 +68,7 @@ func ChooseCodingProvider(intent, override string, candidates []core.CodingProvi
 	eligible := make([]core.CodingProviderStatus, 0, len(candidates))
 	for _, provider := range candidates {
 		if provider.Agent == "" || provider.Agent == "auto" || !provider.Ready || !slices.Contains(provider.Intents, intent) ||
-			provider.QuotaRemaining != nil && *provider.QuotaRemaining <= 0 {
+			core.IsQuotaExhausted(provider.QuotaRemaining) {
 			continue
 		}
 		if override != "" && override != "auto" && provider.Agent != override {

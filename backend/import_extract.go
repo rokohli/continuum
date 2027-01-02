@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"continuum/internal/core"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -377,9 +379,9 @@ func (a *app) reserveImportCall(ctx context.Context, j job, p importWork, mode s
 		return 0, "", err
 	}
 	var tokens int64
-	var cost, daily int
-	err = tx.QueryRow(ctx, `SELECT i.input_tokens+i.output_tokens,i.reserved_cents,coalesce((u.settings->>'dailyCents')::int,100)
- FROM imports i JOIN users u ON u.id=i.owner WHERE i.owner=$1 AND i.id=$2`, j.owner, j.target).Scan(&tokens, &cost, &daily)
+	var cost, daily, dailyTokens int
+	err = tx.QueryRow(ctx, `SELECT i.input_tokens+i.output_tokens,i.reserved_cents,coalesce((u.settings->>'dailyCents')::int,100),coalesce((u.settings->>'dailyTokens')::int,0)
+ FROM imports i JOIN users u ON u.id=i.owner WHERE i.owner=$1 AND i.id=$2`, j.owner, j.target).Scan(&tokens, &cost, &daily, &dailyTokens)
 	if err != nil {
 		return 0, "", err
 	}
@@ -396,16 +398,16 @@ func (a *app) reserveImportCall(ctx context.Context, j job, p importWork, mode s
 			return 0, "Import cost budget reached. Increase it to resume model processing.", nil
 		}
 	}
-	// Serialize daily reservations with existing cloud search accounting.
+	// Serialize daily reservations with existing cloud search and coding accounting.
 	if _, err = tx.Exec(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, j.owner); err != nil {
 		return 0, "", err
 	}
-	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO ai_usage(owner,model,reserved_cents) SELECT $1,$2,$3::int WHERE $3::int=0 OR
- $3::int+(SELECT coalesce(sum(reserved_cents),0) FROM ai_usage WHERE owner=$1 AND created_at>=date_trunc('day',now(),'UTC'))<=$4::numeric
- RETURNING id`, j.owner, p.model, reserve, daily).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
+	id, err := core.ReserveAIUsage(ctx, tx, j.owner, core.UsageKindExtract, p.model, reserve, ceiling, daily, dailyTokens, "")
+	if errors.Is(err, core.ErrDailyCentsExceeded) {
 		return 0, "Daily cloud budget reached. Resume after the budget resets.", nil
+	}
+	if errors.Is(err, core.ErrDailyTokensExceeded) {
+		return 0, "Daily token budget reached. Resume after the budget resets.", nil
 	}
 	if err != nil {
 		return 0, "", err
@@ -419,10 +421,13 @@ func (a *app) reserveImportCall(ctx context.Context, j job, p importWork, mode s
 func (a *app) recordImportCall(ctx context.Context, j job, id int64, input, output int, failed bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, err := a.db.Exec(ctx, `WITH usage AS(UPDATE ai_usage SET tokens=$4::int+$5::int,failed=$6::boolean,
- latency_ms=extract(epoch FROM now()-created_at)*1000 WHERE owner=$1 AND id=$3 RETURNING id)
+	usage := core.ComputeTokenUsage(core.TokenModeInclusive, input, output, 0, 0)
+	_, err := a.db.Exec(ctx, `WITH usage AS(UPDATE ai_usage SET tokens=$4::int+$5::int,
+ input_tokens=$4::int,output_tokens=$5::int,billable_tokens=$7::int,failed=$6::boolean,
+ latency_ms=extract(epoch FROM now()-created_at)*1000,reconciled_at=clock_timestamp()
+ WHERE owner=$1 AND id=$3 AND reconciled_at IS NULL RETURNING id)
  UPDATE imports SET input_tokens=input_tokens+$4,output_tokens=output_tokens+$5,failed_attempts=failed_attempts+($6::boolean)::int
- WHERE owner=$1 AND id=$2 AND EXISTS(SELECT 1 FROM usage)`, j.owner, j.target, id, max(0, input), max(0, output), failed)
+ WHERE owner=$1 AND id=$2 AND EXISTS(SELECT 1 FROM usage)`, j.owner, j.target, id, usage.InputTokens, usage.OutputTokens, failed, usage.BillableTokens)
 	return err
 }
 

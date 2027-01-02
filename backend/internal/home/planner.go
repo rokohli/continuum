@@ -393,6 +393,10 @@ func duplicateChoiceMessage(use string, observations []Observation) string {
 	return msg
 }
 
+func isBudgetError(err error) bool {
+	return errors.Is(err, core.ErrDailyTokensExceeded) || errors.Is(err, core.ErrDailyCentsExceeded)
+}
+
 // HomeInfer performs one local Ollama structured-output inference step (with one JSON repair retry).
 func (s *Service) HomeInfer(ctx context.Context, owner string, cfg core.Settings, data map[string]any) (Choice, *int, error) {
 	timeout := 40 * time.Second
@@ -413,6 +417,9 @@ func (s *Service) HomeInfer(ctx context.Context, owner string, cfg core.Settings
 	start := time.Now()
 	usageID, reserveErr := s.deps.ReserveModelCall(ctx, owner, cfg, nil)
 	if reserveErr != nil {
+		if isBudgetError(reserveErr) {
+			return Choice{}, nil, reserveErr
+		}
 		return Choice{}, nil, errors.New("Local Ollama did not finish this request. Try again.")
 	}
 	var totalTokens int
@@ -535,6 +542,9 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 	start := time.Now()
 	id, err := s.deps.ReserveModelCall(ctx, owner, cfg, disclosure)
 	if err != nil {
+		if isBudgetError(err) {
+			return choice, nil, nil, err
+		}
 		return choice, nil, nil, errors.New("This hosted approval could not be used. Check the inference settings and start the request again.")
 	}
 	var response struct {
@@ -543,7 +553,12 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 			Finish  string `json:"finish_reason"`
 		}
 		Usage struct {
-			Total *int `json:"total_tokens"`
+			Total               *int `json:"total_tokens"`
+			Prompt              *int `json:"prompt_tokens"`
+			Completion          *int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 		}
 	}
 	attempted, err := s.deps.SendModelDisclosure(ctx, owner, cfg, disclosure, in.DisclosureVersions, &response)
@@ -558,11 +573,26 @@ func (s *Service) HostedHomeInfer(ctx context.Context, owner string, cfg core.Se
 	if err == nil && !slices.Contains([]string{"search", "calculate", "answer", "clarify", "show", "open", "task", "plan"}, choice.Use) {
 		err = errors.New("This request needs a Home capability available with local reasoning. Try the request locally.")
 	}
-	tokens := 0
-	if response.Usage.Total != nil {
-		tokens = *response.Usage.Total
+	var usage core.TokenUsage
+	if response.Usage.Prompt != nil || response.Usage.Completion != nil {
+		var inTok, outTok int
+		if response.Usage.Prompt != nil {
+			inTok = *response.Usage.Prompt
+		}
+		if response.Usage.Completion != nil {
+			outTok = *response.Usage.Completion
+		}
+		usage = core.ComputeTokenUsage(core.TokenModeInclusive, inTok, outTok, response.Usage.PromptTokensDetails.CachedTokens, 0)
+	} else if response.Usage.Total != nil && *response.Usage.Total > 0 {
+		usage = core.TokenUsage{Mode: core.TokenModeInclusive, BillableTokens: *response.Usage.Total, TotalTokens: *response.Usage.Total}
 	}
-	if writeErr := s.deps.RecordModelCall(ctx, owner, id, tokens, start, attempted, err != nil); writeErr != nil && err == nil {
+	var writeErr error
+	if s.deps.RecordModelCallDetailed != nil {
+		writeErr = s.deps.RecordModelCallDetailed(ctx, owner, id, usage, start, attempted, err != nil)
+	} else {
+		writeErr = s.deps.RecordModelCall(ctx, owner, id, usage.BillableTokens, start, attempted, err != nil)
+	}
+	if writeErr != nil && err == nil {
 		err = errors.New("Home could not record hosted model usage. Start the request again.")
 	}
 	if err == nil && (choice.Use == "search" || choice.Use == "calculate") {

@@ -102,16 +102,51 @@ function reportedUsage(data, provider) {
   const tokens = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const inputTokens = tokens(usage?.input_tokens ?? usage?.inputTokens);
   const cachedInputTokens = tokens(usage?.cached_input_tokens ?? usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? usage?.cachedInputTokens);
+  const cacheCreationTokens = tokens(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? usage?.cacheCreationTokens);
+  const thinkingTokens = tokens(usage?.thinking_tokens ?? usage?.thinkingTokens);
   const outputTokens = tokens(usage?.output_tokens ?? usage?.outputTokens);
+  const explicitTotal = tokens(usage?.total_tokens ?? usage?.totalTokens);
   // Claude reports cache reads and writes separately from its input token count.
-  const additive = provider === "claude" ? [inputTokens,cachedInputTokens,tokens(usage?.cache_creation_input_tokens),outputTokens] :
-    provider === "codex" ? [inputTokens,outputTokens] : [tokens(usage?.total_tokens)];
-  const totalTokens = additive.includes(null) ? null : tokens(additive.reduce((sum,value)=>sum+value,0));
+  const additive = provider === "claude" ? [inputTokens,cachedInputTokens,cacheCreationTokens,outputTokens] :
+    provider === "codex" ? [inputTokens,outputTokens] :
+    provider === "antigravity" ? [inputTokens,outputTokens,thinkingTokens ?? 0] : [explicitTotal];
+  const totalTokens = additive.includes(null) ? explicitTotal : (explicitTotal ?? tokens(additive.reduce((sum,value)=>sum+value,0)));
   return {
-    inputTokens,cachedInputTokens,outputTokens,totalTokens,
+    inputTokens,cachedInputTokens,cacheCreationTokens,thinkingTokens,outputTokens,totalTokens,
     costUSD:Number.isFinite(data?.usd ?? data?.reportedUsd) && (data.usd ?? data.reportedUsd) >= 0 ? data.usd ?? data.reportedUsd : null,
     contextTokens:tokens(data?.contextTokens),
     quotaRemaining:null,
+  };
+}
+function mergeGatewayUsage(base, raw, provider) {
+  let gw;
+  try { gw = JSON.parse(raw); } catch { return base; }
+  const count = v => Number.isSafeInteger(v) && v >= 0 ? v : null;
+  const inputTokens = count(gw?.inputTokens);
+  const outputTokens = count(gw?.outputTokens);
+  const cachedInputTokens = count(gw?.cachedInputTokens) ?? 0;
+  const cacheCreationTokens = count(gw?.cacheCreationTokens) ?? 0;
+  const thinkingTokens = count(gw?.thinkingTokens) ?? 0;
+  const reportedTotal = count(gw?.totalTokens);
+  const billableTokens = count(gw?.billableTokens);
+  if ((gw?.requests ?? 0) <= 0 || ((inputTokens ?? 0) === 0 && (outputTokens ?? 0) === 0 && thinkingTokens === 0 && (reportedTotal ?? 0) === 0 && (billableTokens ?? 0) === 0)) {
+    return base;
+  }
+  const inTok = inputTokens ?? 0;
+  const outTok = outputTokens ?? 0;
+  const baseTotal = provider === "claude"
+    ? inTok + cachedInputTokens + cacheCreationTokens + thinkingTokens + outTok
+    : Math.max(inTok, cachedInputTokens) + cacheCreationTokens + thinkingTokens + outTok;
+  const totalTokens = reportedTotal != null && reportedTotal > baseTotal ? reportedTotal : baseTotal;
+  return {
+    ...(base ?? reportedUsage()),
+    inputTokens: inTok,
+    cachedInputTokens,
+    cacheCreationTokens,
+    thinkingTokens,
+    outputTokens: outTok,
+    totalTokens,
+    ...(base?.quotaRemaining == null && count(gw?.quotaRemaining) != null ? { quotaRemaining: count(gw.quotaRemaining) } : {}),
   };
 }
 let stopping = false;
@@ -601,6 +636,12 @@ async function run(dir, id) {
     await log("error").catch(() => {});
     output = {status:"failed",result:{error:(error instanceof Error?error.message:"Runner failed").slice(0,400)}};
   } finally {
+    if (usedDocker && providerStarted && usage?.inputTokens == null && usage?.outputTokens == null && usage?.totalTokens == null) {
+      try {
+        const raw = docker(["exec", names.gateway, "node", "-e", "fetch('http://127.0.0.1:9000/usage').then(r=>r.ok?r.text():Promise.reject()).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))"], { timeout: 5000 });
+        usage = mergeGatewayUsage(usage, raw, selected);
+      } catch {}
+    }
     if (providerStarted) Object.assign(output.result,{provider:selected,model:selectedModel,
       elapsedMs:Date.now()-providerStarted,usage:usage??reportedUsage()});
     if (usedDocker) cleanup(names);

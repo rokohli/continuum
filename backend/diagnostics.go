@@ -23,11 +23,16 @@ type subsystemHealth struct {
 }
 
 type diagnosticsModels struct {
-	Requests         int64 `json:"requests"`
-	Tokens           int64 `json:"tokens"`
-	ReservedCents    int64 `json:"reservedCents"`
-	Failures         int64 `json:"failures"`
-	AverageLatencyMs int64 `json:"averageLatencyMs"`
+	Requests            int64 `json:"requests"`
+	Tokens              int64 `json:"tokens"`
+	InputTokens         int64 `json:"inputTokens"`
+	OutputTokens        int64 `json:"outputTokens"`
+	CachedInputTokens   int64 `json:"cachedInputTokens"`
+	CacheCreationTokens int64 `json:"cacheCreationTokens"`
+	BillableTokens      int64 `json:"billableTokens"`
+	ReservedCents       int64 `json:"reservedCents"`
+	Failures            int64 `json:"failures"`
+	AverageLatencyMs    int64 `json:"averageLatencyMs"`
 }
 
 type diagnosticsJob struct {
@@ -76,6 +81,7 @@ type diagnosticsSummary struct {
 	Schema         string                      `json:"schema"`
 	Subsystems     []subsystemHealth           `json:"subsystems"`
 	Models         diagnosticsModels           `json:"models"`
+	Budget         core.BudgetWindow           `json:"budget"`
 	Jobs           []diagnosticsJob            `json:"jobs"`
 	Migrations     map[string]any              `json:"migrations"`
 	Sync           map[string]any              `json:"sync"`
@@ -275,12 +281,20 @@ func (a *app) collectDiagnostics(ctx context.Context, owner string) (diagnostics
 		"build_time": out.BuildTime,
 	}
 
-	// 2. Models & settings readiness
+	// 2. Models & settings readiness (rolling 24-hour window)
 	var models diagnosticsModels
-	if err := a.db.QueryRow(ctx, `SELECT count(*),coalesce(sum(tokens),0),coalesce(sum(reserved_cents),0)::bigint,
+	if err := a.db.QueryRow(ctx, `SELECT count(*),coalesce(sum(tokens),0)::bigint,
+ coalesce(sum(input_tokens),0)::bigint,
+ coalesce(sum(output_tokens),0)::bigint,
+ coalesce(sum(cached_input_tokens),0)::bigint,
+ coalesce(sum(cache_creation_tokens),0)::bigint,
+ coalesce(sum(CASE WHEN reconciled_at IS NOT NULL OR billable_tokens>0 THEN billable_tokens ELSE tokens END),0)::bigint,
+ coalesce(sum(reserved_cents),0)::bigint,
  count(*) FILTER(WHERE failed),coalesce(round(avg(latency_ms)),0)::bigint
- FROM ai_usage WHERE owner=$1 AND created_at>=date_trunc('day',now(),'UTC')`, owner).
-		Scan(&models.Requests, &models.Tokens, &models.ReservedCents, &models.Failures, &models.AverageLatencyMs); err != nil {
+ FROM ai_usage WHERE owner=$1 AND created_at>=now()-interval '24 hours'`, owner).
+		Scan(&models.Requests, &models.Tokens, &models.InputTokens, &models.OutputTokens,
+			&models.CachedInputTokens, &models.CacheCreationTokens, &models.BillableTokens,
+			&models.ReservedCents, &models.Failures, &models.AverageLatencyMs); err != nil {
 		return diagnosticsSummary{}, err
 	}
 	out.Models = models
@@ -347,7 +361,12 @@ func (a *app) collectDiagnostics(ctx context.Context, owner string) (diagnostics
 		"embedding_model_ready": embeddingReady,
 		"cloud_configured":      cloudConfigured,
 		"daily_cents":           cfg.DailyCents,
+		"daily_tokens":          cfg.DailyTokens,
+		"max_concurrent_coding": cfg.MaxConcurrentCoding,
 		"reserved_cents_today":  models.ReservedCents,
+		"billable_tokens_24h":   models.BillableTokens,
+		"quota_status":          core.QuotaStatusUnknown,
+		"quota_remaining":       nil,
 	}
 
 	// 3. Jobs & queues
@@ -508,24 +527,37 @@ func (a *app) collectDiagnostics(ctx context.Context, owner string) (diagnostics
 	var regUpdated *time.Time
 	var regAgeSec *int64
 	var regRepos, regProviders int
+	providerQuotas := map[string]core.QuotaInfo{}
 	if runnerEnabled {
 		if f, err := os.Open(registryPath); err == nil {
 			if b, readErr := readBounded(f, 32<<10); readErr == nil {
 				var reg codingRegistry
-				if json.Unmarshal(b, &reg) == nil && !reg.UpdatedAt.IsZero() {
+				if json.Unmarshal(b, &reg) == nil && !reg.UpdatedAt.After(time.Now().Add(5*time.Second)) && !reg.UpdatedAt.IsZero() {
 					regPresent = true
 					ts := reg.UpdatedAt.UTC()
 					regUpdated = &ts
 					age := max(0, int64(time.Since(ts).Seconds()))
 					regAgeSec = &age
-					regFresh = !reg.UpdatedAt.After(time.Now().Add(5*time.Second)) && time.Since(reg.UpdatedAt) <= 2*time.Minute
+					regFresh = time.Since(reg.UpdatedAt) <= 2*time.Minute
 					regRepos = len(reg.Repositories)
 					regProviders = len(reg.Providers)
+					for _, p := range reg.Providers {
+						if p.Agent != "" {
+							providerQuotas[p.Agent] = core.ClassifyQuota(p.QuotaRemaining)
+						}
+					}
 				}
 			}
 			_ = f.Close()
 		}
 	}
+	budgetWindow, err := core.LoadBudgetWindow(ctx, a.db, owner, cfg, providerQuotas)
+	if err != nil {
+		return diagnosticsSummary{}, err
+	}
+	out.Budget = budgetWindow
+	out.ModelReadiness["quota_status"] = budgetWindow.QuotaStatus
+	out.ModelReadiness["quota_remaining"] = budgetWindow.QuotaRemaining
 	var activeCodingRuns int
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM runs WHERE owner=$1 AND tool IN('coding.run','coding.apply') AND state IN('queued','executing')`, owner).Scan(&activeCodingRuns); err != nil {
 		return diagnosticsSummary{}, err
@@ -728,21 +760,24 @@ func (a *app) diagnosticsBundle(w http.ResponseWriter, r *http.Request) {
 		"backup":          summary.Backup,
 		"computer_use":    summary.ComputerUse,
 		"models":          summary.Models,
+		"budget":          summary.Budget,
 		"jobs":            summary.Jobs,
 		"recent_runs":     recentRuns,
 		"audit":           auditEntries,
 		"settings": map[string]any{
-			"timezone":        cfg.Timezone,
-			"inference":       cfg.Inference,
-			"model":           cfg.Model,
-			"embeddingModel":  cfg.EmbeddingModel,
-			"retentionDays":   cfg.RetentionDays,
-			"syncMinutes":     cfg.SyncMinutes,
-			"dailyCents":      cfg.DailyCents,
-			"codingProvider":  cfg.CodingProvider,
-			"codingMinutes":   cfg.CodingMinutes,
-			"approvalPolicy":  cfg.ApprovalPolicy,
-			"cloudConfigured": summary.ModelReadiness["cloud_configured"],
+			"timezone":            cfg.Timezone,
+			"inference":           cfg.Inference,
+			"model":               cfg.Model,
+			"embeddingModel":      cfg.EmbeddingModel,
+			"retentionDays":       cfg.RetentionDays,
+			"syncMinutes":         cfg.SyncMinutes,
+			"dailyCents":          cfg.DailyCents,
+			"dailyTokens":         cfg.DailyTokens,
+			"maxConcurrentCoding": cfg.MaxConcurrentCoding,
+			"codingProvider":      cfg.CodingProvider,
+			"codingMinutes":       cfg.CodingMinutes,
+			"approvalPolicy":      cfg.ApprovalPolicy,
+			"cloudConfigured":     summary.ModelReadiness["cloud_configured"],
 		},
 		"redactions": []string{
 			"credentials",

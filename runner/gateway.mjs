@@ -127,13 +127,143 @@ function geminiRequest(body, model, method) {
   return true;
 }
 
+const nonNegInt = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+
+export function parseQuotaHeader(headers) {
+  const raw = headers?.get?.("x-quota-remaining");
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        return { status: "known", remaining: parsed };
+      }
+    }
+  }
+  return { status: "unknown", remaining: null };
+}
+
+export function extractUsage(payload, provider = "") {
+  if (!record(payload)) return null;
+  // Anthropic / Claude exclusive mode: input_tokens excludes cache_read and cache_creation tokens.
+  const isAnthropic = provider === "anthropic" ||
+    Object.hasOwn(payload?.usage ?? {}, "cache_read_input_tokens") ||
+    Object.hasOwn(payload?.usage ?? {}, "cache_creation_input_tokens") ||
+    Object.hasOwn(payload?.message?.usage ?? {}, "cache_read_input_tokens") ||
+    Object.hasOwn(payload?.message?.usage ?? {}, "cache_creation_input_tokens");
+  if (isAnthropic) {
+    const u = record(payload.usage) ? payload.usage : record(payload.message?.usage) ? payload.message.usage : null;
+    if (!u) return null;
+    const inputTokens = nonNegInt(u.input_tokens);
+    const cachedInputTokens = nonNegInt(u.cache_read_input_tokens);
+    const cacheCreationTokens = nonNegInt(u.cache_creation_input_tokens);
+    const outputTokens = nonNegInt(u.output_tokens);
+    return {
+      mode: "exclusive",
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      cacheCreationTokens,
+      billableTokens: inputTokens + cacheCreationTokens + outputTokens,
+    };
+  }
+  // Gemini inclusive mode: promptTokenCount includes cachedContentTokenCount.
+  if (provider === "gemini" || record(payload.usageMetadata)) {
+    const u = payload.usageMetadata;
+    if (!record(u)) return null;
+    const inputTokens = nonNegInt(u.promptTokenCount);
+    const cachedInputTokens = nonNegInt(u.cachedContentTokenCount);
+    const outputTokens = nonNegInt(u.candidatesTokenCount);
+    const thinkingTokens = nonNegInt(u.thoughtsTokenCount);
+    const reportedTotal = nonNegInt(u.totalTokenCount);
+    const uncached = Math.max(0, inputTokens - cachedInputTokens);
+    const baseTotal = Math.max(inputTokens, cachedInputTokens) + outputTokens + thinkingTokens;
+    const extraFromTotal = reportedTotal > baseTotal ? reportedTotal - baseTotal : 0;
+    const totalTokens = Math.max(baseTotal, reportedTotal);
+    return {
+      mode: "inclusive",
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      cacheCreationTokens: 0,
+      thinkingTokens,
+      totalTokens,
+      billableTokens: uncached + outputTokens + thinkingTokens + extraFromTotal,
+    };
+  }
+  // OpenAI / Grok Responses inclusive mode: input_tokens includes cached_tokens.
+  const u = record(payload.usage) ? payload.usage : record(payload.response?.usage) ? payload.response.usage : null;
+  if (!u) return null;
+  const inputTokens = nonNegInt(u.input_tokens ?? u.prompt_tokens);
+  const cachedInputTokens = nonNegInt(
+    u.input_tokens_details?.cached_tokens ??
+    u.prompt_tokens_details?.cached_tokens ??
+    u.cached_input_tokens
+  );
+  const outputTokens = nonNegInt(u.output_tokens ?? u.completion_tokens);
+  const uncached = Math.max(0, inputTokens - cachedInputTokens);
+  return {
+    mode: "inclusive",
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    cacheCreationTokens: 0,
+    billableTokens: uncached + outputTokens,
+  };
+}
+
 export function createGatewayHandler(env = process.env, upstream = fetch) {
   let requests = 0;
   let totalBytes = 0;
   let returnedBytes = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedInputTokens = 0;
+  let cacheCreationTokens = 0;
+  let thinkingTokens = 0;
+  let totalTokens = 0;
+  let billableTokens = 0;
+  let quotaStatus = "unknown";
+  let quotaRemaining = null;
   const requestLimit = Number(env.CONTINUUM_CALL_LIMIT ?? "20");
+  const recordRequestUsage = usage => {
+    if (!usage) return;
+    const inTok = nonNegInt(usage.inputTokens);
+    const outTok = nonNegInt(usage.outputTokens);
+    const cachedTok = nonNegInt(usage.cachedInputTokens);
+    const cacheCreateTok = nonNegInt(usage.cacheCreationTokens);
+    const thinkTok = nonNegInt(usage.thinkingTokens);
+    const computedTotal = usage.mode === "exclusive"
+      ? inTok + cachedTok + cacheCreateTok + thinkTok + outTok
+      : Math.max(inTok, cachedTok) + cacheCreateTok + thinkTok + outTok;
+    inputTokens += inTok;
+    outputTokens += outTok;
+    cachedInputTokens += cachedTok;
+    cacheCreationTokens += cacheCreateTok;
+    thinkingTokens += thinkTok;
+    totalTokens += Math.max(computedTotal, nonNegInt(usage.totalTokens));
+    billableTokens += nonNegInt(usage.billableTokens);
+  };
   return async (request, response) => {
     if (request.method === "GET" && request.url === "/health") { response.writeHead(204).end(); return; }
+    if (request.method === "GET" && request.url === "/usage") {
+      response.writeHead(200, {"content-type": "application/json"});
+      response.end(JSON.stringify({
+        requests,
+        inputBytes: totalBytes,
+        outputBytes: returnedBytes,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        cacheCreationTokens,
+        thinkingTokens,
+        totalTokens,
+        billableTokens,
+        quotaStatus,
+        quotaRemaining,
+      }));
+      return;
+    }
     if (request.method === "GET" && request.url === "/grok/v1/models" && env.XAI_API_KEY &&
         modelID.test(env.CONTINUUM_GROK_MODEL ?? "")) {
       response.writeHead(200,{"content-type":"application/json"});
@@ -203,19 +333,103 @@ export function createGatewayHandler(env = process.env, upstream = fetch) {
         response.end(JSON.stringify({error:{type:"provider_error",message:"Inference provider rejected the request (HTTP "+status+")"}}));
         return;
       }
-      response.writeHead(remote.status, {"content-type": remote.headers.get("content-type") ?? "application/json"});
+      const contentType = remote.headers.get("content-type") ?? "application/json";
+      try {
+        const quota = parseQuotaHeader(remote.headers);
+        if (quota.status === "known") {
+          quotaStatus = "known";
+          quotaRemaining = quota.remaining;
+        }
+      } catch {}
+      const usageProvider = provider || (openai ? "openai" : "anthropic");
+      const isSSE = contentType.toLowerCase().includes("text/event-stream");
+      const maxInspectBytes = 262_144;
+      const maxSSELineBytes = 65_536;
+      const reqUsage = {
+        mode: usageProvider === "anthropic" ? "exclusive" : "inclusive",
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        billableTokens: 0,
+      };
+      let sawUsage = false;
+      const mergeUsage = parsed => {
+        if (!parsed) return;
+        sawUsage = true;
+        reqUsage.mode = parsed.mode;
+        reqUsage.inputTokens = Math.max(reqUsage.inputTokens, parsed.inputTokens);
+        reqUsage.outputTokens = Math.max(reqUsage.outputTokens, parsed.outputTokens);
+        reqUsage.cachedInputTokens = Math.max(reqUsage.cachedInputTokens, parsed.cachedInputTokens);
+        reqUsage.cacheCreationTokens = Math.max(reqUsage.cacheCreationTokens, parsed.cacheCreationTokens);
+        reqUsage.thinkingTokens = Math.max(reqUsage.thinkingTokens, nonNegInt(parsed.thinkingTokens));
+        const uncached = reqUsage.mode === "exclusive" ?
+          reqUsage.inputTokens : Math.max(0, reqUsage.inputTokens - reqUsage.cachedInputTokens);
+        const baseTotal = reqUsage.mode === "exclusive"
+          ? reqUsage.inputTokens + reqUsage.cachedInputTokens + reqUsage.cacheCreationTokens + reqUsage.thinkingTokens + reqUsage.outputTokens
+          : Math.max(reqUsage.inputTokens, reqUsage.cachedInputTokens) + reqUsage.cacheCreationTokens + reqUsage.thinkingTokens + reqUsage.outputTokens;
+        reqUsage.totalTokens = Math.max(reqUsage.totalTokens, baseTotal, nonNegInt(parsed.totalTokens));
+        const extraFromTotal = reqUsage.totalTokens > baseTotal ? reqUsage.totalTokens - baseTotal : 0;
+        reqUsage.billableTokens = uncached + reqUsage.cacheCreationTokens + reqUsage.outputTokens + reqUsage.thinkingTokens + extraFromTotal;
+      };
+      const inspectChunks = [];
+      let inspectBytes = 0;
+      let inspectOverflow = false;
+      let sseCarry = "";
+      const observeChunk = chunk => {
+        try {
+          if (isSSE) {
+            const text = sseCarry + chunk.toString("utf8");
+            const lines = text.split(/\r?\n/);
+            sseCarry = lines.pop() ?? "";
+            if (sseCarry.length > maxSSELineBytes) sseCarry = "";
+            for (const line of lines) {
+              if (!line.startsWith("data:")) continue;
+              if (!line.includes("usage")) continue;
+              const raw = line.slice(5).trim();
+              if (!raw || raw === "[DONE]") continue;
+              mergeUsage(extractUsage(JSON.parse(raw), usageProvider));
+            }
+          } else if (!inspectOverflow) {
+            inspectBytes += chunk.length;
+            if (inspectBytes <= maxInspectBytes) inspectChunks.push(chunk);
+            else {
+              inspectOverflow = true;
+              inspectChunks.length = 0;
+            }
+          }
+        } catch {}
+      };
+      const finalizeUsage = () => {
+        try {
+          if (!isSSE && !inspectOverflow && inspectChunks.length > 0) {
+            mergeUsage(extractUsage(JSON.parse(Buffer.concat(inspectChunks).toString("utf8")), usageProvider));
+          } else if (isSSE && sseCarry.startsWith("data:") && sseCarry.includes("usage")) {
+            const raw = sseCarry.slice(5).trim();
+            if (raw && raw !== "[DONE]") mergeUsage(extractUsage(JSON.parse(raw), usageProvider));
+          }
+          if (sawUsage) recordRequestUsage(reqUsage);
+        } catch {}
+      };
+      response.writeHead(remote.status, {"content-type": contentType});
       if (!remote.body) response.end();
-      else if (!provider) Readable.fromWeb(remote.body).on("error", () => response.destroy()).pipe(response);
       else {
         let received = 0;
         await pipeline(Readable.fromWeb(remote.body), async function* (chunks) {
           for await (const chunk of chunks) {
-            received += chunk.length;
-            returnedBytes += chunk.length;
-            if (received > 4_000_000 || returnedBytes > 16_000_000) throw new Error("Inference response exceeds limit");
-            yield chunk;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            received += buf.length;
+            returnedBytes += buf.length;
+            if (provider && (received > 4_000_000 || returnedBytes > 16_000_000)) {
+              throw new Error("Inference response exceeds limit");
+            }
+            observeChunk(buf);
+            yield buf;
           }
-        },response);
+          finalizeUsage();
+        }, response);
       }
     } catch {
       if (response.headersSent) response.destroy();
