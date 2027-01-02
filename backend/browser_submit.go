@@ -31,8 +31,15 @@ type browserQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner string, p tools.Action, requireSeal bool) (browserSubmitValidated, int, string) {
+func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner string, p tools.Action, requireSeal bool, isPrepared bool) (browserSubmitValidated, int, string) {
 	var out browserSubmitValidated
+	denyStatus := func(code int) int {
+		if isPrepared && (code == 403 || code == 409) {
+			return 409
+		}
+		return code
+	}
+
 	rawURL := strings.TrimSpace(p.URL)
 	if rawURL == "" {
 		return out, 403, "Browser submission requires a valid observation-bound proposal seal"
@@ -50,7 +57,7 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 	cleanURL = execengine.PreserveSafeURLFragment(rawURL, cleanURL)
 	parsed, err := url.Parse(origin)
 	if err != nil || !execengine.IsLoopbackHostname(parsed.Hostname()) {
-		return out, 403, "Slice 2 browser submission supports loopback fixture origins only"
+		return out, 403, "Slice 3 browser submission supports loopback fixture origins only"
 	}
 
 	hostID := strings.ToLower(strings.TrimSpace(p.HostID))
@@ -81,35 +88,29 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 		}
 	}
 
+	sealedPolicyVersion := 0
+	if strings.TrimSpace(p.Expected) != "" {
+		if v, convErr := strconv.Atoi(strings.TrimSpace(p.Expected)); convErr == nil {
+			sealedPolicyVersion = v
+		}
+	}
+	if requireSeal && sealedPolicyVersion <= 0 {
+		return out, 403, "Browser submission requires a sealed policyVersion"
+	}
+	if requireSeal && strings.TrimSpace(p.ActionHash) == "" {
+		return out, 403, "Browser submission requires an action approval seal"
+	}
+
 	policy, err := a.loadComputerUsePolicyTx(ctx, q, owner)
 	if err != nil {
 		return out, 500, "Could not load computer-use policy"
 	}
-	if policy.EmergencyStop {
-		return out, 403, "Computer-use emergency stop is active"
-	}
-	if !policy.BrowserEnabled {
-		return out, 403, "Browser automation is disabled in Settings"
-	}
-	if !policy.AllowWrites {
-		return out, 403, "Consequential browser writes are disabled in Settings"
-	}
-	if !policy.IsolatedProfile {
-		return out, 403, "Browser automation requires an isolated profile"
-	}
-	if policy.CredentialMode != execengine.ComputerUseCredentialMode {
-		return out, 403, "Credential handling must remain owner_takeover_only"
-	}
-	if !slices.Contains(policy.AllowedOrigins, origin) {
-		return out, 403, "Origin " + origin + " is outside the approved site allowlist"
-	}
-
 	var host core.ComputerUseHost
 	err = q.QueryRow(ctx, `SELECT id,label,fingerprint,browser_allowed,desktop_allowed,profile_id,status,paired_at,revoked_at
  FROM computer_use_hosts WHERE owner=$1 AND id=$2`, owner, hostID).
 		Scan(&host.ID, &host.Label, &host.Fingerprint, &host.BrowserAllowed, &host.DesktopAllowed, &host.ProfileID, &host.Status, &host.PairedAt, &host.RevokedAt)
 	if err != nil || host.Status != "paired" || !host.BrowserAllowed {
-		return out, 403, "Trusted host is unpaired, revoked, or not authorized for browser access"
+		return out, denyStatus(403), "Trusted host is unpaired, revoked, or not authorized for browser access"
 	}
 	profileID := strings.ToLower(strings.TrimSpace(p.ProfileID))
 	if profileID == "" {
@@ -118,39 +119,60 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 	if !execengine.IsIsolatedBrowserProfile(profileID) || !strings.EqualFold(profileID, host.ProfileID) {
 		return out, 409, "Browser profile does not match the paired isolated host"
 	}
-	if ready, reason := execengine.BrowserInspectRuntimeReady(host.ProfileID, host.Fingerprint); !ready {
-		return out, 409, reason
-	}
 
-	sealedPolicyVersion := 0
-	if strings.TrimSpace(p.Expected) != "" {
-		if v, convErr := strconv.Atoi(strings.TrimSpace(p.Expected)); convErr == nil {
-			sealedPolicyVersion = v
+	gateStatus, gate, gateErr := a.evaluateComputerUseGateTx(ctx, q, owner, core.ComputerUseActionRequest{
+		Tool:                "browser.submit",
+		Mode:                "browser",
+		ActionKind:          "write",
+		Operation:           "submit",
+		Destination:         cleanURL,
+		Target:              targetSel,
+		Payload:             p.FormValues,
+		HostID:              host.ID,
+		ProfileID:           profileID,
+		ObservationRunID:    obsID,
+		DOMHash:             domHash,
+		ApprovalHash:        strings.TrimSpace(p.ActionHash),
+		SealedPolicyVersion: sealedPolicyVersion,
+	})
+	if gateErr != nil {
+		return out, 500, "Could not evaluate computer-use gate"
+	}
+	if !policy.BrowserEnabled || !host.BrowserAllowed || policy.EmergencyStop || !policy.RuntimeAvailable || gateStatus != 200 || !gate.Allowed {
+		reason := gate.Reason
+		if reason == "" {
+			reason = "Browser submission is blocked by policy or runtime availability"
 		}
+		if gateStatus == 409 {
+			return out, 409, execengine.RedactComputerUseText(reason)
+		}
+		return out, denyStatus(gateStatus), execengine.RedactComputerUseText(reason)
 	}
 	if sealedPolicyVersion > 0 && policy.PolicyVersion != sealedPolicyVersion {
 		return out, 409, "Browser policy version changed since the proposal was sealed"
 	}
-	if requireSeal && sealedPolicyVersion <= 0 {
-		return out, 403, "Browser submission requires a sealed policyVersion"
-	}
 
-	var obsState string
-	var obsPayloadRaw, obsOutcomeRaw []byte
-	err = q.QueryRow(ctx, `SELECT state,payload,outcome FROM runs WHERE owner=$1 AND id=$2 AND tool='browser.inspect'`, owner, obsID).
-		Scan(&obsState, &obsPayloadRaw, &obsOutcomeRaw)
+	var obsHostID, obsProfileID, obsOrigin, obsCleanURL, obsDOMHash, obsRunState string
+	var obsPolicyVersion int
+	var obsExpiresAt time.Time
+	var obsOutcomeRaw []byte
+	err = q.QueryRow(ctx, `SELECT bo.host_id::text, bo.profile_id, bo.origin, bo.normalized_url, bo.dom_hash, bo.policy_version, bo.expires_at,
+ r.state, r.outcome
+ FROM browser_observations bo
+ JOIN runs r ON (r.owner, r.id) = (bo.owner, bo.inspect_run_id)
+ WHERE bo.owner=$1 AND bo.inspect_run_id=$2 AND r.tool='browser.inspect'`, owner, obsID).
+		Scan(&obsHostID, &obsProfileID, &obsOrigin, &obsCleanURL, &obsDOMHash, &obsPolicyVersion, &obsExpiresAt, &obsRunState, &obsOutcomeRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return out, 409, "Bound browser.inspect observation was not found for this owner"
+		return out, 409, "Bound browser.inspect observation is missing or legacy; inspect the page again before submitting"
 	}
 	if err != nil {
 		return out, 500, "Could not load bound browser.inspect observation"
 	}
-	if obsState != "observed" {
+	if obsRunState != "observed" {
 		return out, 409, "Bound browser.inspect observation is not in observed state"
 	}
-	var obsPayload tools.Action
-	if err := json.Unmarshal(obsPayloadRaw, &obsPayload); err != nil {
-		return out, 409, "Bound browser.inspect payload is unreadable"
+	if !obsExpiresAt.After(time.Now()) {
+		return out, 409, "Bound browser.inspect observation expired; inspect the page again before submitting"
 	}
 	var obsOutcome map[string]any
 	if err := json.Unmarshal(obsOutcomeRaw, &obsOutcome); err != nil {
@@ -159,24 +181,17 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 	if takeover, _ := obsOutcome["takeoverRequired"].(bool); takeover {
 		return out, 409, "Cannot submit from an observation that stopped at an owner takeover gate"
 	}
-	obsOrigin, obsCleanURL, obsOK := execengine.NormalizeComputerUseDestinationURL(obsPayload.URL)
-	if !obsOK {
-		return out, 409, "Bound browser.inspect destination URL is invalid"
-	}
-	obsCleanURL = execengine.PreserveSafeURLFragment(obsPayload.URL, obsCleanURL)
 	if obsOrigin != origin || obsCleanURL != cleanURL {
-		return out, 409, "Destination URL or origin does not match the bound browser.inspect receipt"
+		return out, 409, "Destination URL or origin does not match the bound browser.inspect observation"
 	}
-	if !strings.EqualFold(strings.TrimSpace(obsPayload.HostID), host.ID) || !strings.EqualFold(strings.TrimSpace(obsPayload.ProfileID), host.ProfileID) {
-		return out, 409, "Host or profile does not match the bound browser.inspect receipt"
+	if !strings.EqualFold(strings.TrimSpace(obsHostID), host.ID) || !strings.EqualFold(strings.TrimSpace(obsProfileID), host.ProfileID) {
+		return out, 409, "Host or profile does not match the bound browser.inspect observation"
 	}
-	obsPolicyVersion, _ := strconv.Atoi(strings.TrimSpace(obsPayload.Expected))
 	if obsPolicyVersion != policy.PolicyVersion {
 		return out, 409, "Policy version changed since the bound browser.inspect observation"
 	}
-	obsDOMHash, _ := obsOutcome["domHash"].(string)
 	if !tools.SHA256RE.MatchString(strings.ToLower(strings.TrimSpace(obsDOMHash))) || !strings.EqualFold(strings.TrimSpace(obsDOMHash), domHash) {
-		return out, 409, "DOM hash does not match the bound browser.inspect receipt"
+		return out, 409, "DOM hash does not match the bound browser.inspect observation"
 	}
 
 	seal := execengine.SealComputerUseAction(core.ComputerUseActionRequest{
@@ -188,11 +203,11 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 		Target:              targetSel,
 		Payload:             p.FormValues,
 		HostID:              host.ID,
-		ProfileID:           host.ProfileID,
+		ProfileID:           strings.ToLower(strings.TrimSpace(host.ProfileID)),
 		ObservationRunID:    obsID,
 		DOMHash:             domHash,
 		SealedPolicyVersion: policy.PolicyVersion,
-	}, cleanURL, host.ProfileID, policy.PolicyVersion)
+	}, cleanURL, strings.ToLower(strings.TrimSpace(host.ProfileID)), policy.PolicyVersion)
 	if requireSeal && (strings.TrimSpace(p.ActionHash) == "" || !strings.EqualFold(strings.TrimSpace(p.ActionHash), seal)) {
 		return out, 409, "Action seal mismatch: destination, payload, host, profile, observation, or policy changed"
 	}
@@ -208,13 +223,13 @@ func (a *app) validateBrowserSubmit(ctx context.Context, q browserQueryer, owner
 }
 
 func (a *app) validateBrowserSubmitProposal(ctx context.Context, owner string, p *tools.Action) (int, string) {
-	v, status, reason := a.validateBrowserSubmit(ctx, a.db, owner, *p, true)
+	v, status, reason := a.validateBrowserSubmit(ctx, a.db, owner, *p, true, false)
 	if status != 200 {
-		return status, reason
+		return status, execengine.RedactComputerUseText(reason)
 	}
 	p.URL = v.cleanURL
 	p.HostID = v.host.ID
-	p.ProfileID = v.host.ProfileID
+	p.ProfileID = strings.ToLower(strings.TrimSpace(v.host.ProfileID))
 	p.Expected = strconv.Itoa(v.policy.PolicyVersion)
 	p.ObservationRunID = strings.ToLower(strings.TrimSpace(p.ObservationRunID))
 	p.DOMHash = strings.ToLower(strings.TrimSpace(p.DOMHash))
@@ -224,16 +239,17 @@ func (a *app) validateBrowserSubmitProposal(ctx context.Context, owner string, p
 }
 
 func (a *app) validateBrowserSubmitApproval(ctx context.Context, tx pgx.Tx, owner, _ string, p tools.Action) (int, string) {
-	_, status, reason := a.validateBrowserSubmit(ctx, tx, owner, p, true)
+	// Verify the existing seal strictly without refreshing or mutating p.
+	_, status, reason := a.validateBrowserSubmit(ctx, tx, owner, p, true, true)
 	if status != 200 {
-		return status, reason
+		return status, execengine.RedactComputerUseText(reason)
 	}
 	return 200, ""
 }
 
 func (a *app) resumeBrowserTakeover(ctx context.Context, tx pgx.Tx, owner, id, tool string, p tools.Action, until time.Time) (string, string, int, string) {
 	if !until.After(time.Now()) {
-		_, _ = tx.Exec(ctx, `UPDATE runs SET state='expired' WHERE owner=$1 AND id=$2 AND state='owner_takeover_required'`, owner, id)
+		_, _ = tx.Exec(ctx, `UPDATE runs SET state='expired' WHERE owner=$1 AND id=$2 AND state IN('waiting','owner_takeover_required')`, owner, id)
 		return "", "", 409, "This paused browser run expired before resuming"
 	}
 	rawURL := strings.TrimSpace(p.URL)
@@ -277,15 +293,35 @@ func (a *app) resumeBrowserTakeover(ctx context.Context, tx pgx.Tx, owner, id, t
 	if !execengine.IsIsolatedBrowserProfile(host.ProfileID) {
 		return "", "", 409, "Paired host profile is not isolated"
 	}
-	if ready, reason := execengine.BrowserInspectRuntimeReady(host.ProfileID, host.Fingerprint); !ready {
-		return "", "", 409, reason
+	gateStatus, gate, gateErr := a.evaluateComputerUseGateTx(ctx, tx, owner, core.ComputerUseActionRequest{
+		Tool:                "browser.inspect",
+		Mode:                "browser",
+		ActionKind:          "read",
+		Operation:           "inspect",
+		Destination:         cleanURL,
+		HostID:              host.ID,
+		ProfileID:           host.ProfileID,
+		SealedPolicyVersion: sealedVersion,
+	})
+	if gateErr != nil {
+		return "", "", 500, "Could not evaluate computer-use gate"
+	}
+	if !policy.RuntimeAvailable || gateStatus != 200 || !gate.Allowed {
+		reason := gate.Reason
+		if reason == "" {
+			reason = "Browser inspection runtime is not ready on the runner"
+		}
+		if gateStatus == 403 {
+			return "", "", 403, execengine.RedactComputerUseText(reason)
+		}
+		return "", "", 409, execengine.RedactComputerUseText(reason)
 	}
 
 	// Never blindly replay a stale browser.submit after takeover: trigger a fresh read-only observation instead.
 	freshPayload := tools.Action{
 		URL:       cleanURL,
 		HostID:    host.ID,
-		ProfileID: host.ProfileID,
+		ProfileID: strings.ToLower(strings.TrimSpace(host.ProfileID)),
 		Expected:  strconv.Itoa(policy.PolicyVersion),
 	}
 	canonical, _ := json.Marshal(freshPayload)
@@ -299,17 +335,17 @@ func (a *app) resumeBrowserTakeover(ctx context.Context, tx pgx.Tx, owner, id, t
 	if err := core.RecordRunEvent(ctx, tx, owner, freshRunID, "queued", map[string]string{
 		"actor":     "user",
 		"mode":      "resume_fresh_observation",
-		"origin":    origin,
-		"profileId": host.ProfileID,
+		"origin":    execengine.RedactComputerUseText(origin),
+		"profileId": strings.ToLower(strings.TrimSpace(host.ProfileID)),
 	}); err != nil {
 		return "", "", 500, "Could not record fresh observation event"
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO jobs(owner,kind,target) VALUES($1,'run',$2)`, owner, freshRunID); err != nil {
 		return "", "", 500, "Could not enqueue fresh browser observation job"
 	}
-	if _, err := tx.Exec(ctx, `UPDATE runs SET state='cancelled',outcome=jsonb_build_object(
- 'summary','Resumed by running a fresh read-only observation. Review the new receipt before submitting again.',
- 'freshObservationRunId',$3::text) WHERE owner=$1 AND id=$2`, owner, id, freshRunID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE runs SET state='cancelled',outcome=jsonb_set(jsonb_set(coalesce(outcome,'{}'::jsonb),
+ '{summary}', to_jsonb('Resumed by running a fresh read-only observation. Review the new receipt before submitting again.'::text), true),
+ '{freshObservationRunId}', to_jsonb($3::text), true) WHERE owner=$1 AND id=$2`, owner, id, freshRunID); err != nil {
 		return "", "", 500, "Could not update paused run"
 	}
 	if err := core.RecordRunEvent(ctx, tx, owner, id, "resumed", map[string]string{
@@ -333,18 +369,56 @@ func (a *app) finishBrowserSubmitReceipt(ctx context.Context, j job, r runRecord
 		}})
 	}
 	redacted := execengine.RedactBrowserSubmitReceipt(receipt.Result)
-	state := receipt.Status
-	switch state {
-	case "verified":
-		if verified, _ := redacted["readBackVerified"].(bool); !verified {
-			state = "uncertain"
-			redacted["error"] = "Submission returned without verified post-submit read-back evidence"
+	state := strings.TrimSpace(receipt.Status)
+	if takeover, _ := redacted["takeoverRequired"].(bool); takeover || state == "owner_takeover_required" {
+		state = "waiting"
+		redacted["takeoverRequired"] = true
+		redacted["readBackVerified"] = false
+		redacted["text"] = ""
+		delete(redacted, "statusText")
+		delete(redacted, "confirmation")
+		delete(redacted, "fields")
+		delete(redacted, "forms")
+		delete(redacted, "submittedFields")
+		if tr, _ := redacted["takeoverReason"].(string); strings.TrimSpace(tr) == "" {
+			redacted["takeoverReason"] = "authentication_required"
+		} else {
+			redacted["takeoverReason"] = execengine.RedactComputerUseText(tr)
 		}
-	case "owner_takeover_required", "failed", "cancelled", "uncertain":
-	default:
-		state = "uncertain"
-		if _, hasErr := redacted["error"]; !hasErr {
-			redacted["error"] = "Invalid browser submission receipt status"
+	} else {
+		switch state {
+		case "verified":
+			if !browserReceiptHasReadBackEvidence(redacted) {
+				state = "uncertain"
+				redacted["readBackVerified"] = false
+				redacted["error"] = "Submission returned without verified post-submit read-back evidence"
+			}
+		case "stale_observation":
+			state = "failed"
+			redacted["submitted"] = false
+			redacted["readBackVerified"] = false
+			redacted["retryable"] = false
+			redacted["failureCode"] = "stale_observation"
+			if _, hasErr := redacted["error"]; !hasErr {
+				redacted["error"] = "Page changed since the bound observation. Inspect the page again before preparing a new submission."
+			}
+			redacted["nextStep"] = "Inspect the page again before submitting."
+		case "ambiguous_target":
+			state = "failed"
+			redacted["submitted"] = false
+			redacted["readBackVerified"] = false
+			redacted["retryable"] = false
+			redacted["failureCode"] = "ambiguous_target"
+			if _, hasErr := redacted["error"]; !hasErr {
+				redacted["error"] = "Target form or submit control is missing or ambiguous. Inspect the page again and select a unique target."
+			}
+			redacted["nextStep"] = "Inspect the page again and select a unique target."
+		case "failed", "cancelled", "uncertain":
+		default:
+			state = "uncertain"
+			if _, hasErr := redacted["error"]; !hasErr {
+				redacted["error"] = "Invalid browser submission receipt status"
+			}
 		}
 	}
 	return a.finishRun(ctx, j, r, state, effect{
@@ -392,12 +466,12 @@ func (a *app) reconcileBrowserSubmit(ctx context.Context, j job, r runRecord) er
 }
 
 func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) error {
-	fail := func(reason string, audit bool) error {
+	settleBlocked := func(targetState, reason string, audit bool) error {
 		clean := execengine.RedactComputerUseText(reason)
 		if audit {
 			a.auditSecurityFailure(ctx, r.Owner, "Blocked browser.submit dispatch: "+clean)
 		}
-		return a.finishRun(ctx, j, r, "failed", effect{result: map[string]any{
+		return a.finishRun(ctx, j, r, targetState, effect{result: map[string]any{
 			"error":     clean,
 			"submitted": false,
 			"retryable": false,
@@ -419,14 +493,17 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 		}})
 	}
 
-	validated, status, reason := a.validateBrowserSubmit(ctx, a.db, r.Owner, r.Payload, true)
+	validated, status, reason := a.validateBrowserSubmit(ctx, a.db, r.Owner, r.Payload, true, true)
 	if status != 200 {
-		return fail(reason, status == 403 || status == 409)
+		if status == 409 {
+			return settleBlocked("cancelled", reason, true)
+		}
+		return settleBlocked("failed", reason, status == 403)
 	}
 
 	spool := codingSpool()
 	if spool == "" {
-		return fail("Isolated runner spool is not configured", true)
+		return settleBlocked("failed", "Isolated runner spool is not configured", true)
 	}
 	dir := filepath.Join(spool, r.ID)
 	reqPath := filepath.Join(dir, "request.json")
@@ -465,7 +542,7 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 				"destination":         validated.cleanURL,
 				"url":                 validated.cleanURL,
 				"hostId":              validated.host.ID,
-				"profileId":           validated.host.ProfileID,
+				"profileId":           strings.ToLower(strings.TrimSpace(validated.host.ProfileID)),
 				"observationRunId":    strings.ToLower(strings.TrimSpace(r.Payload.ObservationRunID)),
 				"domHash":             strings.ToLower(strings.TrimSpace(r.Payload.DOMHash)),
 				"targetSelector":      strings.TrimSpace(r.Payload.TargetSelector),
@@ -528,7 +605,7 @@ func (a *app) executeBrowserSubmit(ctx context.Context, j job, r runRecord) erro
 					"submitted": false,
 				}})
 			}
-			return fail("Browser runner did not pick up the submission before timeout", false)
+			return settleBlocked("failed", "Browser runner did not pick up the submission before timeout", false)
 		}
 		if !cancelRequested && time.Since(lastPolicyCheck) >= 250*time.Millisecond {
 			lastPolicyCheck = time.Now()

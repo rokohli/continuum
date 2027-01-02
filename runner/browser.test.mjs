@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   ensureIsolatedProfileDir,
   inspectPage,
+  isAffirmativeConfirmationText,
   parseAuthorizedLoopbackURL,
   submitForm,
   verifyIsolatedBrowserRuntime,
@@ -2003,5 +2004,111 @@ test("unchecked control value drift, redirected fetch 500 status, and external f
   } finally {
     await fixture.close();
     await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
+
+test("inspectPage redacts DOM-aware secrets in structured status fields and reports form completeness", async (t) => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "continuum-browser-status-"));
+  const probe = await verifyIsolatedBrowserRuntime({ profileRoot, profileId: "continuum-local" });
+  if (!probe.available) {
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    t.skip(`Playwright browser unavailable: ${probe.error}`);
+    return;
+  }
+  let pageHTML = "";
+  const fixture = await startServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(pageHTML);
+  });
+
+  try {
+    // 1. Sensitive data-field / data-key / dl / tr status and alert elements must be redacted.
+    pageHTML = `<!doctype html><html><body>
+      <div role="status" data-field="api_key">local-service-secret-42</div>
+      <div role="alert" data-key="client_secret">local-alert-secret-99</div>
+      <p>Done.</p>
+    </body></html>`;
+    const secretRes = await inspectPage({
+      url: `${fixture.origin}/secret-status`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(secretRes.status, "observed");
+    const serialized = JSON.stringify(secretRes.result);
+    assert.equal(serialized.includes("local-service-secret-42"), false);
+    assert.equal(serialized.includes("local-alert-secret-99"), false);
+    assert.equal(secretRes.result.confirmationText, "[REDACTED]");
+    assert.equal(secretRes.result.alertText, "[REDACTED]");
+    assert.equal(secretRes.result.statusText, "[REDACTED]");
+    assert.equal(secretRes.result.formCount, 0);
+    assert.equal(secretRes.result.formsComplete, true);
+
+    // 2. Seven forms exceed the 6-form display cap -> formsComplete must be false.
+    const formsHtml = Array.from({ length: 7 }, (_, i) =>
+      `<form id="f${i + 1}" method="POST" action="/ok"><button id="b${i + 1}" type="submit">Go ${i + 1}</button></form>`,
+    ).join("");
+    pageHTML = `<!doctype html><html><body>${formsHtml}</body></html>`;
+    const sevenFormsRes = await inspectPage({
+      url: `${fixture.origin}/seven-forms`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(sevenFormsRes.status, "observed");
+    assert.equal(sevenFormsRes.result.formCount, 7);
+    assert.equal(sevenFormsRes.result.forms.length, 6);
+    assert.equal(sevenFormsRes.result.formsComplete, false);
+
+    // 3. Nine submitters exceed the 8-submitter display cap -> formsComplete must be false.
+    const buttonsHtml = Array.from({ length: 9 }, (_, i) =>
+      `<button id="sub${i + 1}" type="submit">Submit ${i + 1}</button>`,
+    ).join("");
+    pageHTML = `<!doctype html><html><body><form id="many-sub" method="POST" action="/ok">${buttonsHtml}</form></body></html>`;
+    const nineSubsRes = await inspectPage({
+      url: `${fixture.origin}/nine-submitters`,
+      allowedOrigins: [fixture.origin],
+      profileRoot,
+      profileId: "continuum-local",
+    });
+    assert.equal(nineSubsRes.status, "observed");
+    assert.equal(nineSubsRes.result.formCount, 1);
+    assert.equal(nineSubsRes.result.forms[0].submitterCount, 9);
+    assert.equal(nineSubsRes.result.forms[0].submitters.length, 8);
+    assert.equal(nineSubsRes.result.formsComplete, false);
+  } finally {
+    await fixture.close();
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
+});
+
+test("isAffirmativeConfirmationText requires explicit positive confirmation and rejects negations", () => {
+  for (const ok of [
+    "Confirmation: SAVED-OK-42",
+    "Request saved",
+    "Saved: AJAX-OK-55",
+    "Order confirmed",
+    "Feedback received",
+    "Submitted successfully",
+    "Thank you for your feedback",
+  ]) {
+    assert.equal(isAffirmativeConfirmationText(ok), true, `expected affirmative for ${JSON.stringify(ok)}`);
+  }
+  for (const bad of [
+    "",
+    "[REDACTED]",
+    "Please review email",
+    "Pending review",
+    "Draft ready",
+    "Order unconfirmed",
+    "Submission not saved",
+    "Your request wasn\u2019t saved",
+    "Please check your submission and try again",
+    "Submission denied",
+    "Request declined",
+    "Validation error: note is required",
+    "Unable to save your changes",
+  ]) {
+    assert.equal(isAffirmativeConfirmationText(bad), false, `expected rejected for ${JSON.stringify(bad)}`);
   }
 });

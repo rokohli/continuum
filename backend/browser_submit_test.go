@@ -63,11 +63,28 @@ func insertObservedInspection(t *testing.T, a *app, owner, urlStr, hostID, profi
 		"runtime":          "playwright-core/1.65.1",
 		"takeoverRequired": false,
 		"text":             "Feedback Form",
+		"formCount":        1,
+		"formsComplete":    true,
+		"forms": []map[string]any{{
+			"selector":       "form#feedback",
+			"method":         "POST",
+			"submitSelector": "#submit",
+			"submitterCount": 1,
+			"submitters":     []map[string]any{{"selector": "#submit", "method": "POST"}},
+		}},
 	})
 	var runID string
 	if err := a.db.QueryRow(t.Context(), `INSERT INTO runs(owner,tool,payload,payload_hash,state,outcome)
  VALUES($1,'browser.inspect',$2::jsonb,$3,'observed',$4::jsonb) RETURNING id`,
 		owner, raw, digest(raw), outcome).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	origin, cleanURL, _ := execengine.NormalizeComputerUseDestinationURL(urlStr)
+	cleanURL = execengine.PreserveSafeURLFragment(urlStr, cleanURL)
+	if _, err := a.db.Exec(t.Context(), `INSERT INTO browser_observations(
+ owner,inspect_run_id,host_id,profile_id,origin,normalized_url,dom_hash,policy_version,expires_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '10 minutes')`,
+		owner, runID, hostID, strings.ToLower(strings.TrimSpace(profileID)), origin, cleanURL, strings.ToLower(strings.TrimSpace(domHash)), policyVersion); err != nil {
 		t.Fatal(err)
 	}
 	return runID

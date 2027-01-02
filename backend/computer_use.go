@@ -71,6 +71,12 @@ func (a *app) evaluateComputerUseGate(ctx context.Context, owner string, req com
 	return a.exec().EvaluateComputerUseGate(ctx, owner, req)
 }
 
+func (a *app) evaluateComputerUseGateTx(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, owner string, req computerUseActionRequest) (int, computerUseGateResult, error) {
+	return a.exec().EvaluateComputerUseGateTx(ctx, q, owner, req)
+}
+
 func (a *app) computerUseEvaluate(w http.ResponseWriter, r *http.Request) {
 	a.exec().ComputerUseEvaluate(w, r, uid(r))
 }

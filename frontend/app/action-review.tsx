@@ -131,6 +131,7 @@ function ChatStepRow({step,approval}:{step:ReviewedStep;approval:boolean}) {
       {(step.outcome.takeoverRequired === true || step.state === "owner_takeover_required") && <> · Stopped at takeover gate{typeof step.outcome.takeoverReason === "string" && step.outcome.takeoverReason ? ` (${step.outcome.takeoverReason.replaceAll("_", " ")})` : ""}</>}
     </p>}
     {summary && <p className="chat-step-meta">{summary}</p>}
+    {typeof step.outcome?.nextStep === "string" && step.outcome.nextStep && <p className="chat-step-meta">{step.outcome.nextStep}</p>}
     {err && <p className="form-error">{err}</p>}
     {url && <p className="chat-step-meta"><a href={url}>Open result</a></p>}
     {step.tool === "coding.run" && <CodingPatch run={step}/>}
@@ -146,11 +147,16 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
   const coding = steps.length>0&&steps.every(step=>step.tool==="coding.run");
   const actor = steps[0]?.events?.find(event=>event.stage==="queued")?.data.actor;
   const approvedBy = actor==="policy"?"Approved automatically":actor==="user"?"Approved by you":null;
-  const stepStatus = (step:ReviewedStep) => actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state, step.tool);
+  const stepStatus = (step:ReviewedStep) => {
+    if (!approval && (step.tool==="browser.inspect"||step.tool==="browser.submit") && step.state==="waiting" && step.outcome?.takeoverRequired===true) return "Owner takeover required";
+    return actionStatus(!approval&&step.workflow_step&&step.state==="approval"?"planned":step.state, step.tool);
+  };
+  const headerTakeover = steps.length===1 && (steps[0].tool==="browser.inspect"||steps[0].tool==="browser.submit") && state==="waiting" && steps[0].outcome?.takeoverRequired===true;
+  const headerStatus = unavailable ? "Unavailable" : headerTakeover ? "Owner takeover required" : actionStatus(state, steps.length===1?steps[0].tool:undefined);
   if (chat) {
     return <article className="stack chat-review" aria-label="Action review">
       <div className="chat-review-head">
-        <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state, steps.length===1?steps[0].tool:undefined)}</span>
+        <span role="status" className={"pill state-"+state}>{headerStatus}</span>
         {version>1 && <small>Version {version}</small>}
         {approvedBy && <small>{approvedBy}</small>}
         {approval && expires && <small>Approve by {date(expires,true)}</small>}
@@ -174,7 +180,7 @@ export function ActionReview({title,state,steps,version,expires,body,controls,un
     <div className="review-heading"><div><h3>{title}</h3>{(version>1||approval&&expires)&&<small>
       {version>1&&"Version "+version}{approval&&expires&&(version>1?" · ":"")+"Approve by "+date(expires,true)}
     </small>}</div>
-      <span role="status" className={"pill state-"+state}>{unavailable?"Unavailable":actionStatus(state, steps.length===1?steps[0].tool:undefined)}</span>
+      <span role="status" className={"pill state-"+state}>{headerStatus}</span>
     </div>
     {approvedBy && <p className="muted">{approvedBy}</p>}
     {standalone&&recovering&&<section className="run-recovery-note stack" aria-label="Run recovery">
@@ -296,16 +302,18 @@ function CodingPatch({run}:{run:Run}) {
 }
 
 export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{id:string;publish?:()=>void;applyPatch?:()=>void;chat?:boolean;standalone?:boolean}) {
-  const [error,setError]=useState(""),[busy,setBusy]=useState(false),[freshObsRun,setFreshObsRun]=useState("");
+  const [error,setError]=useState(""),[busy,setBusy]=useState(false),[freshObsRun,setFreshObsRun]=useState(""),[reconcileRun,setReconcileRun]=useState("");
   const q=useQuery({queryKey:["run",id],queryFn:()=>api<Run>("runs/"+id),refetchInterval:1800});
   const client=useQueryClient();
   const run=q.data;
   const state=run?runState(run):"";
+  const takeoverPaused = Boolean(run && (state==="owner_takeover_required" || (state==="waiting" && (run.tool==="browser.inspect"||run.tool==="browser.submit") && run.outcome?.takeoverRequired===true)));
   async function decide(decision:string) {
     setBusy(true);setError("");
     try {
-      const res=await api<{state?:string;freshObservationRunId?:string}>("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});
+      const res=await api<{state?:string;freshObservationRunId?:string;reconciliationRunId?:string}>("runs/"+id+"/"+decision,"POST",{hash:run?.payload_hash});
       if(res?.freshObservationRunId)setFreshObsRun(res.freshObservationRunId);
+      if(res?.reconciliationRunId)setReconcileRun(res.reconciliationRunId);
       await invalidateRuns(client, id);
     }
     catch(e){setError(e instanceof Error?e.message:"Could not update the action");}
@@ -322,7 +330,7 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
           <Button variant="outline" disabled={busy} onClick={()=>void decide("reject")}>Reject</Button>
           <small>To edit this single action, reject it and prepare a fresh proposal.</small>
         </>}
-        {state==="owner_takeover_required"&&<>
+        {takeoverPaused&&<>
           <Button disabled={busy} onClick={()=>void decide("resume")}>Resume (fresh check)</Button>
           <Button variant="outline" disabled={busy} onClick={()=>void decide("cancel")}>Cancel</Button>
           <small>Resuming runs a fresh read-only check instead of replaying a stale submit.</small>
@@ -334,6 +342,7 @@ export function RunReview({id,publish,applyPatch,chat=false,standalone=false}:{i
       </>}
     />}
     {freshObsRun&&<div className="stack"><p className="muted">Fresh observation started:</p><RunReview id={freshObsRun} chat={chat}/></div>}
+    {reconcileRun&&<div className="stack"><p className="muted">Read-only outcome check started:</p><RunReview id={reconcileRun} chat={chat}/></div>}
     {state==="uncertain"&&run&&!run.can_reconcile&&["gmail","calendar","github"].includes(run.provider??"")&&<p className="muted">Check the original account before making another request.</p>}
     {state==="uncertain"&&run&&!run.can_reconcile&&(run.tool==="coding.run"||run.tool==="coding.apply")&&<p className="muted">Inspect the runner receipt or repository state before making another request.</p>}
     {state==="uncertain"&&run&&(run.tool==="browser.submit"||run.tool==="browser.inspect")&&<p className="muted">Browser outcome is uncertain. Verify the target page before submitting again — do not blindly retry.</p>}

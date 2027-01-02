@@ -34,6 +34,20 @@ import {
   verifyIsolatedBrowserRuntime,
 } from "./browser-session.mjs";
 
+export function isAffirmativeConfirmationText(text) {
+  const cleaned = String(text || "")
+    .replace(/\[REDACTED\]/gi, " ")
+    .replace(/\u2019/g, "'")
+    .trim();
+  if (!cleaned) return false;
+  if (NEGATIVE_OUTCOME_RE.test(cleaned)) return false;
+  return AFFIRMATIVE_CONFIRMATION_RE.test(cleaned);
+}
+
+// Keep in sync with browserNegativeOutcomeRE / browserAffirmativeConfRE in backend/browser_reconcile.go.
+const NEGATIVE_OUTCOME_RE = /\b(?:not|no|never|none|unable|cannot|can't|couldn't|could\s+not|didn't|did\s+not|wasn't|was\s+not|weren't|were\s+not|won't|will\s+not|failed|fail|failure|error|errors|invalid|rejected|reject|denied|deny|declined|decline|pending|unconfirmed|unsaved|unreceived|unsubmitted|retry|try\s+again|problem|issue|warning|incomplete|blocked|cancelled|canceled|timeout|timed\s+out|please\s+review|please\s+fix|please\s+enter|please\s+correct)\b/i;
+const AFFIRMATIVE_CONFIRMATION_RE = /\b(?:confirmation|confirmed|saved|received|submitted|accepted|completed|success|successful|successfully|thank\s+you|thanks)\b/i;
+
 export {
   computeDomHash,
   detectTakeoverGate,
@@ -322,9 +336,14 @@ export async function inspectPage({
         profileId: safeProfileId,
         runtime,
         takeoverRequired: false,
+        confirmationText: snap.confirmationText || undefined,
+        alertText: snap.alertText || undefined,
+        statusText: snap.statusText || undefined,
         text: snap.safeText,
         fields: snap.safeFields,
         forms: snap.safeForms,
+        formCount: snap.formCount,
+        formsComplete: snap.formsComplete,
         ...blocks.counts(),
         summary: snap.safeTitle
           ? `Inspected ${snap.safeTitle} (${snap.finalParsed.origin.toLowerCase()}) in isolated read-only mode.`
@@ -833,7 +852,11 @@ export async function submitForm({
 
     const preLines = new Set(preSnap.safeText.split("\n").map(line => line.trim()).filter(Boolean));
     const addedLines = postSnap.safeText.split("\n").map(line => line.trim()).filter(line => line && !preLines.has(line));
-    const newConfirmation = Boolean(postSnap.confirmationText && postSnap.confirmationText !== preSnap.confirmationText);
+    const newConfirmation = Boolean(
+      postSnap.confirmationText &&
+      postSnap.confirmationText !== preSnap.confirmationText &&
+      isAffirmativeConfirmationText(postSnap.confirmationText),
+    );
     const newAlert = Boolean(postSnap.alertText && postSnap.alertText !== preSnap.alertText);
     const effectiveStatus = finalStatus || submitHttpStatus;
     const httpOK = (submitHttpStatus >= 200 && submitHttpStatus < 400) && (effectiveStatus >= 200 && effectiveStatus < 400);
@@ -841,10 +864,11 @@ export async function submitForm({
     const sameFormStillPresent = postSnap.allFormSignatures.some(pf =>
       preSnap.allFormSignatures.some(orig => orig.selector === pf.selector && orig.method === pf.method && orig.action === pf.action),
     );
+    const affirmativeAddedLine = !newAlert ? addedLines.find(isAffirmativeConfirmationText) || "" : "";
     const confirmationText = newConfirmation
       ? postSnap.confirmationText
-      : (!newAlert && addedLines.length > 0 ? addedLines[0].slice(0, 240) : "");
-    const hasOutcomeChange = Boolean(newConfirmation || (!sameFormStillPresent && addedLines.length > 0));
+      : affirmativeAddedLine.slice(0, 240);
+    const hasOutcomeChange = Boolean(newConfirmation || (!sameFormStillPresent && affirmativeAddedLine));
     if (!(httpOK && domChanged && !newAlert && hasOutcomeChange)) {
       const uncertainError = newAlert
         ? `Submission returned a page alert without confirmation (${postSnap.alertText.slice(0, 200)}); verify target state before retrying.`

@@ -262,6 +262,7 @@ function sanitizeExtractedForms(extractedForms) {
     selector: redactComputerUseText(form.selector, 160),
     method: String(form.method || "GET").toUpperCase().slice(0, 12),
     ...(form.action ? { action: redactComputerUseURL(form.action, 256) } : {}),
+    ...(Number.isFinite(form.submitterCount) && form.submitterCount >= 0 ? { submitterCount: Math.floor(form.submitterCount) } : {}),
     ...(form.submitSelector ? { submitSelector: redactComputerUseText(form.submitSelector, 160) } : {}),
     ...(Array.isArray(form.submitters) && form.submitters.length > 0 ? {
       submitters: form.submitters.slice(0, 8).map(s => ({
@@ -333,6 +334,15 @@ export async function extractPageSnapshot(page) {
           el.textContent = "[REDACTED]";
         }
       }
+    }
+    // Extract structured status fields from the sanitized bodyClone so DOM-aware
+    // redaction (password/hidden removal, dl/tr/data-field masking) matches safeText.
+    const confirmationEl = bodyClone ? bodyClone.querySelector("[data-confirmation], .confirmation, [role='status']") : null;
+    const confirmationText = confirmationEl ? String(confirmationEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+    const alertEl = bodyClone ? bodyClone.querySelector("[role='alert'], [aria-invalid='true']") : null;
+    const alertText = alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
+    const statusText = confirmationText || alertText;
+    if (bodyClone) {
       for (const block of bodyClone.querySelectorAll("h1,h2,h3,h4,p,li,tr,div")) {
         block.appendChild(document.createTextNode("\n"));
       }
@@ -344,12 +354,6 @@ export async function extractPageSnapshot(page) {
       .replace(/\n{3,}/g, "\n\n")
       .trim()
       .slice(0, maxText);
-
-    const confirmationEl = document.querySelector("[data-confirmation], .confirmation, [role='status']");
-    const confirmationText = confirmationEl ? String(confirmationEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
-    const alertEl = document.querySelector("[role='alert'], [aria-invalid='true']");
-    const alertText = alertEl ? String(alertEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 320) : "";
-    const statusText = confirmationText || alertText;
 
     for (const dt of document.querySelectorAll("dl dt")) {
       const dd = dt.nextElementSibling;
@@ -561,6 +565,16 @@ export async function extractPageSnapshot(page) {
     action: redactComputerUseURL(form.action || "", 256),
   }));
   const takeoverReason = extracted.takeoverReason || detectTakeoverGate(extracted);
+  const formCount = takeoverReason ? 0 : (Number.isFinite(extracted.formCount) ? Math.max(0, Math.floor(extracted.formCount)) : rawFormHashData.length);
+  const safeForms = takeoverReason ? [] : sanitizeExtractedForms(extractedForms);
+  const formsComplete = !takeoverReason &&
+    formCount === safeForms.length &&
+    safeForms.every(form => {
+      if (!form.selector) return false;
+      const subs = Array.isArray(form.submitters) ? form.submitters : [];
+      if (Number.isFinite(form.submitterCount) && form.submitterCount > subs.length) return false;
+      return subs.every(sub => Boolean(sub.selector));
+    });
   const textDigest = takeoverReason ? "" : createHash("sha256").update(String(extracted.text || "")).digest("hex");
   const domHash = computeDomHash({
     origin: finalParsed.origin.toLowerCase(),
@@ -584,7 +598,9 @@ export async function extractPageSnapshot(page) {
     alertText: takeoverReason ? "" : redactComputerUseText(extracted.alertText || "", 320),
     safeText: takeoverReason ? "" : redactComputerUseText(extracted.text, MAX_TEXT_LEN),
     safeFields: takeoverReason ? [] : sanitizeExtractedFields(extractedFields),
-    safeForms: takeoverReason ? [] : sanitizeExtractedForms(extractedForms),
+    safeForms,
+    formCount,
+    formsComplete,
     allFormSignatures: takeoverReason ? [] : allFormSignatures,
   };
 }

@@ -226,8 +226,12 @@ func (s *Service) homeUseBrowserInspect(ctx context.Context, owner string, in In
 	if err != nil {
 		return nil, nil, "Could not verify browser policy."
 	}
-	if status != 200 || !gate.Allowed {
-		return nil, nil, gate.Reason
+	if status != 200 || !gate.Allowed || !policy.BrowserEnabled || !host.BrowserAllowed || policy.EmergencyStop || !policy.RuntimeAvailable {
+		reason := gate.Reason
+		if reason == "" {
+			reason = "Browser inspection is disabled or runtime is unavailable."
+		}
+		return nil, nil, execengine.RedactComputerUseText(reason)
 	}
 	if ready, reason := execengine.BrowserInspectRuntimeReady(host.ProfileID, host.Fingerprint); !ready {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home browser_inspect: runtime unavailable")
@@ -307,7 +311,7 @@ func (s *Service) homeUseBrowserInspect(ctx context.Context, owner string, in In
 	var outcome map[string]any
 	_ = json.Unmarshal(outcomeRaw, &outcome)
 	redacted := execengine.RedactBrowserInspectReceipt(outcome)
-	if runState == "owner_takeover_required" || func() bool { t, _ := redacted["takeoverRequired"].(bool); return t }() {
+	if runState == "waiting" || runState == "owner_takeover_required" || func() bool { t, _ := redacted["takeoverRequired"].(bool); return t }() {
 		reason, _ := redacted["takeoverReason"].(string)
 		if reason == "" {
 			reason = "authentication or verification gate"
@@ -442,18 +446,23 @@ func (s *Service) homeUseBrowserSubmit(ctx context.Context, owner string, in Inp
 		return nil, nil, "Browser form submissions require both Browser enabled and Allow loopback form submits in Settings."
 	}
 
-	var obsHostID, obsProfileID, obsExpected string
-	var obsPayloadRaw []byte
-	if err := s.deps.DB.QueryRow(ctx, `SELECT payload FROM runs WHERE owner=$1 AND id=$2 AND tool='browser.inspect' AND state='observed'`, owner, obsID).Scan(&obsPayloadRaw); err != nil {
-		return nil, nil, "Bound browser.inspect receipt was not found or is not observed."
+	var obsHostID, obsProfileID string
+	var obsPolicyVersion int
+	var obsExpiresAt time.Time
+	err = s.deps.DB.QueryRow(ctx, `SELECT bo.host_id::text, bo.profile_id, bo.policy_version, bo.expires_at
+ FROM browser_observations bo
+ JOIN runs r ON (r.owner, r.id) = (bo.owner, bo.inspect_run_id)
+ WHERE bo.owner=$1 AND bo.inspect_run_id=$2 AND r.tool='browser.inspect' AND r.state='observed'`, owner, obsID).
+		Scan(&obsHostID, &obsProfileID, &obsPolicyVersion, &obsExpiresAt)
+	if err != nil {
+		return nil, nil, "Bound browser.inspect observation was not found, is legacy, or is not observed. Inspect the page again."
 	}
-	var obsPayload tools.Action
-	if err := json.Unmarshal(obsPayloadRaw, &obsPayload); err != nil {
-		return nil, nil, "Bound browser.inspect payload is unreadable."
+	if !obsExpiresAt.After(time.Now()) {
+		return nil, nil, "Bound browser.inspect observation expired. Inspect the page again before submitting."
 	}
-	obsHostID = strings.ToLower(strings.TrimSpace(obsPayload.HostID))
-	obsProfileID = strings.ToLower(strings.TrimSpace(obsPayload.ProfileID))
-	obsExpected = strings.TrimSpace(obsPayload.Expected)
+	obsHostID = strings.ToLower(strings.TrimSpace(obsHostID))
+	obsProfileID = strings.ToLower(strings.TrimSpace(obsProfileID))
+	obsExpected := strconv.Itoa(obsPolicyVersion)
 	if c.HostID != "" && !strings.EqualFold(strings.TrimSpace(c.HostID), obsHostID) {
 		core.AuditSecurityFailure(ctx, s.deps.DB, owner, "Blocked Home browser_submit: host mismatch with observation")
 		return nil, nil, "Host must match the bound browser.inspect observation."

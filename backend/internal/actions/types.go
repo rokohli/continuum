@@ -25,9 +25,10 @@ var (
 
 // Effect carries the verified provider reference, structured receipt payload, and optional source memory record.
 type Effect struct {
-	Ref    string
-	Result map[string]any
-	Synced *memory.Source
+	Ref        string
+	Result     map[string]any
+	Synced     *memory.Source
+	AfterState func(ctx context.Context, tx pgx.Tx, finalState string) error
 }
 
 // SyncBatch holds synchronized provider records and cursor checkpoints returned by a connector sync.
@@ -89,6 +90,7 @@ type Deps struct {
 	ValidateBrowserSubmitProp   func(ctx context.Context, owner string, p *tools.Action) (int, string)
 	ValidateBrowserSubmitApprov func(ctx context.Context, tx pgx.Tx, owner, id string, p tools.Action) (int, string)
 	ResumeBrowserTakeover       func(ctx context.Context, tx pgx.Tx, owner, id, tool string, p tools.Action, until time.Time) (string, string, int, string)
+	ReconcileBrowserRun         func(ctx context.Context, tx pgx.Tx, owner, id, tool string, p tools.Action) (string, string, int, string)
 	BrowserSpoolConfigured      func() bool
 
 	// File permission/snapshot collaborators from execengine.

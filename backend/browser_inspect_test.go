@@ -426,9 +426,20 @@ func TestBrowserInspectRecoveryIngestsRunnerReceipt(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)
 	spool := t.TempDir()
+	fp := strings.Repeat("f", 64)
 	t.Setenv("CODING_SPOOL", spool)
-
-	hostID := "11111111-1111-1111-1111-111111111111"
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "registry", "status.json"))
+	writeBrowserRegistry(t, spool, "continuum-local", fp, true)
+	var paired struct {
+		Host computerUseHost `json:"host"`
+	}
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label":          "local-recovery",
+		"fingerprint":    fp,
+		"profileId":      "continuum-local",
+		"browserAllowed": true,
+	}, 201, &paired)
+	hostID := paired.Host.ID
 	payload := action{URL: "http://127.0.0.1:43210/page?view=release", HostID: hostID, ProfileID: "continuum-local", Expected: "1"}
 	rawPayload, _ := json.Marshal(payload)
 	hash := digest(rawPayload)
@@ -504,9 +515,20 @@ func TestBrowserInspectExpiredRunDoesNotDispatch(t *testing.T) {
 	a := fixtureApp(t)
 	user := register(t, a)
 	spool := t.TempDir()
+	fp := strings.Repeat("f", 64)
 	t.Setenv("CODING_SPOOL", spool)
-
-	hostID := "11111111-1111-1111-1111-111111111111"
+	t.Setenv("CODING_REGISTRY", filepath.Join(spool, "registry", "status.json"))
+	writeBrowserRegistry(t, spool, "continuum-local", fp, true)
+	var paired struct {
+		Host computerUseHost `json:"host"`
+	}
+	user.call("POST", "computer-use/hosts", map[string]any{
+		"label":          "local-recovery",
+		"fingerprint":    fp,
+		"profileId":      "continuum-local",
+		"browserAllowed": true,
+	}, 201, &paired)
+	hostID := paired.Host.ID
 	payload := action{URL: "http://127.0.0.1:43210/page?view=release", HostID: hostID, ProfileID: "continuum-local", Expected: "1"}
 	rawPayload, _ := json.Marshal(payload)
 	hash := digest(rawPayload)
