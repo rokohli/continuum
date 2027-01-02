@@ -806,6 +806,41 @@ func TestBudgetMissingPricingRetainsAllowanceAndUncertainUsageKeepsSlot(t *testi
 		t.Fatalf("expected explicit costUSD=0 to record 0 cents, got %d", recordedCents)
 	}
 
+	// 2b. Positive sub-cent costUSD (e.g. $0.004) rounds conservatively upward to 1 cent so dailyCents=1 cannot be recycled.
+	uSub := register(t, a)
+	runSub := newTestUUID()
+	txSub, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, txSub, uSub.owner, runSub, 2, 0, time.Now().Add(10*time.Minute), 1); err != nil {
+		_ = txSub.Rollback(ctx)
+		t.Fatal(err)
+	}
+	subOutcome := map[string]any{"usage": map[string]any{"inputTokens": 100, "outputTokens": 20, "costUSD": 0.004}}
+	if _, err := core.ReconcileCodingBudget(ctx, txSub, uSub.owner, runSub, "claude-sonnet", "claude", subOutcome, false); err != nil {
+		_ = txSub.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := txSub.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `SELECT reserved_cents::bigint FROM ai_usage WHERE owner=$1 AND kind='coding' AND run_id=$2::uuid`, uSub.owner, runSub).Scan(&recordedCents); err != nil {
+		t.Fatal(err)
+	}
+	if recordedCents != 1 {
+		t.Fatalf("expected positive sub-cent costUSD=0.004 to record 1 cent, got %d", recordedCents)
+	}
+	txSubCheck, err := a.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.ReserveCodingBudget(ctx, txSubCheck, uSub.owner, newTestUUID(), 2, 0, time.Now().Add(10*time.Minute), 1); !errors.Is(err, core.ErrDailyCentsExceeded) {
+		_ = txSubCheck.Rollback(ctx)
+		t.Fatalf("expected next coding run rejected after $0.004 run consumed dailyCents=1, got %v", err)
+	}
+	_ = txSubCheck.Rollback(ctx)
+
 	// 3. Uncertain stop with partial gateway usage records usage BUT keeps concurrency slot active;
 	// subsequent confirmed settlement transitions the reservation and updates the single ai_usage row.
 	u2 := register(t, a)

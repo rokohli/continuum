@@ -363,7 +363,14 @@ func ExtractOutcomeUsageWithCost(provider string, outcome map[string]any) (usage
 	thinkingTok, hasThinking := asNonNegInt(rawUsage["thinkingTokens"])
 	totalTok, hasTotal := asNonNegInt(rawUsage["totalTokens"])
 	if costUSD, ok := asNonNegFloat(rawUsage["costUSD"]); ok {
-		cents = int64(math.Round(costUSD * 100))
+		if costUSD > 0 {
+			cents = int64(math.Ceil(costUSD*100 - 1e-9))
+			if cents < 1 {
+				cents = 1
+			}
+		} else {
+			cents = 0
+		}
 		hasCost = true
 		hasUsage = true
 	}
