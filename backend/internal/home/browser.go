@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"continuum/internal/core"
 	"continuum/internal/execengine"
@@ -26,20 +27,88 @@ var (
 	homeBrowserSubmitVerbRE    = regexp.MustCompile(`(?i)\b(?:submit|send|post|fill(?:\s+out|\s+in)|save|update|apply)\b`)
 )
 
+func stripQuotedLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	runes := []rune(s)
+	n := len(runes)
+	isWord := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	}
+	matchingClose := func(r rune) rune {
+		switch r {
+		case '"':
+			return '"'
+		case '\'':
+			return '\''
+		case '`':
+			return '`'
+		case '“':
+			return '”'
+		case '‘':
+			return '’'
+		default:
+			return 0
+		}
+	}
+	for i := 0; i < n; {
+		r := runes[i]
+		closeRune := matchingClose(r)
+		if closeRune == 0 {
+			b.WriteRune(r)
+			i++
+			continue
+		}
+		// Keep apostrophes inside words (e.g. "don't", "O'Brien") intact.
+		if r == '\'' && i > 0 && isWord(runes[i-1]) {
+			b.WriteRune(r)
+			i++
+			continue
+		}
+		end := -1
+		for j := i + 1; j < n; j++ {
+			if runes[j] == '\\' && (closeRune == '"' || closeRune == '\'' || closeRune == '`') && j+1 < n {
+				j++
+				continue
+			}
+			if runes[j] == closeRune {
+				if closeRune == '\'' && j > i+1 && j+1 < n && isWord(runes[j-1]) && isWord(runes[j+1]) {
+					continue
+				}
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			// Unclosed quote: preserve text verbatim so it cannot mask negations or ambiguity.
+			b.WriteRune(r)
+			i++
+			continue
+		}
+		b.WriteByte(' ')
+		i = end + 1
+	}
+	return b.String()
+}
+
 func hasExplicitBrowserSubmitIntent(message string) bool {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {
 		return false
 	}
-	if homeBrowserSubmitNegatedRE.MatchString(trimmed) {
+	intent := strings.TrimSpace(stripQuotedLiterals(trimmed))
+	if intent == "" {
 		return false
 	}
-	if homeBrowserSubmitAmbigRE.MatchString(trimmed) {
+	if homeBrowserSubmitNegatedRE.MatchString(intent) {
+		return false
+	}
+	if homeBrowserSubmitAmbigRE.MatchString(intent) {
 		return false
 	}
 	// Strip noun references like "describe the submit button" so read-only questions don't look like writes.
-	cleaned := homeBrowserSubmitNounRE.ReplaceAllString(trimmed, " ")
-	if strings.HasSuffix(trimmed, "?") && !regexp.MustCompile(`(?i)^\s*(?:please|can\s+you|could\s+you|would\s+you)\b.*\b(?:submit|send|post|fill(?:\s+out|\s+in)|save|update|apply)\b`).MatchString(cleaned) {
+	cleaned := homeBrowserSubmitNounRE.ReplaceAllString(intent, " ")
+	if strings.HasSuffix(intent, "?") && !regexp.MustCompile(`(?i)^\s*(?:please|can\s+you|could\s+you|would\s+you)\b.*\b(?:submit|send|post|fill(?:\s+out|\s+in)|save|update|apply)\b`).MatchString(cleaned) {
 		return false
 	}
 	return homeBrowserSubmitVerbRE.MatchString(cleaned)

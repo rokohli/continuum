@@ -15,6 +15,11 @@ func TestHasExplicitBrowserSubmitIntent(t *testing.T) {
 		"Inspect http://127.0.0.1:43210/form and save the form with title Demo.",
 		"Please inspect http://127.0.0.1:43210/form and update the form with note Ready.",
 		"Can you inspect http://127.0.0.1:43210/form and submit the form with name Ada?",
+		`Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note "Maybe next week".`,
+		`Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note 'Maybe; consider Friday'.`,
+		"Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note \u201cShould we meet?\u201d.",
+		"Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note `do not submit later`.",
+		`Inspect http://127.0.0.1:43210/form and submit the feedback form with name 'O'Brien' and note "Say \"maybe\" soon".`,
 	}
 	for _, msg := range allow {
 		if !hasExplicitBrowserSubmitIntent(msg) {
@@ -37,6 +42,10 @@ func TestHasExplicitBrowserSubmitIntent(t *testing.T) {
 		"Only inspect http://127.0.0.1:43210/form, never send the form.",
 		"Inspect http://127.0.0.1:43210/form and check whether to update it.",
 		"Just read http://127.0.0.1:43210/form and note the form fields.",
+		`Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note "Maybe next week" — actually don't submit.`,
+		`Inspect http://127.0.0.1:43210/form and submit the feedback form with name Ada and note "Ready next week". Maybe hold off.`,
+		`Inspect http://127.0.0.1:43210/form and tell me if it says "please submit the form".`,
+		`Inspect http://127.0.0.1:43210/form and say "hello. Do not submit.`,
 	}
 	for _, msg := range deny {
 		if hasExplicitBrowserSubmitIntent(msg) {
