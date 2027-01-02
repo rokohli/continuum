@@ -1045,10 +1045,10 @@ func TestProjectRestorePreservesPerMemoryFactProject(t *testing.T) {
 	if err := a.db.QueryRow(t.Context(), `SELECT fact_project FROM memories WHERE owner=$1 AND id=$2::uuid`, destOwner.owner, restored.IDMap.Memories[decBeacon]).Scan(&fpBeacon); err != nil {
 		t.Fatal(err)
 	}
+	if fpAtlas != "atlas-copy" {
+		t.Fatalf("expected atlas-scoped memory to remap to target entity identifier 'atlas-copy', got %q", fpAtlas)
+	}
 	if fpBeacon != "beacon" {
 		t.Fatalf("expected beacon-scoped memory to retain fact_project='beacon', got %q", fpBeacon)
-	}
-	if fpAtlas == fpBeacon {
-		t.Fatalf("expected distinct fact_project scopes after restore, both got %q", fpAtlas)
 	}
 }

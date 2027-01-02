@@ -884,6 +884,15 @@ func executeProjectRestore(ctx context.Context, tx pgx.Tx, owner string, snap *P
 	plannedMemories := make([]plannedMemory, 0, len(snap.Memories))
 	usedMemKeys := map[string]bool{}
 	targetProjectIdentifier := strings.ToLower(strings.TrimSpace(projectTargetName))
+	if !projectCreateRow {
+		var existingIdentifier string
+		if err = tx.QueryRow(ctx, `SELECT identifier FROM entities WHERE owner=$1 AND id=$2::uuid`, owner, projectTargetID).Scan(&existingIdentifier); err != nil {
+			return res, 500, err
+		}
+		if idNorm := strings.ToLower(strings.TrimSpace(existingIdentifier)); idNorm != "" {
+			targetProjectIdentifier = idNorm
+		}
+	}
 	sourceProjectIdentifier := strings.ToLower(strings.TrimSpace(snap.Project.Name))
 	resolveFactProject := func(raw *string) string {
 		if raw == nil {
