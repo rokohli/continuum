@@ -148,6 +148,7 @@ export async function signInDedicatedAccount(
   password: string,
 ): Promise<void> {
   await page.goto("/");
+  await expect(page.getByLabel("Email address")).toBeVisible({ timeout: 15_000 });
   const signInToggle = page.getByRole("button", { name: "Already have an account? Sign in" });
   if (await signInToggle.isVisible()) {
     await signInToggle.click();

@@ -49,7 +49,7 @@ Optional machine-level items not automated by `setup_browser_mcp.py`:
 1. **Dedicated Test Account:** Set `CONTINUUM_TEST_EMAIL` and `CONTINUUM_TEST_PASSWORD` in your environment (never commit them or add them to `.env.example`).
 2. **Read-Only Smoke Mode:** Set `CONTINUUM_SMOKE_READONLY=1` for production or shared environments. `live-smoke.spec.ts` verifies unauthenticated load + revision parity and (when `CONTINUUM_TEST_EMAIL`/`PASSWORD` are provided) signs in, traverses Home, Threads, Memory, Agents, and Settings, asserts zero console/network errors, and signs out without mutating data.
 3. **Isolated Synthetic Accounts (Local/CI/Disposable Staging):** When `CONTINUUM_SMOKE_READONLY=0`, `live-smoke.spec.ts` creates a unique `smoke-<timestamp>-<rand>@example.test` user, exercises Demo Workspace, Memory persistence/correction, unmocked Home query, worker-executed Commitments workflow, and Coding Agent token issue/revoke, and deletes the account via `DELETE /api/me` in `finally`.
-4. **Mounted Host-File & Phase 4 Writable-File Specs:** `frontend/tests/files.spec.ts` and `frontend/tests/personal-actions.spec.ts` require dedicated host mounts (`compose.files*.yaml`) and `CONTINUUM_TEST_FILES_*` / `CONTINUUM_PHASE4_BROWSER_*` credentials.
+4. **Mounted Host-File & Phase 4 Writable-File Specs:** `frontend/tests/files.spec.ts` requires a read-only mount and `CONTINUUM_TEST_FILES_*` credentials. `frontend/tests/personal-actions.spec.ts` is runnable repeatably against a disposable isolated Compose stack (`compose.yaml` + `compose.files.yaml` + `compose.files-write.yaml`) via `./scripts/verify_writable_files.sh` (or `make verify-writable-files`), which provisions a temporary `CONTINUUM_FILES_ROOT/work`, bootstraps a disposable `@example.test` account, sets `CONTINUUM_FILES_OWNER`, asserts read-only API / writable worker mounts, fails clearly if prerequisites are missing or the spec is skipped (`CONTINUUM_PHASE4_REQUIRE_LIVE=1`), and cleans up the account, temp dir, and Compose resources on exit.
 
 ## 5. Running Verification Locally
 
@@ -64,6 +64,9 @@ EXPECTED_REVISION="$(git rev-parse --short HEAD)" \
 
 # 3. Run full Playwright suite (restart api between batches if >12 auth calls/min)
 npm --prefix frontend run e2e -- tests/live-smoke.spec.ts
+
+# 4. Run isolated disposable writable-file verification (P2-08)
+make verify-writable-files
 ```
 
 ## 6. Verification Stage Distinction
